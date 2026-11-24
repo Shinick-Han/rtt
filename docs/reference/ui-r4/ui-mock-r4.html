@@ -1,0 +1,102 @@
+<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>RTT r4</title><style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Segoe UI Variable Text','Segoe UI','Noto Sans KR','Malgun Gothic',sans-serif;-webkit-font-smoothing:antialiased;width:1000px}
+.band{display:flex;gap:40px;padding:40px 40px 16px}
+.band.light{background:#dfe2e6}.band.dark{background:#0c0d0f}
+figure{width:440px}
+figcaption{font-size:12px;margin-top:14px;height:22px;color:#69707a}
+.band.dark figcaption{color:#737981}
+
+.win{width:440px;height:660px;border-radius:8px;display:flex;flex-direction:column;overflow:hidden;background:var(--bg);border:1px solid var(--winb);box-shadow:0 18px 44px rgba(0,0,0,.22),0 2px 6px rgba(0,0,0,.12)}
+.tb{height:32px;flex:none;display:flex;align-items:center;justify-content:space-between;padding-left:14px}
+.tb .t{font-size:12px;color:var(--t2)}
+.caps{display:flex}.caps i{width:46px;height:32px;display:grid;place-items:center;font-family:'Segoe Fluent Icons';font-style:normal;font-size:10px;color:var(--t1)}
+.log{flex:1;min-height:0;display:flex;flex-direction:column;justify-content:flex-end;overflow:hidden;-webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 22px);mask-image:linear-gradient(to bottom,transparent 0,#000 22px)}
+.dock{flex:none}
+.bar{display:flex;align-items:center;justify-content:space-between}
+.btn{display:inline-flex;align-items:center;white-space:nowrap}
+.cost{font-variant-numeric:tabular-nums}
+.hd{display:flex;align-items:center;gap:10px}
+.hd span{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hd i{font-family:'Segoe Fluent Icons';font-style:normal;font-size:10px}
+.r{display:flex;align-items:flex-start;gap:12px}.r>div{flex:1;min-width:0}
+.r .cp{font-size:12px;color:var(--t3);padding-top:2px;flex:none}
+
+/* A — system */
+.a.light{--bg:#f3f3f3;--t1:#1a1a1a;--t2:#5d5d5d;--t3:#8a8a8a;--line:rgba(0,0,0,.08);--fill:rgba(0,0,0,.045);--ctl:#fdfdfd;--ctlb:rgba(0,0,0,.13);--winb:rgba(0,0,0,.2)}
+.a.dark{--bg:#202020;--t1:#f4f4f4;--t2:#c2c2c2;--t3:#8e8e8e;--line:rgba(255,255,255,.08);--fill:rgba(255,255,255,.06);--ctl:rgba(255,255,255,.065);--ctlb:rgba(255,255,255,.1);--winb:rgba(255,255,255,.13)}
+.a .log{padding:0 20px 18px;gap:15px}
+.a .ko{font-size:15px;line-height:1.5;color:var(--t1)}
+.a .en{font-size:13px;line-height:1.45;color:var(--t2);margin-top:1px}
+.a .live .ko,.a .live .en{color:var(--t3)}
+.a .dock{border-top:1px solid var(--line)}
+.a .bar{height:52px;padding:0 20px}
+.a .btn{height:32px;padding:0 14px;border-radius:4px;background:var(--ctl);border:1px solid var(--ctlb);font-size:13px;color:var(--t1)}
+.a.light .btn{border-bottom-color:rgba(0,0,0,.22)}
+.a .kbd{font-size:12px;color:var(--t3);margin-left:12px}
+.a .x{font-size:13px;color:var(--t2);margin-left:16px}
+.a .cost{font-size:12px;color:var(--t3)}
+.a .rep{padding:10px 12px 0}
+.a .hd{padding:0 8px 6px;font-size:12px;color:var(--t3)}
+.a .r{padding:7px 8px;border-radius:4px}.a .r.on{background:var(--fill)}
+.a .e{font-size:14px;line-height:1.4;color:var(--t1)}
+.a .k{font-size:12.5px;line-height:1.45;color:var(--t2);margin-top:1px}
+
+/* B — type-led */
+.b{font-family:'Noto Sans KR','Segoe UI Variable Text','Malgun Gothic',sans-serif}
+.b.light{--bg:#ffffff;--t1:#191f28;--t2:#4e5968;--t3:#8b95a1;--line:#eceef1;--fill:#f2f4f6;--accent:#3182f6;--winb:rgba(0,0,0,.16)}
+.b.dark{--bg:#17171c;--t1:#f2f3f5;--t2:#aeb2ba;--t3:#74777f;--line:#25262c;--fill:#23242a;--accent:#3d8bfd;--winb:rgba(255,255,255,.1)}
+.b .tb .t{color:var(--t3)}
+.b .log{padding:0 24px 22px;gap:17px}
+.b .ko{font-size:15px;line-height:1.55;color:var(--t2)}
+.b .en{font-size:12.5px;line-height:1.5;color:var(--t3);margin-top:1px}
+.b .cur{margin-top:8px}
+.b .cur .ko{font-size:21px;line-height:1.42;font-weight:700;letter-spacing:-.02em;color:var(--t1)}
+.b .cur .en{font-size:14px;color:var(--t2);margin-top:7px}
+.b .live .ko{color:var(--t3)}
+.b .dock{padding:0 20px 18px}
+.b .bar{height:42px;padding-left:4px}
+.b .btn{height:42px;padding:0 20px;border-radius:12px;background:var(--accent);color:#fff;font-size:15px;font-weight:600;letter-spacing:-.01em}
+.b .btn.sub{background:var(--fill);color:var(--t1)}
+.b .cost{font-size:13px;color:var(--t3)}
+.b .kbd{display:none}
+.b .grp{display:flex;align-items:center;flex-direction:row-reverse;gap:16px}
+.b .x{font-size:14px;color:var(--t3)}
+.b .rep{border-top:1px solid var(--line);padding:12px 4px 10px}
+.b .hd{padding:0 0 8px;font-size:12.5px;color:var(--t3)}
+.b .r{padding:9px 12px;margin:0 -12px;border-radius:10px}.b .r.on{background:var(--fill)}
+.b .e{font-size:16px;line-height:1.4;font-weight:500;letter-spacing:-.01em;color:var(--t1)}
+.b .k{font-size:13px;line-height:1.5;color:var(--t2);margin-top:2px}
+</style></head><body><div id="s"></div><script>
+const L=[
+["So the whole plugin is Rust now?","그럼 플러그인 전체가 이제 Rust야?"],
+["Pretty much, only the UI glue is still Lua.","거의 그래, UI 붙이는 부분만 아직 Lua야."],
+["I just compile everything on a remote box now, my laptop can't take it.","이제 전부 원격 서버에서 컴파일해. 내 노트북으론 감당이 안 돼."],
+["Yeah, Rust builds are brutal on sixteen gigs.","맞아, 16GB로 Rust 빌드는 진짜 힘들지."],
+["I think a lot of people use the biggest model just because they can, right?","다들 그냥 쓸 수 있으니까 제일 큰 모델을 쓰는 것 같아, 그치?"],
+["If we had stopped at Opus 4.6 I would have still been happy.","Opus 4.6에서 멈췄어도 난 충분히 만족했을 거야."],
+["Most of what I do doesn't need more than that.","내가 하는 일 대부분은 그 이상이 필요 없거든."],
+["Did you start out with AI, or did you ever write code by hand?","처음부터 AI로 시작했어, 아니면 손으로 코딩해 본 적 있어?"],
+["By hand. I was fifteen, it was HTML, CSS and JavaScript.","손으로 했지. 열다섯 살 때 HTML, CSS, JavaScript였어."]];
+const LIVE=["What about you, how did you get into","너는 어때, 어떻게 시작하게"];
+const FIN=["What about you, how did you get into this?","너는 어때, 어떻게 이 일을 시작하게 됐어?"];
+const R=[["Same, by hand first. Mostly C++ back then.","나도 처음엔 손으로 했어. 그땐 거의 C++였지."],
+["School, then a lot of side projects.","학교에서 배우고, 그다음엔 사이드 프로젝트를 많이 했어."],
+["Honestly? AI is what got me shipping things.","솔직히 말하면 AI 덕분에 뭔가를 끝까지 만들게 됐어."]];
+const ent=(p,c)=>'<div class="entry '+(c||'')+'"><div class="ko">'+p[1]+'</div><div class="en">'+p[0]+'</div></div>';
+function win(dir,theme,state){
+  const last=state==='listen'?ent(LIVE,'cur live'):ent(FIN,'cur');
+  const rep=state==='listen'?'':'<div class="rep">'+
+    R.map((r,i)=>'<div class="r'+(i===1?' on':'')+'"><div><div class="e">'+r[0]+'</div><div class="k">'+r[1]+'</div></div>'+(i===1?'<div class="cp">복사</div>':'')+'</div>').join('')+'</div>';
+  const btn='<span class="btn'+(state==='listen'?'':' sub')+'">'+(state==='listen'?'답변 추천':'다시 추천')+'</span>'+(state==='listen'?'':'<span class="x">닫기</span>');
+  const bar=dir==='a'
+    ?'<div class="bar"><div>'+btn+(state==='listen'?'<span class="kbd">Ctrl+Alt+R</span>':'')+'</div><span class="cost">오늘 $0.05</span></div>'
+    :'<div class="bar"><span class="cost">오늘 $0.05</span><div class="grp">'+btn+'</div></div>';
+  return '<div class="win '+dir+' '+theme+'"><div class="tb"><span class="t">RTT</span><div class="caps"><i>&#xE921;</i><i>&#xE922;</i><i>&#xE8BB;</i></div></div>'+
+    '<div class="log">'+L.map(p=>ent(p)).join('')+last+'</div><div class="dock">'+rep+bar+'</div></div>';
+}
+const dir=new URLSearchParams(location.search).get('dir')||'a';
+const cap={listen:'듣는 중',replies:'답변을 불렀을 때'};
+document.getElementById('s').innerHTML=['light','dark'].map(t=>'<div class="band '+t+'">'+['listen','replies'].map(s=>
+  '<figure>'+win(dir,t,s)+'<figcaption>'+(t==='light'?'Windows 밝은 테마':'Windows 어두운 테마')+' · '+cap[s]+'</figcaption></figure>').join('')+'</div>').join('');
+</script></body></html>

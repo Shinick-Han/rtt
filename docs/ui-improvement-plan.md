@@ -1,15 +1,86 @@
-# RTT UI 개선 계획서 (2차 전면 재설계)
+# RTT UI 개선 계획서 (4차 — 시안 B 확정)
 
 - 작성자: W5 (`rtt/w5-ui-plan`)
-- 작성일: 2026-11-24 (1차 기각 후 2차 재설계 반영)
+- 최종 갱신일: 2026-11-25 (4차 시안 B 확정 및 Slint 프로토타입 이식 검증 반영)
 - 대상 앱: `rtt.exe` (`crates/rtt-ui`, Slint 1.19.1 software renderer)
-- 작업 성격: **계획 수립 전용** (제품 코드 `crates/`, 루트 `Cargo.toml`, `Cargo.lock`, `scripts/` 미수정)
-- 기준 환경: Windows 11, **150% DPI** (기본 `520×620` 논리 px → `802×986` 물리 px, 최소 `360×300`), Working Set **60 MB 이하**, CPU **코어 1개의 3% 이하**(최소화 0.5% 이하)
-- 제품 맥락 기록: [PRODUCT.md](file:///C:/Users/user/source/RTT/.worktrees/w5/PRODUCT.md) · 디자인 시스템: [DESIGN.md](file:///C:/Users/user/source/RTT/.worktrees/w5/DESIGN.md) · Surface Brief: [.impeccable/surfaces/crates-rtt-ui-ui-main-slint.md](file:///C:/Users/user/source/RTT/.worktrees/w5/.impeccable/surfaces/crates-rtt-ui-ui-main-slint.md)
+- 작업 성격: **계획·프로토타입 검증 전용** (제품 코드 `crates/`, 루트 `Cargo.toml`, `Cargo.lock`, `scripts/` 미수정)
+- 기준 환경: Windows 11, **150% DPI** (기본 `440×660` 논리 px, 최소 `360×300`), Working Set **60 MB 이하**, CPU **코어 1개의 3% 이하**(최소화 0.5% 이하)
 
 ---
 
-## 0. 사용자 피드백 원문 및 1차 안 기각 기록
+## 4차 — 시안 B 확정 (Slint 이식 검증 및 구현 계획)
+
+### 4.1 결정 경과 및 기준 자료 (정답)
+- **사용자 결정 경과 (원문)**:
+  - 2차(`R2-1~3`) 검토 후: `"이거 AI티가 너무 많이나서 도저히 쓰기가 어려워."` → **2차 3안(R2-1 Cue Sheet 추천안 포함) 전원 기각(Rejected)**
+  - 3차(Lovable 웹 시안 3종) 검토 후: `"별로 안이쁜디.. 더 깔끔하고 slop같지 않은 디자인 없나"` → **3차 3안 전원 기각(Rejected)**
+  - 4차(오케스트레이터 HTML 시안 A·B) 검토 후: **`"B로 가자, W5한테 Slint로 옮기라고 해줘"`** → **시안 B 확정(Approved)**
+- **저장소 내 기준 자료** (이식 시 이 두 파일이 단일 진실 원천이며, 수치 충돌 시 HTML `.b` 규칙이 우선한다):
+  - HTML 원본 (`?dir=b`): [ui-mock-r4.html](file:///C:/Users/user/source/RTT/.worktrees/w5/docs/reference/ui-r4/ui-mock-r4.html)
+  - 2배율 기준 렌더링: [r4-b-type.png](file:///C:/Users/user/source/RTT/.worktrees/w5/docs/reference/ui-r4/r4-b-type.png)
+- **Slint 프로토타입 및 검증 산출물**:
+  - 독립 Slint 크레이트: [probes/ui-mock/r4-b/](file:///C:/Users/user/source/RTT/.worktrees/w5/probes/ui-mock/r4-b/ui/main.slint) (`crates/rtt-ui/ui/main.slint` 속성·콜백 이름 호환)
+  - 150% DPI 캡처 및 측정 CSV: `C:\Users\user\source\evidence\rtt\ui-plan\r4\slint\` (2×2 비교 시트: `r4-b-slint-sheet.png`)
+  - 상세 검증 보고서: [reports/W5-ui-r4-slint.md](file:///C:/Users/user/source/RTT/.worktrees/w5/reports/W5-ui-r4-slint.md)
+
+### 4.2 확정 시안 B 핵심 명세 (무장식 충실 이식)
+- **원칙**: 시안에 없는 아이콘·그림자·그라데이션(자막 상단 22px 페이드 제외)·애니메이션·강조색·섹션 제목·배지·카드·테두리를 추가하지 않는다.
+- **창**: 기본 `440×660` 논리 px, 최소 `360×300`, 제목 `"RTT"`, Windows 기본 타이틀바 유지(프레임리스 금지) + Win11 DWM 캡션색(`bg`)·제목 글자색(`t3`).
+- **테마**: Windows 앱 테마(`AppsUseLightTheme` / Slint `Palette.color-scheme`) 추종, 앱 내 전환 버튼 없음.
+  - 밝은 테마: `bg #ffffff`, `t1 #191f28`, `t2 #4e5968`, `t3 #8b95a1`, `line #eceef1`, `fill #f2f4f6`, `accent #3182f6`, 오류 글자색 `#d92d20`
+  - 어두운 테마: `bg #17171c`, `t1 #f2f3f5`, `t2 #aeb2ba`, `t3 #74777f`, `line #25262c`, `fill #23242a`, `accent #3d8bfd`, 오류 글자색 `#f97066`
+- **글꼴**: 시스템 설치 `"Noto Sans KR"`(내장 금지), 굵기 `400/500/600/700`.
+- **자막 영역(`.log`)**: 좌우 `24px`, 아래 `22px`, 항목 간격 `17px`, 최신이 아래, 상단 `22px` 구간 배경색 페이드.
+  - 지난 문장: 한국어 `15px / 400 / t2`, 간격 `1px`, 영어 `12.5px / 400 / t3`
+  - 현재 문장(마지막 1건): 위쪽 추가 `+8px`(`25px`), 한국어 `21px / 700 / 자간 -0.02em(-0.42px) / t1`, 간격 `7px`, 영어 `14px / 400 / t2`
+  - 말하는 중(`Open`/`Translating`) 현재 문장: 한국어만 `t3`(크기·굵기 동일), 영어 `t2` 유지
+  - 번역 없음: 한국어 줄 생략, 영어만 표시 / 번역 실패: 한국어 자리에 `"번역 실패"` `12.5px / t3`
+- **하단 도크(`.dock`)**: 좌우 `20px`, 아래 `18px`.
+  - 하단 줄(`.bar`, 높이 `42px`): 좌측 `"오늘 $0.05"` `13px / t3`, 우측 버튼 `"답변 추천"`(높이 `42px`, 좌우 `20px`, 모서리 `12px`, `accent`, 흰색 `15px / 600 / -0.01em`).
+  - 답변 표시 시: 버튼 `"다시 추천"`(`fill` / `t1`), 좌측 `16px` 간격에 글자만 `"닫기"`(`14px / t3`).
+  - 답변 생성 중: 목록 숨김, 버튼 `"추천 중…"`(`fill` / `t3` / 클릭 비활성).
+  - 답변 목록(`.rep`): 상단 `1px line`, 패딩 위 `12 / 좌우 4 / 아래 10`, 3행(패딩 `9×12`, 좌우 `-12px` 확장, 모서리 `10px`), 영어 `16px / 500 / -0.01em / t1` + 간격 `2px` + 한국어 `13px / 400 / t2`. 호버 행만 배경 `fill` + 우측 `"복사"` `12px / t3`, 클릭 시 영어 클립보드 복사. 제목·대상 문장 인용·번호 없음.
+  - 단일 경고 줄: `.bar` 바로 위에 박스·배경·테두리·아이콘 없이 1줄 텍스트(오류는 오류 글자색, 안내는 `t2`).
+
+### 4.3 4차 기술 검증 및 실측 요약 (`probes/ui-mock/r4-b` Release, 150% DPI)
+1. **Win11 DWM 타이틀바**: 밝은/어두운 테마 모두 `DWMWA_USE_IMMERSIVE_DARK_MODE`, `DWMWA_CAPTION_COLOR`, `DWMWA_TEXT_COLOR`가 `Ok` 반환, `r4-b-slint-sheet.png`에서 배경·제목색 일치 확인.
+2. **Windows 앱 테마 추종**: 시작 시 레지스트리(`AppsUseLightTheme` 읽기 전용)와 Slint `Palette.color-scheme` 일치 확인(`Light`). 실행 중 전환 경로(`changed is-dark => theme-changed`)는 연결 완료, 실제 Windows 설정 변경을 통한 런타임 전환은 **실제 전환 미검증**(사용자 OS 설정 미변경 원칙).
+3. **`Noto Sans KR` 굵기 400/500/600/700**: 소프트웨어 렌더러 확대 크롭(`r4-b-weight-zoom.png`)으로 400·500·600·700(및 800·900) 전 단계 가변 글꼴 획 두께 구분 실증.
+4. **메모리·CPU 실측 (`scripts\measure.ps1`, 15초)**:
+   - `300줄 대기 (페이드 ON)`: WS 평균 **35.97 MB** (최대 35.98 MB, Private 9.26 MB), CPU **0.00%** (`nofade` 대비 WS `+0.16 MB`, CPU `+0.00%p`)
+   - `2,000줄 대기 (페이드 ON)`: WS 평균 **36.33 MB** (최대 36.34 MB, Private 9.61 MB), CPU **0.00%**
+   - `답변 행 호버 이동`: 5 Hz **0.83%** (36.08 MB) / 10 Hz **1.04%** (36.12 MB; `nofade` 0.94%) / 30 Hz 연속 스트레스 **2.60%** (35.99 MB)
+   - `4 Hz 스크롤 (상단 22px 페이드 통과)`: 페이드 ON **2.60%** vs OFF **2.39%** (`+0.21%p`)
+   - **결론**: 전 시나리오 WS **≤ 36.34 MB** (목표 60 MB 이하), CPU **≤ 2.60%** (목표 3% 이하) 통과. *(호버 시 `"복사"` 슬롯을 `if` 대신 `visible: is-hovered`로 고정해 리플로우를 제거한 결과 30 Hz CPU가 4.47% → 2.60%로 42% 감소함.)*
+5. **HTML 대비 Slint 한계(차이)**:
+   - Slint `Text`는 CSS `line-height`(1.55/1.5/1.42/1.4) 및 OpenType `tabular-nums`를 직접 지정할 수 없어 줄간격이 약간 조밀하고 숫자 폭이 비고정임.
+   - Win32 기본 타이틀바는 좌측에 기본 앱 아이콘을 표시하며, `preferred-height: 660px`는 클라이언트 영역 기준(HTML `.win`은 32px 타이틀바 포함 660px).
+   - 실제 스크롤 가능한 `ListView`는 오버플로 시 우측에 Fluent 얇은 오버레이 스크롤바를 표시함.
+
+### 4.4 계약 영향 분석 (`rtt-core` 및 타 크레이트)
+- **`crates/rtt-core` (`UiUpdate`, `UiCommand`, `UiSink`, `Config`, `CONTRACT_VERSION`) 변경: 0건.**
+- `rtt-pipeline`, `rtt-store`, `rtt-captions`, `rtt-llm`, `rtt-app`, 루트 `Cargo.toml`, `Cargo.lock`: **변경 없음.**
+- `crates/rtt-ui/Cargo.toml`: 이미 workspace에 있는 `windows = "0.62.2"`에 feature 3개(`Win32_Graphics_Dwm`, `Win32_System_DataExchange`, `Win32_System_Memory`)만 추가. 새 외부 crate **0개**.
+- 주의사항: `crates/rtt-ui/src/format.rs`의 기존 단위 테스트는 계획서 7.3절 구 문구(`세션 $... · 오늘 $...`, `(번역 실패)`, `답변 추천 (Ctrl+Alt+R)`, `…`)를 단언하므로 구현 착수 시 R4-B 문구로 갱신 필요(W0 확인 권장).
+
+### 4.5 `rtt-ui` 이식 작업 분해 (구현자용)
+
+| ID | 작업 내용 | 소유 경로 | 선행 조건 | 병렬 가능 | 측정 가능한 인수 기준 | 검증 방법 |
+|---|---|---|---|---|---|---|
+| **B1** | `src/chrome.rs` 신설(Win11 DWM 타이틀바 `bg`/`t3` + 테마 변경 콜백) 및 Win32 클립보드 복사 유틸, `Cargo.toml` feature 추가 | `crates/rtt-ui/` | 없음 | B2와 병렬 | 밝은/어두운 테마 DWM 적용, Win10 미지원 속성 무시 폴백, `FindWindowW("RTT")` 정상, 모든 `unsafe`에 `// SAFETY:` | `clippy -D warnings` + 캡처 확인 |
+| **B2** | `src/format.rs` 및 `src/window_state.rs` 갱신(기본 크기 `440×660`, `split_ratio` 하위 호환 보존, `오늘 $0.05`·빈 번역 생략·`번역 실패`·단일 경고 줄 우선순위) | `crates/rtt-ui/` | 없음 | B1과 병렬 | 모든 `UiUpdate` 전이·비용·경고·`window.json` 하위 호환 단위 테스트 통과 | `cargo test -p rtt-ui` |
+| **B3** | `probes/ui-mock/r4-b/ui/main.slint`을 `crates/rtt-ui/ui/main.slint`로 이식, `src/lib.rs`에 `dismiss-replies`·`copy-reply`·`theme-changed`·`reply-generating` 연결 | `crates/rtt-ui/` | B1, B2 | 직렬 | `r4-b-slint-sheet.png`와 동일 레이아웃·토큰, `360×300` 깨짐 0건, 호버 시 `visible: is-hovered` 무리플로우 | `demo` 전 상태 150% DPI 캡처 육안 검수 |
+| **B4** | `examples/demo.rs`에 R4-B 시나리오(듣는 중/답변/생성 중/경고/번역 실패/미번역/스트레스) 반영 | `crates/rtt-ui/examples/` | B3 | 직렬 | `demo`로 전 상태 및 2,000행 20 Hz 스트레스 재현 | `cargo run -p rtt-ui --example demo` |
+| **B5** | 최종 품질·성능 게이트 검증 및 통합 | `crates/rtt-ui/` → 통합 | B4 | 직렬 | `.\scripts\check.ps1` PASS + 2,000행 20 Hz WS ≤ 60 MB·CPU ≤ 3% + 최소화 CPU ≤ 0.5% | `.\scripts\check.ps1`, `.\scripts\measure.ps1` |
+
+---
+
+## [기각됨 — 이력 보존] 1~2차 재설계 기록 (R1·R2 전원 기각)
+
+> [!CAUTION]
+> 아래 0~7절은 1·2차 탐색 이력 보존용이며, **R1(A·B·C) 및 R2(R2-1 Cue Sheet 추천안, R2-2 Whisper Ribbon, R2-3 Live Stage) 및 3차 Lovable 시안은 모두 사용자 검토에서 기각되었다.** 구현 시 아래 섹션이 아니라 **상단 "4차 — 시안 B 확정"**과 `docs/reference/ui-r4/`를 따른다.
+
+### 0. 사용자 피드백 원문 및 1차 안 기각 기록
 
 - **1차 직전 사용자 피드백 (현재 앱 대상)**: `"UI가 너무 후지다."`
 - **1차 목업(A·B·C)에 대한 사용자 피드백 원문**:
@@ -73,7 +144,7 @@ Discord 옆 주변시야(peripheral vision)에서 0.5초 만에 한국어 번역
 
 ---
 
-### 후보 R2-1 (추천안): **Cue Sheet** — 투-포스처(Two-Posture) 웜 텔레프롬프터 시트
+### 후보 R2-1 ~~(추천안)~~ **[기각]**: **Cue Sheet** — 투-포스처(Two-Posture) 웜 텔레프롬프터 시트
 > **한 문장 관점(POV)**: *"듣는 시간(90%)에는 자막이 창 전체를 부드럽게 채우고, 말할 타이밍(10%)에만 보더 없는 텔레프롬프터 큐 시트가 올라와 0.5초 만에 영어로 읽고 접는다."*
 
 - **1차 C에서 끌어올린 점 + 뼈대 혁신**:
@@ -84,7 +155,7 @@ Discord 옆 주변시야(peripheral vision)에서 0.5초 만에 한국어 번역
   - **SaaS 카드 3장·좌측 컬러바·DevOps 푸터 전면 철거**: 답변 3개는 박스 없이 1px 헤어라인과 여유로운 행간, 크고 선명한 **14.5px Bold 영어(`#FAF7F0`)** + 조용한 **12px 한국어(`#A69E92`)**로 배치. 자막은 **3단 시간 감쇠(Recency Fade)**로 최신 문장에 자연스럽게 시선을 모으고, 반복 타임스탬프와 행 구분선을 없앴다.
   - **크롬**: 네이티브 Win11 DWM 웜 다크 타이틀바(`#151412`) + `logo-a.svg` (Echo Bars, 16px 검증).
 
-### 후보 R2-2: **Whisper Ribbon** — 프레임리스 시네마 자막 오버레이
+### 후보 R2-2 **[기각]**: **Whisper Ribbon** — 프레임리스 시네마 자막 오버레이
 > **한 문장 관점(POV)**: *"창이라는 존재감을 지워 Discord 옆에 떠 있는 영화 자막 리본처럼 두고, 끼어들 때만 발화 웰이 조용히 겹쳐 뜬다."*
 
 - **뼈대·크롬·정보 구조 혁신 (`game-ui-frontend` 적용)**:
@@ -93,7 +164,7 @@ Discord 옆 주변시야(peripheral vision)에서 0.5초 만에 한국어 번역
   - **대기 vs 발화**: 대기 시 90% 이상 순수 자막 리본 + 하단 중앙 플로팅 세이지-틸(`#2DD4BF`) 알약 버튼(`답변 추천 Ctrl+Alt+R`). 발화 시 단일 매트 다크 웰(`#161B1F`, 중첩 카드 0개)이 하단에 떠서 3개 발화문을 제시.
   - **트레이드오프**: `no-frame: true`이므로 Windows 11 네이티브 리사이즈/Snap을 되살리려면 Win32 `WM_NCHITTEST` 구현 비용이 추가된다.
 
-### 후보 R2-3: **Live Stage** — 3단 고정 포커스 통역 모니터
+### 후보 R2-3 **[기각]**: **Live Stage** — 3단 고정 포커스 통역 모니터
 > **한 문장 관점(POV)**: *"지나간 기록은 위로 조용히 흘려보내고, 지금 말하는 '현재 한 문장'을 중앙의 대형 포커스 스테이지에 고정해 곁눈 한 번으로 현재 맥락과 답변 3개를 한눈에 잡는다."*
 
 - **뼈대·정보 구조 혁신 (2분할 → 3단 고정 포커스)**:
@@ -104,7 +175,7 @@ Discord 옆 주변시야(peripheral vision)에서 0.5초 만에 한국어 번역
 
 ### 2.1 2차 후보 3안 비교표
 
-| 항목 | **R2-1: Cue Sheet (추천)** | R2-2: Whisper Ribbon | R2-3: Live Stage |
+| 항목 | R2-1: Cue Sheet (기각) | R2-2: Whisper Ribbon (기각) | R2-3: Live Stage (기각) |
 |---|---|---|---|
 | **핵심 구조** | **이중 자세**(대기 88% 자막 → 발화 시 상승 큐 시트) | **프레임리스 시네마 리본** + 플로팅 답변 웰 | **3단 고정 포커스**(과거 → 중앙 현재 문장 → 직결 답변) |
 | **창 크롬** | 네이티브 Win11 DWM + `Echo Bars` 아이콘 | 프레임리스(`no-frame: true`) + 벡터 미니 제어 | 네이티브 Win11 DWM + `Cue R` 아이콘 |
@@ -166,7 +237,7 @@ Discord 옆 주변시야(peripheral vision)에서 0.5초 만에 한국어 번역
 
 ---
 
-## 4. 추천안(`R2-1 Cue Sheet`) 상세 명세 및 추천 근거
+## 4. ~~추천안(`R2-1 Cue Sheet`)~~ **[기각]** 상세 명세 및 추천 근거 (이력 보존)
 
 ### 4.1 왜 R2-1 `Cue Sheet`를 추천하는가
 1. **실제 사용 시간의 90%(듣기)를 해방**: 대기 시 거대한 빈 답변 영역을 없애고 88% 전체를 고요한 자막 스트림으로 돌려주어, 작은 사이드킥 창에서도 문맥을 2배 가까이 더 길게 읽을 수 있다.

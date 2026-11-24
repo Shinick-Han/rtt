@@ -1,0 +1,493 @@
+import { ListView, Palette } from "std-widgets.slint";
+
+/// Mirrors `crates/rtt-ui/ui/main.slint` for direct portability.
+export struct HistoryRow {
+    timestamp: string,
+    source: string,
+    translation: string,
+    /// 0 = Done, 1 = Open/Translating (live), 2 = Failed
+    state-kind: int,
+}
+
+/// Mirrors `crates/rtt-ui/ui/main.slint` for direct portability.
+export struct ReplyOption {
+    en: string,
+    ko: string,
+}
+
+/// R4-B (Type-Led) faithful Slint port of `docs/reference/ui-r4/ui-mock-r4.html` (?dir=b).
+export component MainWindow inherits Window {
+    title: "RTT";
+    preferred-width: 440px;
+    preferred-height: 660px;
+    min-width: 360px;
+    min-height: 300px;
+    always-on-top: root.window-always-on-top;
+    background: root.c-bg;
+    default-font-family: "Noto Sans KR";
+
+    // --- Existing `crates/rtt-ui` compatible interface ---
+    in property <bool> window-always-on-top: true;
+    in property <string> button-text: "답변 추천";
+    in property <[HistoryRow]> history-rows;
+    in property <string> source-banner: "";
+    in property <bool> source-banner-error: false;
+    in property <string> notice-text: "";
+    in property <string> cost-text: "오늘 $0.05";
+    in property <string> status-text: "";
+
+    /// 0 = listening / plain (no reply list shown)
+    /// 1 = structured parsed replies shown
+    in property <int> reply-mode: 0;
+    in property <string> reply-plain-text: "";
+    in property <bool> reply-plain-is-error: false;
+    in property <bool> reply-plain-is-muted: true;
+    in property <string> target-en: "";
+    in property <string> target-ko: "";
+    in property <[ReplyOption]> reply-options;
+
+    in-out property <float> split-ratio: 0.56;
+    out property <bool> at-bottom: true;
+
+    // --- Minimal R4-B additions ---
+    /// 0 = follow Windows app theme (`Palette.color-scheme`), 1 = force light, 2 = force dark
+    in property <int> theme-override: 0;
+    in property <bool> reply-generating: false;
+    /// Prototype-only helper for deterministic hover capture (-1 = normal pointer hover)
+    in property <int> forced-hover-index: -1;
+    /// Prototype-only A/B benchmark toggle for top 22px fade (always true in normal rendering)
+    in property <bool> show-top-fade: true;
+    /// Prototype-only font weight diagnostic scene
+    in property <bool> show-weight-probe: false;
+
+    out property <bool> is-dark: root.theme-override == 2
+        ? true
+        : (root.theme-override == 1 ? false : Palette.color-scheme == ColorScheme.dark);
+
+    changed is-dark => {
+        root.theme-changed(root.is-dark);
+    }
+
+    // Exact R4-B color tokens from `ui-mock-r4.html` (.b.light / .b.dark) + error text token
+    property <color> c-bg:     root.is-dark ? #17171c : #ffffff;
+    property <color> c-t1:     root.is-dark ? #f2f3f5 : #191f28;
+    property <color> c-t2:     root.is-dark ? #aeb2ba : #4e5968;
+    property <color> c-t3:     root.is-dark ? #74777f : #8b95a1;
+    property <color> c-line:   root.is-dark ? #25262c : #eceef1;
+    property <color> c-fill:   root.is-dark ? #23242a : #f2f4f6;
+    property <color> c-accent: root.is-dark ? #3d8bfd : #3182f6;
+    property <color> c-err:    root.is-dark ? #f97066 : #d92d20;
+
+    // Single-line warning resolution (priority: source error -> reply error -> source warning -> notice -> raw plain)
+    property <string> alert-line: root.source-banner != ""
+        ? root.source-banner
+        : (root.reply-plain-is-error && root.reply-plain-text != ""
+            ? root.reply-plain-text
+            : (root.notice-text != ""
+                ? root.notice-text
+                : (root.reply-mode == 0 && !root.reply-plain-is-muted && root.reply-plain-text != ""
+                    ? root.reply-plain-text
+                    : "")));
+    property <bool> alert-is-error: (root.source-banner != "" && root.source-banner-error)
+        || (root.source-banner == "" && root.reply-plain-is-error && root.reply-plain-text != "");
+
+    callback request-reply();
+    callback dismiss-replies();
+    callback copy-reply(string);
+    callback drain-updates();
+    callback mark-hotkey-failed();
+    callback theme-changed(bool);
+
+    public function scroll-to-bottom() {
+        history-list.content-y = min(0px, history-list.visible-height - history-list.content-height);
+        root.at-bottom = true;
+    }
+
+    public function set-scroll-fraction(fraction: float) {
+        let max-scroll = max(0px, history-list.content-height - history-list.visible-height);
+        history-list.content-y = -max-scroll * clamp(fraction, 0.0, 1.0);
+        root.update-at-bottom();
+    }
+
+    public function get-content-y() -> length {
+        history-list.content-y
+    }
+
+    public function get-content-height() -> length {
+        history-list.content-height
+    }
+
+    public function get-visible-height() -> length {
+        history-list.visible-height
+    }
+
+    public function is-system-dark() -> bool {
+        Palette.color-scheme == ColorScheme.dark
+    }
+
+    function update-at-bottom() {
+        let bottom-y = min(0px, history-list.visible-height - history-list.content-height);
+        root.at-bottom = history-list.content-y <= bottom-y + 24px;
+    }
+
+    // Main R4-B layout
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        padding: 0px;
+        spacing: 0px;
+
+        // 1. Transcript area (`.log`): left/right 24px, bottom 22px, item gap 17px, top 22px fade
+        Rectangle {
+            vertical-stretch: 1;
+            background: root.c-bg;
+            clip: true;
+
+            history-list := ListView {
+                x: 0px;
+                y: max(0px, parent.height - self.content-height);
+                width: parent.width;
+                height: parent.height;
+                scrolled => {
+                    root.update-at-bottom();
+                }
+
+                for row[idx] in root.history-rows: Rectangle {
+                    property <bool> is-cur: idx == root.history-rows.length - 1;
+                    property <bool> is-live: row.state-kind == 1;
+                    property <bool> is-failed: row.state-kind == 2;
+                    property <bool> has-ko: row.translation != "" || is-failed;
+
+                    width: history-list.visible-width;
+                    background: transparent;
+
+                    VerticalLayout {
+                        padding-left: 24px;
+                        padding-right: 24px;
+                        // Gap 17px between entries; current (last) entry gets +8px top (=25px) and 22px bottom.
+                        padding-top: idx == 0 ? 12px : (is-cur ? 25px : 17px);
+                        padding-bottom: is-cur ? 22px : 0px;
+                        spacing: 0px;
+
+                        // Korean line: omitted if no translation yet (unless Failed -> "번역 실패")
+                        if has-ko: Text {
+                            text: is-failed ? "번역 실패" : row.translation;
+                            color: is-failed
+                                ? root.c-t3
+                                : (is-cur
+                                    ? (is-live ? root.c-t3 : root.c-t1)
+                                    : (is-live ? root.c-t3 : root.c-t2));
+                            font-size: is-failed ? 12.5px : (is-cur ? 21px : 15px);
+                            font-weight: (is-cur && !is-failed) ? 700 : 400;
+                            letter-spacing: (is-cur && !is-failed) ? -0.42px : 0px;
+                            wrap: word-wrap;
+                        }
+
+                        // Spacer between Korean and English: 7px for current, 1px for past (0 if no Korean line)
+                        if has-ko: Rectangle {
+                            height: (is-cur && !is-failed) ? 7px : 1px;
+                            background: transparent;
+                        }
+
+                        // English line
+                        Text {
+                            text: row.source;
+                            color: is-cur ? root.c-t2 : root.c-t3;
+                            font-size: is-cur ? 14px : 12.5px;
+                            font-weight: 400;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+
+            // Top 22px fade-out into bg (replaces CSS `mask-image: linear-gradient(to bottom, transparent 0, #000 22px)`)
+            if root.show-top-fade: Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 22px;
+                background: @linear-gradient(180deg, root.c-bg 0%, transparent 100%);
+            }
+        }
+
+        // 2. Bottom dock (`.dock`): outer bottom 18px, horizontal aligned to 20px (text at 24px, reply hover pill at 12px)
+        Rectangle {
+            vertical-stretch: 0;
+            background: root.c-bg;
+
+            VerticalLayout {
+                alignment: start;
+                padding-top: 0px;
+                padding-bottom: 18px;
+                padding-left: 0px;
+                padding-right: 0px;
+                spacing: 0px;
+
+                // Reply list (`.rep`): shown only when `reply-mode == 1 && !reply-generating`
+                if (root.reply-mode == 1 && !root.reply-generating): VerticalLayout {
+                    vertical-stretch: 0;
+                    alignment: start;
+                    padding: 0px;
+                    spacing: 0px;
+
+                    // 1px line divider spanning 20px..width-20px (matches `.dock { padding: 0 20px }` + `.rep { border-top }`)
+                    Rectangle {
+                        height: 1px;
+                        background: transparent;
+
+                        Rectangle {
+                            x: 20px;
+                            y: 0px;
+                            width: parent.width - 40px;
+                            height: 1px;
+                            background: root.c-line;
+                        }
+                    }
+
+                    // Reply rows container: top 12px, bottom 10px, horizontal pill 12px..width-12px (text at 24px)
+                    VerticalLayout {
+                        vertical-stretch: 0;
+                        alignment: start;
+                        padding-top: 12px;
+                        padding-bottom: 10px;
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 0px;
+
+                        for opt[idx] in root.reply-options: Rectangle {
+                            property <bool> is-hovered: row-ta.has-hover || root.forced-hover-index == idx;
+
+                            vertical-stretch: 0;
+                            border-radius: 10px;
+                            background: is-hovered ? root.c-fill : transparent;
+
+                            HorizontalLayout {
+                                padding-top: 9px;
+                                padding-bottom: 9px;
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                spacing: 12px;
+                                alignment: stretch;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: start;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: opt.en;
+                                        color: root.c-t1;
+                                        font-size: 16px;
+                                        font-weight: 500;
+                                        letter-spacing: -0.16px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    Text {
+                                        text: opt.ko;
+                                        color: root.c-t2;
+                                        font-size: 13px;
+                                        font-weight: 400;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    padding-top: 2px;
+                                    alignment: start;
+
+                                    Text {
+                                        visible: is-hovered;
+                                        text: "복사";
+                                        color: root.c-t3;
+                                        font-size: 12px;
+                                        font-weight: 400;
+                                    }
+                                }
+                            }
+
+                            row-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.copy-reply(opt.en);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Unspecified states: single-line warning / error directly above `.bar` (no box, no icon, no bg)
+                if root.alert-line != "": Rectangle {
+                    background: transparent;
+
+                    HorizontalLayout {
+                        padding-left: 24px;
+                        padding-right: 20px;
+                        padding-top: 4px;
+                        padding-bottom: 10px;
+
+                        Text {
+                            text: root.alert-line;
+                            color: root.alert-is-error ? root.c-err : root.c-t2;
+                            font-size: 13px;
+                            font-weight: 400;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                // Bottom bar (`.bar`): height 42px, cost at left 24px, actions at right 20px
+                Rectangle {
+                    height: 42px;
+                    background: transparent;
+
+                    HorizontalLayout {
+                        padding-left: 24px;
+                        padding-right: 20px;
+                        spacing: 12px;
+                        alignment: space-between;
+
+                        Text {
+                            text: root.cost-text;
+                            color: root.c-t3;
+                            font-size: 13px;
+                            font-weight: 400;
+                            vertical-alignment: center;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 16px;
+                            alignment: end;
+
+                            // Text-only "닫기" 16px left of button when replies are open
+                            if (root.reply-mode == 1 && !root.reply-generating): Rectangle {
+                                background: transparent;
+
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Text {
+                                        text: "닫기";
+                                        color: root.c-t3;
+                                        font-size: 14px;
+                                        font-weight: 400;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                close-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.dismiss-replies();
+                                    }
+                                }
+                            }
+
+                            // Primary / secondary / generating button (`.btn`)
+                            Rectangle {
+                                height: 42px;
+                                border-radius: 12px;
+                                background: root.reply-generating
+                                    ? root.c-fill
+                                    : (root.reply-mode == 1 ? root.c-fill : root.c-accent);
+
+                                HorizontalLayout {
+                                    padding-left: 20px;
+                                    padding-right: 20px;
+                                    alignment: center;
+
+                                    Text {
+                                        text: root.reply-generating
+                                            ? "추천 중…"
+                                            : (root.reply-mode == 1 ? "다시 추천" : root.button-text);
+                                        color: root.reply-generating
+                                            ? root.c-t3
+                                            : (root.reply-mode == 1 ? root.c-t1 : #ffffff);
+                                        font-size: 15px;
+                                        font-weight: 600;
+                                        letter-spacing: -0.15px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                btn-ta := TouchArea {
+                                    mouse-cursor: root.reply-generating ? default : pointer;
+                                    clicked => {
+                                        if (!root.reply-generating) {
+                                            root.request-reply();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Weight verification diagnostic overlay (only when `--scene weights`)
+    if root.show-weight-probe: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: root.c-bg;
+
+        VerticalLayout {
+            padding: 24px;
+            spacing: 14px;
+            alignment: start;
+
+            Text {
+                text: "Noto Sans KR 굵기 실측 (Slint software renderer)";
+                font-size: 13px;
+                color: root.c-t3;
+            }
+            Text {
+                text: "400  너는 어때, 어떻게 시작하게 · Same, by hand first.";
+                font-size: 20px;
+                font-weight: 400;
+                color: root.c-t1;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "500  너는 어때, 어떻게 시작하게 · Same, by hand first.";
+                font-size: 20px;
+                font-weight: 500;
+                color: root.c-t1;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "600  너는 어때, 어떻게 시작하게 · Same, by hand first.";
+                font-size: 20px;
+                font-weight: 600;
+                color: root.c-t1;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "700  너는 어때, 어떻게 시작하게 · Same, by hand first.";
+                font-size: 20px;
+                font-weight: 700;
+                color: root.c-t1;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "800  너는 어때, 어떻게 시작하게 · Same, by hand first.";
+                font-size: 20px;
+                font-weight: 800;
+                color: root.c-t1;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "900  너는 어때, 어떻게 시작하게 · Same, by hand first.";
+                font-size: 20px;
+                font-weight: 900;
+                color: root.c-t1;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
