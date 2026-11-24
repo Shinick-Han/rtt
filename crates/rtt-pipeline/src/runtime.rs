@@ -1,0 +1,584 @@
+//! Runtime loop, thread spawners, synchronous test driver, and public handle for `rtt-app`.
+
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use rtt_core::{
+    CaptionEvent, CaptionSink, Clock, Config, ReplySuggester, StopToken, SystemClock, Translator,
+    UiCommand, UiCommandSink, UiSink,
+};
+use rtt_store::{local_utc_offset, DataStore, UtcOffset};
+
+use crate::engine::{
+    PipelineAction, PipelineEngine, PipelineInput, TranslateKind, DEFAULT_HISTORY_LOAD_LIMIT,
+};
+
+const LOOP_TICK_SLICE: Duration = Duration::from_millis(50);
+
+/// Logical lane for background worker execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerKind {
+    /// Serial closed-sentence translation lane (P1).
+    TranslateClosed,
+    /// Single-flight open-sentence partial translation lane (P4).
+    TranslatePartial,
+    /// Dedicated reply-suggestion lane separate from translation (R5).
+    Reply,
+}
+
+/// Injectable task execution strategy for running blocking LLM calls off the pipeline thread.
+pub trait WorkerSpawner: Send + Sync {
+    /// Schedules `task` on the lane identified by `kind`.
+    fn spawn(&self, kind: WorkerKind, task: Box<dyn FnOnce() + Send + 'static>);
+}
+
+type WorkerTask = Box<dyn FnOnce() + Send + 'static>;
+type WorkerSlot = Mutex<Option<Sender<WorkerTask>>>;
+
+/// Production [`WorkerSpawner`] backed by 3 dedicated OS threads (closed, partial, reply).
+///
+/// Keeping one dedicated thread per lane preserves HTTP keep-alive connections inside `rtt-llm`
+/// while ensuring partial translation, closed translation, and reply generation never block one
+/// another (R5).
+pub struct ThreadSpawner {
+    closed_tx: WorkerSlot,
+    partial_tx: WorkerSlot,
+    reply_tx: WorkerSlot,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl ThreadSpawner {
+    /// Spawns the three dedicated worker threads.
+    #[must_use]
+    pub fn new() -> Self {
+        let (closed_tx, closed_rx) = mpsc::channel::<WorkerTask>();
+        let (partial_tx, partial_rx) = mpsc::channel::<WorkerTask>();
+        let (reply_tx, reply_rx) = mpsc::channel::<WorkerTask>();
+
+        let mut handles = Vec::with_capacity(3);
+        for (name, rx) in [
+            ("rtt-translate-closed", closed_rx),
+            ("rtt-translate-partial", partial_rx),
+            ("rtt-reply", reply_rx),
+        ] {
+            match thread::Builder::new()
+                .name(name.to_string())
+                .spawn(move || {
+                    while let Ok(task) = rx.recv() {
+                        task();
+                    }
+                }) {
+                Ok(h) => handles.push(h),
+                Err(err) => log::error!("failed to spawn worker thread {name}: {err}"),
+            }
+        }
+
+        Self {
+            closed_tx: Mutex::new(Some(closed_tx)),
+            partial_tx: Mutex::new(Some(partial_tx)),
+            reply_tx: Mutex::new(Some(reply_tx)),
+            handles: Mutex::new(handles),
+        }
+    }
+
+    /// Closes all worker channels and joins their OS threads.
+    pub fn shutdown_and_join(&self) {
+        if let Ok(mut guard) = self.closed_tx.lock() {
+            guard.take();
+        }
+        if let Ok(mut guard) = self.partial_tx.lock() {
+            guard.take();
+        }
+        if let Ok(mut guard) = self.reply_tx.lock() {
+            guard.take();
+        }
+        if let Ok(mut guard) = self.handles.lock() {
+            for handle in guard.drain(..) {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Default for ThreadSpawner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkerSpawner for ThreadSpawner {
+    fn spawn(&self, kind: WorkerKind, task: Box<dyn FnOnce() + Send + 'static>) {
+        let slot = match kind {
+            WorkerKind::TranslateClosed => &self.closed_tx,
+            WorkerKind::TranslatePartial => &self.partial_tx,
+            WorkerKind::Reply => &self.reply_tx,
+        };
+        if let Ok(guard) = slot.lock() {
+            if let Some(ref tx) = *guard {
+                if tx.send(task).is_err() {
+                    log::warn!("worker channel closed for lane {kind:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Deterministic [`WorkerSpawner`] that executes tasks immediately on the calling thread.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct InlineSpawner;
+
+impl WorkerSpawner for InlineSpawner {
+    fn spawn(&self, _kind: WorkerKind, task: Box<dyn FnOnce() + Send + 'static>) {
+        task();
+    }
+}
+
+type PendingTask = (WorkerKind, Box<dyn FnOnce() + Send + 'static>);
+
+/// Deterministic [`WorkerSpawner`] that queues tasks for explicit step-by-step execution in tests.
+#[derive(Default)]
+pub struct ManualSpawner {
+    tasks: Mutex<VecDeque<PendingTask>>,
+}
+
+impl ManualSpawner {
+    /// Creates an empty manual spawner.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of queued tasks waiting to be run.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.tasks.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Runs the oldest queued task (FIFO). Returns `true` if a task was executed.
+    pub fn run_next(&self) -> bool {
+        let next = self.tasks.lock().ok().and_then(|mut g| g.pop_front());
+        match next {
+            Some((_, task)) => {
+                task();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Runs the oldest queued task belonging to `kind`. Returns `true` if a matching task ran.
+    pub fn run_next_of(&self, kind: WorkerKind) -> bool {
+        let next = self.tasks.lock().ok().and_then(|mut g| {
+            let pos = g.iter().position(|(k, _)| *k == kind)?;
+            g.remove(pos)
+        });
+        match next {
+            Some((_, task)) => {
+                task();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Runs all currently queued tasks in FIFO order. Returns how many ran.
+    pub fn run_all(&self) -> usize {
+        let mut ran = 0;
+        while self.run_next() {
+            ran += 1;
+        }
+        ran
+    }
+}
+
+impl WorkerSpawner for ManualSpawner {
+    fn spawn(&self, kind: WorkerKind, task: Box<dyn FnOnce() + Send + 'static>) {
+        if let Ok(mut guard) = self.tasks.lock() {
+            guard.push_back((kind, task));
+        }
+    }
+}
+
+/// Components assembled by `rtt-app` (or tests) to construct and run a pipeline.
+pub struct PipelineDeps {
+    /// Loaded application configuration.
+    pub config: Config,
+    /// Optional local data store (`None` disables disk persistence in pure tests).
+    pub store: Option<DataStore>,
+    /// Translation provider (`rtt-llm` or fake).
+    pub translator: Arc<dyn Translator>,
+    /// Streaming reply suggestion provider (`rtt-llm` or fake).
+    pub reply_suggester: Arc<dyn ReplySuggester>,
+    /// Non-blocking UI update sink (`rtt-ui` or recording sink).
+    pub ui: Arc<dyn UiSink>,
+    /// Clock used for scheduling, cost metering, and midnight rollover.
+    pub clock: Arc<dyn Clock>,
+    /// Local UTC offset used for daily history and usage keys.
+    pub utc_offset: UtcOffset,
+    /// Cooperative shutdown token shared with the host application.
+    pub stop: StopToken,
+    /// Whether `OPENAI_API_KEY` is present at startup (P11).
+    pub has_api_key: bool,
+    /// Notices collected before pipeline start (e.g., from `load_config`).
+    pub startup_notices: Vec<String>,
+    /// Number of recent history entries pushed via `UiUpdate::HistoryLoaded` (T4.6).
+    pub history_load_limit: usize,
+}
+
+impl PipelineDeps {
+    /// Builds [`PipelineDeps`] with production defaults (`SystemClock`, local UTC offset,
+    /// `has_api_key = true`, `history_load_limit = 300`).
+    #[must_use]
+    pub fn production(
+        config: Config,
+        store: DataStore,
+        translator: Arc<dyn Translator>,
+        reply_suggester: Arc<dyn ReplySuggester>,
+        ui: Arc<dyn UiSink>,
+        stop: StopToken,
+    ) -> Self {
+        let utc_offset = store.utc_offset();
+        Self {
+            config,
+            store: Some(store),
+            translator,
+            reply_suggester,
+            ui,
+            clock: Arc::new(SystemClock),
+            utc_offset,
+            stop,
+            has_api_key: true,
+            startup_notices: Vec::new(),
+            history_load_limit: DEFAULT_HISTORY_LOAD_LIMIT,
+        }
+    }
+
+    /// Convenience helper using system clock and local UTC offset with `has_api_key` flag.
+    #[must_use]
+    pub fn with_api_key_state(mut self, has_api_key: bool) -> Self {
+        self.has_api_key = has_api_key;
+        self
+    }
+
+    /// Attaches startup notices (such as `config.json` load warnings).
+    #[must_use]
+    pub fn with_startup_notices(mut self, notices: Vec<String>) -> Self {
+        self.startup_notices = notices;
+        self
+    }
+
+    /// Overrides the local UTC offset (useful for deterministic timezone tests).
+    #[must_use]
+    pub fn with_utc_offset(mut self, offset: UtcOffset) -> Self {
+        self.utc_offset = offset;
+        self
+    }
+
+    /// Returns the system's local UTC offset.
+    #[must_use]
+    pub fn default_utc_offset() -> UtcOffset {
+        local_utc_offset()
+    }
+}
+
+/// Handle returned by [`spawn_pipeline`] for feeding events/commands and stopping the pipeline.
+pub struct PipelineHandle {
+    tx: Sender<PipelineInput>,
+    stop: StopToken,
+    spawner: Arc<ThreadSpawner>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PipelineHandle {
+    /// Creates a non-blocking [`CaptionSink`] wired to this pipeline's input queue.
+    pub fn caption_sink(&self) -> CaptionSink {
+        let tx = self.tx.clone();
+        Box::new(move |ev| {
+            let _ = tx.send(PipelineInput::Caption(ev));
+        })
+    }
+
+    /// Creates a non-blocking [`UiCommandSink`] wired to this pipeline's input queue.
+    pub fn ui_command_sink(&self) -> UiCommandSink {
+        let tx = self.tx.clone();
+        Box::new(move |cmd| {
+            let _ = tx.send(PipelineInput::Ui(cmd));
+        })
+    }
+
+    /// Pushes a [`CaptionEvent`] directly into the pipeline queue without blocking.
+    pub fn send_caption(&self, event: CaptionEvent) {
+        let _ = self.tx.send(PipelineInput::Caption(event));
+    }
+
+    /// Pushes a [`UiCommand`] directly into the pipeline queue without blocking.
+    pub fn send_command(&self, cmd: UiCommand) {
+        let _ = self.tx.send(PipelineInput::Ui(cmd));
+    }
+
+    /// Pushes an external one-line user notice into the pipeline queue without blocking.
+    pub fn send_notice(&self, message: impl Into<String>) {
+        let _ = self.tx.send(PipelineInput::Notice(message.into()));
+    }
+
+    /// Requests graceful shutdown of the pipeline loop.
+    pub fn stop(&self) {
+        self.stop.stop();
+        let _ = self.tx.send(PipelineInput::Tick);
+    }
+
+    /// Signals stop (if not already stopped) and joins the pipeline and worker threads.
+    pub fn join(mut self) {
+        self.stop();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        self.spawner.shutdown_and_join();
+    }
+}
+
+/// Spawns the single-threaded pipeline loop and dedicated LLM worker threads.
+///
+/// The pipeline loop checks `deps.stop` every 50ms and shuts down cleanly within 500ms (C-RT-2),
+/// flushing `usage.json` before exiting.
+pub fn spawn_pipeline(deps: PipelineDeps) -> std::io::Result<PipelineHandle> {
+    let (tx, rx) = mpsc::channel::<PipelineInput>();
+    let spawner = Arc::new(ThreadSpawner::new());
+    let stop = deps.stop.clone();
+
+    let loop_tx = tx.clone();
+    let loop_stop = stop.clone();
+    let loop_spawner: Arc<dyn WorkerSpawner> = Arc::clone(&spawner) as Arc<dyn WorkerSpawner>;
+    let translator = Arc::clone(&deps.translator);
+    let reply_suggester = Arc::clone(&deps.reply_suggester);
+
+    let mut engine = PipelineEngine::new(
+        deps.config,
+        deps.clock,
+        deps.ui,
+        deps.store,
+        deps.utc_offset,
+        deps.has_api_key,
+        deps.startup_notices,
+    )
+    .with_history_load_limit(deps.history_load_limit);
+
+    let handle = thread::Builder::new()
+        .name("rtt-pipeline".to_string())
+        .spawn(move || {
+            engine.start();
+            // Emit initial stats right away once started if needed, or on first tick.
+            while !loop_stop.is_stopped() {
+                let input = match rx.recv_timeout(LOOP_TICK_SLICE) {
+                    Ok(ev) => ev,
+                    Err(RecvTimeoutError::Timeout) => PipelineInput::Tick,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+
+                let actions = engine.handle(input);
+                let mut should_stop = false;
+                for action in actions {
+                    if dispatch_action(
+                        action,
+                        &loop_tx,
+                        &translator,
+                        &reply_suggester,
+                        loop_spawner.as_ref(),
+                    ) {
+                        should_stop = true;
+                    }
+                }
+                if should_stop {
+                    loop_stop.stop();
+                    break;
+                }
+            }
+            engine.shutdown();
+        })?;
+
+    Ok(PipelineHandle {
+        tx,
+        stop,
+        spawner,
+        thread: Some(handle),
+    })
+}
+
+/// Synchronous, deterministic test harness driving [`PipelineEngine`] with an injected
+/// [`WorkerSpawner`] and [`Clock`] without spawning OS threads or waiting for real time.
+pub struct PipelineDriver<S: WorkerSpawner> {
+    engine: PipelineEngine,
+    translator: Arc<dyn Translator>,
+    reply_suggester: Arc<dyn ReplySuggester>,
+    spawner: Arc<S>,
+    tx: Sender<PipelineInput>,
+    rx: mpsc::Receiver<PipelineInput>,
+    shutdown_requested: bool,
+}
+
+impl<S: WorkerSpawner> PipelineDriver<S> {
+    /// Creates a synchronous driver and runs startup initialization (`HistoryLoaded`, etc.).
+    #[must_use]
+    pub fn new(deps: PipelineDeps, spawner: Arc<S>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let mut engine = PipelineEngine::new(
+            deps.config,
+            deps.clock,
+            deps.ui,
+            deps.store,
+            deps.utc_offset,
+            deps.has_api_key,
+            deps.startup_notices,
+        )
+        .with_history_load_limit(deps.history_load_limit);
+        engine.start();
+
+        Self {
+            engine,
+            translator: deps.translator,
+            reply_suggester: deps.reply_suggester,
+            spawner,
+            tx,
+            rx,
+            shutdown_requested: false,
+        }
+    }
+
+    /// Feeds one [`PipelineInput`] into the engine, dispatches spawned actions, and drains
+    /// any inputs produced synchronously (e.g. when using [`InlineSpawner`]).
+    pub fn send(&mut self, input: PipelineInput) {
+        self.process_one(input);
+        self.drain_inbox();
+    }
+
+    /// Convenience helper to feed a [`CaptionEvent`].
+    pub fn send_caption(&mut self, event: CaptionEvent) {
+        self.send(PipelineInput::Caption(event));
+    }
+
+    /// Convenience helper to feed a [`UiCommand`].
+    pub fn send_command(&mut self, cmd: UiCommand) {
+        self.send(PipelineInput::Ui(cmd));
+    }
+
+    /// Triggers one timer [`PipelineInput::Tick`].
+    pub fn tick(&mut self) {
+        self.send(PipelineInput::Tick);
+    }
+
+    /// Drains any pending results posted by workers into the engine inbox.
+    pub fn drain_inbox(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            self.process_one(msg);
+        }
+    }
+
+    /// Returns a reference to the injected spawner (e.g., to step a [`ManualSpawner`]).
+    #[must_use]
+    pub fn spawner(&self) -> &Arc<S> {
+        &self.spawner
+    }
+
+    /// Returns a read-only reference to the inner [`PipelineEngine`].
+    #[must_use]
+    pub fn engine(&self) -> &PipelineEngine {
+        &self.engine
+    }
+
+    /// Returns `true` if `UiCommand::Quit` triggered [`PipelineAction::Shutdown`].
+    #[must_use]
+    pub fn shutdown_requested(&self) -> bool {
+        self.shutdown_requested
+    }
+
+    /// Shuts down the engine and flushes `usage.json`.
+    pub fn shutdown(&mut self) {
+        self.engine.shutdown();
+    }
+
+    fn process_one(&mut self, input: PipelineInput) {
+        let actions = self.engine.handle(input);
+        for action in actions {
+            if dispatch_action(
+                action,
+                &self.tx,
+                &self.translator,
+                &self.reply_suggester,
+                self.spawner.as_ref(),
+            ) {
+                self.shutdown_requested = true;
+            }
+        }
+    }
+}
+
+fn dispatch_action(
+    action: PipelineAction,
+    tx: &Sender<PipelineInput>,
+    translator: &Arc<dyn Translator>,
+    reply_suggester: &Arc<dyn ReplySuggester>,
+    spawner: &dyn WorkerSpawner,
+) -> bool {
+    match action {
+        PipelineAction::StartTranslate {
+            job_id,
+            kind,
+            seq,
+            attempt,
+            request,
+            cancel,
+        } => {
+            let translator = Arc::clone(translator);
+            let tx = tx.clone();
+            let lane = match kind {
+                TranslateKind::Closed => WorkerKind::TranslateClosed,
+                TranslateKind::Partial => WorkerKind::TranslatePartial,
+            };
+            spawner.spawn(
+                lane,
+                Box::new(move || {
+                    let sentence_id = request.id;
+                    let source_text = request.text.clone();
+                    let outcome = translator.translate(&request, &cancel);
+                    let _ = tx.send(PipelineInput::TranslateResult {
+                        job_id,
+                        sentence_id,
+                        seq,
+                        kind,
+                        source_text,
+                        attempt,
+                        outcome,
+                    });
+                }),
+            );
+            false
+        }
+        PipelineAction::StartReply {
+            job_id,
+            request,
+            cancel,
+        } => {
+            let reply_suggester = Arc::clone(reply_suggester);
+            let tx = tx.clone();
+            spawner.spawn(
+                WorkerKind::Reply,
+                Box::new(move || {
+                    let delta_tx = tx.clone();
+                    let mut on_delta = |full_text: &str| {
+                        let _ = delta_tx.send(PipelineInput::ReplyDelta {
+                            job_id,
+                            text: full_text.to_string(),
+                        });
+                    };
+                    let outcome = reply_suggester.suggest(&request, &mut on_delta, &cancel);
+                    let _ = tx.send(PipelineInput::ReplyResult { job_id, outcome });
+                }),
+            );
+            false
+        }
+        PipelineAction::Shutdown => true,
+    }
+}

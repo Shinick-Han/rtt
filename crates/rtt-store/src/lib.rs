@@ -15,13 +15,14 @@ use std::path::{Path, PathBuf};
 use rtt_core::{SentenceId, Timestamp};
 use thiserror::Error;
 use time::format_description::well_known::Rfc3339;
-use time::{Date, OffsetDateTime, UtcOffset};
+use time::{Date, OffsetDateTime};
 
 pub use config::{load_config, parse_config_str, ConfigLoadResult};
 pub use history::{
     append_history, load_recent_history, prune_history, HistoryLoadResult, HistoryRecord,
     HISTORY_ID_BASE,
 };
+pub use time::UtcOffset;
 pub use usage::{load_usage, round_usd_6, save_day_cost, save_usage_map, UsageLoadResult};
 
 /// Errors returned by disk persistence operations in `rtt-store`.

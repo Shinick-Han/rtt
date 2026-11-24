@@ -1,1 +1,21 @@
-//! Single-threaded state machine for translation scheduling, reply flow, and cost metering.
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+//! Single-threaded state machine for translation scheduling (P1-P11), reply flow (R1-R5),
+//! cost metering (T4.5), and history loading (T4.6).
+//!
+//! Depends only on `rtt-core` traits/types and `rtt-store` persistence.
+
+pub mod cost;
+pub mod engine;
+pub mod runtime;
+
+pub use cost::CostMeter;
+pub use engine::{
+    PipelineAction, PipelineEngine, PipelineInput, TranslateKind, DEFAULT_HISTORY_LOAD_LIMIT,
+    NO_CAPTIONS_MESSAGE,
+};
+pub use runtime::{
+    spawn_pipeline, InlineSpawner, ManualSpawner, PipelineDeps, PipelineDriver, PipelineHandle,
+    ThreadSpawner, WorkerKind, WorkerSpawner,
+};

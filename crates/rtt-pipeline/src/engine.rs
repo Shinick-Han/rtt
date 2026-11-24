@@ -1,0 +1,1216 @@
+//! Single-threaded pipeline state machine implementing T4.2-T4.6, P1-P11, and R1-R5.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use rtt_core::{
+    CancelToken, CaptionEvent, Clock, Config, ContextPair, EntryState, LlmError, LogEntry, Phase,
+    ReplyOutput, ReplyRequest, ReplyState, SentenceId, SentenceUpdate, Timestamp, TranslateOutput,
+    TranslateRequest, UiCommand, UiSink, UiUpdate,
+};
+use rtt_store::{local_date_string, DataStore, UtcOffset};
+
+use crate::CostMeter;
+
+/// Default number of recent history entries pushed to the UI at startup (T4.6).
+pub const DEFAULT_HISTORY_LOAD_LIMIT: usize = 300;
+
+/// Exact user-facing failure message required by R3 when no captions exist yet.
+pub const NO_CAPTIONS_MESSAGE: &str = "최근 자막이 없습니다.";
+
+const CLOSED_RETRY_DEFAULT_DELAY_MS: u64 = 500;
+const RATE_LIMIT_MAX_DELAY_MS: u64 = 10_000;
+const BACKLOG_PAUSE_THRESHOLD: usize = 5;
+const BACKLOG_RESUME_THRESHOLD: usize = 3;
+const BUDGET_RECHECK_INTERVAL_MS: i64 = 5 * 60 * 1_000;
+const REPLY_FALLBACK_LINES: usize = 6;
+const REPLY_DELTA_MIN_INTERVAL_MS: u64 = 100;
+const STATS_INTERVAL_MS: u64 = 1_000;
+const USAGE_SAVE_INTERVAL_MS: u64 = 15_000;
+
+/// Kind of translation request scheduled by [`PipelineEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranslateKind {
+    /// Final translation for a `Phase::Closed` sentence (P1, P2, P7, P8).
+    Closed,
+    /// Speculative translation for a `Phase::Open` sentence without context (P3, P4, P6).
+    Partial,
+}
+
+/// Unified input enum consumed by the single-threaded [`PipelineEngine`] (T4.2).
+#[derive(Debug, Clone)]
+pub enum PipelineInput {
+    /// Event received from the caption source.
+    Caption(CaptionEvent),
+    /// Command initiated by the UI or global hotkey.
+    Ui(UiCommand),
+    /// Completed translation call returned from a worker.
+    TranslateResult {
+        /// Monotonic job identifier assigned when the call was dispatched.
+        job_id: u64,
+        /// Target sentence identifier.
+        sentence_id: SentenceId,
+        /// Sentence text sequence number associated with this request.
+        seq: u64,
+        /// Whether this was a closed or partial translation.
+        kind: TranslateKind,
+        /// Exact source text that was sent for translation.
+        source_text: String,
+        /// Attempt index (`0` for initial attempt, `1` for retry).
+        attempt: u8,
+        /// Outcome of `Translator::translate`.
+        outcome: Result<TranslateOutput, LlmError>,
+    },
+    /// Cumulative streaming delta from `ReplySuggester::suggest`.
+    ReplyDelta {
+        /// Monotonic job identifier for the active reply call.
+        job_id: u64,
+        /// Full accumulated reply text so far.
+        text: String,
+    },
+    /// Completed reply suggestion call returned from the reply worker.
+    ReplyResult {
+        /// Monotonic job identifier for the reply call.
+        job_id: u64,
+        /// Outcome of `ReplySuggester::suggest`.
+        outcome: Result<ReplyOutput, LlmError>,
+    },
+    /// Periodic timer tick driving retries, stats snapshots, usage persistence, and budget rechecks.
+    Tick,
+    /// External one-line notice forwarded to the UI (e.g., hotkey failure or worker panic).
+    Notice(String),
+}
+
+/// Side-effect command emitted by [`PipelineEngine`] for the runtime/spawner to execute.
+#[derive(Debug, Clone)]
+pub enum PipelineAction {
+    /// Launch a translation worker call.
+    StartTranslate {
+        /// Monotonic job identifier.
+        job_id: u64,
+        /// Whether this is a closed or partial translation.
+        kind: TranslateKind,
+        /// Sentence text sequence number at dispatch time.
+        seq: u64,
+        /// Attempt index (`0` for initial, `1` for P8 retry).
+        attempt: u8,
+        /// Translation payload passed to `Translator::translate`.
+        request: TranslateRequest,
+        /// Cancellation token checked by `Translator::translate`.
+        cancel: CancelToken,
+    },
+    /// Launch a streaming reply suggestion call on a dedicated reply thread (R5).
+    StartReply {
+        /// Monotonic job identifier.
+        job_id: u64,
+        /// Reply payload passed to `ReplySuggester::suggest`.
+        request: ReplyRequest,
+        /// Cancellation token checked by `ReplySuggester::suggest`.
+        cancel: CancelToken,
+    },
+    /// Stop the pipeline loop cleanly (triggered by `UiCommand::Quit`).
+    Shutdown,
+}
+
+#[derive(Debug, Clone)]
+struct SentenceState {
+    id: SentenceId,
+    at: Timestamp,
+    latest_text: String,
+    phase: Phase,
+    latest_seq: u64,
+    translation: Option<String>,
+    translated_seq: u64,
+    translated_is_closed: bool,
+    entry_state: EntryState,
+    last_partial_req_at: Option<Timestamp>,
+    last_partial_req_text: Option<String>,
+    persisted_seq: u64,
+}
+
+impl SentenceState {
+    fn to_log_entry(&self) -> LogEntry {
+        LogEntry {
+            id: self.id,
+            at: self.at,
+            source: self.latest_text.clone(),
+            translation: self.translation.clone(),
+            state: self.entry_state,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct InFlightTranslate {
+    job_id: u64,
+    sentence_id: SentenceId,
+    seq: u64,
+    cancel: CancelToken,
+}
+
+#[derive(Debug, Clone)]
+struct PendingClosedRetry {
+    sentence_id: SentenceId,
+    seq: u64,
+    ready_at: Timestamp,
+    attempt: u8,
+}
+
+#[derive(Debug, Clone)]
+struct InFlightReply {
+    job_id: u64,
+    cancel: CancelToken,
+    last_delta_sent_at: Option<Timestamp>,
+    pending_delta: Option<String>,
+}
+
+/// Single-threaded deterministic state machine for RTT's caption-to-translation-to-UI pipeline.
+pub struct PipelineEngine {
+    config: Config,
+    clock: Arc<dyn Clock>,
+    ui: Arc<dyn UiSink>,
+    store: Option<DataStore>,
+    cost_meter: CostMeter,
+
+    startup_notices: Vec<String>,
+    history_load_limit: usize,
+    started: bool,
+
+    next_seq: u64,
+    next_job_id: u64,
+
+    sentences: HashMap<SentenceId, SentenceState>,
+    sentence_order: Vec<SentenceId>,
+
+    closed_queue: VecDeque<SentenceId>,
+    in_flight_closed: Option<InFlightTranslate>,
+    pending_closed_retry: Option<PendingClosedRetry>,
+
+    in_flight_partial: Option<InFlightTranslate>,
+    completed_closed_context: Vec<(SentenceId, ContextPair)>,
+
+    partial_paused_by_backlog: bool,
+    partial_paused_by_budget: bool,
+    budget_recheck_at: Option<Timestamp>,
+
+    missing_key: bool,
+    missing_key_notified: bool,
+
+    in_flight_reply: Option<InFlightReply>,
+
+    last_stats_sent_at: Option<Timestamp>,
+    last_usage_save_at: Timestamp,
+
+    history_write_error_notified: bool,
+    usage_write_error_notified: bool,
+}
+
+impl PipelineEngine {
+    /// Creates a new [`PipelineEngine`]. Call [`PipelineEngine::start`] once before feeding inputs.
+    #[must_use]
+    pub fn new(
+        config: Config,
+        clock: Arc<dyn Clock>,
+        ui: Arc<dyn UiSink>,
+        store: Option<DataStore>,
+        utc_offset: UtcOffset,
+        has_api_key: bool,
+        startup_notices: Vec<String>,
+    ) -> Self {
+        let now = clock.now();
+        let cost_meter = CostMeter::new(config.prices.clone(), utc_offset, now, 0.0);
+
+        Self {
+            config,
+            clock,
+            ui,
+            store,
+            cost_meter,
+            startup_notices,
+            history_load_limit: DEFAULT_HISTORY_LOAD_LIMIT,
+            started: false,
+            next_seq: 0,
+            next_job_id: 0,
+            sentences: HashMap::new(),
+            sentence_order: Vec::new(),
+            closed_queue: VecDeque::new(),
+            in_flight_closed: None,
+            pending_closed_retry: None,
+            in_flight_partial: None,
+            completed_closed_context: Vec::new(),
+            partial_paused_by_backlog: false,
+            partial_paused_by_budget: false,
+            budget_recheck_at: None,
+            missing_key: !has_api_key,
+            missing_key_notified: false,
+            in_flight_reply: None,
+            last_stats_sent_at: None,
+            last_usage_save_at: now,
+            history_write_error_notified: false,
+            usage_write_error_notified: false,
+        }
+    }
+
+    /// Overrides the startup history load limit (defaults to [`DEFAULT_HISTORY_LOAD_LIMIT`] = 300).
+    #[must_use]
+    pub fn with_history_load_limit(mut self, limit: usize) -> Self {
+        self.history_load_limit = limit;
+        self
+    }
+
+    /// Runs startup initialization: emits startup notices, loads persisted `usage.json`,
+    /// prunes old history, and emits `UiUpdate::HistoryLoaded` (T4.6).
+    pub fn start(&mut self) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        let now = self.clock.now();
+
+        for notice in std::mem::take(&mut self.startup_notices) {
+            self.ui.send(UiUpdate::Notice(notice));
+        }
+
+        if let Some(ref store) = self.store {
+            let usage_res = store.load_usage();
+            for notice in usage_res.notices {
+                self.ui.send(UiUpdate::Notice(notice));
+            }
+            let today = local_date_string(now, store.utc_offset());
+            let initial_today = usage_res.days.get(&today).copied().unwrap_or(0.0);
+            self.cost_meter = CostMeter::new(
+                self.config.prices.clone(),
+                store.utc_offset(),
+                now,
+                initial_today,
+            );
+        }
+
+        if self.config.history_enabled {
+            if let Some(ref store) = self.store {
+                if let Err(err) = store.prune_history(now, self.config.history_retention_days) {
+                    log::warn!("history retention cleanup failed: {err}");
+                    if !self.history_write_error_notified {
+                        self.history_write_error_notified = true;
+                        self.ui
+                            .send(UiUpdate::Notice(format!("오래된 기록 정리 실패: {err}")));
+                    }
+                }
+                let loaded = store.load_recent_history(self.history_load_limit);
+                for notice in loaded.notices {
+                    self.ui.send(UiUpdate::Notice(notice));
+                }
+                self.ui.send(UiUpdate::HistoryLoaded(loaded.entries));
+            } else {
+                self.ui.send(UiUpdate::HistoryLoaded(Vec::new()));
+            }
+        } else {
+            self.ui.send(UiUpdate::HistoryLoaded(Vec::new()));
+        }
+
+        if self.missing_key {
+            self.notify_missing_key_once();
+        }
+    }
+
+    /// Handles a single [`PipelineInput`] and returns any side-effect [`PipelineAction`]s.
+    pub fn handle(&mut self, input: PipelineInput) -> Vec<PipelineAction> {
+        if !self.started {
+            self.start();
+        }
+
+        let mut actions = Vec::new();
+        match input {
+            PipelineInput::Caption(ev) => self.on_caption_event(ev, &mut actions),
+            PipelineInput::Ui(cmd) => self.on_ui_command(cmd, &mut actions),
+            PipelineInput::TranslateResult {
+                job_id,
+                sentence_id,
+                seq,
+                kind,
+                source_text,
+                attempt,
+                outcome,
+            } => self.on_translate_result(
+                job_id,
+                sentence_id,
+                seq,
+                kind,
+                source_text,
+                attempt,
+                outcome,
+                &mut actions,
+            ),
+            PipelineInput::ReplyDelta { job_id, text } => self.on_reply_delta(job_id, text),
+            PipelineInput::ReplyResult { job_id, outcome } => {
+                self.on_reply_result(job_id, outcome);
+            }
+            PipelineInput::Tick => self.on_tick(&mut actions),
+            PipelineInput::Notice(msg) => self.ui.send(UiUpdate::Notice(msg)),
+        }
+        actions
+    }
+
+    /// Cancels any in-flight work and flushes unsaved `usage.json` to disk.
+    pub fn shutdown(&mut self) {
+        if let Some(ref c) = self.in_flight_closed {
+            c.cancel.cancel();
+        }
+        if let Some(ref p) = self.in_flight_partial {
+            p.cancel.cancel();
+        }
+        if let Some(ref r) = self.in_flight_reply {
+            r.cancel.cancel();
+        }
+        let now = self.clock.now();
+        if let Some((prev_day, prev_usd)) = self.cost_meter.check_rollover(now) {
+            self.persist_day_cost(&prev_day, prev_usd);
+        }
+        if self.cost_meter.is_dirty() {
+            let day = self.cost_meter.current_day().to_string();
+            let usd = self.cost_meter.today_usd();
+            if self.persist_day_cost(&day, usd) {
+                self.cost_meter.mark_saved();
+            }
+        }
+    }
+
+    /// Returns whether partial translation is currently active (respecting config, P9, P10, P11).
+    #[must_use]
+    pub fn is_partial_translation_active(&self) -> bool {
+        self.config.partial_translation
+            && !self.partial_paused_by_backlog
+            && !self.partial_paused_by_budget
+            && !self.missing_key
+    }
+
+    /// Returns the number of closed sentences currently waiting in the FIFO queue.
+    #[must_use]
+    pub fn queued_closed_count(&self) -> usize {
+        self.closed_queue.len()
+    }
+
+    /// Returns a read-only reference to the internal [`CostMeter`].
+    #[must_use]
+    pub fn cost_meter(&self) -> &CostMeter {
+        &self.cost_meter
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq
+    }
+
+    fn alloc_job_id(&mut self) -> u64 {
+        self.next_job_id = self.next_job_id.saturating_add(1);
+        self.next_job_id
+    }
+
+    fn on_caption_event(&mut self, event: CaptionEvent, actions: &mut Vec<PipelineAction>) {
+        match event {
+            CaptionEvent::Status(status) => {
+                log::info!("caption source status changed");
+                self.ui.send(UiUpdate::Source(status));
+            }
+            CaptionEvent::Sentence(update) => self.on_sentence_update(update, actions),
+        }
+    }
+
+    fn on_sentence_update(&mut self, update: SentenceUpdate, actions: &mut Vec<PipelineAction>) {
+        let seq = self.alloc_seq();
+        let id = update.id;
+        let phase = update.phase;
+        let text_len = update.text.chars().count();
+        log::debug!("sentence update id={id} phase={phase:?} len={text_len} seq={seq}");
+
+        let is_new = !self.sentences.contains_key(&id);
+        if is_new {
+            self.sentence_order.push(id);
+            let initial_state = if self.missing_key && phase == Phase::Closed {
+                EntryState::Done
+            } else {
+                EntryState::Open
+            };
+            self.sentences.insert(
+                id,
+                SentenceState {
+                    id,
+                    at: update.at,
+                    latest_text: update.text,
+                    phase,
+                    latest_seq: seq,
+                    translation: None,
+                    translated_seq: 0,
+                    translated_is_closed: false,
+                    entry_state: initial_state,
+                    last_partial_req_at: None,
+                    last_partial_req_text: None,
+                    persisted_seq: 0,
+                },
+            );
+        } else if let Some(state) = self.sentences.get_mut(&id) {
+            state.at = update.at;
+            state.latest_text = update.text;
+            state.phase = phase;
+            state.latest_seq = seq;
+            if self.missing_key {
+                state.entry_state = if phase == Phase::Closed {
+                    EntryState::Done
+                } else {
+                    EntryState::Open
+                };
+            } else if phase == Phase::Open && state.translation.is_none() {
+                state.entry_state = EntryState::Open;
+            }
+        }
+
+        // P11: When API key is missing, record captions without invoking any LLM.
+        if self.missing_key {
+            if let Some(state) = self.sentences.get(&id) {
+                self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+            }
+            if phase == Phase::Closed {
+                self.persist_closed_sentence(id, seq, "", "");
+            }
+            return;
+        }
+
+        match phase {
+            Phase::Open => {
+                // If a previously closed sentence reverted to Open (S4), remove from closed queue/retry.
+                self.closed_queue.retain(|&queued_id| queued_id != id);
+                if self
+                    .pending_closed_retry
+                    .as_ref()
+                    .is_some_and(|r| r.sentence_id == id)
+                {
+                    self.pending_closed_retry = None;
+                }
+                self.update_backlog_guard();
+
+                if let Some(state) = self.sentences.get(&id) {
+                    self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+                }
+                self.maybe_dispatch_closed(actions);
+                self.maybe_dispatch_partial(actions);
+            }
+            Phase::Closed => {
+                // P6: Cancel any in-flight partial translation for this sentence ID.
+                if let Some(ref partial) = self.in_flight_partial {
+                    if partial.sentence_id == id {
+                        partial.cancel.cancel();
+                    }
+                }
+
+                // If an older revision of this same ID is already being closed-translated, cancel it
+                // and enqueue this ID so the revised text is translated next (P7).
+                if let Some(ref closed) = self.in_flight_closed {
+                    if closed.sentence_id == id && closed.seq < seq {
+                        closed.cancel.cancel();
+                    }
+                }
+
+                // If this ID was waiting for a retry with older text, drop the stale retry and enqueue fresh.
+                if self
+                    .pending_closed_retry
+                    .as_ref()
+                    .is_some_and(|r| r.sentence_id == id && r.seq < seq)
+                {
+                    self.pending_closed_retry = None;
+                }
+
+                if !self.closed_queue.contains(&id) {
+                    self.closed_queue.push_back(id);
+                }
+
+                self.update_backlog_guard();
+
+                if let Some(state) = self.sentences.get(&id) {
+                    self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+                }
+
+                self.maybe_dispatch_closed(actions);
+            }
+        }
+    }
+
+    fn on_ui_command(&mut self, cmd: UiCommand, actions: &mut Vec<PipelineAction>) {
+        match cmd {
+            UiCommand::RequestReply => self.on_request_reply(actions),
+            UiCommand::Quit => {
+                self.shutdown();
+                actions.push(PipelineAction::Shutdown);
+            }
+        }
+    }
+
+    fn on_request_reply(&mut self, actions: &mut Vec<PipelineAction>) {
+        // R1: Ignore while a reply is already being generated.
+        if self.in_flight_reply.is_some() {
+            return;
+        }
+
+        // P11: Never call LLM when API key is missing.
+        if self.missing_key {
+            self.notify_missing_key_once();
+            self.ui.send(UiUpdate::Reply(ReplyState::Failed {
+                message: "OPENAI_API_KEY가 설정되지 않았습니다.".to_string(),
+            }));
+            return;
+        }
+
+        // R2 + R3: Build transcript context lines.
+        let lines = self.collect_reply_lines();
+        if lines.is_empty() {
+            self.ui.send(UiUpdate::Reply(ReplyState::Failed {
+                message: NO_CAPTIONS_MESSAGE.to_string(),
+            }));
+            return;
+        }
+
+        let job_id = self.alloc_job_id();
+        let cancel = CancelToken::new();
+        self.in_flight_reply = Some(InFlightReply {
+            job_id,
+            cancel: cancel.clone(),
+            last_delta_sent_at: None,
+            pending_delta: None,
+        });
+
+        self.ui.send(UiUpdate::Reply(ReplyState::Generating {
+            text: String::new(),
+        }));
+
+        actions.push(PipelineAction::StartReply {
+            job_id,
+            request: ReplyRequest { lines },
+            cancel,
+        });
+    }
+
+    fn collect_reply_lines(&self) -> Vec<String> {
+        let now = self.clock.now();
+        let max_age_ms = self.config.reply_context_seconds.saturating_mul(1_000);
+
+        let mut all: Vec<&SentenceState> = Vec::with_capacity(self.sentence_order.len());
+        let mut fresh: Vec<&SentenceState> = Vec::new();
+
+        for id in &self.sentence_order {
+            if let Some(s) = self.sentences.get(id) {
+                if s.latest_text.trim().is_empty() {
+                    continue;
+                }
+                all.push(s);
+                if now.saturating_elapsed_ms(s.at) <= max_age_ms {
+                    fresh.push(s);
+                }
+            }
+        }
+
+        if all.is_empty() {
+            return Vec::new();
+        }
+
+        let selected: &[&SentenceState] = if !fresh.is_empty() {
+            let keep = self.config.reply_context_lines;
+            let start = fresh.len().saturating_sub(keep);
+            &fresh[start..]
+        } else {
+            let start = all.len().saturating_sub(REPLY_FALLBACK_LINES);
+            &all[start..]
+        };
+
+        selected.iter().map(|s| s.latest_text.clone()).collect()
+    }
+
+    fn on_reply_delta(&mut self, job_id: u64, text: String) {
+        let now = self.clock.now();
+        let Some(ref mut reply) = self.in_flight_reply else {
+            return;
+        };
+        if reply.job_id != job_id {
+            return;
+        }
+
+        let can_send = match reply.last_delta_sent_at {
+            None => true,
+            Some(prev) => now.saturating_elapsed_ms(prev) >= REPLY_DELTA_MIN_INTERVAL_MS,
+        };
+
+        if can_send {
+            reply.last_delta_sent_at = Some(now);
+            reply.pending_delta = None;
+            self.ui
+                .send(UiUpdate::Reply(ReplyState::Generating { text }));
+        } else {
+            reply.pending_delta = Some(text);
+        }
+    }
+
+    fn on_reply_result(&mut self, job_id: u64, outcome: Result<ReplyOutput, LlmError>) {
+        let is_current = self
+            .in_flight_reply
+            .as_ref()
+            .is_some_and(|r| r.job_id == job_id);
+        if !is_current {
+            return;
+        }
+        self.in_flight_reply = None;
+
+        let now = self.clock.now();
+        match outcome {
+            Ok(output) => {
+                if let Some((prev_day, prev_usd)) =
+                    self.cost_meter.record_usage(&output.usage, now, false)
+                {
+                    self.persist_day_cost(&prev_day, prev_usd);
+                }
+                self.evaluate_budget_guard(now);
+                self.ui.send(UiUpdate::Reply(ReplyState::Done(output)));
+            }
+            Err(LlmError::Cancelled) => {
+                self.ui.send(UiUpdate::Reply(ReplyState::Idle));
+            }
+            Err(LlmError::MissingKey) => {
+                self.activate_missing_key_mode();
+                self.ui.send(UiUpdate::Reply(ReplyState::Failed {
+                    message: "OPENAI_API_KEY가 설정되지 않았습니다.".to_string(),
+                }));
+            }
+            Err(err) => {
+                self.cost_meter.record_error();
+                log::warn!("reply suggestion failed: {err}");
+                self.ui.send(UiUpdate::Reply(ReplyState::Failed {
+                    message: err.to_string(),
+                }));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_translate_result(
+        &mut self,
+        job_id: u64,
+        sentence_id: SentenceId,
+        seq: u64,
+        kind: TranslateKind,
+        source_text: String,
+        attempt: u8,
+        outcome: Result<TranslateOutput, LlmError>,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        let now = self.clock.now();
+
+        match kind {
+            TranslateKind::Closed => {
+                if self
+                    .in_flight_closed
+                    .as_ref()
+                    .is_some_and(|c| c.job_id == job_id)
+                {
+                    self.in_flight_closed = None;
+                }
+            }
+            TranslateKind::Partial => {
+                if self
+                    .in_flight_partial
+                    .as_ref()
+                    .is_some_and(|p| p.job_id == job_id)
+                {
+                    self.in_flight_partial = None;
+                }
+            }
+        }
+
+        match outcome {
+            Ok(output) => {
+                if let Some((prev_day, prev_usd)) =
+                    self.cost_meter.record_usage(&output.usage, now, true)
+                {
+                    self.persist_day_cost(&prev_day, prev_usd);
+                }
+                self.evaluate_budget_guard(now);
+                self.apply_translation_success(sentence_id, seq, kind, source_text, output);
+            }
+            Err(LlmError::Cancelled) => {
+                log::debug!("translation cancelled id={sentence_id} kind={kind:?} seq={seq}");
+            }
+            Err(LlmError::MissingKey) => {
+                self.activate_missing_key_mode();
+                if kind == TranslateKind::Closed {
+                    self.persist_closed_sentence(sentence_id, seq, "", "");
+                }
+                return;
+            }
+            Err(err) => {
+                self.cost_meter.record_error();
+                log::warn!(
+                    "translation failed id={sentence_id} kind={kind:?} attempt={attempt}: {err}"
+                );
+                if kind == TranslateKind::Closed {
+                    self.handle_closed_failure(sentence_id, seq, attempt, &err, now);
+                }
+            }
+        }
+
+        self.update_backlog_guard();
+        self.maybe_dispatch_closed(actions);
+        self.maybe_dispatch_partial(actions);
+    }
+
+    fn apply_translation_success(
+        &mut self,
+        sentence_id: SentenceId,
+        seq: u64,
+        kind: TranslateKind,
+        source_text: String,
+        output: TranslateOutput,
+    ) {
+        let Some(state) = self.sentences.get_mut(&sentence_id) else {
+            return;
+        };
+
+        // P5: Drop stale results when a newer text's translation has already been applied,
+        // or when a late partial arrives after the sentence has already closed.
+        if seq < state.translated_seq {
+            log::debug!(
+                "dropping stale translation id={sentence_id} seq={seq} < translated_seq={}",
+                state.translated_seq
+            );
+            return;
+        }
+        if kind == TranslateKind::Partial
+            && (state.phase == Phase::Closed || state.translated_is_closed)
+        {
+            log::debug!("dropping late partial for closed sentence id={sentence_id} seq={seq}");
+            return;
+        }
+        if kind == TranslateKind::Closed
+            && seq == state.translated_seq
+            && state.translated_is_closed
+        {
+            return;
+        }
+
+        state.translation = Some(output.text.clone());
+        state.translated_seq = seq;
+        if kind == TranslateKind::Closed {
+            state.translated_is_closed = true;
+            state.entry_state = EntryState::Done;
+        } else {
+            state.entry_state = EntryState::Done;
+        }
+
+        let entry = state.to_log_entry();
+        self.ui.send(UiUpdate::EntryUpsert(entry));
+
+        if kind == TranslateKind::Closed {
+            self.upsert_closed_context(
+                sentence_id,
+                ContextPair {
+                    source: source_text,
+                    translation: output.text.clone(),
+                },
+            );
+            self.persist_closed_sentence(sentence_id, seq, &output.text, &output.usage.model);
+        }
+    }
+
+    fn handle_closed_failure(
+        &mut self,
+        sentence_id: SentenceId,
+        seq: u64,
+        attempt: u8,
+        err: &LlmError,
+        now: Timestamp,
+    ) {
+        let still_relevant = self
+            .sentences
+            .get(&sentence_id)
+            .is_some_and(|s| s.phase == Phase::Closed && s.latest_seq == seq);
+        if !still_relevant {
+            return;
+        }
+
+        // P8: Retry once after 500ms (or retry_after_ms capped at 10s for RateLimited).
+        if attempt == 0 {
+            let delay_ms = match err {
+                LlmError::RateLimited { retry_after_ms } => retry_after_ms
+                    .unwrap_or(CLOSED_RETRY_DEFAULT_DELAY_MS)
+                    .min(RATE_LIMIT_MAX_DELAY_MS),
+                _ => CLOSED_RETRY_DEFAULT_DELAY_MS,
+            };
+            self.pending_closed_retry = Some(PendingClosedRetry {
+                sentence_id,
+                seq,
+                ready_at: now.add_ms(i64::try_from(delay_ms).unwrap_or(i64::MAX)),
+                attempt: 1,
+            });
+            return;
+        }
+
+        // Retry also failed: mark entry Failed and proceed to the next closed sentence.
+        if let Some(state) = self.sentences.get_mut(&sentence_id) {
+            if state.latest_seq == seq && state.phase == Phase::Closed {
+                state.entry_state = EntryState::Failed;
+                self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+            }
+        }
+    }
+
+    fn on_tick(&mut self, actions: &mut Vec<PipelineAction>) {
+        let now = self.clock.now();
+
+        // Check midnight rollover on every tick (A4.5).
+        if let Some((prev_day, prev_usd)) = self.cost_meter.check_rollover(now) {
+            self.persist_day_cost(&prev_day, prev_usd);
+        }
+
+        // Flush throttled reply delta if 100ms has elapsed (R4).
+        if let Some(ref mut reply) = self.in_flight_reply {
+            if reply.pending_delta.is_some() {
+                let can_send = match reply.last_delta_sent_at {
+                    None => true,
+                    Some(prev) => now.saturating_elapsed_ms(prev) >= REPLY_DELTA_MIN_INTERVAL_MS,
+                };
+                if can_send {
+                    if let Some(text) = reply.pending_delta.take() {
+                        reply.last_delta_sent_at = Some(now);
+                        self.ui
+                            .send(UiUpdate::Reply(ReplyState::Generating { text }));
+                    }
+                }
+            }
+        }
+
+        // Re-evaluate hourly budget pause after 5 minutes (P10).
+        self.evaluate_budget_guard(now);
+
+        // Dispatch pending closed retry (P8) or next queued closed/partial translation.
+        self.maybe_dispatch_closed(actions);
+        self.maybe_dispatch_partial(actions);
+
+        // Push StatsSnapshot once per second (T4.5).
+        let should_send_stats = match self.last_stats_sent_at {
+            None => true,
+            Some(prev) => now.saturating_elapsed_ms(prev) >= STATS_INTERVAL_MS,
+        };
+        if should_send_stats {
+            let partial_on = self.is_partial_translation_active();
+            let snapshot = self.cost_meter.snapshot(now, partial_on);
+            self.ui.send(UiUpdate::Stats(snapshot));
+            self.last_stats_sent_at = Some(now);
+        }
+
+        // Save usage.json every 15 seconds when dirty (T4.5).
+        if self.cost_meter.is_dirty()
+            && now.saturating_elapsed_ms(self.last_usage_save_at) >= USAGE_SAVE_INTERVAL_MS
+        {
+            let day = self.cost_meter.current_day().to_string();
+            let usd = self.cost_meter.today_usd();
+            self.last_usage_save_at = now;
+            if self.persist_day_cost(&day, usd) {
+                self.cost_meter.mark_saved();
+            }
+        }
+    }
+
+    fn maybe_dispatch_closed(&mut self, actions: &mut Vec<PipelineAction>) {
+        if self.missing_key || self.in_flight_closed.is_some() {
+            return;
+        }
+
+        let now = self.clock.now();
+
+        // P8: Honor an active closed retry before advancing to later queued sentences.
+        if let Some(ref retry) = self.pending_closed_retry {
+            if now.as_millis() < retry.ready_at.as_millis() {
+                return;
+            }
+            let retry = self.pending_closed_retry.take();
+            if let Some(retry) = retry {
+                let valid = self
+                    .sentences
+                    .get(&retry.sentence_id)
+                    .is_some_and(|s| s.phase == Phase::Closed && s.latest_seq == retry.seq);
+                if valid {
+                    self.dispatch_closed_sentence(retry.sentence_id, retry.attempt, actions);
+                    return;
+                }
+            }
+        }
+
+        // P1: Pop next valid closed sentence in FIFO order.
+        while let Some(id) = self.closed_queue.pop_front() {
+            self.update_backlog_guard();
+            let needs_translate = self.sentences.get(&id).is_some_and(|s| {
+                s.phase == Phase::Closed
+                    && (!s.translated_is_closed || s.translated_seq < s.latest_seq)
+            });
+            if needs_translate {
+                self.dispatch_closed_sentence(id, 0, actions);
+                return;
+            }
+        }
+    }
+
+    fn dispatch_closed_sentence(
+        &mut self,
+        id: SentenceId,
+        attempt: u8,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        let context = self.build_closed_context(id);
+        let Some((seq, text, entry)) = self.sentences.get_mut(&id).map(|s| {
+            s.entry_state = EntryState::Translating;
+            (s.latest_seq, s.latest_text.clone(), s.to_log_entry())
+        }) else {
+            return;
+        };
+
+        self.ui.send(UiUpdate::EntryUpsert(entry));
+
+        let job_id = self.alloc_job_id();
+        let cancel = CancelToken::new();
+        self.in_flight_closed = Some(InFlightTranslate {
+            job_id,
+            sentence_id: id,
+            seq,
+            cancel: cancel.clone(),
+        });
+
+        actions.push(PipelineAction::StartTranslate {
+            job_id,
+            kind: TranslateKind::Closed,
+            seq,
+            attempt,
+            request: TranslateRequest { id, text, context },
+            cancel,
+        });
+    }
+
+    fn maybe_dispatch_partial(&mut self, actions: &mut Vec<PipelineAction>) {
+        // P3, P4, P9, P10, P11
+        if !self.is_partial_translation_active() || self.in_flight_partial.is_some() {
+            return;
+        }
+
+        let now = self.clock.now();
+
+        // Pick the most recent open sentence eligible under P3.
+        let candidate_id = self.sentence_order.iter().rev().copied().find(|id| {
+            self.sentences.get(id).is_some_and(|s| {
+                s.phase == Phase::Open
+                    && s.latest_text.chars().count() >= self.config.partial_min_chars
+                    && s.last_partial_req_text.as_deref() != Some(s.latest_text.as_str())
+                    && s.last_partial_req_at.is_none_or(|prev| {
+                        now.saturating_elapsed_ms(prev) >= self.config.partial_interval_ms
+                    })
+            })
+        });
+
+        let Some(id) = candidate_id else {
+            return;
+        };
+
+        let Some((seq, text, entry)) = self.sentences.get_mut(&id).map(|s| {
+            s.last_partial_req_at = Some(now);
+            s.last_partial_req_text = Some(s.latest_text.clone());
+            if s.translation.is_none() {
+                s.entry_state = EntryState::Translating;
+            }
+            (s.latest_seq, s.latest_text.clone(), s.to_log_entry())
+        }) else {
+            return;
+        };
+
+        self.ui.send(UiUpdate::EntryUpsert(entry));
+
+        let job_id = self.alloc_job_id();
+        let cancel = CancelToken::new();
+        self.in_flight_partial = Some(InFlightTranslate {
+            job_id,
+            sentence_id: id,
+            seq,
+            cancel: cancel.clone(),
+        });
+
+        actions.push(PipelineAction::StartTranslate {
+            job_id,
+            kind: TranslateKind::Partial,
+            seq,
+            attempt: 0,
+            request: TranslateRequest {
+                id,
+                text,
+                context: Vec::new(), // P3: no context for partial translations
+            },
+            cancel,
+        });
+    }
+
+    fn build_closed_context(&self, target_id: SentenceId) -> Vec<ContextPair> {
+        let limit = self.config.context_pairs;
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut pairs: Vec<ContextPair> = self
+            .completed_closed_context
+            .iter()
+            .rev()
+            .filter(|(id, _)| *id != target_id)
+            .take(limit)
+            .map(|(_, pair)| pair.clone())
+            .collect();
+        pairs.reverse();
+        pairs
+    }
+
+    fn upsert_closed_context(&mut self, id: SentenceId, pair: ContextPair) {
+        if let Some((_, existing)) = self
+            .completed_closed_context
+            .iter_mut()
+            .find(|(existing_id, _)| *existing_id == id)
+        {
+            *existing = pair;
+        } else {
+            self.completed_closed_context.push((id, pair));
+            let keep = self.config.context_pairs.saturating_add(4).max(8);
+            if self.completed_closed_context.len() > keep {
+                let drop_count = self.completed_closed_context.len() - keep;
+                self.completed_closed_context.drain(0..drop_count);
+            }
+        }
+    }
+
+    fn update_backlog_guard(&mut self) {
+        // P9: Pause partial when waiting closed sentences > 5; resume when <= 3.
+        let waiting = self.closed_queue.len();
+        if waiting > BACKLOG_PAUSE_THRESHOLD {
+            self.partial_paused_by_backlog = true;
+        } else if waiting <= BACKLOG_RESUME_THRESHOLD {
+            self.partial_paused_by_backlog = false;
+        }
+    }
+
+    fn evaluate_budget_guard(&mut self, now: Timestamp) {
+        let Some(limit) = self.config.max_hourly_usd else {
+            return;
+        };
+
+        if !self.partial_paused_by_budget {
+            let hourly = self.cost_meter.hourly_usd(now);
+            if hourly > limit {
+                self.partial_paused_by_budget = true;
+                self.budget_recheck_at = Some(now.add_ms(BUDGET_RECHECK_INTERVAL_MS));
+                log::warn!(
+                    "hourly cost (${hourly:.4}) exceeded max_hourly_usd (${limit:.4}); pausing partial translation for 5 minutes"
+                );
+                self.ui.send(UiUpdate::Notice(format!(
+                    "시간당 예상 비용(${hourly:.2})이 상한(${limit:.2})을 넘어 중간 번역을 중지합니다(5분 후 재확인)."
+                )));
+            }
+        } else if self
+            .budget_recheck_at
+            .is_some_and(|recheck_at| now.as_millis() >= recheck_at.as_millis())
+        {
+            let hourly = self.cost_meter.hourly_usd(now);
+            if hourly <= limit {
+                self.partial_paused_by_budget = false;
+                self.budget_recheck_at = None;
+                log::info!(
+                    "hourly cost (${hourly:.4}) back within max_hourly_usd (${limit:.4}); resuming partial translation"
+                );
+            } else {
+                self.budget_recheck_at = Some(now.add_ms(BUDGET_RECHECK_INTERVAL_MS));
+            }
+        }
+    }
+
+    fn activate_missing_key_mode(&mut self) {
+        self.missing_key = true;
+        self.notify_missing_key_once();
+        self.pending_closed_retry = None;
+
+        // Flush any queued closed sentences as caption-only records.
+        let queued: Vec<SentenceId> = self.closed_queue.drain(..).collect();
+        for id in queued {
+            if let Some((seq, entry)) = self.sentences.get_mut(&id).map(|s| {
+                s.entry_state = EntryState::Done;
+                (s.latest_seq, s.to_log_entry())
+            }) {
+                self.ui.send(UiUpdate::EntryUpsert(entry));
+                self.persist_closed_sentence(id, seq, "", "");
+            }
+        }
+    }
+
+    fn notify_missing_key_once(&mut self) {
+        if !self.missing_key_notified {
+            self.missing_key_notified = true;
+            self.ui.send(UiUpdate::Notice(
+                "OPENAI_API_KEY가 없어 번역과 답변 추천을 비활성화합니다. 자막 기록만 계속합니다."
+                    .to_string(),
+            ));
+        }
+    }
+
+    fn persist_closed_sentence(
+        &mut self,
+        id: SentenceId,
+        seq: u64,
+        translation: &str,
+        model: &str,
+    ) {
+        if !self.config.history_enabled {
+            return;
+        }
+        let Some(ref store) = self.store else {
+            return;
+        };
+        let Some((at, source, already_persisted)) = self
+            .sentences
+            .get(&id)
+            .map(|s| (s.at, s.latest_text.clone(), s.persisted_seq >= seq))
+        else {
+            return;
+        };
+        if already_persisted {
+            return;
+        }
+
+        match store.append_history(id, at, source, translation, model) {
+            Ok(()) => {
+                if let Some(s) = self.sentences.get_mut(&id) {
+                    s.persisted_seq = seq;
+                }
+            }
+            Err(err) => {
+                log::warn!("failed to append history id={id}: {err}");
+                if !self.history_write_error_notified {
+                    self.history_write_error_notified = true;
+                    self.ui
+                        .send(UiUpdate::Notice(format!("기록 파일 저장 실패: {err}")));
+                }
+            }
+        }
+    }
+
+    fn persist_day_cost(&mut self, day: &str, usd: f64) -> bool {
+        let Some(ref store) = self.store else {
+            return true;
+        };
+        match store.save_day_cost(day, usd) {
+            Ok(()) => true,
+            Err(err) => {
+                log::warn!("failed to save usage.json: {err}");
+                if !self.usage_write_error_notified {
+                    self.usage_write_error_notified = true;
+                    self.ui
+                        .send(UiUpdate::Notice(format!("비용 파일 저장 실패: {err}")));
+                }
+                false
+            }
+        }
+    }
+}
