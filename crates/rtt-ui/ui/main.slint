@@ -1,0 +1,340 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+
+export struct HistoryRow {
+    timestamp: string,
+    source: string,
+    translation: string,
+    /// 0 = Done, 1 = Open/Translating (dimmed), 2 = Failed
+    state-kind: int,
+}
+
+export struct ReplyOption {
+    en: string,
+    ko: string,
+}
+
+export component MainWindow inherits Window {
+    title: "RTT";
+    preferred-width: 520px;
+    preferred-height: 620px;
+    min-width: 360px;
+    min-height: 300px;
+    always-on-top: root.window-always-on-top;
+    background: #1e1f22;
+    default-font-family: "Malgun Gothic";
+
+    in property <bool> window-always-on-top: true;
+    in property <string> button-text: "답변 추천 (Ctrl+Alt+R)";
+    in property <[HistoryRow]> history-rows;
+    in property <string> source-banner: "";
+    in property <bool> source-banner-error: false;
+    in property <string> notice-text: "";
+    in property <string> cost-text: "세션 $0.000 · 오늘 $0.000 · 시간당 ~$0.00";
+    in property <string> status-text: "번역 0회 · 토큰 0/0";
+
+    /// Reply display mode:
+    /// 0 = plain text (Idle / Generating / Raw / Failed)
+    /// 1 = structured parsed reply (target + 3 pairs)
+    in property <int> reply-mode: 0;
+    in property <string> reply-plain-text: "버튼이나 단축키를 누르면 마지막 문장에 대한 답변을 추천합니다.";
+    in property <bool> reply-plain-is-error: false;
+    in property <bool> reply-plain-is-muted: true;
+    in property <string> target-en: "";
+    in property <string> target-ko: "";
+    in property <[ReplyOption]> reply-options;
+
+    in-out property <float> split-ratio: 0.56;
+    out property <bool> at-bottom: true;
+
+    callback request-reply();
+    callback drain-updates();
+    callback mark-hotkey-failed();
+
+    public function scroll-to-bottom() {
+        history-list.content-y = min(0px, history-list.visible-height - history-list.content-height);
+        root.at-bottom = true;
+    }
+
+    public function set-scroll-fraction(fraction: float) {
+        let max-scroll = max(0px, history-list.content-height - history-list.visible-height);
+        history-list.content-y = -max-scroll * clamp(fraction, 0.0, 1.0);
+        root.update-at-bottom();
+    }
+
+    public function get-content-y() -> length {
+        history-list.content-y
+    }
+
+    public function get-content-height() -> length {
+        history-list.content-height
+    }
+
+    public function get-visible-height() -> length {
+        history-list.visible-height
+    }
+
+    function update-at-bottom() {
+        let bottom-y = min(0px, history-list.visible-height - history-list.content-height);
+        root.at-bottom = history-list.content-y <= bottom-y + 24px;
+    }
+
+    property <length> splitter-height: 6px;
+    property <length> min-top: 80px;
+    property <length> min-bottom: 150px;
+    property <length> usable-height: max(root.min-top + root.min-bottom, root.height - root.splitter-height);
+    property <length> top-height: clamp(
+        root.usable-height * root.split-ratio,
+        root.min-top,
+        max(root.min-top, root.usable-height - root.min-bottom)
+    );
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        padding: 0px;
+        spacing: 0px;
+
+        // Upper pane: status banners + virtualized caption history.
+        Rectangle {
+            height: root.top-height;
+            background: #1e1f22;
+            clip: true;
+
+            VerticalLayout {
+                width: 100%;
+                height: 100%;
+                padding: 0px;
+                spacing: 0px;
+
+                if root.source-banner != "": Rectangle {
+                    background: root.source-banner-error ? #4a2328 : #2b2d31;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        padding-top: 5px;
+                        padding-bottom: 5px;
+
+                        Text {
+                            text: root.source-banner;
+                            color: root.source-banner-error ? #ff8787 : #ffd43b;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if root.notice-text != "": Rectangle {
+                    background: #272b33;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+
+                        Text {
+                            text: root.notice-text;
+                            color: #fcc419;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                history-list := ListView {
+                    vertical-stretch: 1;
+                    scrolled => {
+                        root.update-at-bottom();
+                    }
+
+                    for row in root.history-rows: Rectangle {
+                        width: history-list.visible-width;
+                        background: transparent;
+
+                        VerticalLayout {
+                            padding-left: 10px;
+                            padding-right: 12px;
+                            padding-top: 4px;
+                            padding-bottom: 6px;
+                            spacing: 1px;
+
+                            Text {
+                                text: row.timestamp;
+                                color: #6c7079;
+                                font-size: 11px;
+                            }
+
+                            Text {
+                                text: row.source;
+                                color: #c9ccd1;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+
+                            Text {
+                                text: row.translation;
+                                color: row.state-kind == 2 ? #ff8787 : (row.state-kind == 1 ? #7c8794 : #a5d8ff);
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Draggable splitter between upper and lower panes.
+        Rectangle {
+            height: root.splitter-height;
+            background: splitter-touch.pressed ? #4c6ef5 : (splitter-touch.has-hover ? #3d4048 : #2b2d31);
+
+            splitter-touch := TouchArea {
+                mouse-cursor: row-resize;
+
+                moved => {
+                    if (self.pressed) {
+                        let dy = self.mouse-y - self.pressed-y;
+                        let next-top = clamp(
+                            root.top-height + dy,
+                            root.min-top,
+                            max(root.min-top, root.usable-height - root.min-bottom)
+                        );
+                        root.split-ratio = next-top / root.usable-height;
+                    }
+                }
+            }
+        }
+
+        // Lower pane: reply controls, cost/status summary, and suggested replies.
+        Rectangle {
+            vertical-stretch: 1;
+            background: #1e1f22;
+            clip: true;
+
+            VerticalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 8px;
+                padding-bottom: 6px;
+                spacing: 6px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: stretch;
+
+                    Rectangle {
+                        height: 30px;
+                        background: reply-btn.pressed ? #364fc7 : (reply-btn.has-hover ? #4c6ef5 : #3b5bdb);
+                        border-radius: 3px;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            alignment: center;
+
+                            Text {
+                                text: root.button-text;
+                                color: #ffffff;
+                                font-size: 13px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        reply-btn := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.request-reply();
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 1px;
+
+                        Text {
+                            text: root.cost-text;
+                            color: #69db7c;
+                            font-size: 12px;
+                            font-weight: 700;
+                            horizontal-alignment: right;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: root.status-text;
+                            color: #8b8f97;
+                            font-size: 11px;
+                            horizontal-alignment: right;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                ScrollView {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        width: parent.width - 14px;
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        padding-top: 2px;
+                        padding-bottom: 4px;
+                        spacing: 2px;
+
+                        if root.reply-mode == 0: Text {
+                            text: root.reply-plain-text;
+                            color: root.reply-plain-is-error ? #ff8787 : (root.reply-plain-is-muted ? #c9ccd1 : #e8e8e8);
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+
+                        if root.reply-mode == 1: VerticalLayout {
+                            padding: 0px;
+                            spacing: 2px;
+
+                            Text {
+                                text: root.target-en;
+                                color: #ffd43b;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+
+                            Text {
+                                text: root.target-ko;
+                                color: #a5d8ff;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+
+                            for opt in root.reply-options: VerticalLayout {
+                                padding-top: 8px;
+                                spacing: 2px;
+
+                                Text {
+                                    text: opt.en;
+                                    color: #ffffff;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    wrap: word-wrap;
+                                }
+
+                                Text {
+                                    text: opt.ko;
+                                    color: #a5d8ff;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
