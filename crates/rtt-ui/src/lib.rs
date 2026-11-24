@@ -1,23 +1,24 @@
 #![warn(missing_docs)]
 
-//! Slint-based Windows GUI for RTT (section 7.3).
+//! Slint-based Windows GUI for RTT (R4-B type-led design).
 //!
 //! This crate depends only on [`rtt_core`] UI contracts (`UiUpdate`, `UiCommand`, `UiSink`,
 //! `UiCommandSink`, `Config`) and owns:
-//! - The always-on-top dark Slint window (software renderer, Malgun Gothic).
-//! - The virtualized caption/translation history panel with sticky bottom auto-scroll.
-//! - The reply suggestion panel, cost/status summary, and draggable pane splitter.
+//! - The Windows-theme-adaptive Slint window (software renderer, `Noto Sans KR`, Win11 DWM chrome).
+//! - The virtualized caption/translation history panel with sticky bottom auto-scroll and top fade.
+//! - The collapsible reply suggestion dock, clipboard copy with 1s feedback, and today cost summary.
 //! - The thread-safe [`SlintUiSink`] bridge.
 //! - The dedicated Win32 global hotkey thread (`RegisterHotKey`).
-//! - Window position, size, and split-ratio persistence (`window.json`).
+//! - Window position and size persistence (`window.json`).
 
 mod bridge;
+mod chrome;
 mod format;
 mod history;
 mod hotkey;
 mod window_state;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -34,6 +35,7 @@ use thiserror::Error;
 use time::UtcOffset;
 
 use crate::bridge::UiBridge;
+use crate::chrome::{apply_dwm_titlebar, copy_text_to_clipboard, hide_titlebar_icon};
 use crate::format::{
     current_local_offset, format_cost_line, format_entry, format_reply_button, format_reply_state,
     format_source_banner, format_status_line, FormattedReply,
@@ -171,6 +173,7 @@ impl UiApp {
             &self.options.hotkey,
         )));
         window.set_split_ratio(restored.split_ratio);
+        apply_diagnostic_env(&window);
         window
             .window()
             .set_size(WindowSize::Logical(LogicalSize::new(
@@ -195,6 +198,49 @@ impl UiApp {
                 emit_command(&on_command, UiCommand::RequestReply);
             });
         }
+
+        // Wire local dismiss ("닫기" or focused Esc) -> hide reply list, preserve sticky bottom.
+        {
+            let weak = window.as_weak();
+            window.on_dismiss_replies(move || {
+                if let Some(win) = weak.upgrade() {
+                    let follow = win.get_at_bottom();
+                    win.set_reply_mode(0);
+                    win.set_copied_index(-1);
+                    if follow {
+                        schedule_scroll_to_bottom(&win);
+                    }
+                }
+            });
+        }
+
+        // Wire reply row click -> clipboard copy + 1s "복사됨" indicator.
+        {
+            let weak = window.as_weak();
+            let copy_gen = Rc::new(Cell::new(0u64));
+            window.on_copy_reply(move |idx, text| {
+                let _ = copy_text_to_clipboard(text.as_str());
+                if let Some(win) = weak.upgrade() {
+                    let next_gen = copy_gen.get().wrapping_add(1);
+                    copy_gen.set(next_gen);
+                    win.set_copied_index(idx);
+                    let weak_reset = win.as_weak();
+                    let gen_check = copy_gen.clone();
+                    Timer::single_shot(Duration::from_millis(1_000), move || {
+                        if gen_check.get() == next_gen {
+                            if let Some(w) = weak_reset.upgrade() {
+                                w.set_copied_index(-1);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        // Wire Windows theme change -> update Win11 DWM titlebar colors.
+        window.on_theme_changed(|dark| {
+            apply_dwm_titlebar(dark);
+        });
 
         // Capture final geometry on close request before the OS hides/destroys the window.
         let captured_exit_state: Rc<RefCell<Option<WindowState>>> = Rc::new(RefCell::new(None));
@@ -232,9 +278,13 @@ impl UiApp {
             let state = state.clone();
             window.on_mark_hotkey_failed(move || {
                 if let Some(win) = weak.upgrade() {
+                    let follow = win.get_at_bottom();
                     let mut st = state.borrow_mut();
                     st.hotkey_failed = true;
                     win_refresh_status(&win, &st);
+                    if follow {
+                        schedule_scroll_to_bottom(&win);
+                    }
                 }
             });
         }
@@ -285,6 +335,24 @@ impl UiApp {
 
         window.show()?;
 
+        // Apply Win11 DWM titlebar colors + hide default titlebar icon once HWND is visible,
+        // and settle initial scroll-to-bottom after first layout pass.
+        {
+            let weak = window.as_weak();
+            Timer::single_shot(Duration::from_millis(20), move || {
+                if let Some(win) = weak.upgrade() {
+                    apply_dwm_titlebar(win.get_is_dark());
+                    hide_titlebar_icon();
+                    if win.get_at_bottom() {
+                        win.invoke_scroll_to_bottom();
+                    }
+                }
+            });
+        }
+
+        // Optional diagnostic hover sweep timer for scripted `measure.ps1` verification only.
+        let _bench_hover_timer = start_diagnostic_hover_timer(&window);
+
         // Run the Slint event loop until the window is closed or `quit_event_loop` is invoked.
         let run_result = slint::run_event_loop();
 
@@ -312,6 +380,64 @@ impl UiApp {
 
         run_result.map_err(UiError::from)
     }
+}
+
+/// Reads optional diagnostic environment variables used only by scripted screenshot/benchmark
+/// runs. Unset during normal production execution so Windows theme and real pointer hover apply.
+fn apply_diagnostic_env(window: &MainWindow) {
+    if let Ok(val) = std::env::var("RTT_UI_THEME") {
+        let code = match val.trim().to_ascii_lowercase().as_str() {
+            "light" => 1,
+            "dark" => 2,
+            _ => 0,
+        };
+        window.set_theme_override(code);
+    }
+    if let Ok(val) = std::env::var("RTT_UI_HOVER_INDEX") {
+        if let Ok(idx) = val.trim().parse::<i32>() {
+            window.set_forced_hover_index(idx);
+        }
+    }
+    if let Ok(val) = std::env::var("RTT_UI_COPIED_INDEX") {
+        if let Ok(idx) = val.trim().parse::<i32>() {
+            window.set_copied_index(idx);
+        }
+    }
+}
+
+fn start_diagnostic_hover_timer(window: &MainWindow) -> Option<Timer> {
+    let hz = std::env::var("RTT_UI_BENCH_HOVER_HZ")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())?;
+    let period_ms = 1_000_u64.checked_div(hz)?.max(16);
+    let timer = Timer::default();
+    let weak = window.as_weak();
+    let step = Cell::new(0usize);
+    let seq = [0_i32, 1, 2, 1];
+    timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_millis(period_ms),
+        move || {
+            if let Some(win) = weak.upgrade() {
+                let s = step.get();
+                win.set_forced_hover_index(seq[s % seq.len()]);
+                step.set(s + 1);
+            }
+        },
+    );
+    Some(timer)
+}
+
+fn schedule_scroll_to_bottom(window: &MainWindow) {
+    window.invoke_scroll_to_bottom();
+    let weak = window.as_weak();
+    Timer::single_shot(Duration::from_millis(16), move || {
+        if let Some(win) = weak.upgrade() {
+            if win.get_at_bottom() {
+                win.invoke_scroll_to_bottom();
+            }
+        }
+    });
 }
 
 struct UiRuntimeState {
@@ -369,6 +495,7 @@ fn apply_updates(window: &MainWindow, state: &mut UiRuntimeState, updates: Vec<U
     let mut should_scroll_bottom = false;
 
     for update in updates {
+        let follow = window.get_at_bottom();
         match update {
             UiUpdate::HistoryLoaded(entries) => {
                 let start = state.history_index.load(&entries);
@@ -388,7 +515,6 @@ fn apply_updates(window: &MainWindow, state: &mut UiRuntimeState, updates: Vec<U
                 should_scroll_bottom = true;
             }
             UiUpdate::EntryUpsert(entry) => {
-                let follow = window.get_at_bottom();
                 let row = to_slint_row(&entry, state.local_offset);
                 match state.history_index.upsert(entry.id) {
                     UpsertAction::Replaced { index } => {
@@ -424,55 +550,63 @@ fn apply_updates(window: &MainWindow, state: &mut UiRuntimeState, updates: Vec<U
             }
             UiUpdate::Reply(reply_state) => {
                 apply_reply(window, &state.reply_model, &reply_state);
+                if follow {
+                    should_scroll_bottom = true;
+                }
             }
             UiUpdate::Stats(stats) => {
                 state.last_stats = stats;
                 win_refresh_status(window, state);
+                if follow {
+                    should_scroll_bottom = true;
+                }
             }
             UiUpdate::Source(status) => {
                 let (banner, is_error) = format_source_banner(&status);
                 window.set_source_banner(SharedString::from(banner));
                 window.set_source_banner_error(is_error);
+                if follow {
+                    should_scroll_bottom = true;
+                }
             }
             UiUpdate::Notice(text) => {
                 window.set_notice_text(SharedString::from(text));
+                if follow {
+                    should_scroll_bottom = true;
+                }
             }
         }
     }
 
     if should_scroll_bottom {
-        window.invoke_scroll_to_bottom();
-        let weak = window.as_weak();
-        Timer::single_shot(Duration::from_millis(16), move || {
-            if let Some(win) = weak.upgrade() {
-                if win.get_at_bottom() {
-                    win.invoke_scroll_to_bottom();
-                }
-            }
-        });
+        schedule_scroll_to_bottom(window);
     }
 }
 
 fn apply_reply(window: &MainWindow, reply_model: &Rc<VecModel<ReplyOption>>, state: &ReplyState) {
+    if std::env::var("RTT_UI_COPIED_INDEX").is_err() {
+        window.set_copied_index(-1);
+    }
     match format_reply_state(state) {
-        FormattedReply::Plain {
-            text,
-            is_error,
-            is_muted,
-        } => {
+        FormattedReply::Idle => {
             window.set_reply_mode(0);
-            window.set_reply_plain_text(SharedString::from(text));
-            window.set_reply_plain_is_error(is_error);
-            window.set_reply_plain_is_muted(is_muted);
+            window.set_reply_generating(false);
+            window.set_reply_plain_text(SharedString::default());
+            window.set_reply_plain_is_error(false);
+            window.set_reply_plain_is_raw(false);
         }
-        FormattedReply::Structured {
-            target_en,
-            target_ko,
-            replies,
-        } => {
-            window.set_reply_mode(1);
-            window.set_target_en(SharedString::from(target_en));
-            window.set_target_ko(SharedString::from(target_ko));
+        FormattedReply::Generating => {
+            window.set_reply_mode(0);
+            window.set_reply_generating(true);
+            window.set_reply_plain_text(SharedString::default());
+            window.set_reply_plain_is_error(false);
+            window.set_reply_plain_is_raw(false);
+        }
+        FormattedReply::Structured { replies } => {
+            window.set_reply_generating(false);
+            window.set_reply_plain_text(SharedString::default());
+            window.set_reply_plain_is_error(false);
+            window.set_reply_plain_is_raw(false);
             let items: Vec<ReplyOption> = replies
                 .into_iter()
                 .map(|(en, ko)| ReplyOption {
@@ -481,6 +615,21 @@ fn apply_reply(window: &MainWindow, reply_model: &Rc<VecModel<ReplyOption>>, sta
                 })
                 .collect();
             reply_model.set_vec(items);
+            window.set_reply_mode(1);
+        }
+        FormattedReply::Raw { text } => {
+            window.set_reply_mode(0);
+            window.set_reply_generating(false);
+            window.set_reply_plain_text(SharedString::from(text));
+            window.set_reply_plain_is_error(false);
+            window.set_reply_plain_is_raw(true);
+        }
+        FormattedReply::Failed { message } => {
+            window.set_reply_mode(0);
+            window.set_reply_generating(false);
+            window.set_reply_plain_text(SharedString::from(message));
+            window.set_reply_plain_is_error(true);
+            window.set_reply_plain_is_raw(false);
         }
     }
 }

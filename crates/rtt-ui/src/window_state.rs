@@ -10,10 +10,10 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
 
-/// Default logical window width in pixels (section 7.3).
-pub const DEFAULT_WIDTH: f32 = 520.0;
-/// Default logical window height in pixels (section 7.3).
-pub const DEFAULT_HEIGHT: f32 = 620.0;
+/// Default logical window width in pixels (R4-B).
+pub const DEFAULT_WIDTH: f32 = 440.0;
+/// Default logical window height in pixels (R4-B).
+pub const DEFAULT_HEIGHT: f32 = 660.0;
 /// Minimum logical window width in pixels.
 pub const MIN_WIDTH: f32 = 360.0;
 /// Minimum logical window height in pixels.

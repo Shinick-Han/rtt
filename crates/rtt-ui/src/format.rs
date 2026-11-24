@@ -1,67 +1,65 @@
-//! Pure formatting helpers mapping `rtt-core` state into Korean UI copy (section 7.3).
+//! Pure formatting helpers mapping `rtt-core` state into R4-B Korean UI copy.
 
 use rtt_core::{EntryState, LogEntry, ReplyState, SourceStatus, StatsSnapshot, Timestamp};
 use time::{OffsetDateTime, UtcOffset};
 
-/// Idle guidance copy shown in the reply panel.
-pub const IDLE_REPLY_TEXT: &str = "버튼이나 단축키를 누르면 마지막 문장에 대한 답변을 추천합니다.";
+/// Translation placeholder for `Failed` entries (R4-B spec: `12.5px / t3`).
+pub const FAILED_TRANSLATION_TEXT: &str = "번역 실패";
 
-/// Placeholder shown while generating a reply before the first streamed delta arrives.
-pub const GENERATING_PLACEHOLDER_TEXT: &str = "생성 중…";
+/// Default primary button label in listening state (R4-B spec: no hotkey hint in button).
+pub const REPLY_BUTTON_TEXT: &str = "답변 추천";
 
-/// Translation placeholder for `Open` and `Translating` entries without partial text.
-pub const PENDING_TRANSLATION_TEXT: &str = "…";
-
-/// Translation placeholder for `Failed` entries.
-pub const FAILED_TRANSLATION_TEXT: &str = "(번역 실패)";
-
-/// Status-line fragment appended when global hotkey registration fails.
+/// Single-line fallback alert when global hotkey registration fails.
 pub const HOTKEY_FAILED_TEXT: &str = "단축키 등록 실패";
+
+/// Single-line fallback alert when partial translation is paused due to hourly cap.
+pub const PARTIAL_OFF_TEXT: &str = "중간 번역 꺼짐";
 
 /// Visual state category for a history row's translation line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowStateKind {
-    /// Completed translation (`#a5d8ff`).
+    /// Completed translation (`t1` when current, `t2` when past).
     Done = 0,
-    /// Open or translating (`#7c8794` dimmed).
+    /// Open or translating (`t3` live Korean line, or omitted when empty).
     Pending = 1,
-    /// Translation failed (`#ff8787`).
+    /// Translation failed (`"번역 실패"` in `12.5px / t3`).
     Failed = 2,
 }
 
 /// Formatted fields for one caption history row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormattedRow {
-    /// Local wall-clock time as `HH:MM:SS`.
+    /// Local wall-clock time as `HH:MM:SS` (retained on struct for compatibility; not shown in R4-B).
     pub timestamp: String,
     /// Original English caption text.
     pub source: String,
-    /// Displayed translation or status placeholder.
+    /// Displayed Korean translation (`""` if not yet translated, `"번역 실패"` if failed).
     pub translation: String,
     /// Visual state category for styling.
     pub state_kind: RowStateKind,
 }
 
-/// Formatted view model for the reply suggestion area.
+/// Formatted view model for the R4-B reply dock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormattedReply {
-    /// Plain text view (`Idle`, `Generating`, raw `Done`, or `Failed`).
-    Plain {
-        /// Text to display.
-        text: String,
-        /// Whether to render using the error color.
-        is_error: bool,
-        /// Whether to render using the muted guidance color.
-        is_muted: bool,
-    },
-    /// Structured reply set with yellow target line and three paired suggestions.
+    /// Listening state: reply list hidden, primary `"답변 추천"` button shown.
+    Idle,
+    /// Generating state: reply list hidden, disabled `"추천 중…"` button shown.
+    Generating,
+    /// Structured parsed reply set: 3 `(en, ko)` pairs above `"닫기"` + `"다시 추천"`.
     Structured {
-        /// Target sentence prefixed with `▶ `.
-        target_en: String,
-        /// Korean translation of the target sentence.
-        target_ko: String,
         /// Reply pairs `(english, korean)`.
         replies: Vec<(String, String)>,
+    },
+    /// Unparsed raw model text (`ReplyState::Done(None)`): up to 3 wrapped lines in `t2`.
+    Raw {
+        /// Trimmed raw text.
+        text: String,
+    },
+    /// Reply generation failed: single-line error color text above bottom bar.
+    Failed {
+        /// Error message prefixed with `"오류: "`.
+        message: String,
     },
 }
 
@@ -89,16 +87,15 @@ pub fn current_local_offset() -> UtcOffset {
     UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC)
 }
 
-/// Formats a [`LogEntry`] into displayable row strings and styling category.
+/// Formats a [`LogEntry`] into displayable R4-B row strings and styling category.
 #[must_use]
 pub fn format_entry(entry: &LogEntry, offset: UtcOffset) -> FormattedRow {
     let (translation, state_kind) = match entry.state {
         EntryState::Open | EntryState::Translating => match entry.translation.as_deref() {
-            Some(text) if !text.trim().is_empty() => (
-                format!("{} {}", text.trim(), PENDING_TRANSLATION_TEXT),
-                RowStateKind::Pending,
-            ),
-            _ => (PENDING_TRANSLATION_TEXT.to_string(), RowStateKind::Pending),
+            Some(text) if !text.trim().is_empty() => {
+                (text.trim().to_string(), RowStateKind::Pending)
+            }
+            _ => (String::new(), RowStateKind::Pending),
         },
         EntryState::Done => (
             entry.translation.clone().unwrap_or_default(),
@@ -115,89 +112,29 @@ pub fn format_entry(entry: &LogEntry, offset: UtcOffset) -> FormattedRow {
     }
 }
 
-/// Formats the reply button label, e.g. `답변 추천 (Ctrl+Alt+R)`.
+/// Formats the R4-B primary reply button label (`"답변 추천"`).
 #[must_use]
-pub fn format_reply_button(hotkey: &str) -> String {
-    let display = format_hotkey_display(hotkey);
-    if display.is_empty() {
-        "답변 추천".to_string()
-    } else {
-        format!("답변 추천 ({display})")
-    }
+pub fn format_reply_button(_hotkey: &str) -> String {
+    REPLY_BUTTON_TEXT.to_string()
 }
 
-/// Formats a hotkey chord string into title-cased display form (e.g. `ctrl+alt+r` -> `Ctrl+Alt+R`).
-#[must_use]
-pub fn format_hotkey_display(hotkey: &str) -> String {
-    hotkey
-        .split('+')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let mut chars = part.chars();
-            match chars.next() {
-                Some(first) => {
-                    let mut out = String::new();
-                    for ch in first.to_uppercase() {
-                        out.push(ch);
-                    }
-                    out.push_str(&chars.as_str().to_lowercase());
-                    out
-                }
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("+")
-}
-
-/// Formats a non-negative integer with ASCII comma thousands separators.
-#[must_use]
-pub fn format_commas(value: u64) -> String {
-    let digits = value.to_string();
-    let len = digits.len();
-    let mut out = String::with_capacity(len + len / 3);
-    for (idx, ch) in digits.chars().enumerate() {
-        if idx > 0 && (len - idx).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-/// Formats the green cost summary line (section 7.3).
+/// Formats today's cost in the R4-B bottom-left format (e.g. `"오늘 $0.05"`).
 #[must_use]
 pub fn format_cost_line(stats: &StatsSnapshot) -> String {
-    let mut line = format!(
-        "세션 ${:.3} · 오늘 ${:.3} · 시간당 ~${:.2}",
-        stats.session_usd, stats.today_usd, stats.hourly_usd
-    );
-    if stats.unpriced_model_seen {
-        line.push_str(" · 단가 없는 모델 제외");
-    }
-    line
+    format!("오늘 ${:.2}", stats.today_usd)
 }
 
-/// Formats the muted status summary line (section 7.3).
+/// Formats lowest-priority muted status notices (`hotkey_failed` or paused partial translation).
+///
+/// Returns an empty string during normal operation so nothing appears above the bottom bar.
 #[must_use]
 pub fn format_status_line(stats: &StatsSnapshot, hotkey_failed: bool) -> String {
-    let mut parts = vec![
-        format!("번역 {}회", format_commas(stats.translate_calls)),
-        format!(
-            "토큰 {}/{}",
-            format_commas(stats.input_tokens),
-            format_commas(stats.output_tokens)
-        ),
-    ];
-    if stats.errors > 0 {
-        parts.push(format!("오류 {}", stats.errors));
+    let mut parts = Vec::new();
+    if hotkey_failed {
+        parts.push(HOTKEY_FAILED_TEXT);
     }
     if !stats.partial_translation_on {
-        parts.push("중간 번역 꺼짐".to_string());
-    }
-    if hotkey_failed {
-        parts.push(HOTKEY_FAILED_TEXT.to_string());
+        parts.push(PARTIAL_OFF_TEXT);
     }
     parts.join(" · ")
 }
@@ -217,47 +154,26 @@ pub fn format_source_banner(status: &SourceStatus) -> (String, bool) {
     }
 }
 
-/// Formats a [`ReplyState`] into the reply panel view model.
+/// Formats a [`ReplyState`] into the R4-B reply dock view model.
 #[must_use]
 pub fn format_reply_state(state: &ReplyState) -> FormattedReply {
     match state {
-        ReplyState::Idle => FormattedReply::Plain {
-            text: IDLE_REPLY_TEXT.to_string(),
-            is_error: false,
-            is_muted: true,
-        },
-        ReplyState::Generating { text } => FormattedReply::Plain {
-            text: if text.is_empty() {
-                GENERATING_PLACEHOLDER_TEXT.to_string()
-            } else {
-                text.clone()
-            },
-            is_error: false,
-            is_muted: false,
-        },
+        ReplyState::Idle => FormattedReply::Idle,
+        ReplyState::Generating { .. } => FormattedReply::Generating,
         ReplyState::Done(output) => match &output.parsed {
-            Some(parsed) => {
-                let cleaned_target = parsed.target_en.trim_start_matches('▶').trim();
-                FormattedReply::Structured {
-                    target_en: format!("▶ {cleaned_target}"),
-                    target_ko: parsed.target_ko.clone(),
-                    replies: parsed
-                        .replies
-                        .iter()
-                        .map(|pair| (pair.en.clone(), pair.ko.clone()))
-                        .collect(),
-                }
-            }
-            None => FormattedReply::Plain {
-                text: output.raw.clone(),
-                is_error: false,
-                is_muted: false,
+            Some(parsed) => FormattedReply::Structured {
+                replies: parsed
+                    .replies
+                    .iter()
+                    .map(|pair| (pair.en.clone(), pair.ko.clone()))
+                    .collect(),
+            },
+            None => FormattedReply::Raw {
+                text: output.raw.trim().to_string(),
             },
         },
-        ReplyState::Failed { message } => FormattedReply::Plain {
-            text: format!("오류: {message}"),
-            is_error: true,
-            is_muted: false,
+        ReplyState::Failed { message } => FormattedReply::Failed {
+            message: format!("오류: {message}"),
         },
     }
 }
@@ -276,7 +192,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_entry_states() {
+    fn formats_entry_states_for_r4_b() {
         let utc = UtcOffset::UTC;
         let base = LogEntry {
             id: SentenceId(1),
@@ -286,15 +202,17 @@ mod tests {
             state: EntryState::Open,
         };
 
+        // Untranslated open entry omits Korean text so only English renders.
         let open = format_entry(&base, utc);
-        assert_eq!(open.translation, "…");
+        assert_eq!(open.translation, "");
         assert_eq!(open.state_kind, RowStateKind::Pending);
 
+        // Live partial translation renders without trailing ellipsis suffix.
         let mut partial = base.clone();
         partial.state = EntryState::Translating;
         partial.translation = Some("안녕".to_string());
         let partial_row = format_entry(&partial, utc);
-        assert_eq!(partial_row.translation, "안녕 …");
+        assert_eq!(partial_row.translation, "안녕");
         assert_eq!(partial_row.state_kind, RowStateKind::Pending);
 
         let mut done = base.clone();
@@ -307,12 +225,12 @@ mod tests {
         let mut failed = base;
         failed.state = EntryState::Failed;
         let failed_row = format_entry(&failed, utc);
-        assert_eq!(failed_row.translation, "(번역 실패)");
+        assert_eq!(failed_row.translation, "번역 실패");
         assert_eq!(failed_row.state_kind, RowStateKind::Failed);
     }
 
     #[test]
-    fn formats_cost_and_status_lines_verbatim() {
+    fn formats_cost_and_fallback_status_for_r4_b() {
         let mut stats = StatsSnapshot {
             session_usd: 0.0124,
             today_usd: 0.0486,
@@ -324,25 +242,16 @@ mod tests {
             errors: 0,
             partial_translation_on: true,
         };
-        assert_eq!(
-            format_cost_line(&stats),
-            "세션 $0.012 · 오늘 $0.049 · 시간당 ~$0.34"
-        );
-        assert_eq!(
-            format_status_line(&stats, false),
-            "번역 1,234회 · 토큰 42,150/11,820"
-        );
+        assert_eq!(format_cost_line(&stats), "오늘 $0.05");
+        assert_eq!(format_status_line(&stats, false), "");
 
         stats.unpriced_model_seen = true;
         stats.errors = 2;
         stats.partial_translation_on = false;
-        assert_eq!(
-            format_cost_line(&stats),
-            "세션 $0.012 · 오늘 $0.049 · 시간당 ~$0.34 · 단가 없는 모델 제외"
-        );
+        assert_eq!(format_cost_line(&stats), "오늘 $0.05");
         assert_eq!(
             format_status_line(&stats, true),
-            "번역 1,234회 · 토큰 42,150/11,820 · 오류 2 · 중간 번역 꺼짐 · 단축키 등록 실패"
+            "단축키 등록 실패 · 중간 번역 꺼짐"
         );
     }
 
@@ -374,36 +283,20 @@ mod tests {
     }
 
     #[test]
-    fn formats_all_reply_states() {
-        assert_eq!(
-            format_reply_state(&ReplyState::Idle),
-            FormattedReply::Plain {
-                text: IDLE_REPLY_TEXT.to_string(),
-                is_error: false,
-                is_muted: true,
-            }
-        );
+    fn formats_all_reply_states_for_r4_b() {
+        assert_eq!(format_reply_state(&ReplyState::Idle), FormattedReply::Idle);
 
         assert_eq!(
             format_reply_state(&ReplyState::Generating {
                 text: String::new()
             }),
-            FormattedReply::Plain {
-                text: "생성 중…".to_string(),
-                is_error: false,
-                is_muted: false,
-            }
+            FormattedReply::Generating
         );
-
         assert_eq!(
             format_reply_state(&ReplyState::Generating {
-                text: "▶ Hello".to_string()
+                text: "streaming partial".to_string()
             }),
-            FormattedReply::Plain {
-                text: "▶ Hello".to_string(),
-                is_error: false,
-                is_muted: false,
-            }
+            FormattedReply::Generating
         );
 
         let parsed = ReplyOutput {
@@ -421,8 +314,6 @@ mod tests {
         assert_eq!(
             format_reply_state(&ReplyState::Done(parsed)),
             FormattedReply::Structured {
-                target_en: "▶ Did you hear that?".to_string(),
-                target_ko: "방금 그거 들었어?".to_string(),
                 replies: vec![(
                     "Yeah, loud and clear.".to_string(),
                     "응, 잘 들렸어.".to_string()
@@ -431,16 +322,14 @@ mod tests {
         );
 
         let raw_only = ReplyOutput {
-            raw: "알아들을 수 있는 문장이 없어요.".to_string(),
+            raw: "  알아들을 수 있는 문장이 없어요.  ".to_string(),
             parsed: None,
             usage: Usage::default(),
         };
         assert_eq!(
             format_reply_state(&ReplyState::Done(raw_only)),
-            FormattedReply::Plain {
+            FormattedReply::Raw {
                 text: "알아들을 수 있는 문장이 없어요.".to_string(),
-                is_error: false,
-                is_muted: false,
             }
         );
 
@@ -448,24 +337,15 @@ mod tests {
             format_reply_state(&ReplyState::Failed {
                 message: "최근 자막이 없습니다.".to_string()
             }),
-            FormattedReply::Plain {
-                text: "오류: 최근 자막이 없습니다.".to_string(),
-                is_error: true,
-                is_muted: false,
+            FormattedReply::Failed {
+                message: "오류: 최근 자막이 없습니다.".to_string(),
             }
         );
     }
 
     #[test]
-    fn formats_button_and_hotkey() {
-        assert_eq!(format_reply_button("ctrl+alt+r"), "답변 추천 (Ctrl+Alt+R)");
-        assert_eq!(
-            format_reply_button("ctrl+shift+f11"),
-            "답변 추천 (Ctrl+Shift+F11)"
-        );
-        assert_eq!(format_commas(0), "0");
-        assert_eq!(format_commas(999), "999");
-        assert_eq!(format_commas(1_000), "1,000");
-        assert_eq!(format_commas(12_345_678), "12,345,678");
+    fn formats_button_without_hotkey_hint() {
+        assert_eq!(format_reply_button("ctrl+alt+r"), "답변 추천");
+        assert_eq!(format_reply_button(""), "답변 추천");
     }
 }

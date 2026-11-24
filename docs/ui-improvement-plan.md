@@ -1,9 +1,9 @@
 # RTT UI 개선 계획서 (4차 — 시안 B 확정)
 
 - 작성자: W5 (`rtt/w5-ui-plan`)
-- 최종 갱신일: 2026-11-25 (4차 시안 B 확정 및 Slint 프로토타입 이식 검증 반영)
+- 최종 갱신일: 2026-11-25 (5차 `crates/rtt-ui` 시안 B 구현·검증 완료 반영)
 - 대상 앱: `rtt.exe` (`crates/rtt-ui`, Slint 1.19.1 software renderer)
-- 작업 성격: **계획·프로토타입 검증 전용** (제품 코드 `crates/`, 루트 `Cargo.toml`, `Cargo.lock`, `scripts/` 미수정)
+- 작업 상태: **5차 `crates/rtt-ui` 적용 및 오프라인 60초 검증 완료** (상세 보고: [reports/W5-ui-r4-impl.md](file:///C:/Users/user/source/RTT/.worktrees/w5/reports/W5-ui-r4-impl.md), Release `rtt.exe` SHA-256: `D451955D19DAAB37043192FB8775D3067B78ED16EC6ABD17FF21759593890C0E`)
 - 기준 환경: Windows 11, **150% DPI** (기본 `440×660` 논리 px, 최소 `360×300`), Working Set **60 MB 이하**, CPU **코어 1개의 3% 이하**(최소화 0.5% 이하)
 
 ---
