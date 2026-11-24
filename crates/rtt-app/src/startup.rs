@@ -1,0 +1,100 @@
+//! Startup wiring for LLM services and missing-key degradation (T0.10).
+
+use rtt_core::{Config, ReplySuggester, Translator, UiSink, UiUpdate};
+use rtt_llm::{KeySource, OpenAiClient};
+
+/// User-facing notice shown when `OPENAI_API_KEY` is unavailable (T0.10 / P11).
+pub const MISSING_KEY_NOTICE: &str =
+    "OPENAI_API_KEY가 없습니다. 번역과 답변 추천이 비활성화되며 자막 기록만 계속됩니다.";
+
+/// Constructed LLM services and key availability status.
+pub struct LlmBootstrap {
+    /// `true` when an API key was resolved and LLM calls are enabled.
+    pub has_key: bool,
+    /// Translator implementation (returns `LlmError::MissingKey` when `!has_key`).
+    pub translator: Box<dyn Translator>,
+    /// Reply suggester implementation (returns `LlmError::MissingKey` when `!has_key`).
+    pub suggester: Box<dyn ReplySuggester>,
+}
+
+/// Builds the OpenAI translator and reply suggester services from `config` and `key_source`.
+///
+/// When no API key is configured, logs a warning and pushes [`MISSING_KEY_NOTICE`] to `ui_sink`
+/// so translation and replies stay disabled while caption recording continues (T0.10).
+pub fn build_llm_services(
+    config: &Config,
+    key_source: KeySource,
+    ui_sink: &dyn UiSink,
+) -> LlmBootstrap {
+    let client = OpenAiClient::new(config, key_source);
+    let has_key = client.has_key();
+
+    if !has_key {
+        log::warn!(
+            target: "rtt_app::startup",
+            "OPENAI_API_KEY is not configured; translation and reply suggestions disabled"
+        );
+        ui_sink.send(UiUpdate::Notice(MISSING_KEY_NOTICE.to_string()));
+    }
+
+    let (translator, suggester) = client.into_services();
+    LlmBootstrap {
+        has_key,
+        translator,
+        suggester,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rtt_core::{CancelToken, LlmError, ReplyRequest, SentenceId, TranslateRequest};
+    use rtt_llm::ApiKey;
+    use rtt_testkit::RecordingUiSink;
+
+    use super::*;
+
+    #[test]
+    fn missing_key_emits_notice_and_disables_llm_calls() {
+        let ui = RecordingUiSink::new();
+        let boot = build_llm_services(&Config::default(), KeySource::Missing, &ui);
+
+        assert!(!boot.has_key);
+        assert_eq!(ui.notices(), vec![MISSING_KEY_NOTICE.to_string()]);
+
+        let cancel = CancelToken::new();
+        let t_err = boot
+            .translator
+            .translate(
+                &TranslateRequest {
+                    id: SentenceId(1),
+                    text: "Hello.".to_string(),
+                    context: Vec::new(),
+                },
+                &cancel,
+            )
+            .expect_err("expected MissingKey");
+        assert_eq!(t_err, LlmError::MissingKey);
+
+        let r_err = boot
+            .suggester
+            .suggest(
+                &ReplyRequest {
+                    lines: vec!["Hello.".to_string()],
+                },
+                &mut |_| {},
+                &cancel,
+            )
+            .expect_err("expected MissingKey");
+        assert_eq!(r_err, LlmError::MissingKey);
+    }
+
+    #[test]
+    fn static_key_enables_llm_without_missing_key_notice() {
+        let ui = RecordingUiSink::new();
+        let key = ApiKey::new("sk-test-placeholder").expect("non-empty key");
+        let boot = build_llm_services(&Config::default(), KeySource::Static(key), &ui);
+
+        assert!(boot.has_key);
+        assert!(ui.notices().is_empty());
+    }
+}

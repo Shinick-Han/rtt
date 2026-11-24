@@ -5,8 +5,21 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "rtt"
+path = "src/main.rs"
+
 [dependencies]
+log = { workspace = true, features = ["std"] }
 rtt-core.workspace = true
+rtt-llm.workspace = true
+time = { workspace = true, features = ["formatting"] }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 rtt-testkit.workspace = true
