@@ -18,7 +18,9 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rtt_captions::{LiveCaptionsController, SnapshotRecord, UiaCaptionReader};
+use rtt_captions::{
+    find_live_captions_window, LiveCaptionsController, SnapshotRecord, UiaCaptionReader,
+};
 use rtt_core::StopToken;
 
 #[derive(Debug)]
@@ -28,6 +30,7 @@ struct Args {
     interval_ms: u64,
     startup_timeout_secs: u64,
     dump_tree: bool,
+    attach_only: bool,
 }
 
 impl Default for Args {
@@ -38,6 +41,7 @@ impl Default for Args {
             interval_ms: 50,
             startup_timeout_secs: 15,
             dump_tree: false,
+            attach_only: false,
         }
     }
 }
@@ -91,6 +95,9 @@ where
             "--dump-tree" => {
                 cfg.dump_tree = true;
             }
+            "--attach-only" => {
+                cfg.attach_only = true;
+            }
             other => {
                 return Err(format!("unknown argument: {other}"));
             }
@@ -103,13 +110,21 @@ fn run(cfg: &Args) -> Result<(), String> {
     let stop = StopToken::new();
     let timeout = Duration::from_secs(cfg.startup_timeout_secs);
 
-    let controller =
-        LiveCaptionsController::attach_or_launch(timeout, &stop).map_err(|e| e.to_string())?;
+    let (_controller_guard, initial_hwnd) = if cfg.attach_only {
+        let hwnd = find_live_captions_window()
+            .ok_or_else(|| "LiveCaptionsDesktopWindow not found (--attach-only)".to_string())?;
+        (None, hwnd)
+    } else {
+        let controller =
+            LiveCaptionsController::attach_or_launch(timeout, &stop).map_err(|e| e.to_string())?;
+        let hwnd = controller.hwnd();
+        (Some(controller), hwnd)
+    };
     let mut reader = UiaCaptionReader::new().map_err(|e| e.to_string())?;
 
     if cfg.dump_tree {
         let ids = reader
-            .dump_automation_ids(controller.hwnd())
+            .dump_automation_ids(initial_hwnd)
             .map_err(|e| e.to_string())?;
         for id in ids {
             println!("{id}");
@@ -118,7 +133,7 @@ fn run(cfg: &Args) -> Result<(), String> {
     }
 
     let (hwnd, initial) = reader
-        .wait_for_first_read(controller.hwnd(), timeout, &stop)
+        .wait_for_first_read(initial_hwnd, timeout, &stop)
         .map_err(|e| e.to_string())?;
 
     let mut writer: Box<dyn Write> = match &cfg.out_path {
@@ -151,6 +166,7 @@ fn run(cfg: &Args) -> Result<(), String> {
             if text != last_text {
                 let t_ms = start.elapsed().as_millis() as u64;
                 write_record(&mut *writer, t_ms, &text)?;
+                let _ = writer.flush();
                 last_text = text;
             }
         }

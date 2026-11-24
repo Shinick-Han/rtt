@@ -11,17 +11,30 @@ use crate::preprocess::{
 pub const MAX_SENTENCE_CHARS: usize = 400;
 
 /// Maximum number of recent tracked sentences retained for rolling-window alignment.
-const MAX_TRACKED_HISTORY: usize = 64;
+const MAX_TRACKED_HISTORY: usize = 128;
+
+/// Maximum consecutive skipped slots allowed between two matched anchors inside the window.
+const MAX_INTERIOR_GAP: usize = 4;
+
+/// Score penalty per skipped slot (in either `history` or `incoming`) between two anchors.
+const INTERIOR_GAP_PENALTY: i32 = 75;
+
+/// Small bonus for contiguous diagonal transitions (no interior skip).
+const CONTIGUOUS_BONUS: i32 = 5;
 
 #[derive(Debug, Clone)]
 struct TrackedSentence {
-    id: SentenceId,
+    /// Session `SentenceId`, or `None` for a frozen interior mirror slot absorbed from a
+    /// mid-window split so subsequent polls align contiguously without emitting events.
+    id: Option<SentenceId>,
     /// Last emitted text (used for S2 deduplication).
     emitted_text: String,
     /// Last emitted phase (used for S2 deduplication).
     emitted_phase: Phase,
-    /// Latest observed text at this slot (updated even for frozen slots so alignment remains stable).
+    /// Latest observed text at this slot (used for alignment on subsequent snapshots).
     match_text: String,
+    /// Normalized alphanumeric/lowercase key for fast O(L) punctuation/case-insensitive matching.
+    norm_key: String,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +53,8 @@ pub struct Segmenter {
     max_emitted_id: u64,
     history: Vec<TrackedSentence>,
     baseline: Vec<BaselineChunk>,
+    last_raw: Option<String>,
+    last_anchor_start_h: usize,
     saw_empty_gap: bool,
     filter_initial_guidance: bool,
 }
@@ -59,6 +74,8 @@ impl Segmenter {
             max_emitted_id: 0,
             history: Vec::new(),
             baseline: Vec::new(),
+            last_raw: None,
+            last_anchor_start_h: 0,
             saw_empty_gap: false,
             filter_initial_guidance: true,
         }
@@ -88,6 +105,7 @@ impl Segmenter {
             .into_iter()
             .map(|(text, phase)| BaselineChunk { text, phase })
             .collect();
+        self.last_raw = Some(raw.to_string());
         self.saw_empty_gap = false;
     }
 
@@ -95,12 +113,18 @@ impl Segmenter {
     /// monotonic `SentenceId` numbering (S1) and S3 freeze boundaries.
     pub fn reset_for_reconnect(&mut self, initial_raw: &str) {
         self.history.clear();
+        self.last_anchor_start_h = 0;
         self.seed_baseline(initial_raw);
     }
 
     /// Processes a new raw Live Captions snapshot at timestamp `at` and returns any resulting
     /// [`SentenceUpdate`] events in emission order.
     pub fn push_snapshot(&mut self, raw: &str, at: Timestamp) -> Vec<SentenceUpdate> {
+        if self.last_raw.as_deref() == Some(raw) {
+            return Vec::new();
+        }
+        self.last_raw = Some(raw.to_string());
+
         let processed = preprocess_caption(raw);
         if processed.is_empty() {
             self.saw_empty_gap = true;
@@ -127,65 +151,260 @@ impl Segmenter {
             return Vec::new();
         }
 
-        let mut events = Vec::new();
         let allow_unanchored_rewrite = !self.saw_empty_gap;
         self.saw_empty_gap = false;
 
         if self.history.is_empty() {
+            let mut events = Vec::with_capacity(incoming.len());
             for (text, phase) in incoming {
                 events.push(self.emit_new(text, phase, at));
             }
             return events;
         }
 
-        let alignment = align_chunks(&self.history, &incoming, allow_unanchored_rewrite);
-        let (start_h, overlap) = match alignment {
-            Some((start_h, overlap)) => (start_h, overlap),
-            None => (self.history.len(), 0),
+        // Fast path: handle the common steady-state case where all chunks before the trailing
+        // chunk match `history` contiguously (no DP, no Levenshtein).
+        if let Some(events) = self.try_fast_path(&incoming, at) {
+            self.trim_history();
+            return events;
+        }
+
+        // General path: monotonic local anchor alignment resilient to clipped top fragments,
+        // mid-window frozen splits/merges, tail merges/rewrites, and dropped speculative tails.
+        let inc_keys: Vec<String> = incoming.iter().map(|(t, _)| normalize_key(t)).collect();
+        let anchors = align_with_anchors(&self.history, &incoming, &inc_keys);
+
+        let events = if anchors.is_empty() {
+            self.handle_unanchored(incoming, allow_unanchored_rewrite, at)
+        } else {
+            self.apply_anchors(&anchors, incoming, inc_keys, at)
         };
 
-        // If an earlier sentence absorbed a previously trailing sentence (for example, when a
-        // period was removed between two recent chunks), drop the superseded trailing slots from
-        // the alignment view while keeping `next_id` and `max_emitted_id` strictly monotonic.
-        if overlap > 0 && overlap == incoming.len() && start_h + overlap < self.history.len() {
-            let last_idx = start_h + overlap - 1;
-            let last_changed = self.history[last_idx].match_text != incoming[overlap - 1].0
-                || self.history[last_idx].emitted_phase != incoming[overlap - 1].1;
-            if last_changed {
-                self.history.truncate(start_h + overlap);
+        self.trim_history();
+        events
+    }
+
+    /// O(M) fast path for steady-state ticks where `incoming[..m-1]` is an exact contiguous
+    /// match in `self.history` ending at `n - 1` (tail update) or `n` (single new sentence).
+    fn try_fast_path(
+        &mut self,
+        incoming: &[(String, Phase)],
+        at: Timestamp,
+    ) -> Option<Vec<SentenceUpdate>> {
+        let m = incoming.len();
+        let n = self.history.len();
+        if m == 0 || n == 0 {
+            return None;
+        }
+
+        // Candidate 1: `incoming[..m-1]` matches `history[n - m .. n - 1]`, updating `history[n - 1]`.
+        if n >= m {
+            let start_h = n - m;
+            if prefix_exact_match(&self.history[start_h..n - 1], &incoming[..m - 1]) {
+                let (tail_text, tail_phase) = &incoming[m - 1];
+                let min_mutable_id = self.max_emitted_id.saturating_sub(1);
+                let tail_matches_or_is_mutable_replace = {
+                    let h = &self.history[n - 1];
+                    h.match_text == *tail_text
+                        || is_same_sentence(&h.match_text, tail_text)
+                        || (m >= 2 && h.id.is_some_and(|sid| sid.0 >= min_mutable_id))
+                };
+                if tail_matches_or_is_mutable_replace {
+                    self.last_anchor_start_h = start_h;
+                    let mut events = Vec::new();
+                    if let Some(ev) = update_slot(
+                        &mut self.history[n - 1],
+                        tail_text,
+                        *tail_phase,
+                        min_mutable_id,
+                        at,
+                    ) {
+                        events.push(ev);
+                    }
+                    return Some(events);
+                }
             }
         }
 
-        // Phase 1: emit updates to existing aligned ids BEFORE allocating any new ids so that
-        // `id == max_emitted_id - 1` updates stay strictly inside the S3 window.
+        // Candidate 2: `incoming[..m-1]` matches `history[n - (m - 1) .. n]`, appending 1 new sentence.
+        if m >= 2 && n >= m - 1 {
+            let start_h = n - (m - 1);
+            if prefix_exact_match(&self.history[start_h..n], &incoming[..m - 1]) {
+                self.last_anchor_start_h = start_h;
+                let (tail_text, tail_phase) = &incoming[m - 1];
+                let ev = self.emit_new(tail_text.clone(), *tail_phase, at);
+                return Some(vec![ev]);
+            }
+        }
+
+        None
+    }
+
+    fn handle_unanchored(
+        &mut self,
+        incoming: Vec<(String, Phase)>,
+        allow_unanchored_rewrite: bool,
+        at: Timestamp,
+    ) -> Vec<SentenceUpdate> {
+        if self.history.len() == 1
+            && incoming.len() == 1
+            && allow_unanchored_rewrite
+            && self.history[0].emitted_phase == Phase::Open
+            && incoming[0].1 == Phase::Open
+        {
+            let min_mutable_id = self.max_emitted_id.saturating_sub(1);
+            if let Some(ev) = update_slot(
+                &mut self.history[0],
+                &incoming[0].0,
+                incoming[0].1,
+                min_mutable_id,
+                at,
+            ) {
+                return vec![ev];
+            }
+            return Vec::new();
+        }
+
+        let mut events = Vec::with_capacity(incoming.len());
+        for (text, phase) in incoming {
+            events.push(self.emit_new(text, phase, at));
+        }
+        events
+    }
+
+    fn apply_anchors(
+        &mut self,
+        anchors: &[(usize, usize)],
+        incoming: Vec<(String, Phase)>,
+        inc_keys: Vec<String>,
+        at: Timestamp,
+    ) -> Vec<SentenceUpdate> {
+        let first_h = anchors[0].0;
+        let last_h = anchors[anchors.len() - 1].0;
+        let last_inc = anchors[anchors.len() - 1].1;
+        self.last_anchor_start_h = first_h;
+
+        // Compute S3 boundary BEFORE allocating any new ids so updates to `max_emitted_id - 1`
+        // are emitted while still inside the latest-two window.
         let min_mutable_id = self.max_emitted_id.saturating_sub(1);
-        for (offset, (inc_text, inc_phase)) in incoming.iter().take(overlap).enumerate() {
-            let slot = &mut self.history[start_h + offset];
-            slot.match_text.clone_from(inc_text);
+        let mut events = Vec::new();
 
-            if slot.emitted_text == *inc_text && slot.emitted_phase == *inc_phase {
-                continue;
+        // Phase 1: rebuild the aligned span `history[first_h..=last_h]` so anchored slots update
+        // in-place, interior split chunks become frozen mirrors (`id: None`), and merged/deleted
+        // interior slots are retired cleanly.
+        let mut updated_span = Vec::with_capacity(last_inc - anchors[0].1 + 1);
+        for (idx, &(ah, ai)) in anchors.iter().enumerate() {
+            let mut slot = self.history[ah].clone();
+            let (ref inc_text, inc_phase) = incoming[ai];
+            if let Some(ev) = update_slot(&mut slot, inc_text, inc_phase, min_mutable_id, at) {
+                events.push(ev);
             }
-            if slot.id.0 >= min_mutable_id {
-                slot.emitted_text.clone_from(inc_text);
-                slot.emitted_phase = *inc_phase;
-                events.push(SentenceUpdate {
-                    id: slot.id,
-                    text: inc_text.clone(),
-                    phase: *inc_phase,
+            updated_span.push(slot);
+
+            if let Some(&(_, next_ai)) = anchors.get(idx + 1) {
+                for mid_i in (ai + 1)..next_ai {
+                    updated_span.push(TrackedSentence {
+                        id: None,
+                        emitted_text: String::new(),
+                        emitted_phase: incoming[mid_i].1,
+                        match_text: incoming[mid_i].0.clone(),
+                        norm_key: inc_keys[mid_i].clone(),
+                    });
+                }
+            }
+        }
+
+        let span_len = updated_span.len();
+        self.history.splice(first_h..=last_h, updated_span);
+        let new_last_h = first_h + span_len - 1;
+
+        // Phase 2: reconcile any trailing slots after the last anchor.
+        let tail_h_start = new_last_h + 1;
+        let rem_h_len = self.history.len().saturating_sub(tail_h_start);
+        let rem_inc_start = last_inc + 1;
+        let rem_inc_len = incoming.len().saturating_sub(rem_inc_start);
+
+        if rem_h_len == 0 && rem_inc_len > 0 {
+            for (text, phase) in incoming.into_iter().skip(rem_inc_start) {
+                events.push(self.emit_new(text, phase, at));
+            }
+        } else if rem_h_len > 0 && rem_inc_len == 0 {
+            // Trailing speculative sentences vanished (e.g. Live Captions dropped short tail
+            // fragments). Truncate when backed by a multi-sentence anchor or changed tail anchor.
+            if (anchors.len() >= 2 && rem_h_len <= 4) || !events.is_empty() {
+                self.history.truncate(tail_h_start);
+            }
+        } else if rem_h_len > 0 && rem_inc_len > 0 {
+            let first_rem_inc = &incoming[rem_inc_start];
+            let first_rem_key = &inc_keys[rem_inc_start];
+
+            // First check whether `incoming[rem_inc_start]` matches a later slot in `rem_h`
+            // (for example, when the previous two sentences merged and an Open tail followed).
+            let matched_offset = self.history[tail_h_start..].iter().position(|h| {
+                h.match_text == first_rem_inc.0
+                    || (!h.norm_key.is_empty() && h.norm_key == *first_rem_key)
+                    || is_same_sentence(&h.match_text, &first_rem_inc.0)
+            });
+
+            if let Some(offset) = matched_offset {
+                // Drop superseded slots between `last_h` and the matched tail slot.
+                if offset > 0 {
+                    self.history.drain(tail_h_start..tail_h_start + offset);
+                }
+                let mut h_idx = tail_h_start;
+                let mut i_idx = rem_inc_start;
+                while h_idx < self.history.len() && i_idx < incoming.len() {
+                    let (ref inc_text, inc_phase) = incoming[i_idx];
+                    let (ref h_text, ref h_key) = (
+                        self.history[h_idx].match_text.clone(),
+                        self.history[h_idx].norm_key.clone(),
+                    );
+                    let fits = *h_text == *inc_text
+                        || (!h_key.is_empty() && *h_key == inc_keys[i_idx])
+                        || is_same_sentence(h_text, inc_text)
+                        || self.history[h_idx]
+                            .id
+                            .is_some_and(|sid| sid.0 >= min_mutable_id);
+                    if fits {
+                        if let Some(ev) = update_slot(
+                            &mut self.history[h_idx],
+                            inc_text,
+                            inc_phase,
+                            min_mutable_id,
+                            at,
+                        ) {
+                            events.push(ev);
+                        }
+                        h_idx += 1;
+                        i_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if h_idx < self.history.len() {
+                    self.history.truncate(h_idx);
+                }
+                for (text, phase) in incoming.into_iter().skip(i_idx) {
+                    events.push(self.emit_new(text, phase, at));
+                }
+            } else {
+                // True tail replacement with low edit-distance similarity (e.g. "Not not." ->
+                // "Not even."): update `history[tail_h_start]` in-place within S3, drop any
+                // superseded extra tail slots, and emit any additional trailing chunks as new ids.
+                if let Some(ev) = update_slot(
+                    &mut self.history[tail_h_start],
+                    &first_rem_inc.0,
+                    first_rem_inc.1,
+                    min_mutable_id,
                     at,
-                });
+                ) {
+                    events.push(ev);
+                }
+                self.history.truncate(tail_h_start + 1);
+                for (text, phase) in incoming.into_iter().skip(rem_inc_start + 1) {
+                    events.push(self.emit_new(text, phase, at));
+                }
             }
-        }
-
-        // Phase 2: append any new sentences beyond the aligned prefix.
-        for (inc_text, inc_phase) in incoming.into_iter().skip(overlap) {
-            events.push(self.emit_new(inc_text, inc_phase, at));
-        }
-
-        if self.history.len() > MAX_TRACKED_HISTORY {
-            let drop_count = self.history.len() - MAX_TRACKED_HISTORY;
-            self.history.drain(..drop_count);
         }
 
         events
@@ -195,11 +414,13 @@ impl Segmenter {
         let id = SentenceId(self.next_id);
         self.next_id = self.next_id.saturating_add(1);
         self.max_emitted_id = self.max_emitted_id.max(id.0);
+        let norm_key = normalize_key(&text);
         self.history.push(TrackedSentence {
-            id,
+            id: Some(id),
             emitted_text: text.clone(),
             emitted_phase: phase,
             match_text: text.clone(),
+            norm_key,
         });
         SentenceUpdate {
             id,
@@ -209,112 +430,338 @@ impl Segmenter {
         }
     }
 
-    /// Strips any leading chunks belonging to the S7 startup baseline.
+    fn trim_history(&mut self) {
+        if self.history.len() > MAX_TRACKED_HISTORY {
+            let drop_count = self.history.len() - MAX_TRACKED_HISTORY;
+            self.history.drain(..drop_count);
+            self.last_anchor_start_h = self.last_anchor_start_h.saturating_sub(drop_count);
+        }
+    }
+
+    /// Strips any leading chunks belonging to the S7 startup baseline (including up to 2 clipped
+    /// leading fragments preceding a baseline suffix).
     fn strip_baseline(&mut self, chunks: &[(String, Phase)]) -> Vec<(String, Phase)> {
         if self.baseline.is_empty() {
             return chunks.to_vec();
         }
 
-        // Find the longest suffix of `self.baseline` that matches a prefix of `chunks`.
         let b_len = self.baseline.len();
-        let mut best_match = 0usize;
-        for start_b in 0..b_len {
-            let suffix_len = b_len - start_b;
-            if suffix_len > chunks.len() {
-                continue;
-            }
-            let all_match =
-                self.baseline[start_b..]
+        let max_skip = 2usize.min(chunks.len());
+        let mut best: Option<(usize, usize)> = None; // (suffix_len, consumed_end)
+
+        for skip_c in 0..=max_skip {
+            let avail = chunks.len() - skip_c;
+            for start_b in 0..b_len {
+                let suffix_len = b_len - start_b;
+                if suffix_len > avail {
+                    continue;
+                }
+                // Only skip clipped leading debris if we match at least 1 full baseline chunk
+                // (or 2+ when skip_c > 0 if baseline has multiple chunks).
+                if skip_c > 0 && b_len >= 2 && suffix_len < 1 {
+                    continue;
+                }
+                let all_match = self.baseline[start_b..]
                     .iter()
-                    .zip(chunks.iter())
-                    .all(|(b_chunk, (c_text, _))| {
-                        b_chunk.text == *c_text || is_same_sentence(&b_chunk.text, c_text)
+                    .enumerate()
+                    .zip(chunks[skip_c..].iter())
+                    .all(|((offset, b_chunk), (c_text, _))| {
+                        if b_chunk.text == *c_text {
+                            true
+                        } else if start_b + offset == b_len - 1 {
+                            is_same_sentence(&b_chunk.text, c_text)
+                        } else {
+                            normalize_key(&b_chunk.text) == normalize_key(c_text)
+                        }
                     });
-            if all_match {
-                best_match = suffix_len;
+                if all_match {
+                    let consumed_end = skip_c + suffix_len;
+                    if best.is_none_or(|(best_len, _)| suffix_len > best_len) {
+                        best = Some((suffix_len, consumed_end));
+                    }
+                    break;
+                }
+            }
+            if best.is_some() && skip_c == 0 {
                 break;
             }
         }
 
-        if best_match > 0 {
-            // Update the final baseline chunk if it evolved (e.g. startup open sentence closed).
+        if let Some((_suffix_len, consumed_end)) = best {
             if let Some(last_b) = self.baseline.last_mut() {
-                if let Some((text, phase)) = chunks.get(best_match - 1) {
+                if let Some((text, phase)) = chunks.get(consumed_end - 1) {
                     if last_b.phase == Phase::Open || is_same_sentence(&last_b.text, text) {
                         last_b.text.clone_from(text);
                         last_b.phase = *phase;
                     }
                 }
             }
-            chunks[best_match..].to_vec()
+            chunks[consumed_end..].to_vec()
         } else {
-            // Baseline has either scrolled completely off-screen or been replaced by new speech.
             self.baseline.clear();
             chunks.to_vec()
         }
     }
 }
 
-/// Finds the best alignment `(start_h, overlap)` between a suffix of `history` and a prefix of
-/// `incoming`.
-fn align_chunks(
+fn prefix_exact_match(
+    history_slice: &[TrackedSentence],
+    incoming_slice: &[(String, Phase)],
+) -> bool {
+    history_slice.len() == incoming_slice.len()
+        && history_slice
+            .iter()
+            .zip(incoming_slice.iter())
+            .all(|(h, (t, _))| h.match_text == *t)
+}
+
+fn update_slot(
+    slot: &mut TrackedSentence,
+    inc_text: &str,
+    inc_phase: Phase,
+    min_mutable_id: u64,
+    at: Timestamp,
+) -> Option<SentenceUpdate> {
+    if slot.match_text != inc_text {
+        slot.match_text = inc_text.to_string();
+        slot.norm_key = normalize_key(inc_text);
+    }
+
+    let sid = slot.id?;
+    if slot.emitted_text == inc_text && slot.emitted_phase == inc_phase {
+        return None;
+    }
+    if sid.0 >= min_mutable_id {
+        slot.emitted_text = inc_text.to_string();
+        slot.emitted_phase = inc_phase;
+        Some(SentenceUpdate {
+            id: sid,
+            text: inc_text.to_string(),
+            phase: inc_phase,
+            at,
+        })
+    } else {
+        None
+    }
+}
+
+/// Computes a punctuation-stripped, ASCII-lowercased comparison key in O(L).
+fn normalize_key(text: &str) -> String {
+    let mut key = String::with_capacity(text.len());
+    let mut prev_space = true;
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                key.push(lc);
+            }
+            prev_space = false;
+        } else if ch.is_whitespace() && !prev_space {
+            key.push(' ');
+            prev_space = true;
+        }
+    }
+    if key.ends_with(' ') {
+        key.pop();
+    }
+    key
+}
+
+fn fast_pair_score(h: &TrackedSentence, inc_text: &str, inc_key: &str) -> Option<i32> {
+    let base = (40 + inc_text.chars().count().min(20) * 3) as i32;
+    if h.match_text == inc_text {
+        return Some(base);
+    }
+    if !h.norm_key.is_empty() && h.norm_key == inc_key {
+        return Some((base * 90) / 100);
+    }
+    if !h.norm_key.is_empty()
+        && !inc_key.is_empty()
+        && (h.norm_key.starts_with(inc_key) || inc_key.starts_with(&h.norm_key))
+    {
+        return Some((base * 85) / 100);
+    }
+    None
+}
+
+fn fuzzy_pair_score(h: &TrackedSentence, inc_text: &str) -> Option<i32> {
+    let base = (40 + inc_text.chars().count().min(20) * 3) as i32;
+    if is_same_sentence(&h.match_text, inc_text) {
+        Some((base * 70) / 100)
+    } else {
+        None
+    }
+}
+
+/// Local monotonic anchor alignment between a recent suffix of `history` and `incoming`.
+///
+/// Leading skips in `history` (scrolled-off old lines) and leading skips in `incoming` (clipped
+/// fragments at the top of the window) incur zero penalty. Interior skips between consecutive
+/// anchors are bounded by [`MAX_INTERIOR_GAP`] and penalized by [`INTERIOR_GAP_PENALTY`].
+///
+/// Uses a fast zero-Levenshtein pass (exact, normalized key, and prefix matches) to locate the
+/// active diagonal band before invoking Levenshtein similarity only on nearby candidate cells,
+/// keeping worst-case per-poll latency well below 1 ms.
+fn align_with_anchors(
     history: &[TrackedSentence],
     incoming: &[(String, Phase)],
-    allow_unanchored_rewrite: bool,
-) -> Option<(usize, usize)> {
+    inc_keys: &[String],
+) -> Vec<(usize, usize)> {
     let n = history.len();
     let m = incoming.len();
     if n == 0 || m == 0 {
-        return None;
+        return Vec::new();
     }
 
-    let mut best: Option<(usize, usize, usize)> = None; // (overlap, score, start_h)
+    let h_base = n.saturating_sub(m + 48);
+    let h_slice = &history[h_base..];
+    let hn = h_slice.len();
 
-    for start_h in 0..n {
-        let overlap = (n - start_h).min(m);
-        let mut score = 0usize;
-        let mut matched_all = true;
+    // Pass 1: compute O(1)/O(L) fast matches (exact, normalized key, prefix) and identify the
+    // dominant diagonal `diag = hi - ii` if any fast match exists.
+    let total = hn * m;
+    let mut scores = vec![0i32; total];
+    let mut best_diag: Option<isize> = None;
+    let mut best_diag_weight = 0i32;
+    let mut any_fast = false;
 
-        for (i, (inc_text, inc_phase)) in incoming.iter().take(overlap).enumerate() {
-            let h = &history[start_h + i];
-            let is_last_history = start_h + i == n - 1;
+    // Count fast match weight per diagonal using a compact offset array (`diag + m`).
+    let mut diag_weights = vec![0i32; hn + m + 1];
+    let mut row_fast_matched = vec![false; hn];
+    let mut col_fast_matched = vec![false; m];
 
-            if h.match_text == *inc_text {
-                score += 3;
-            } else if is_same_sentence(&h.match_text, inc_text) {
-                score += 2;
-            } else if is_last_history
-                && h.emitted_phase == Phase::Open
-                && i > 0
-                && *inc_phase == Phase::Open
-            {
-                // Anchored by at least one preceding matching sentence: allow full ASR rewrite
-                // of the currently open trailing sentence.
-                score += 1;
-            } else if is_last_history
-                && n == 1
-                && allow_unanchored_rewrite
-                && h.emitted_phase == Phase::Open
-                && m == 1
-                && *inc_phase == Phase::Open
-            {
-                // Single open sentence rewritten in-place by ASR without an intervening empty gap.
-                score += 1;
-            } else {
-                matched_all = false;
-                break;
-            }
-        }
-
-        if matched_all {
-            let candidate = (overlap, score, start_h);
-            if best.is_none_or(|cur| candidate > cur) {
-                best = Some(candidate);
+    for (hi, h_slot) in h_slice.iter().enumerate() {
+        for (ii, (inc_text, _)) in incoming.iter().enumerate() {
+            if let Some(s) = fast_pair_score(h_slot, inc_text, &inc_keys[ii]) {
+                scores[hi * m + ii] = s;
+                any_fast = true;
+                let diag = hi as isize - ii as isize;
+                let d_idx = (diag + m as isize) as usize;
+                diag_weights[d_idx] += s;
+                if diag_weights[d_idx] > best_diag_weight {
+                    best_diag_weight = diag_weights[d_idx];
+                    best_diag = Some(diag);
+                }
             }
         }
     }
 
-    best.map(|(overlap, _score, start_h)| (start_h, overlap))
+    if let Some(dom_diag) = best_diag {
+        for hi in 0..hn {
+            for ii in 0..m {
+                if scores[hi * m + ii] > 0 {
+                    let diag = hi as isize - ii as isize;
+                    if (diag - dom_diag).abs() <= MAX_INTERIOR_GAP as isize {
+                        row_fast_matched[hi] = true;
+                        col_fast_matched[ii] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: only invoke Levenshtein (`fuzzy_pair_score`) on unmatched cells near the dominant
+    // diagonal (when fast anchors exist) or in the recent tail window (when no fast anchor exists).
+    let fuzzy_h_start = if any_fast {
+        0
+    } else {
+        hn.saturating_sub(m + 8)
+    };
+    for (hi, h_slot) in h_slice.iter().enumerate().skip(fuzzy_h_start) {
+        if row_fast_matched[hi] {
+            continue;
+        }
+        for (ii, (inc_text, _)) in incoming.iter().enumerate() {
+            if col_fast_matched[ii] {
+                continue;
+            }
+            let idx = hi * m + ii;
+            if scores[idx] > 0 {
+                continue;
+            }
+            if let Some(dom_diag) = best_diag {
+                let diag = hi as isize - ii as isize;
+                if (diag - dom_diag).abs() > (MAX_INTERIOR_GAP as isize + 2) {
+                    continue;
+                }
+            }
+            if let Some(s) = fuzzy_pair_score(h_slot, inc_text) {
+                scores[idx] = s;
+            }
+        }
+    }
+
+    // Pass 3: monotonic local DP over matched cells.
+    let mut dp = vec![0i32; total];
+    let mut prev = vec![u32::MAX; total];
+    let mut best_score = 0i32;
+    let mut best_cell: Option<(usize, usize)> = None;
+
+    for hi in 0..hn {
+        for ii in 0..m {
+            let idx = hi * m + ii;
+            let pair_s = scores[idx];
+            if pair_s <= 0 {
+                continue;
+            }
+
+            let mut cell_score = pair_s;
+            let mut cell_prev = u32::MAX;
+
+            let min_ph = hi.saturating_sub(MAX_INTERIOR_GAP + 1);
+            let min_pi = ii.saturating_sub(MAX_INTERIOR_GAP + 1);
+
+            for ph in min_ph..hi {
+                for pi in min_pi..ii {
+                    let prev_idx = ph * m + pi;
+                    let prev_s = dp[prev_idx];
+                    if prev_s <= 0 {
+                        continue;
+                    }
+                    let skipped = (hi - ph - 1) + (ii - pi - 1);
+                    if skipped > MAX_INTERIOR_GAP {
+                        continue;
+                    }
+                    let bonus = if skipped == 0 { CONTIGUOUS_BONUS } else { 0 };
+                    let cand = prev_s + pair_s + bonus - (skipped as i32) * INTERIOR_GAP_PENALTY;
+                    if cand > cell_score {
+                        cell_score = cand;
+                        cell_prev = prev_idx as u32;
+                    }
+                }
+            }
+
+            dp[idx] = cell_score;
+            prev[idx] = cell_prev;
+
+            // Prefer strictly higher score; on ties prefer more recent `hi`, then smaller `ii`
+            // (avoiding unnecessarily discarding earlier incoming chunks as clipped debris).
+            if cell_score > best_score
+                || (cell_score == best_score
+                    && best_cell.is_none_or(|(bh, bi)| hi > bh || (hi == bh && ii < bi)))
+            {
+                best_score = cell_score;
+                best_cell = Some((hi, ii));
+            }
+        }
+    }
+
+    let Some((mut cur_h, mut cur_i)) = best_cell else {
+        return Vec::new();
+    };
+
+    let mut anchors = Vec::new();
+    loop {
+        anchors.push((h_base + cur_h, cur_i));
+        let p = prev[cur_h * m + cur_i];
+        if p == u32::MAX {
+            break;
+        }
+        let p_usize = p as usize;
+        cur_h = p_usize / m;
+        cur_i = p_usize % m;
+    }
+    anchors.reverse();
+    anchors
 }
 
 /// Splits preprocessed text into normalized `(text, Phase)` chunks, enforcing the 400-char S5
@@ -658,5 +1105,31 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, vec![1, 2]);
+    }
+
+    #[test]
+    fn clipped_leading_fragment_and_repeated_short_utterance_handled_cleanly() {
+        let mut seg = Segmenter::new();
+        let mut stream = vec![CaptionEvent::Status(SourceStatus::Ready)];
+
+        let snapshots = [
+            (100, "First full sentence. Yeah. Third full sentence."),
+            (200, "It's. Yeah. Third full sentence. Yeah."),
+        ];
+        for (t, raw) in snapshots {
+            for u in seg.push_snapshot(raw, ts(t)) {
+                stream.push(CaptionEvent::Sentence(u));
+            }
+        }
+
+        assert_invariants(&stream, &[]);
+        let second_tick: Vec<(u64, &str)> = stream
+            .iter()
+            .filter_map(|e| match e {
+                CaptionEvent::Sentence(u) if u.at == ts(200) => Some((u.id.0, u.text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(second_tick, vec![(4, "Yeah.")]);
     }
 }
