@@ -1,0 +1,194 @@
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+//! Shared contracts, data types, traits, configuration defaults, and pure pricing
+//! logic for the RTT workspace.
+
+pub mod captions;
+pub mod clock;
+pub mod config;
+pub mod cost;
+pub mod llm;
+pub mod ui;
+
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+pub use captions::{CaptionEvent, CaptionSink, CaptionSource, Phase, SentenceUpdate, SourceStatus};
+pub use clock::{Clock, SystemClock};
+pub use config::Config;
+pub use cost::{Price, PriceTable};
+pub use llm::{
+    ContextPair, LlmError, ReplyOutput, ReplyPair, ReplyRequest, ReplySet, ReplySuggester,
+    TranslateOutput, TranslateRequest, Translator, Usage,
+};
+pub use ui::{
+    EntryState, LogEntry, ReplyState, StatsSnapshot, UiCommand, UiCommandSink, UiSink, UiUpdate,
+};
+
+/// Monotonically incremented contract version for `rtt-core`.
+pub const CONTRACT_VERSION: u32 = 1;
+
+/// Identifier of a caption sentence, incrementing from 1 within a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SentenceId(pub u64);
+
+impl SentenceId {
+    /// Returns the next sequential sentence identifier.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+impl fmt::Display for SentenceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// UTC timestamp in milliseconds since the Unix epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Timestamp(pub i64);
+
+impl Timestamp {
+    /// Captures the current UTC wall-clock time as Unix epoch milliseconds.
+    #[must_use]
+    pub fn now_utc() -> Self {
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        Self(millis)
+    }
+
+    /// Creates a timestamp from Unix epoch milliseconds.
+    #[must_use]
+    pub const fn from_millis(ms: i64) -> Self {
+        Self(ms)
+    }
+
+    /// Returns the underlying Unix epoch milliseconds.
+    #[must_use]
+    pub const fn as_millis(self) -> i64 {
+        self.0
+    }
+
+    /// Returns a new timestamp shifted by `delta_ms` milliseconds.
+    #[must_use]
+    pub const fn add_ms(self, delta_ms: i64) -> Self {
+        Self(self.0.saturating_add(delta_ms))
+    }
+
+    /// Returns non-negative elapsed milliseconds since `earlier`.
+    #[must_use]
+    pub const fn saturating_elapsed_ms(self, earlier: Self) -> u64 {
+        let diff = self.0.saturating_sub(earlier.0);
+        if diff <= 0 {
+            0
+        } else {
+            diff as u64
+        }
+    }
+}
+
+impl fmt::Display for Timestamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Cooperative shutdown token shared across threads.
+#[derive(Debug, Clone, Default)]
+pub struct StopToken {
+    stopped: Arc<AtomicBool>,
+}
+
+impl StopToken {
+    /// Creates a new un-stopped token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Signals all clones of this token to stop.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if [`StopToken::stop`] has been called.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+}
+
+/// Cooperative cancellation token for in-flight requests.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    /// Creates a new un-cancelled token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Signals all clones of this token to cancel.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if [`CancelToken::cancel`] has been called.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_token_propagates_across_clones() {
+        let token = StopToken::new();
+        let clone = token.clone();
+        assert!(!token.is_stopped());
+        assert!(!clone.is_stopped());
+
+        clone.stop();
+        assert!(token.is_stopped());
+        assert!(clone.is_stopped());
+    }
+
+    #[test]
+    fn cancel_token_propagates_across_clones() {
+        let token = CancelToken::new();
+        let clone = token.clone();
+        assert!(!token.is_cancelled());
+        assert!(!clone.is_cancelled());
+
+        token.cancel();
+        assert!(token.is_cancelled());
+        assert!(clone.is_cancelled());
+    }
+
+    #[test]
+    fn sentence_id_and_timestamp_helpers() {
+        assert_eq!(SentenceId(1).next(), SentenceId(2));
+        let t0 = Timestamp::from_millis(1_000);
+        let t1 = t0.add_ms(250);
+        assert_eq!(t1.as_millis(), 1_250);
+        assert_eq!(t1.saturating_elapsed_ms(t0), 250);
+        assert_eq!(t0.saturating_elapsed_ms(t1), 0);
+    }
+}

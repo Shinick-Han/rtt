@@ -1,0 +1,110 @@
+//! UI update and command contract (W4 <-> W3).
+
+use serde::{Deserialize, Serialize};
+
+use crate::{ReplyOutput, SentenceId, SourceStatus, Timestamp};
+
+/// Display state of a single caption log entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EntryState {
+    /// Sentence is still open and not yet translated.
+    Open,
+    /// Translation request is in flight.
+    Translating,
+    /// Translation succeeded.
+    Done,
+    /// Translation failed after retry.
+    Failed,
+}
+
+/// One row shown in the caption/translation history panel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    /// Sentence identifier.
+    pub id: SentenceId,
+    /// UTC timestamp of the sentence.
+    pub at: Timestamp,
+    /// Original English text.
+    pub source: String,
+    /// Korean translation if available.
+    pub translation: Option<String>,
+    /// Current lifecycle state of this entry.
+    pub state: EntryState,
+}
+
+/// State of the reply suggestion panel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplyState {
+    /// Waiting for user trigger; displays guidance copy.
+    Idle,
+    /// Streaming in progress; contains full text received so far.
+    Generating {
+        /// Full accumulated reply text received so far.
+        text: String,
+    },
+    /// Completed reply suggestion output.
+    Done(ReplyOutput),
+    /// Reply generation failed or had no recent captions.
+    Failed {
+        /// User-facing failure message.
+        message: String,
+    },
+}
+
+/// Periodic usage and cost summary pushed to the UI once per second.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StatsSnapshot {
+    /// Accumulated cost in the current app session (USD).
+    pub session_usd: f64,
+    /// Accumulated cost for the current local day (USD).
+    pub today_usd: f64,
+    /// Extrapolated hourly spend rate based on the last 5 minutes (USD/hr).
+    pub hourly_usd: f64,
+    /// True if any usage record had a model without configured pricing.
+    pub unpriced_model_seen: bool,
+    /// Total completed translation calls in this session.
+    pub translate_calls: u64,
+    /// Total input tokens consumed in this session.
+    pub input_tokens: u64,
+    /// Total output tokens consumed in this session.
+    pub output_tokens: u64,
+    /// Total errors encountered in this session.
+    pub errors: u64,
+    /// Whether partial (open-sentence) translation is currently active.
+    pub partial_translation_on: bool,
+}
+
+/// Update message pushed from the pipeline to the UI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum UiUpdate {
+    /// Replace an existing entry with the same `id`, or append at the end if absent.
+    EntryUpsert(LogEntry),
+    /// Initial history load emitted once at startup, ordered oldest first.
+    HistoryLoaded(Vec<LogEntry>),
+    /// Reply suggestion panel state update.
+    Reply(ReplyState),
+    /// Usage/cost statistics snapshot (typically once per second).
+    Stats(StatsSnapshot),
+    /// Caption source connectivity status update.
+    Source(SourceStatus),
+    /// One-line user notice (e.g., hotkey registration failure or budget guard).
+    Notice(String),
+}
+
+/// User-initiated command sent from the UI to the pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UiCommand {
+    /// Trigger reply suggestion generation.
+    RequestReply,
+    /// Request graceful application shutdown.
+    Quit,
+}
+
+/// Non-blocking sink for pushing [`UiUpdate`] values to the UI thread.
+pub trait UiSink: Send + Sync {
+    /// Callable from any thread. Never blocks.
+    fn send(&self, update: UiUpdate);
+}
+
+/// Non-blocking callback receiving [`UiCommand`] values from the UI.
+pub type UiCommandSink = Box<dyn Fn(UiCommand) + Send>;

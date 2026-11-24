@@ -1,0 +1,145 @@
+//! LLM translation and reply suggestion contract (W4 -> W2).
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::{CancelToken, SentenceId};
+
+/// Token usage reported by an LLM call.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    /// Model identifier that produced the response.
+    pub model: String,
+    /// Total input tokens including cached tokens.
+    pub input_tokens: u64,
+    /// Subset of `input_tokens` served from prompt cache.
+    pub cached_input_tokens: u64,
+    /// Output (completion) tokens generated.
+    pub output_tokens: u64,
+}
+
+/// A previously translated source/translation pair passed as translation context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextPair {
+    /// Original English sentence.
+    pub source: String,
+    /// Corresponding Korean translation.
+    pub translation: String,
+}
+
+/// Request to translate a single caption sentence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranslateRequest {
+    /// Identifier of the sentence being translated.
+    pub id: SentenceId,
+    /// Source sentence text to translate.
+    pub text: String,
+    /// Prior translated pairs ordered oldest first; may be empty.
+    pub context: Vec<ContextPair>,
+}
+
+/// Successful translation result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranslateOutput {
+    /// Translated text with marker emoji and surrounding whitespace removed.
+    pub text: String,
+    /// Token usage reported by the provider.
+    pub usage: Usage,
+    /// End-to-end call latency in milliseconds.
+    pub latency_ms: u32,
+}
+
+/// Request to suggest conversational replies for recent caption lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyRequest {
+    /// Recent transcript lines ordered oldest first (up to 8 lines).
+    pub lines: Vec<String>,
+}
+
+/// One suggested reply in English paired with its Korean translation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyPair {
+    /// Suggested English reply sentence.
+    pub en: String,
+    /// Korean translation of the suggested reply.
+    pub ko: String,
+}
+
+/// Structured reply suggestion parsed from the model output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplySet {
+    /// Target last sentence in English (without leading `▶`).
+    pub target_en: String,
+    /// Korean translation of `target_en`.
+    pub target_ko: String,
+    /// Suggested reply pairs.
+    pub replies: Vec<ReplyPair>,
+}
+
+/// Result of a reply suggestion call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyOutput {
+    /// Full raw text streamed from the model.
+    pub raw: String,
+    /// Parsed structured reply set, or `None` if parsing did not yield at least one reply pair.
+    pub parsed: Option<ReplySet>,
+    /// Token usage reported by the provider.
+    pub usage: Usage,
+}
+
+/// Failure modes for LLM translation and reply suggestion calls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+pub enum LlmError {
+    /// Cancelled via [`CancelToken`].
+    #[error("LLM request cancelled")]
+    Cancelled,
+    /// Request exceeded its timeout budget.
+    #[error("LLM request timed out")]
+    Timeout,
+    /// Transport-level network error.
+    #[error("network error: {0}")]
+    Network(String),
+    /// Provider returned HTTP 429 rate-limit response.
+    #[error("rate limited (retry_after_ms={retry_after_ms:?})")]
+    RateLimited {
+        /// Optional server-advised backoff in milliseconds from `Retry-After`.
+        retry_after_ms: Option<u64>,
+    },
+    /// Provider returned a non-2xx HTTP status (other than 429).
+    /// `message` is truncated to at most 300 characters and never contains API keys.
+    #[error("API error (HTTP {status}): {message}")]
+    Api {
+        /// HTTP status code.
+        status: u16,
+        /// Sanitized, truncated error message.
+        message: String,
+    },
+    /// Required `OPENAI_API_KEY` was not configured.
+    #[error("OPENAI_API_KEY is not set")]
+    MissingKey,
+    /// Response body was malformed or missing expected fields.
+    #[error("bad LLM response: {0}")]
+    BadResponse(String),
+}
+
+/// Synchronous translator interface.
+pub trait Translator: Send + Sync {
+    /// Translates `req`, aborting promptly with [`LlmError::Cancelled`] when `cancel` is triggered.
+    fn translate(
+        &self,
+        req: &TranslateRequest,
+        cancel: &CancelToken,
+    ) -> Result<TranslateOutput, LlmError>;
+}
+
+/// Synchronous streaming reply suggester interface.
+pub trait ReplySuggester: Send + Sync {
+    /// Generates reply suggestions for `req`.
+    /// `on_delta` receives the full accumulated text so far, not just the latest increment.
+    fn suggest(
+        &self,
+        req: &ReplyRequest,
+        on_delta: &mut dyn FnMut(&str),
+        cancel: &CancelToken,
+    ) -> Result<ReplyOutput, LlmError>;
+}
