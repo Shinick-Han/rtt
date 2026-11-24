@@ -4,3 +4,4 @@
 *.slint text eol=lf
 *.jsonl text eol=lf
 *.ps1 text eol=crlf
+*.txt text eol=lf
