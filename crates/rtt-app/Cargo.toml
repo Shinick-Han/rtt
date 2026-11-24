@@ -13,6 +13,9 @@ path = "src/main.rs"
 log = { workspace = true, features = ["std"] }
 rtt-core.workspace = true
 rtt-llm.workspace = true
+rtt-pipeline.workspace = true
+rtt-store.workspace = true
+rtt-ui.workspace = true
 time = { workspace = true, features = ["formatting"] }
 windows = { workspace = true, features = [
     "Win32_Foundation",

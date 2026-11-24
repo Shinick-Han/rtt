@@ -22,8 +22,7 @@ windows = { workspace = true, features = [
 ] }
 
 [build-dependencies]
-# Temporary direct dependency approved by orchestrator until W0 adds slint-build to [workspace.dependencies].
-slint-build = { version = "1.19.1", default-features = false, features = ["compat-1-18"] }
+slint-build = { workspace = true, features = ["compat-1-18"] }
 
 [dev-dependencies]
 rtt-testkit.workspace = true

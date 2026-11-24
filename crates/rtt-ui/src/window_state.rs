@@ -241,6 +241,8 @@ pub fn enumerate_monitor_work_areas() -> Vec<ScreenRect> {
     monitors
 }
 
+// SAFETY: Invoked exclusively by Win32 `EnumDisplayMonitors` with a valid `HMONITOR`
+// and the `LPARAM` pointer to `Vec<ScreenRect>` created in `enumerate_monitor_work_areas`.
 unsafe extern "system" fn enum_monitor_proc(
     hmonitor: HMONITOR,
     _hdc: HDC,

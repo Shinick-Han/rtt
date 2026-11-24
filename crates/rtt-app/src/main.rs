@@ -1,18 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! RTT single-executable entrypoint (M2 assembly skeleton).
+//! RTT single-executable desktop entrypoint (T0.7–T0.10).
 //!
-//! Full wiring of `rtt-captions`, `rtt-ui`, `rtt-store`, and `rtt-pipeline` will be
-//! connected once W1, W3, and W4 branches are merged.
+//! Connects `rtt-store`, `rtt-llm`, `rtt-pipeline`, and `rtt-ui`. The caption source
+//! slot currently uses [`PendingCaptionSource`] until `rtt-captions` (W1) is merged.
 
 use std::process::ExitCode;
 
 use log::LevelFilter;
-use rtt_app::default_data_dir;
+use rtt_app::assembly::{run_desktop_app, PendingCaptionSource};
 use rtt_app::logging::init_file_logger;
+use rtt_app::resolve_data_dir;
 use rtt_app::single_instance::{
     focus_existing_window, InstanceAcquire, SingleInstanceGuard, DEFAULT_WINDOW_TITLE,
 };
+use rtt_llm::KeySource;
 
 fn main() -> ExitCode {
     let _instance_guard = match SingleInstanceGuard::acquire_default() {
@@ -27,14 +29,28 @@ fn main() -> ExitCode {
         }
     };
 
-    let log_path = default_data_dir().join("rtt.log");
+    let data_dir = resolve_data_dir();
+    let log_path = data_dir.join("rtt.log");
     if let Err(err) = init_file_logger(&log_path, LevelFilter::Info) {
         eprintln!("RTT failed to initialize logger: {err}");
     }
 
     log::info!(
         target: "rtt_app",
-        "RTT skeleton started (awaiting W1/W3/W4 integration)"
+        "starting RTT (data_dir={})",
+        data_dir.display()
     );
-    ExitCode::SUCCESS
+
+    let caption_source = Box::new(PendingCaptionSource::default());
+    match run_desktop_app(&data_dir, KeySource::System, caption_source) {
+        Ok(()) => {
+            log::info!(target: "rtt_app", "RTT exited cleanly");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            log::error!(target: "rtt_app", "RTT exited with error: {err}");
+            eprintln!("RTT exited with error: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
