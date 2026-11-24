@@ -1,0 +1,790 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { MockHistoryRow, MockReplyCard } from "types.slint";
+
+/// Direction A (Recommended): "Studio Cue"
+/// Native Windows 11 dark titlebar (DWM matched to #111318), 3-level slate surface hierarchy,
+/// inline mono timestamps, Korean-forward glanceable transcript, cue-card reply stack,
+/// and dedicated micro telemetry footer.
+export component WindowA inherits Window {
+    title: "RTT";
+    icon: @image-url("rtt-icon.svg");
+    preferred-width: 520px;
+    preferred-height: 620px;
+    min-width: 360px;
+    min-height: 300px;
+    always-on-top: true;
+    background: #111318;
+    default-font-family: "Malgun Gothic";
+
+    in property <[MockHistoryRow]> history-rows;
+    /// 0 = Ready (LIVE), 1 = Starting, 2 = Lost, 3 = Unavailable
+    in property <int> source-state: 0;
+    in property <string> source-label: "LIVE";
+    in property <string> source-banner: "";
+    in property <string> notice-text: "";
+    in property <bool> show-jump-bottom: false;
+
+    /// 0 = Idle, 1 = Generating, 2 = Done (structured), 3 = Raw, 4 = Failed
+    in property <int> reply-mode: 2;
+    in property <string> reply-plain-text: "";
+    in property <string> target-en: "";
+    in property <string> target-ko: "";
+    in property <[MockReplyCard]> reply-cards;
+    in property <string> hotkey-label: "Ctrl+Alt+R";
+    in property <bool> hotkey-failed: false;
+
+    in property <string> cost-short: "세션 $0.012 · 오늘 $0.048 · ~$0.34/h";
+    in property <string> cost-compact: "$0.012 · 오늘 $0.048";
+    in property <string> stats-short: "번역 312 · 42.1k/11.8k";
+    in property <bool> stats-has-warning: false;
+    in property <string> stats-warning: "";
+
+    in-out property <float> split-ratio: 0.49;
+    out property <bool> at-bottom: true;
+
+    public function scroll-to-bottom() {
+        history-list.content-y = min(0px, history-list.visible-height - history-list.content-height);
+        root.at-bottom = true;
+    }
+
+    property <bool> is-narrow: root.width < 430px;
+    property <length> header-h: 28px;
+    property <length> footer-h: 24px;
+    property <length> splitter-h: 10px;
+    property <length> min-top: 90px;
+    property <length> min-bottom: 136px;
+    property <length> body-h: max(root.min-top + root.min-bottom, root.height - root.header-h - root.footer-h - root.splitter-h);
+    property <length> top-h: clamp(
+        root.body-h * root.split-ratio,
+        root.min-top,
+        max(root.min-top, root.body-h - root.min-bottom)
+    );
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        padding: 0px;
+        spacing: 0px;
+
+        // 1. Slim live status bar (28px, matches DWM dark titlebar #111318)
+        Rectangle {
+            height: root.header-h;
+            background: #111318;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    // Live status dot
+                    Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 3.5px;
+                        background: root.source-state == 0 ? #34D399 : (root.source-state == 3 ? #F87171 : #FBBF24);
+                    }
+
+                    Text {
+                        text: root.source-label;
+                        color: root.source-state == 0 ? #94A3B8 : (root.source-state == 3 ? #FCA5A5 : #FCD34D);
+                        font-size: 11px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: end;
+
+                    // Always-on-top indicator pill
+                    Rectangle {
+                        height: 18px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 4px;
+                        background: #1B202C;
+                        border-width: 1px;
+                        border-color: #262D3D;
+
+                        HorizontalLayout {
+                            padding-left: 6px;
+                            padding-right: 6px;
+                            spacing: 4px;
+
+                            Text {
+                                text: "PIN";
+                                font-family: "Cascadia Mono";
+                                color: #7C8CA8;
+                                font-size: 9.5px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    if root.hotkey-failed: Rectangle {
+                        height: 18px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 4px;
+                        background: #351C21;
+                        border-width: 1px;
+                        border-color: #6E323C;
+
+                        HorizontalLayout {
+                            padding-left: 6px;
+                            padding-right: 6px;
+                            Text {
+                                text: "단축키 실패";
+                                color: #FCA5A5;
+                                font-size: 10px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Bottom hairline
+            Rectangle {
+                y: parent.height - 1px;
+                width: 100%;
+                height: 1px;
+                background: #1F2430;
+            }
+        }
+
+        // 2. Upper transcript pane
+        Rectangle {
+            height: root.top-h;
+            background: #151820;
+            clip: true;
+
+            VerticalLayout {
+                width: 100%;
+                height: 100%;
+                padding: 0px;
+                spacing: 0px;
+
+                // Source status alert banner (only when not Ready)
+                if root.source-banner != "": Rectangle {
+                    background: root.source-state == 3 ? #2C171B : #262015;
+
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: 3px;
+                        height: 100%;
+                        background: root.source-state == 3 ? #F87171 : #F5B942;
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 6px;
+                        padding-bottom: 6px;
+
+                        Text {
+                            text: root.source-banner;
+                            color: root.source-state == 3 ? #FECACA : #FDE68A;
+                            font-size: 11.5px;
+                            font-weight: 500;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    Rectangle {
+                        y: parent.height - 1px;
+                        width: 100%;
+                        height: 1px;
+                        background: root.source-state == 3 ? #4A2229 : #3E331F;
+                    }
+                }
+
+                // Dismissible notice banner
+                if root.notice-text != "": Rectangle {
+                    background: #1A2130;
+
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: 3px;
+                        height: 100%;
+                        background: #60A5FA;
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 10px;
+                        padding-top: 5px;
+                        padding-bottom: 5px;
+                        spacing: 8px;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.notice-text;
+                            color: #CBD5E1;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            width: 18px;
+                            height: 18px;
+                            border-radius: 4px;
+                            background: close-notice.has-hover ? #28334A : transparent;
+                            Text {
+                                text: "×";
+                                color: #94A3B8;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            close-notice := TouchArea {
+                                mouse-cursor: pointer;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        y: parent.height - 1px;
+                        width: 100%;
+                        height: 1px;
+                        background: #252F42;
+                    }
+                }
+
+                // Transcript list container (with floating jump-to-bottom overlay)
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: transparent;
+
+                    history-list := ListView {
+                        width: 100%;
+                        height: 100%;
+
+                        for row in root.history-rows: Rectangle {
+                            width: history-list.visible-width;
+                            background: (row.state-kind == 1 || row.state-kind == 2) ? #1B2230 : transparent;
+
+                            // Left live accent bar for Open / Translating rows
+                            if (row.state-kind == 1 || row.state-kind == 2): Rectangle {
+                                x: 0px;
+                                y: 4px;
+                                width: 2.5px;
+                                height: parent.height - 8px;
+                                border-radius: 1.25px;
+                                background: #3B82F6;
+                            }
+
+                            // Left error accent bar for Failed rows
+                            if (row.state-kind == 3): Rectangle {
+                                x: 0px;
+                                y: 4px;
+                                width: 2.5px;
+                                height: parent.height - 8px;
+                                border-radius: 1.25px;
+                                background: #F87171;
+                            }
+
+                            VerticalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                padding-top: 7px;
+                                padding-bottom: 8px;
+                                spacing: 3px;
+
+                                // Source English + inline right-aligned mono timestamp
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: stretch;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: row.source;
+                                        color: (row.state-kind == 1 || row.state-kind == 2) ? #C5D0E0 : #949EB0;
+                                        font-family: "Segoe UI";
+                                        font-size: 12.5px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    Text {
+                                        text: row.timestamp;
+                                        color: #555E70;
+                                        font-family: "Cascadia Mono";
+                                        font-size: 10px;
+                                        vertical-alignment: top;
+                                    }
+                                }
+
+                                // Korean translation (visual lead for quick side-glance reading)
+                                Text {
+                                    text: row.translation;
+                                    color: row.state-kind == 3 ? #FCA5A5 : ((row.state-kind == 1 || row.state-kind == 2) ? #93B4E8 : #E8F1FF);
+                                    font-size: 13.5px;
+                                    font-weight: row.state-kind == 0 ? 500 : 400;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            // Subtle row divider
+                            Rectangle {
+                                x: 12px;
+                                y: parent.height - 1px;
+                                width: parent.width - 24px;
+                                height: 1px;
+                                background: #1D212D;
+                            }
+                        }
+                    }
+
+                    // Floating jump-to-bottom pill when scrolled up
+                    if root.show-jump-bottom: Rectangle {
+                        x: parent.width - self.width - 14px;
+                        y: parent.height - self.height - 10px;
+                        width: 106px;
+                        height: 26px;
+                        border-radius: 13px;
+                        background: #2563EB;
+                        border-width: 1px;
+                        border-color: #60A5FA;
+                        drop-shadow-blur: 8px;
+                        drop-shadow-color: #00000088;
+                        drop-shadow-offset-y: 2px;
+
+                        Text {
+                            text: "↓ 최신 자막";
+                            color: #FFFFFF;
+                            font-size: 11px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Draggable splitter with explicit grip affordance
+        Rectangle {
+            height: root.splitter-h;
+            background: #111318;
+
+            Rectangle {
+                y: 0px;
+                width: 100%;
+                height: 1px;
+                background: #222736;
+            }
+
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 36px;
+                height: 3px;
+                border-radius: 1.5px;
+                background: splitter-touch.pressed ? #60A5FA : (splitter-touch.has-hover ? #64748B : #333A4D);
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                width: 100%;
+                height: 1px;
+                background: #222736;
+            }
+
+            splitter-touch := TouchArea {
+                mouse-cursor: row-resize;
+                moved => {
+                    if (self.pressed) {
+                        let dy = self.mouse-y - self.pressed-y;
+                        let next-top = clamp(
+                            root.top-h + dy,
+                            root.min-top,
+                            max(root.min-top, root.body-h - root.min-bottom)
+                        );
+                        root.split-ratio = next-top / root.body-h;
+                    }
+                }
+            }
+        }
+
+        // 4. Lower reply cue-card pane
+        Rectangle {
+            vertical-stretch: 1;
+            background: #13161E;
+            clip: true;
+
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 6px;
+
+                // Action bar: clear section title on left, crisp primary button with keycap on right
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        Text {
+                            text: "답변 후보";
+                            color: #CBD5E1;
+                            font-size: 12px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+
+                        if root.reply-mode == 1: Rectangle {
+                            height: 18px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 9px;
+                            background: #1E293B;
+                            border-width: 1px;
+                            border-color: #334155;
+                            HorizontalLayout {
+                                padding-left: 7px;
+                                padding-right: 7px;
+                                Text {
+                                    text: "생성 중…";
+                                    color: #60A5FA;
+                                    font-size: 10px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    // Primary button with distinct keycap badge
+                    Rectangle {
+                        height: 28px;
+                        border-radius: 6px;
+                        background: root.reply-mode == 1 ? #243047 : (reply-btn.pressed ? #1D4ED8 : (reply-btn.has-hover ? #3B82F6 : #2563EB));
+                        border-width: 1px;
+                        border-color: root.reply-mode == 1 ? #334155 : #60A5FA66;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: root.is-narrow ? 10px : 8px;
+                            spacing: 7px;
+                            alignment: center;
+
+                            Text {
+                                text: root.reply-mode == 1 ? "생성 중…" : "답변 추천";
+                                color: root.reply-mode == 1 ? #94A3B8 : #FFFFFF;
+                                font-size: 12px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+
+                            if (!root.is-narrow && root.reply-mode != 1): Rectangle {
+                                height: 18px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 4px;
+                                background: #1E40AF;
+                                border-width: 1px;
+                                border-color: #93C5FD44;
+
+                                HorizontalLayout {
+                                    padding-left: 5px;
+                                    padding-right: 5px;
+                                    Text {
+                                        text: root.hotkey-label;
+                                        font-family: "Cascadia Mono";
+                                        color: #DBEAFE;
+                                        font-size: 10px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        reply-btn := TouchArea {
+                            mouse-cursor: root.reply-mode == 1 ? default : pointer;
+                        }
+                    }
+                }
+
+                // Reply body
+                reply-scroll := ScrollView {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        width: reply-scroll.visible-width - 4px;
+                        alignment: start;
+                        padding-left: 0px;
+                        padding-right: 6px;
+                        padding-top: 0px;
+                        padding-bottom: 4px;
+                        spacing: 6px;
+
+                        // Mode 0: Idle guidance card (compact, intentional empty state)
+                        if root.reply-mode == 0: Rectangle {
+                            vertical-stretch: 0;
+                            border-radius: 8px;
+                            background: #181C26;
+                            border-width: 1px;
+                            border-color: #232938;
+
+                            VerticalLayout {
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                padding-top: 22px;
+                                padding-bottom: 22px;
+                                spacing: 6px;
+                                alignment: center;
+
+                                Text {
+                                    text: "마지막 문장에 바로 쓸 영어 답변 3개를 추천합니다";
+                                    color: #CBD5E1;
+                                    font-size: 12.5px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+
+                                Text {
+                                    text: "방송을 보다가 말할 타이밍에 " + root.hotkey-label + " 또는 위 버튼을 누르세요.";
+                                    color: #7E8A9E;
+                                    font-size: 11.5px;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // Mode 1: Generating (streaming)
+                        if root.reply-mode == 1: Rectangle {
+                            vertical-stretch: 0;
+                            border-radius: 8px;
+                            background: #181C26;
+                            border-width: 1px;
+                            border-color: #2A3852;
+
+                            VerticalLayout {
+                                padding: 11px;
+                                spacing: 4px;
+
+                                Text {
+                                    text: root.reply-plain-text;
+                                    color: #E2E8F0;
+                                    font-family: "Segoe UI";
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // Mode 2: Done (Structured Target Quote + 3 Cue Cards)
+                        if root.reply-mode == 2: VerticalLayout {
+                            vertical-stretch: 0;
+                            padding: 0px;
+                            spacing: 6px;
+
+                            // Target sentence context quote strip
+                            Rectangle {
+                                border-radius: 6px;
+                                background: #1E1C16;
+                                border-width: 1px;
+                                border-color: #352E1E;
+
+                                Rectangle {
+                                    x: 0px;
+                                    y: 4px;
+                                    width: 3px;
+                                    height: parent.height - 8px;
+                                    border-radius: 1.5px;
+                                    background: #F5B942;
+                                }
+
+                                VerticalLayout {
+                                    padding-left: 11px;
+                                    padding-right: 10px;
+                                    padding-top: 5px;
+                                    padding-bottom: 5px;
+                                    spacing: 1px;
+
+                                    Text {
+                                        text: root.target-en;
+                                        color: #FDE08D;
+                                        font-family: "Segoe UI";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        wrap: word-wrap;
+                                    }
+
+                                    Text {
+                                        text: root.target-ko;
+                                        color: #B8B2A2;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            // 3 numbered reply cue cards
+                            for card in root.reply-cards: Rectangle {
+                                border-radius: 7px;
+                                background: card-touch.has-hover ? #212736 : #1A1F2B;
+                                border-width: 1px;
+                                border-color: card-touch.has-hover ? #3B4966 : #262D3D;
+
+                                HorizontalLayout {
+                                    padding-left: 9px;
+                                    padding-right: 10px;
+                                    padding-top: 6px;
+                                    padding-bottom: 7px;
+                                    spacing: 9px;
+                                    alignment: stretch;
+
+                                    // Number badge
+                                    Rectangle {
+                                        width: 20px;
+                                        height: 20px;
+                                        y: 1px;
+                                        border-radius: 5px;
+                                        background: #252E42;
+                                        border-width: 1px;
+                                        border-color: #34415C;
+
+                                        Text {
+                                            text: card.index;
+                                            font-family: "Cascadia Mono";
+                                            color: #93C5FD;
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 1px;
+
+                                        Text {
+                                            text: card.en;
+                                            color: #F8FAFC;
+                                            font-family: "Segoe UI";
+                                            font-size: 13.5px;
+                                            font-weight: 700;
+                                            wrap: word-wrap;
+                                        }
+
+                                        Text {
+                                            text: card.ko;
+                                            color: #93C5FD;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                card-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                }
+                            }
+                        }
+
+                        // Mode 3: Raw plain response
+                        if root.reply-mode == 3: Rectangle {
+                            vertical-stretch: 0;
+                            border-radius: 8px;
+                            background: #1A1F2B;
+                            border-width: 1px;
+                            border-color: #262D3D;
+
+                            VerticalLayout {
+                                padding: 11px;
+                                Text {
+                                    text: root.reply-plain-text;
+                                    color: #E2E8F0;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // Mode 4: Failed state
+                        if root.reply-mode == 4: Rectangle {
+                            vertical-stretch: 0;
+                            border-radius: 8px;
+                            background: #2A171B;
+                            border-width: 1px;
+                            border-color: #5E2831;
+
+                            HorizontalLayout {
+                                padding: 11px;
+                                spacing: 8px;
+
+                                Rectangle {
+                                    width: 3px;
+                                    border-radius: 1.5px;
+                                    background: #F87171;
+                                }
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.reply-plain-text;
+                                    color: #FECACA;
+                                    font-size: 12.5px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Dedicated bottom telemetry footer (24px, mono numerals, zero jitter)
+        Rectangle {
+            height: root.footer-h;
+            background: #0E1015;
+
+            Rectangle {
+                y: 0px;
+                width: 100%;
+                height: 1px;
+                background: #1F2430;
+            }
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 8px;
+                alignment: space-between;
+
+                Text {
+                    text: root.is-narrow ? root.cost-compact : root.cost-short;
+                    font-family: "Cascadia Mono";
+                    color: #5CC98B;
+                    font-size: 10.5px;
+                    vertical-alignment: center;
+                }
+
+                if !root.is-narrow: Text {
+                    text: root.stats-has-warning ? root.stats-warning : root.stats-short;
+                    font-family: "Cascadia Mono";
+                    color: root.stats-has-warning ? #FBBF24 : #6B7280;
+                    font-size: 10px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

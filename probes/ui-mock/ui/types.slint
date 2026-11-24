@@ -1,0 +1,13 @@
+export struct MockHistoryRow {
+    timestamp: string,
+    source: string,
+    translation: string,
+    /// 0 = Done, 1 = Translating (partial), 2 = Open (live), 3 = Failed
+    state-kind: int,
+}
+
+export struct MockReplyCard {
+    index: string,
+    en: string,
+    ko: string,
+}

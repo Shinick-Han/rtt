@@ -1,0 +1,261 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { MockHistoryRow, MockReplyCard } from "types.slint";
+
+/// Direction C: "Warm Editorial Reader"
+/// Low-fatigue warm charcoal (#181715 / #211F1C) with amber accent (#E5A94C) and Noto Sans KR,
+/// creating crisp visual separation beside cool-blue Discord while maximizing long-session comfort.
+export component WindowC inherits Window {
+    title: "RTT";
+    icon: @image-url("rtt-icon.svg");
+    preferred-width: 520px;
+    preferred-height: 620px;
+    min-width: 360px;
+    min-height: 300px;
+    always-on-top: true;
+    background: #181715;
+    default-font-family: "Noto Sans KR";
+
+    in property <[MockHistoryRow]> history-rows;
+    in property <string> target-en: "";
+    in property <string> target-ko: "";
+    in property <[MockReplyCard]> reply-cards;
+    in property <string> cost-line: "세션 $0.012 · 오늘 $0.048 · ~$0.34/h";
+    in property <string> stats-line: "번역 312 · 42.1k/11.8k";
+    in-out property <float> split-ratio: 0.52;
+
+    public function scroll-to-bottom() {
+        reader-list.content-y = min(0px, reader-list.visible-height - reader-list.content-height);
+    }
+
+    property <length> splitter-h: 10px;
+    property <length> footer-h: 26px;
+    property <length> body-h: max(220px, root.height - root.splitter-h - root.footer-h);
+    property <length> top-h: clamp(root.body-h * root.split-ratio, 100px, root.body-h - 140px);
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        padding: 0px;
+        spacing: 0px;
+
+        // Upper reading canvas (warm dark paper)
+        Rectangle {
+            height: root.top-h;
+            background: #181715;
+            clip: true;
+
+            reader-list := ListView {
+                width: 100%;
+                height: 100%;
+
+                for row in root.history-rows: Rectangle {
+                    width: reader-list.visible-width;
+                    background: (row.state-kind == 1 || row.state-kind == 2) ? #23201B : transparent;
+
+                    VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-top: 9px;
+                        padding-bottom: 10px;
+                        spacing: 4px;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: stretch;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: row.source;
+                                color: #A69F95;
+                                font-size: 12.5px;
+                                wrap: word-wrap;
+                            }
+
+                            Text {
+                                text: row.timestamp;
+                                font-family: "Cascadia Mono";
+                                color: #6B655D;
+                                font-size: 10px;
+                                vertical-alignment: top;
+                            }
+                        }
+
+                        Text {
+                            text: row.translation;
+                            color: row.state-kind == 3 ? #E88B82 : ((row.state-kind == 1 || row.state-kind == 2) ? #C9B99B : #F3EFE6);
+                            font-size: 14px;
+                            font-weight: 500;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    Rectangle {
+                        x: 16px;
+                        y: parent.height - 1px;
+                        width: parent.width - 32px;
+                        height: 1px;
+                        background: #25231F;
+                    }
+                }
+            }
+        }
+
+        // Warm drawer handle
+        Rectangle {
+            height: root.splitter-h;
+            background: #211F1C;
+
+            Rectangle {
+                y: 0px;
+                width: 100%;
+                height: 1px;
+                background: #312E28;
+            }
+
+            Rectangle {
+                x: (parent.width - 40px) / 2;
+                y: 3.5px;
+                width: 40px;
+                height: 3px;
+                border-radius: 1.5px;
+                background: #4A453C;
+            }
+        }
+
+        // Elevated warm reply sheet
+        Rectangle {
+            vertical-stretch: 1;
+            background: #211F1C;
+            clip: true;
+
+            VerticalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 9px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 1px;
+
+                        Text {
+                            text: "▶ " + root.target-en;
+                            color: #E5A94C;
+                            font-size: 12.5px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: root.target-ko;
+                            color: #9E978B;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    Rectangle {
+                        height: 28px;
+                        y: 2px;
+                        border-radius: 6px;
+                        background: #D99026;
+
+                        HorizontalLayout {
+                            padding-left: 11px;
+                            padding-right: 11px;
+                            spacing: 6px;
+                            Text {
+                                text: "답변 추천";
+                                color: #181512;
+                                font-size: 12px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                warm-scroll := ScrollView {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        width: warm-scroll.visible-width;
+                        spacing: 8px;
+
+                        for card in root.reply-cards: Rectangle {
+                            border-radius: 8px;
+                            background: #2A2723;
+                            border-width: 1px;
+                            border-color: #38342E;
+
+                            VerticalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                padding-top: 8px;
+                                padding-bottom: 9px;
+                                spacing: 3px;
+
+                                Text {
+                                    text: card.index + ".  " + card.en;
+                                    color: #FAF6EE;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    wrap: word-wrap;
+                                }
+
+                                Text {
+                                    text: card.ko;
+                                    color: #C7D7C5;
+                                    font-size: 12.5px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Warm footer
+        Rectangle {
+            height: root.footer-h;
+            background: #141311;
+
+            Rectangle {
+                y: 0px;
+                width: 100%;
+                height: 1px;
+                background: #2A2723;
+            }
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                alignment: space-between;
+
+                Text {
+                    text: root.cost-line;
+                    font-family: "Cascadia Mono";
+                    color: #9BC48C;
+                    font-size: 10.5px;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: root.stats-line;
+                    font-family: "Cascadia Mono";
+                    color: #787166;
+                    font-size: 10px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
