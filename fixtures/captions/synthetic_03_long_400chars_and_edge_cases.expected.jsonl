@@ -1,0 +1,10 @@
+{"t_ms":0,"event":{"Status":"Starting"}}
+{"t_ms":0,"event":{"Status":"Ready"}}
+{"t_ms":100,"event":{"Sentence":{"id":1,"text":"Hello, world!","phase":"Closed","at":1700000000100}}}
+{"t_ms":100,"event":{"Sentence":{"id":2,"text":"How are you?","phase":"Closed","at":1700000000100}}}
+{"t_ms":200,"event":{"Sentence":{"id":3,"text":"token00 token01 token02 token03 token04 token05 token06 token07 token08 token09 token10 token11 token12 token13 token14 token15 token16 token17 token18 token19 token20 token21 token22 token23 token24 token25 token26 token27 token28 token29 token30 token31 token32 token33 token34 token35 token36 token37 token38 token39 token40 token41 token42 token43 token44 token45 token46","phase":"Open","at":1700000000200}}}
+{"t_ms":250,"event":{"Sentence":{"id":3,"text":"token00 token01 token02 token03 token04 token05 token06 token07 token08 token09 token10 token11 token12 token13 token14 token15 token16 token17 token18 token19 token20 token21 token22 token23 token24 token25 token26 token27 token28 token29 token30 token31 token32 token33 token34 token35 token36 token37 token38 token39 token40 token41 token42 token43 token44 token45 token46 token47 token48 token49","phase":"Closed","at":1700000000250}}}
+{"t_ms":250,"event":{"Sentence":{"id":4,"text":"token50 token51 token52 token53 token54","phase":"Open","at":1700000000250}}}
+{"t_ms":300,"event":{"Sentence":{"id":4,"text":"token50 token51 token52 token53 token54 done.","phase":"Closed","at":1700000000300}}}
+{"t_ms":400,"event":{"Sentence":{"id":5,"text":"A long line without punctuation that clearly exceeds forty utf8 bytes.","phase":"Closed","at":1700000000400}}}
+{"t_ms":400,"event":{"Sentence":{"id":6,"text":"And a second line follows.","phase":"Closed","at":1700000000400}}}
