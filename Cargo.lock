@@ -86,6 +86,9 @@ name = "rtt-testkit"
 version = "0.1.0"
 dependencies = [
  "rtt-core",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
