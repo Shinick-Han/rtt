@@ -632,6 +632,7 @@ I5의 목표치는 추정이다. 근거: 현재 구성은 문장이 자랄 때�
 |---|---|---|
 | `windows` | 0.62.2 | captions, ui(단축키·창), app |
 | `slint` | 1.19.1 | ui (G-UI 통과 시) |
+| `slint-build` | 1.19.1 | ui (build-dependencies, `.slint` 컴파일) |
 | `ureq` | 3.5.2 | llm |
 | `serde`, `serde_json` | 1.x | core, store, llm |
 | `regex` | 1.x | captions, llm |
