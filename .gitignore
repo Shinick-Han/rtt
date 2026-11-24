@@ -1,0 +1,7 @@
+target/
+.worktrees/
+config.json
+usage.json
+__pycache__/
+*.log
+*.pdb
