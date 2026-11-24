@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">RTT Cue R Monogram App Icon</title>
+  <rect x="0" y="0" width="256" height="256" rx="56" fill="#1B1917"/>
+  <path fill="#F5F0E8" fill-rule="evenodd" d="M64 48 H144 A52 52 0 0 1 144 152 H104 V208 H64 Z M104 84 V116 H140 A16 16 0 0 0 140 84 Z"/>
+  <path fill="#E8A44C" d="M128 152 H172 L204 208 H160 Z"/>
+</svg>

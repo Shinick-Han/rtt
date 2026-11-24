@@ -19,9 +19,9 @@ slint::include_modules!();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Variant {
-    A,
-    B,
-    C,
+    CueSheet,
+    WhisperRibbon,
+    LiveStage,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,11 +44,11 @@ struct Args {
 impl Args {
     fn parse() -> Self {
         let mut args = Self {
-            variant: Variant::A,
+            variant: Variant::CueSheet,
             scene: Scene::Done,
             width: 520.0,
             height: 620.0,
-            rows: 16,
+            rows: 18,
             exit_after_ms: None,
         };
         let mut it = std::env::args().skip(1);
@@ -57,9 +57,9 @@ impl Args {
                 "--variant" => {
                     if let Some(v) = it.next() {
                         args.variant = match v.to_ascii_lowercase().as_str() {
-                            "b" => Variant::B,
-                            "c" => Variant::C,
-                            _ => Variant::A,
+                            "whisper" | "r2-2" | "b" => Variant::WhisperRibbon,
+                            "stage" | "livestage" | "r2-3" | "c" => Variant::LiveStage,
+                            _ => Variant::CueSheet,
                         };
                     }
                 }
@@ -157,7 +157,7 @@ fn apply_dwm_dark_chrome(
     let border = rgb_to_colorref(border_rgb.0, border_rgb.1, border_rgb.2);
     let text = rgb_to_colorref(text_rgb.0, text_rgb.1, text_rgb.2);
     // SAFETY: `hwnd` is our own live top-level window and each attribute pointer points to a valid
-    // 4-byte Win32 scalar (`BOOL`/`COLORREF`). Unsupported attributes on older Windows safely fail.
+    // 4-byte Win32 scalar (`BOOL`/`COLORREF`).
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -186,71 +186,89 @@ fn apply_dwm_dark_chrome(
     }
 }
 
-fn build_rows(total: usize) -> Vec<MockHistoryRow> {
+fn build_rows(total: usize, include_live_tail: bool) -> Vec<MockHistoryRow> {
     let templates = [
         (
-            "Hey everyone, welcome back to the voice channel! Are we starting the raid soon?",
-            "다들 보이스 채널에 다시 온 걸 환영해! 레이드 곧 시작하는 거야?",
+            "We moved the WebSocket buffer into a ring queue so GC pauses stopped showing up.",
+            "웹소켓 버퍼를 링 큐로 옮겼더니 GC 멈춤 현상이 싹 사라졌어.",
         ),
         (
-            "Wait a second, let me check if my microphone gain is clipping when I laugh.",
-            "잠깐만, 내가 웃을 때 마이크 게인이 찢어지는지 한번 확인해 볼게.",
+            "Wait, did that drop frame times on the Linux build too or only on Windows?",
+            "잠깐, 그게 리눅스 빌드에서도 프레임 타임이 줄어든 거야 아니면 윈도우만?",
         ),
         (
-            "This longer sentence checks multi-line wrapping with punctuation and mixed terms like WebSocket and UI Automation.",
-            "이 긴 문장은 구두점과 WebSocket, UI Automation 같은 영문 혼합 텍스트의 여러 줄 줄바꿈을 확인하기 위한 거야.",
+            "Both actually — CPU usage went from twelve percent down to under two.",
+            "둘 다 — CPU 사용량이 12퍼센트에서 2퍼센트 아래로 내려왔어.",
         ),
         (
-            "Nice, that fixed the stutter completely — frame time looks super smooth now!",
-            "좋네, 그거 하니까 끊김이 완전히 잡혔다 — 프레임 타임이 엄청 부드러워!",
+            "Honestly, ditching Electron was the best call we made all quarter.",
+            "솔직히 일렉트론을 버린 게 이번 분기에서 제일 잘한 결정이었어.",
+        ),
+        (
+            "Did you notice how low memory stayed after switching to software rendering?",
+            "소프트웨어 렌더링으로 바꾼 뒤에 메모리가 얼마나 낮게 유지되는지 봤어?",
         ),
     ];
 
-    let done_count = total.saturating_sub(3);
+    let tail_count = if include_live_tail { 2 } else { 0 };
+    let done_count = total.saturating_sub(tail_count);
     let mut rows = Vec::with_capacity(total);
     for i in 0..done_count {
         let (en, ko) = templates[i % templates.len()];
-        let sec = (i * 4) % 60;
-        let min = ((i * 4) / 60) % 60;
+        let total_s = i * 5;
+        let min = (total_s / 60) % 60;
+        let sec = total_s % 60;
+        let from_end = done_count.saturating_sub(1).saturating_sub(i);
+        let recency = if from_end == 0 {
+            2
+        } else if from_end <= 2 {
+            1
+        } else {
+            0
+        };
         rows.push(MockHistoryRow {
             timestamp: SharedString::from(format!("21:{min:02}:{sec:02}")),
             source: SharedString::from(en),
             translation: SharedString::from(ko),
             state_kind: 0,
+            recency,
         });
     }
 
-    let base_sec = done_count * 4;
-    let fmt_ts = |offset: usize| {
-        let total_s = base_sec + offset;
-        let min = (total_s / 60) % 60;
-        let sec = total_s % 60;
-        SharedString::from(format!("21:{min:02}:{sec:02}"))
-    };
+    if include_live_tail {
+        let base_s = done_count * 5;
+        let fmt_ts = |off: usize| {
+            let s = base_s + off;
+            SharedString::from(format!("21:{:02}:{:02}", (s / 60) % 60, s % 60))
+        };
+        rows.push(MockHistoryRow {
+            timestamp: fmt_ts(4),
+            source: SharedString::from("Yeah, and it boots almost instantly even on cold start"),
+            translation: SharedString::from("응, 그리고 콜드 스타트에서도 거의 즉시 켜지더라 …"),
+            state_kind: 1,
+            recency: 2,
+        });
+        rows.push(MockHistoryRow {
+            timestamp: fmt_ts(7),
+            source: SharedString::from("Are you planning to open-source the benchmark script too"),
+            translation: SharedString::from("번역 중…"),
+            state_kind: 2,
+            recency: 2,
+        });
+    }
 
+    rows
+}
+
+fn build_alert_rows(total: usize) -> Vec<MockHistoryRow> {
+    let mut rows = build_rows(total.saturating_sub(1), false);
     rows.push(MockHistoryRow {
-        timestamp: fmt_ts(4),
+        timestamp: SharedString::from("21:02:14"),
         source: SharedString::from("Oops, that request timed out while the router rebooted."),
-        translation: SharedString::from("(번역 실패)"),
+        translation: SharedString::from("번역 실패 — 네트워크 시간 초과"),
         state_kind: 3,
+        recency: 2,
     });
-    rows.push(MockHistoryRow {
-        timestamp: fmt_ts(7),
-        source: SharedString::from(
-            "Let's test whether partial translation shows cleanly while talking",
-        ),
-        translation: SharedString::from("말하는 도중에 중간 번역이 깔끔하게 보이는지 …"),
-        state_kind: 1,
-    });
-    rows.push(MockHistoryRow {
-        timestamp: fmt_ts(10),
-        source: SharedString::from(
-            "And here is an open sentence waiting for its first translation",
-        ),
-        translation: SharedString::from("번역 대기 중…"),
-        state_kind: 2,
-    });
-
     rows
 }
 
@@ -284,68 +302,63 @@ fn schedule_exit(ms: Option<u64>) {
 
 fn main() -> Result<(), slint::PlatformError> {
     let args = Args::parse();
-    let rows_model = Rc::new(VecModel::from(build_rows(args.rows)));
     let cards_model = Rc::new(VecModel::from(build_reply_cards()));
+    let target_en = "Did you notice how low memory stayed after switching to software rendering?";
+    let target_ko = "소프트웨어 렌더링으로 바꾼 뒤에 메모리가 얼마나 낮게 유지되는지 봤어?";
 
     match args.variant {
-        Variant::A => {
-            let win = WindowA::new()?;
+        Variant::CueSheet => {
+            let win = WindowR2CueSheet::new()?;
             win.window().set_size(WindowSize::Logical(LogicalSize::new(
                 args.width,
                 args.height,
             )));
-            win.set_history_rows(rows_model.into());
+            let rows = if args.scene == Scene::Alert {
+                build_alert_rows(args.rows)
+            } else {
+                build_rows(args.rows, true)
+            };
+            win.set_history_rows(Rc::new(VecModel::from(rows)).into());
             win.set_reply_cards(cards_model.into());
-            win.set_target_en(SharedString::from(
-                "Did you notice how low memory stayed after switching to software rendering?",
-            ));
-            win.set_target_ko(SharedString::from(
-                "소프트웨어 렌더링으로 바꾼 뒤에 메모리가 얼마나 낮게 유지되는지 봤어?",
-            ));
+            win.set_target_en(SharedString::from(target_en));
+            win.set_target_ko(SharedString::from(target_ko));
 
             match args.scene {
                 Scene::Done => {
                     win.set_source_state(0);
-                    win.set_source_label(SharedString::from("LIVE · 라이브 캡션 연결됨"));
                     win.set_reply_mode(2);
                 }
                 Scene::Idle => {
                     win.set_source_state(0);
-                    win.set_source_label(SharedString::from("LIVE · 라이브 캡션 연결됨"));
                     win.set_reply_mode(0);
-                    win.set_show_jump_bottom(true);
+                    win.set_show_jump_bottom(false);
                 }
                 Scene::Streaming => {
                     win.set_source_state(1);
-                    win.set_source_label(SharedString::from("연결 중…"));
                     win.set_source_banner(SharedString::from("라이브 캡션 연결 중…"));
                     win.set_reply_mode(1);
                     win.set_reply_plain_text(SharedString::from(
-                        "▶ Did you notice how low memory stayed...\n소프트웨어 렌더링으로 바꾼 뒤에 메모리가…",
+                        "Did you notice how low memory stayed…\n응, 2,000줄 채워 넣어도 38MB 근처에서…",
                     ));
                 }
                 Scene::Alert => {
                     win.set_source_state(2);
-                    win.set_source_label(SharedString::from("재연결 중…"));
                     win.set_source_banner(SharedString::from(
                         "라이브 캡션이 끊겼습니다. 다시 연결 중…",
                     ));
                     win.set_notice_text(SharedString::from(
                         "시간당 비용 상한($0.80)을 넘어 중간 번역을 잠시 껐습니다.",
                     ));
-                    win.set_hotkey_failed(true);
-                    win.set_stats_has_warning(true);
-                    win.set_stats_warning(SharedString::from("오류 3 · 중간 번역 꺼짐"));
-                    win.set_cost_short(SharedString::from("세션 $0.085 · 오늘 $0.214 · ~$0.92/h*"));
+                    win.set_warning_inline(SharedString::from("오늘 $0.214 · 중간 번역 꺼짐"));
                     win.set_reply_mode(4);
-                    win.set_reply_plain_text(SharedString::from("오류: 최근 자막이 없습니다."));
+                    win.set_reply_plain_text(SharedString::from("최근 자막이 없습니다."));
                 }
             }
 
             win.show()?;
             let weak = win.as_weak();
             Timer::single_shot(Duration::from_millis(20), move || {
-                apply_dwm_dark_chrome((0x11, 0x13, 0x18), (0x26, 0x2D, 0x3D), (0xCB, 0xD5, 0xE1));
+                apply_dwm_dark_chrome((0x15, 0x14, 0x12), (0x27, 0x24, 0x20), (0xD6, 0xD0, 0xC6));
                 if let Some(w) = weak.upgrade() {
                     w.invoke_scroll_to_bottom();
                 }
@@ -353,20 +366,52 @@ fn main() -> Result<(), slint::PlatformError> {
             schedule_exit(args.exit_after_ms);
             slint::run_event_loop()
         }
-        Variant::B => {
-            let win = WindowB::new()?;
+        Variant::WhisperRibbon => {
+            let win = WindowR2WhisperRibbon::new()?;
             win.window().set_size(WindowSize::Logical(LogicalSize::new(
                 args.width,
                 args.height,
             )));
-            win.set_history_rows(rows_model.into());
+            let rows = if args.scene == Scene::Alert {
+                build_alert_rows(args.rows)
+            } else {
+                build_rows(args.rows, true)
+            };
+            win.set_history_rows(Rc::new(VecModel::from(rows)).into());
             win.set_reply_cards(cards_model.into());
-            win.set_target_en(SharedString::from(
-                "Did you notice how low memory stayed after switching to software rendering?",
-            ));
-            win.set_target_ko(SharedString::from(
-                "소프트웨어 렌더링으로 바꾼 뒤에 메모리가 얼마나 낮게 유지되는지 봤어?",
-            ));
+            win.set_target_en(SharedString::from(target_en));
+            win.set_target_ko(SharedString::from(target_ko));
+
+            match args.scene {
+                Scene::Done => {
+                    win.set_source_state(0);
+                    win.set_reply_mode(2);
+                }
+                Scene::Idle => {
+                    win.set_source_state(0);
+                    win.set_reply_mode(0);
+                }
+                Scene::Streaming => {
+                    win.set_source_state(1);
+                    win.set_source_banner(SharedString::from("라이브 캡션 연결 중…"));
+                    win.set_reply_mode(1);
+                    win.set_reply_plain_text(SharedString::from(
+                        "Yeah, it stays around 38 MB even with…",
+                    ));
+                }
+                Scene::Alert => {
+                    win.set_source_state(2);
+                    win.set_source_banner(SharedString::from("라이브 캡션 끊김 · 다시 연결 중…"));
+                    win.set_notice_text(SharedString::from(
+                        "시간당 비용 상한($0.80)을 넘어 중간 번역을 잠시 껐습니다.",
+                    ));
+                    win.set_reply_mode(4);
+                    win.set_reply_plain_text(SharedString::from(
+                        "최근 자막이 없습니다. 자막이 쌓인 뒤 다시 눌러 주세요.",
+                    ));
+                }
+            }
+
             win.show()?;
             let weak = win.as_weak();
             Timer::single_shot(Duration::from_millis(20), move || {
@@ -377,24 +422,75 @@ fn main() -> Result<(), slint::PlatformError> {
             schedule_exit(args.exit_after_ms);
             slint::run_event_loop()
         }
-        Variant::C => {
-            let win = WindowC::new()?;
+        Variant::LiveStage => {
+            let win = WindowR2LiveStage::new()?;
             win.window().set_size(WindowSize::Logical(LogicalSize::new(
                 args.width,
                 args.height,
             )));
-            win.set_history_rows(rows_model.into());
+            // Tier 1 strictly holds PAST utterances (excluding the sentence shown on the Focus Stage).
+            let mut past_rows = build_rows(args.rows, false);
+            if past_rows
+                .last()
+                .is_some_and(|r| r.source.as_str() == target_en)
+            {
+                past_rows.pop();
+            }
+            win.set_past_rows(Rc::new(VecModel::from(past_rows)).into());
             win.set_reply_cards(cards_model.into());
-            win.set_target_en(SharedString::from(
-                "Did you notice how low memory stayed after switching to software rendering?",
-            ));
-            win.set_target_ko(SharedString::from(
-                "소프트웨어 렌더링으로 바꾼 뒤에 메모리가 얼마나 낮게 유지되는지 봤어?",
-            ));
+            win.set_stage_en(SharedString::from(target_en));
+            win.set_stage_ko(SharedString::from(target_ko));
+
+            match args.scene {
+                Scene::Done => {
+                    win.set_source_state(0);
+                    win.set_stage_state(0);
+                    win.set_reply_mode(2);
+                }
+                Scene::Idle => {
+                    win.set_source_state(0);
+                    win.set_stage_state(1);
+                    win.set_stage_en(SharedString::from(
+                        "Yeah, and it boots almost instantly even on cold start",
+                    ));
+                    win.set_stage_ko(SharedString::from(
+                        "응, 그리고 콜드 스타트에서도 거의 즉시 켜지더라 …",
+                    ));
+                    win.set_reply_mode(0);
+                }
+                Scene::Streaming => {
+                    win.set_source_state(1);
+                    win.set_stage_state(1);
+                    win.set_source_banner(SharedString::from("라이브 캡션 연결 중…"));
+                    win.set_reply_mode(1);
+                    win.set_reply_plain_text(SharedString::from(
+                        "답변 생성 중… Yeah, it stays around 38 MB…",
+                    ));
+                }
+                Scene::Alert => {
+                    win.set_source_state(2);
+                    win.set_stage_state(2);
+                    win.set_source_banner(SharedString::from(
+                        "라이브 캡션이 끊겼습니다. 다시 연결 중…",
+                    ));
+                    win.set_notice_text(SharedString::from(
+                        "시간당 비용 상한($0.80)을 넘어 중간 번역을 잠시 껐습니다.",
+                    ));
+                    win.set_stage_en(SharedString::from(
+                        "Oops, that request timed out while the router rebooted.",
+                    ));
+                    win.set_stage_ko(SharedString::from("번역 실패 — 네트워크 시간 초과"));
+                    win.set_reply_mode(4);
+                    win.set_reply_plain_text(SharedString::from(
+                        "오류: 최근 자막이 없습니다. 자막이 쌓인 뒤 다시 시도하세요.",
+                    ));
+                }
+            }
+
             win.show()?;
             let weak = win.as_weak();
             Timer::single_shot(Duration::from_millis(20), move || {
-                apply_dwm_dark_chrome((0x18, 0x17, 0x15), (0x38, 0x34, 0x2E), (0xE7, 0xE1, 0xD7));
+                apply_dwm_dark_chrome((0x12, 0x15, 0x13), (0x24, 0x2B, 0x26), (0xCF, 0xD8, 0xD1));
                 if let Some(w) = weak.upgrade() {
                     w.invoke_scroll_to_bottom();
                 }

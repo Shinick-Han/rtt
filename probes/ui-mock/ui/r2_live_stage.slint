@@ -1,0 +1,341 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { MockHistoryRow, MockReplyCard } from "types.slint";
+
+/// R2-3: "Live Stage"
+/// 3-tier fixed-focus interpreter monitor:
+/// 1) Dimmed past transcript flowing above;
+/// 2) Fixed central "Now / Focus Stage" holding the single active/target sentence at commanding scale;
+/// 3) Direct reply strip underneath with zero duplicated target quoting.
+/// Native Win11 DWM graphite-pine titlebar (#121513) + Cue R monogram icon + sage action (#7CC49E).
+export component WindowR2LiveStage inherits Window {
+    title: "RTT";
+    icon: @image-url("logo-c.svg");
+    preferred-width: 520px;
+    preferred-height: 620px;
+    min-width: 360px;
+    min-height: 300px;
+    always-on-top: true;
+    background: #121513;
+    default-font-family: "Noto Sans KR";
+
+    in property <[MockHistoryRow]> past-rows;
+    in property <string> stage-en: "";
+    in property <string> stage-ko: "";
+    /// 0 = settled, 1 = live/translating, 2 = failed
+    in property <int> stage-state: 0;
+    in property <int> source-state: 0;
+    in property <string> source-banner: "";
+    in property <string> notice-text: "";
+
+    /// 0 = Idle, 1 = Generating, 2 = Done, 4 = Failed
+    in property <int> reply-mode: 2;
+    in property <string> reply-plain-text: "";
+    in property <[MockReplyCard]> reply-cards;
+    in property <string> hotkey-label: "Ctrl+Alt+R";
+    in property <string> cost-whisper: "오늘 $0.048";
+
+    public function scroll-to-bottom() {
+        past-list.content-y = min(0px, past-list.visible-height - past-list.content-height);
+    }
+
+    property <bool> is-narrow: root.width < 430px;
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        padding: 0px;
+        spacing: 0px;
+
+        // Abnormal status line only (hidden when healthy)
+        if (root.source-banner != "" || root.notice-text != ""): Rectangle {
+            background: root.source-state == 3 ? #2A1918 : #1D221B;
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 3px;
+                if root.source-banner != "": Text {
+                    text: root.source-banner;
+                    color: root.source-state == 3 ? #F7C2BC : #D9E0B8;
+                    font-size: 11.5px;
+                    wrap: word-wrap;
+                }
+                if root.notice-text != "": Text {
+                    text: root.notice-text;
+                    color: #A5B3AA;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                width: 100%;
+                height: 1px;
+                background: #28302A;
+            }
+        }
+
+        // TIER 1: Past context stream (dimmed, calm scrollable memory)
+        Rectangle {
+            vertical-stretch: 1;
+            background: #121513;
+            clip: true;
+
+            past-list := ListView {
+                width: 100%;
+                height: 100%;
+
+                for row in root.past-rows: Rectangle {
+                    width: past-list.visible-width;
+                    background: transparent;
+
+                    VerticalLayout {
+                        padding-left: root.is-narrow ? 14px : 20px;
+                        padding-right: root.is-narrow ? 14px : 20px;
+                        padding-top: 6px;
+                        padding-bottom: 7px;
+                        spacing: 2px;
+
+                        Text {
+                            text: row.source;
+                            font-family: "Segoe UI";
+                            color: row.recency == 1 ? #748078 : #56605A;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: row.translation;
+                            color: row.state-kind == 3 ? #E38B82 : (row.recency == 1 ? #B6C0B9 : #838E87);
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+
+        // TIER 2: Fixed "Live Focus Stage" — immovable eye anchor for what is being said RIGHT NOW
+        Rectangle {
+            background: #1A1F1C;
+
+            // Single razor-thin top hairline (Challenger #6 emission-line signal: green live / amber pending / muted settled)
+            Rectangle {
+                y: 0px;
+                width: 100%;
+                height: 1px;
+                background: root.stage-state == 1 ? #7CC49E : #2C352F;
+            }
+
+            VerticalLayout {
+                padding-left: root.is-narrow ? 14px : 20px;
+                padding-right: root.is-narrow ? 14px : 20px;
+                padding-top: root.is-narrow ? 9px : 13px;
+                padding-bottom: root.is-narrow ? 10px : 14px;
+                spacing: 4px;
+
+                Text {
+                    text: root.stage-en;
+                    font-family: "Segoe UI";
+                    color: #9EAE9E;
+                    font-size: root.is-narrow ? 12px : 12.5px;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: root.stage-ko;
+                    color: root.stage-state == 2 ? #F09C94 : #F5F2EB;
+                    font-size: root.is-narrow ? 14px : 15.5px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                width: 100%;
+                height: 1px;
+                background: #28302B;
+            }
+        }
+
+        // TIER 3: Direct Reply Floor (zero duplicate target quote — flows straight from Focus Stage!)
+        Rectangle {
+            height: root.reply-mode == 0 ? 48px : (root.is-narrow ? 132px : (root.reply-mode == 2 ? 270px : 126px));
+            background: #141816;
+            clip: true;
+
+            VerticalLayout {
+                width: 100%;
+                height: 100%;
+                padding: 0px;
+                spacing: 0px;
+
+                if root.reply-mode != 0: stage-reply-scroll := ScrollView {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        width: stage-reply-scroll.visible-width - 4px;
+                        alignment: start;
+                        padding-left: root.is-narrow ? 14px : 20px;
+                        padding-right: root.is-narrow ? 12px : 18px;
+                        padding-top: 10px;
+                        padding-bottom: 8px;
+                        spacing: 0px;
+
+                        if root.reply-mode == 2: VerticalLayout {
+                            spacing: 0px;
+
+                            for card in root.reply-cards: VerticalLayout {
+                                padding-top: 7px;
+                                padding-bottom: 9px;
+                                spacing: 2px;
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: stretch;
+
+                                    // Tiny sage dot rhythm instead of square badge boxes
+                                    Rectangle {
+                                        width: 5px;
+                                        height: 5px;
+                                        y: 8px;
+                                        border-radius: 2.5px;
+                                        background: #537A65;
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+
+                                        Text {
+                                            text: card.en;
+                                            font-family: "Segoe UI";
+                                            color: #F6F4EE;
+                                            font-size: root.is-narrow ? 13px : 14px;
+                                            font-weight: 700;
+                                            wrap: word-wrap;
+                                        }
+
+                                        Text {
+                                            text: card.ko;
+                                            color: #8F9D94;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    x: 15px;
+                                    width: parent.width - 15px;
+                                    height: 1px;
+                                    background: #1F2622;
+                                }
+                            }
+                        }
+
+                        if root.reply-mode != 2: Text {
+                            text: root.reply-plain-text;
+                            color: root.reply-mode == 4 ? #F2A097 : #D4DFD7;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Bottom action strip (48px in Idle, 40px when replies open)
+                Rectangle {
+                    height: root.reply-mode == 0 ? 48px : 40px;
+                    background: #111412;
+
+                    Rectangle {
+                        y: 0px;
+                        width: 100%;
+                        height: 1px;
+                        background: #202723;
+                    }
+
+                    HorizontalLayout {
+                        padding-left: root.is-narrow ? 12px : 18px;
+                        padding-right: root.is-narrow ? 12px : 16px;
+                        spacing: 8px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 3px;
+                                background: root.source-state == 0 ? #7CC49E : (root.source-state == 3 ? #E88278 : #D9C379);
+                            }
+
+                            Text {
+                                text: root.cost-whisper;
+                                color: #7C8880;
+                                font-size: 11.5px;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            if root.reply-mode != 0: Rectangle {
+                                height: 26px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 6px;
+                                background: #1D2320;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    Text {
+                                        text: "접기";
+                                        color: #9BA89F;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: root.reply-mode == 0 ? 30px : 26px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 6px;
+                                background: root.reply-mode == 1 ? #242C27 : #7CC49E;
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    spacing: 7px;
+
+                                    Text {
+                                        text: root.reply-mode == 1 ? "생성 중…" : "답변 추천";
+                                        color: root.reply-mode == 1 ? #7E8C84 : #0E1712;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+
+                                    if (!root.is-narrow && root.reply-mode != 1): Text {
+                                        text: root.hotkey-label;
+                                        color: #214030;
+                                        font-size: 10.5px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

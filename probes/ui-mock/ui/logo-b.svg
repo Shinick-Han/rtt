@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">RTT Relay Chevrons App Icon</title>
+  <rect x="0" y="0" width="256" height="256" rx="56" fill="#18181B"/>
+  <path fill="#E4E4E7" d="M44 72 H148 L196 120 H140 L116 96 H44 Z"/>
+  <path fill="#E8A44C" d="M212 184 H108 L60 136 H116 L140 160 H212 Z"/>
+</svg>

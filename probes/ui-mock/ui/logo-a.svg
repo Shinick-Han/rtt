@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">RTT Echo Bars App Icon</title>
+  <rect x="0" y="0" width="256" height="256" rx="56" fill="#1C1917"/>
+  <rect x="44" y="68" width="124" height="44" rx="22" fill="#A8A095"/>
+  <rect x="88" y="144" width="124" height="44" rx="22" fill="#E8A44C"/>
+</svg>

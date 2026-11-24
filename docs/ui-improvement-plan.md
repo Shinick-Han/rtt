@@ -1,445 +1,279 @@
-# RTT UI 개선 계획서
+# RTT UI 개선 계획서 (2차 전면 재설계)
 
 - 작성자: W5 (`rtt/w5-ui-plan`)
-- 작성일: 2026-11-24
+- 작성일: 2026-11-24 (1차 기각 후 2차 재설계 반영)
 - 대상 앱: `rtt.exe` (`crates/rtt-ui`, Slint 1.19.1 software renderer)
-- 목표 성격: **계획 수립 전용** (본 문서 단계에서는 제품 코드 미수정)
-- 기준 환경: Windows 11, 디스플레이 배율 **150% DPI** (기본 창 `520×620` 논리 px → `802×986` 물리 px), Working Set **60 MB 이하**(목표 ~40 MB), CPU **코어 1개의 3% 이하**(최소화 0.5% 이하)
-- 사용자 피드백 원문: **"UI가 너무 후지다."** *(사용자가 언급한 피드백은 이 한 문장뿐이며, 아래의 세부 원인 진단은 W5가 실제 `demo` 실행과 스크린샷·소스코드를 근거로 도출한 평가다.)*
+- 작업 성격: **계획 수립 전용** (제품 코드 `crates/`, 루트 `Cargo.toml`, `Cargo.lock`, `scripts/` 미수정)
+- 기준 환경: Windows 11, **150% DPI** (기본 `520×620` 논리 px → `802×986` 물리 px, 최소 `360×300`), Working Set **60 MB 이하**, CPU **코어 1개의 3% 이하**(최소화 0.5% 이하)
+- 제품 맥락 기록: [PRODUCT.md](file:///C:/Users/user/source/RTT/.worktrees/w5/PRODUCT.md) · 디자인 시스템: [DESIGN.md](file:///C:/Users/user/source/RTT/.worktrees/w5/DESIGN.md) · Surface Brief: [.impeccable/surfaces/crates-rtt-ui-ui-main-slint.md](file:///C:/Users/user/source/RTT/.worktrees/w5/.impeccable/surfaces/crates-rtt-ui-ui-main-slint.md)
 
 ---
 
-## 1. 현재 UI 진단
+## 0. 사용자 피드백 원문 및 1차 안 기각 기록
 
-### 1.1 점검 대상 및 방법
-
-기존 증거 스크린샷 6장(`C:\Users\user\source\evidence\rtt\ui-demo-*.png`)을 전수 확인하고, `crates/rtt-ui`의 `demo` 예제를 직접 실행해 기존 캡처에 없던 **복합 배너 상태**와 **최소 창 크기(`360×300`)**까지 추가 캡처했다.
-
-- 기존 증거:
-  - `C:\Users\user\source\evidence\rtt\ui-demo-idle.png` (`EntryState` 4종, `ReplyState::Idle`, `SourceStatus::Ready`)
-  - `C:\Users\user\source\evidence\rtt\ui-demo-streaming.png` (`SourceStatus::Starting`, `ReplyState::Generating`)
-  - `C:\Users\user\source\evidence\rtt\ui-demo-done.png` (`ReplyState::Done(Some(ReplySet))`)
-  - `C:\Users\user\source\evidence\rtt\ui-demo-raw-lost.png` (`SourceStatus::Lost`, `Notice`, `Done(None)` raw, 비용/오류/중간번역꺼짐)
-  - `C:\Users\user\source\evidence\rtt\ui-demo-failed-unavail.png` (`SourceStatus::Unavailable`, `ReplyState::Failed`, `단축키 등록 실패`)
-  - `C:\Users\user\source\evidence\rtt\ui-demo-splitter-dragged.png` (스플리터 드래그 후)
-- W5 추가 진단 캡처:
-  - `C:\Users\user\source\evidence\rtt\ui-plan\diag-current-banners.png` (`--scene banners`, 520×620)
-  - `C:\Users\user\source\evidence\rtt\ui-plan\diag-current-minsize.png` (`--scene raw`, 360×300 최소 크기)
-
-### 1.2 "후지다"는 인상의 원인 진단표
-
-| ID | 심각도 | 영역 | 문제 요약 | 근거(스크린샷 위치 및 코드) | 왜 문제인가 |
-|---|---|---|---|---|---|
-| D-01 | **P0** | 창 테두리·타이틀바 | 다크 UI 위에 **밝은 흰색 Win32 타이틀바**와 **Windows 기본 빈 창 아이콘** 노출 | `ui-demo-*.png` 전 이미지 최상단; `crates/rtt-ui/ui/main.slint` (`icon` 미지정), `src/lib.rs` (Win32 DWM 다크 속성 미호출) | 다크 모드 Discord 옆에 항상-위로 띄우는 앱인데 상단 32px 흰 띠가 시선을 강하게 깨고 "다크모드조차 안 입힌 개발용 테스트 창" 인상을 줌 |
-| D-02 | **P0** | 색·표면 위계 | **단일 평면 배경(`#1e1f22`)** 위에 **고채도 원색 5종**이 무질서하게 충돌 + **시선 역전** | `ui-demo-done.png`, `ui-demo-raw-lost.png`; `ui/main.slint` L102·L214(`#1e1f22`), L230(`#3b5bdb`), L262(`#69db7c` bold), L303(`#ffd43b`), L179(`#a5d8ff`, `#ff8787`) | 카드·패널 깊이 구분이 없어 터미널 로그 덤프처럼 보이며, 정작 부가 정보인 **형광 초록 비용 줄(`#69db7c` bold)**과 **파란 버튼**이 핵심 콘텐츠(번역·답변)보다 먼저 눈에 띔 |
-| D-03 | **P0** | 상단 기록 위계·호흡 | 원문과 번역의 **크기·굵기가 완전 동일(13px)**, 항목 경계 부재, 시각 줄 낭비, 라이브 발화 앵커 부족 | `ui-demo-idle.png` 상단; `ui/main.slint` L157~L183 (`spacing: 1px`, `padding-bottom: 6px`, 원문·번역 모두 13px regular, 구분선 없음, 시각이 별도 줄 차지) | 방송을 보며 곁눈으로 0.5초 만에 읽어야 하는데 문장 간 경계가 흐리고, 현재 말하고 있는 `Open`/`Translating` 항목이 흐린 `…`(`#7c8794`) 하나뿐이라 시선이 바닥에 고정되지 않음 |
-| D-04 | **P0** | 하단 답변 가독성·구조 | 답변 3쌍이 **카드·번호 없이 단순 텍스트 덩어리**로 나열, 대상 문장과 경계 약함, `Idle`이 텅 빈 검은 화면 | `ui-demo-done.png` 하단, `ui-demo-idle.png` 하단; `ui/main.slint` L290~L334 (`padding-top: 8px`만 부여, 번호/카드/배경 분리 없음) | 말할 대본 3개 중 하나를 즉시 골라 읽어야 하는 용도인데 상대 발화(`▶`)와 내 답변 3개가 같은 평면에 섞여 있고, 대기(`Idle`) 화면은 회색 한 줄만 좌상단에 덩그러니 떠 있어 미완성처럼 보임 |
-| D-05 | **P1** | 정보 밀도·최소 크기 | 하단 컨트롤 바가 **520px에서도 고아 줄바꿈**, **360px 최소 크기에서는 3줄 분절**로 레이아웃 붕괴 | `ui-demo-raw-lost.png` 우측(`제외` 한 글자 꺾임), `diag-current-minsize.png` 중앙(`세션 $0.085 · 오늘 $0.214 · 시 / 간당 ~$0.92 · 단가 없는 모델 제 / 외`), `ui-demo-failed-unavail.png` (긴 단축키로 버튼 폭 팽창) | 버튼과 통계·비용을 한 줄에 억지로 우겨 넣어 작은 창에서 사용 불가능할 정도로 헤더가 부풀고, 통계 정보가 노른자위 공간을 점유함 |
-| D-06 | **P1** | 상호작용·상태 표현 | `Generating` 중 버튼 로딩/비활성 없음, **위로 스크롤 시 복귀 버튼 없음**, **스플리터 그립 부재**, `Notice` 닫기 불가 | `ui-demo-streaming.png`(버튼 그대로 파람), `ui-demo-splitter-dragged.png`(스크롤 복귀 단서 없음, 스플리터가 단순 6px 회색 띠), `diag-current-banners.png`(`Notice` 영구 잔류 + 상단 자막 첫 줄 클리핑) | 상태 변화에 대한 즉각적 피드백이 없고, 사용자가 스플리터를 끌 수 있는지·자동 따라가기가 멈췄는지 직관적으로 알 수 없음 |
-| D-07 | **P1** | 타이포그래피 | `Malgun Gothic` 단일 글꼴에 가변폭 숫자 사용 → **영문 조형 투박 + 1초마다 비용 숫자 흔들림** | `ui-demo-done.png`, `ui/main.slint` L24 (`default-font-family: "Malgun Gothic"` 단일 지정) | `Malgun Gothic`은 한글 가독성은 준수하나 영문 문장·고정밀 숫자(`21:00:22`, `$0.012`, `42,150/11,820`) 정렬감이 떨어져 1초마다 비용이 갱신될 때 우측 정렬 줄이 좌우로 미세하게 떨림 |
-| D-08 | **P2** | 스크롤바·우측 정렬 | 우측 스크롤바와 본문 간격 불균형(`parent.width - 14px` 하드코딩) | `ui/main.slint` L283 (`width: parent.width - 14px`), `ui-demo-splitter-dragged.png` 우측 | 창 크기·DPI 변화 시 우측 여백이 들쑥날쑥하고 스크롤바 썸이 본문에 바짝 붙음 |
-
-### 1.3 진단 요약
-
-현재 UI는 기능 계약(7.3절)을 충실히 구현했지만, **(1) 하얀 Win32 타이틀바와 기본 아이콘, (2) 표면 위계 없는 단색 배경 + 형광 원색 5종 충돌, (3) 곁눈 읽기(glanceability)에 맞지 않는 평면 텍스트 덤프 구조, (4) 버튼·비용·통계의 혼재로 인한 좁은 창 붕괴** 네 가지가 겹쳐 첫인상부터 "급조한 개발용 유틸리티"로 인식된다.
+- **1차 직전 사용자 피드백 (현재 앱 대상)**: `"UI가 너무 후지다."`
+- **1차 목업(A·B·C)에 대한 사용자 피드백 원문**:
+  > **"다 별로야. 일단은 C가 낫긴한데, impeccable이랑 여러가지 design skill들 사용해서 다시한번 꾸며달라고해봐"**
+- **1차 판정**: 1차 3안(`mock-a-*`, `mock-b-hud`, `mock-c-warm`)은 **전원 기각(Rejected)**되었다. 특히 1차 추천안(A: Studio Cue)은 폐기한다. C 역시 승인이 아니라 셋 중 덜 거슬렸을 뿐이며, C의 무엇이 나았는지(색·여백·글꼴·구조 등)는 사용자가 말하지 않았으므로 **미확인**으로 둔다.
+- *(1차 증거 파일은 참고 이력으로 `C:\Users\user\source\evidence\rtt\ui-plan\`에 보존하되, 본 문서의 모든 활성 제안·명세·결정은 **2차(R2)** 기준이다.)*
 
 ---
 
-## 2. 시각 방향 제안 (3안)
+## 1. 2차 비평 — 현재 UI와 1차 목업 3종이 "다 별로"였던 구조적 원인
 
-사용 환경(Discord 옆 항상-위 사이드킥 창, 곁눈 읽기, 빠른 답변 발화, Working Set ≤ 60 MB)을 전제로 **창 크롬·색 온도·정보 밀도·레이아웃 구조가 뚜렷이 다른 3개 방향**을 설계하고 모두 Slint 프로토타입으로 실렌더링했다.
+`impeccable` 비평 절차(`reference/critique.md`: 독립 디자인 디렉터 서브에이전트 Assessment A)와 `frontend-design`·`game-ui-frontend`·`craft-floor.md` 기준을 교차 적용해 현재 UI와 1차 목업 3종을 재진단했다. *(HTML/CSS 대상 `impeccable detect`와 브라우저 `live` 오버레이는 Slint 네이티브 앱에 적용 불가하므로 건너뛰고 `audit.native.md` 기준으로 대체했다.)*
 
-### 2.1 방향별 요약
+### 1.1 Design Specificity Verdict (제품 고유성 판정)
 
-#### 방향 A (추천안): **Studio Cue** — 방송 사이드킥 / 다크 스튜디오 프로파일
-- **컨셉**: 방송 부스 텔레프롬프터 + 모던 Windows 11 네이티브 다크 앱(Linear / Raycast / Discord-native 감성). 장식은 배제하고 "지금 읽을 번역"과 "바로 말할 답변 3장"만 또렷하게 띄운다.
-- **핵심 변화**:
-  1. **네이티브 창 유지 + Win32 DWM 다크 타이틀바 매칭(`#111318`) + 커스텀 SVG 아이콘**: Windows 11 Snap·그림자·둥근 모서리·리사이즈·단일 실행(`FindWindowW`)을 100% 보존하면서 하얀 띠를 완전히 제거.
-  2. **3단 슬레이트 깊이(`#111318` 크롬 → `#151820` 자막 캔버스 → `#1A1F2B` 답변 카드)**로 영역 역할 명확화.
-  3. **상단 28px 슬림 상태 바**(`● LIVE` 도트 + `PIN` 배지 + 단축키 오류 칩)와 **최하단 24px 고정폭 텔레메트리 푸터**로 메타 정보를 상·하단 가장자리로 격리.
-  4. **자막 행 재구성**: 타임스탬프를 별도 줄에서 **우측 인라인 고정폭(`Cascadia Mono`)**으로 올려 세로 공간 절약, 한국어 번역을 밝은 주 시선(`#E8F1FF` 13.5px)으로 전면 배치, 진행 중(`Open`/`Translating`) 행은 좌측 2.5px 블루 바 + 배경 틴트로 앵커 고정, 스크롤 업 시 `↓ 최신 자막` 플로팅 버튼 표시.
-  5. **답변 "큐 카드(Cue Card)"**: 상대 발화 인용 스트립(좌측 3px 앰버 바) 아래에 **번호 배지 `1` `2` `3`이 붙은 3장의 독립 카드**를 배치해 기본 크기(`520×620`)에서 스크롤 없이 3장이 전부 한눈에 들어오도록 설계. 버튼은 키캡 배지(`Ctrl+Alt+R`) 분리 + `Generating` 시 로딩 비활성 전환.
+**판정: 1차 A·B·C 모두 "동일한 50:50 AI SaaS 대시보드 골격의 색놀이"였다.**
 
-#### 방향 B: **Compact HUD** — 초슬림 프레임리스 오버레이형
-- **컨셉**: 게임/방송 화면 가장자리에 얹어 두는 최소 점유 HUD.
-- **핵심 변화**: `no-frame: true`로 OS 타이틀바를 완전히 제거하고 28px 커스텀 드래그 바에 `RTT`·상태 점·비용·최소화/닫기 버튼을 압축. 자막은 IRC/채팅 로그 스타일의 **좌측 52px 고정 시각 컬럼**, 답변은 초콤팩트 3행 리스트 + 1줄 요약 대상 문장.
-- **장점**: 동일 물리 높이에서 표시되는 자막 줄 수가 가장 많음(현재 대비 약 +30%).
-- **단점/대가**: `no-frame: true`는 Windows 네이티브 리사이즈 테두리·Snap Layout·그림자·Alt+Space 시스템 메뉴를 잃으므로 Win32 `WM_NCHITTEST` + `DwmExtendFrameIntoClientArea` 커스텀 구현이 필요하고, 유지보수·엣지 케이스 위험이 가장 높음.
+Discord 옆 주변시야(peripheral vision)에서 0.5초 만에 한국어 번역을 훑고, 끼어들 타이밍에만 영어로 한 문장 말하는 개인 사이드킥 도구가 아니라, Linear/Vercel형 개발자 대시보드를 그대로 복제했다.
 
-#### 방향 C: **Warm Editorial Reader** — 저피로 웜 다크 리더형
-- **컨셉**: 2~4시간 장시간 시청에도 눈 피로를 최소화하는 웜 차콜(`#181715` / `#211F1C`) + 앰버 액센트(`#E5A94C`) + `Noto Sans KR` 타이포그래피.
-- **핵심 변화**: Discord의 차가운 블루-그레이와 의도적으로 색 온도를 분리해 곁눈으로 볼 때 두 창이 섞이지 않게 함. 상단 기록은 넉넉한 행간과 크림 화이트(`#F3EFE6`) 번역, 하단은 한 톤 올라온 웜 시트 위에 여유로운 답변 카드 3장을 배치.
-- **장점**: 장시간 가독성과 시각적 고급감이 뛰어나고, Discord 창과의 영역 구분이 가장 분명함.
-- **단점/대가**: 패딩이 넉넉해 한 화면에 보이는 자막 문장 수가 방향 A/B보다 적고, `Noto Sans KR`은 Windows 기본 내장 글꼴이 아니므로 다른 PC에서는 폴백 처리가 필요(현재 PC에는 `NotoSansKR-VF.ttf` 설치 확인됨).
+| 1차에서 드러난 구체적 결함 (근거: 1차 스크린샷 및 `craft-floor.md` / `frontend-design` 대조) | 해당 안 | 왜 "별로"로 느껴지는가 |
+|---|---|---|
+| **영구 50:50 분할 골격** (`ui-demo-idle.png`, `mock-a-idle.png`) | 현재 UI, R1 A·B·C 전부 | 방송을 듣는 90%의 대기 시간에도 하단 45%가 거대한 빈 상자로 남아 자막 영역을 절반으로 갉아먹음 |
+| **동일 크기의 1px 박스형 SaaS 카드 3장** (`mock-a/b/c`) | R1 A·B·C 전부 | 즉시 소리 내어 읽을 발화 대본을 "선택지 카드 UI"로 포장해 시선 스캔 속도를 늦추고 전형적 AI 템플릿 인상을 줌 |
+| **컬러 좌측 액센트 스트라이프 (>1px)** (`mock-a-done.png` 파랑/빨강/노랑 3px 바) | R1 A | `craft-floor.md`가 명시적으로 거부하는 대표 AI 알림 카드 클리셰 |
+| **ALL-CAPS 상태 필·배지 + 모노스페이스 가운뎃점 푸터** (`LIVE · ...`, `PIN`, `세션 $0.012 · 오늘 $0.048 · ~$0.34/h \| 번역 312 · 42.1k/11.8k`) | R1 A·B·C | `frontend-design`이 지목한 AI-slop 5번 패턴 그대로. 방송 시청 중 상시 띄울 필요 없는 DevOps 텔레메트리가 화면 상·하단을 봉쇄 |
+| **서버 로그형 자막 목록** (매 행 가로 구분선 + 반복 `HH:MM:SS` 시각) | 현재 UI, R1 A·B·C | 사람 대화가 아니라 로그 뷰어처럼 보이고, 최신 발화에 시선이 자연스럽게 모이지 않음 |
+| **흰 기본 Win32 타이틀바 + 깨진 빈 아이콘 + 360px 최소 크기 붕괴** (`diag-current-minsize.png`) | 현재 UI | 다크 UI 상단에 흰 띠가 번쩍이며, 360px 폭에서 비용이 `단가 없는 모델 제\n외` 3줄로 찢어짐 |
 
-### 2.2 3개 방향 비교표
+### 1.2 Nielsen's 10 Heuristics 평가 (독립 Assessment A, /40)
 
-| 항목 | 방향 A: Studio Cue (**추천**) | 방향 B: Compact HUD | 방향 C: Warm Editorial Reader |
+| # | Heuristic | 현재 UI | R1 A (기각) | R1 C (기각) | 핵심 결함 근거 |
+|---|---|---:|---:|---:|---|
+| 1 | Visibility of System Status | 2 | 3 | 1 | 현재 UI는 배너가 자막 침범; R1-C는 연결 상태 자체를 제거 |
+| 2 | Match System / Real World | 1 | 2 | 2 | `토큰 42,150/11,820`, `PIN`, `[#0012]` 등 내부 개발자 어휘 노출 |
+| 3 | User Control & Freedom | 1 | 1 | 1 | 답변 패널을 접거나 닫아 자막 전체를 보는 탈출구 없음 |
+| 4 | Consistency & Standards | 1 | 2 | 2 | 현재 UI 흰 타이틀바 충돌; R1-C는 단축키 힌트 누락 |
+| 5 | Error Prevention | 1 | 2 | 2 | 360px 최소 창에서 비용 3줄 붕괴 및 자막 클리핑 |
+| 6 | Recognition vs. Recall | 2 | 2 | 1 | R1-C에서 `Ctrl+Alt+R` 단축키 힌트 소실 |
+| 7 | Flexibility & Efficiency | 2 | 2 | 2 | 발화 후 빠르게 접기 / 빠른 시선 고정 장치 부재 |
+| 8 | Aesthetic & Minimalist | 1 | 1 | 2 | Idle 시 40% 공백 + 박스 카드·상단바·푸터 과밀 |
+| 9 | Error Recovery | 1 | 1 | 1 | `(번역 실패)`만 표시, 복구 안내 없음 |
+| 10 | Help & Documentation | 1 | 1 | 1 | 대기 문구 1줄 외 맥락 안내 부재 |
+| **Total** | | **13/40 (Poor)** | **17/40 (Poor)** | **15/40 (Poor)** | **부분 다듬기가 아닌 뼈대 전면 재설계 필요** |
+
+- **인지 부하(Cognitive Load)**: 8개 항목 중 6개 실패(동시 처리 시각 요소 7~9개로 작업기억 한계 ≤4 초과).
+- **C가 "일단은 낫긴 했던" 이유에 대한 W5의 가설 *(사용자 미확인 — 단정 금지)***:
+  - 가설 ① 차가운 블루-슬레이트 대신 따뜻한 차콜 톤이 Discord 옆에서 눈을 덜 찔렀을 가능성.
+  - 가설 ② A의 상단 `LIVE`/`PIN` 바, 좌측 3px 컬러 바, 사각 `[1][2][3]` 배지가 빠져 표면 소음이 줄었을 가능성.
+  - 가설 ③ `Noto Sans KR` 글꼴과 더 넉넉한 여백이 `Malgun Gothic`보다 정돈되어 보였을 가능성.
+  - **그럼에도 기각된 이유**: 50:50 영구 분할 + 박스 카드 3장 + 가운뎃점 푸터라는 SaaS 골격은 그대로였고, 단축키 힌트·연결 상태까지 빠져 실용성마저 떨어졌다.
+
+---
+
+## 2. 2차 재설계 후보 3안 (뼈대·크롬·정보 구조가 서로 다름)
+
+`impeccable concept-seed --scope direction --mode operate` 실행 결과(시드 키 `b193fec7`, **Assigned Index #4**)와 도전자 6종의 교차 평가에서 도출된 3대 규율 — ① **인플레이스 라이브 스포트라이트**(Challenger #1), ② **액션 전용 단일 액센트**(Challenger #3), ③ **색 배지 대신 명도·헤어라인으로 상태 표현**(Challenger #6) — 및 `game-ui-frontend`의 **플레이필드 보호 원칙**을 반영해 **뼈대부터 완전히 다른 3개 후보**를 설계했다.
+
+### 한눈에 보는 2차 비교 이미지 (사용자 우선 검토용)
+- **3안 나란히 비교 (`답변 완료 · 150% DPI`)**: `C:\Users\user\source\evidence\rtt\ui-plan\r2\r2-compare.png`
+- **앱 아이콘 3안 (`logo-design` 16/32/64px 검증)**: `C:\Users\user\source\evidence\rtt\ui-plan\r2\logo-concepts.png`
+
+---
+
+### 후보 R2-1 (추천안): **Cue Sheet** — 투-포스처(Two-Posture) 웜 텔레프롬프터 시트
+> **한 문장 관점(POV)**: *"듣는 시간(90%)에는 자막이 창 전체를 부드럽게 채우고, 말할 타이밍(10%)에만 보더 없는 텔레프롬프터 큐 시트가 올라와 0.5초 만에 영어로 읽고 접는다."*
+
+- **1차 C에서 끌어올린 점 + 뼈대 혁신**:
+  - **C의 따뜻함·여유 계승**: 웜 에스프레소 캔버스(`#151412`) + 상승 시트(`#1F1D1A`) + `Noto Sans KR` + 단일 액션 앰버(`#E5A243`).
+  - **영구 50:50 분할 폐기 → 이중 자세(Two-Posture)**:
+    - **대기(Listening) 자세**: 자막이 창의 **88%**를 점유하고, 하단에는 빈 상자 대신 50px 단일 액션 도크(`● 오늘 $0.048` + `답변 추천 Ctrl+Alt+R`)만 둔다.
+    - **발화(Speaking) 자세**: `Ctrl+Alt+R` 시 상단 모서리가 둥근(`14px`) **Cue Sheet**가 내용 높이에 맞게 올라온다(`Done`은 ~56%, `Generating`/`Failed`는 컴팩트 `148px`). 우상단 접기 화살표(또는 `Esc`)로 즉시 대기 자세 복귀.
+  - **SaaS 카드 3장·좌측 컬러바·DevOps 푸터 전면 철거**: 답변 3개는 박스 없이 1px 헤어라인과 여유로운 행간, 크고 선명한 **14.5px Bold 영어(`#FAF7F0`)** + 조용한 **12px 한국어(`#A69E92`)**로 배치. 자막은 **3단 시간 감쇠(Recency Fade)**로 최신 문장에 자연스럽게 시선을 모으고, 반복 타임스탬프와 행 구분선을 없앴다.
+  - **크롬**: 네이티브 Win11 DWM 웜 다크 타이틀바(`#151412`) + `logo-a.svg` (Echo Bars, 16px 검증).
+
+### 후보 R2-2: **Whisper Ribbon** — 프레임리스 시네마 자막 오버레이
+> **한 문장 관점(POV)**: *"창이라는 존재감을 지워 Discord 옆에 떠 있는 영화 자막 리본처럼 두고, 끼어들 때만 발화 웰이 조용히 겹쳐 뜬다."*
+
+- **뼈대·크롬·정보 구조 혁신 (`game-ui-frontend` 적용)**:
+  - **프레임리스(`no-frame: true`)**: OS 타이틀바·상단 헤더·하단 푸터를 모두 없애고, 최상단 26px 가장자리에 상태 점·`$0.048`·미니 벡터 창 제어(`—`, `×`)만 둔다.
+  - **한국어 우선 시네마 자막 순서**: 영어 위에 한글이 아니라, **큰 한국어 자막(15px)**을 최전면에 놓고 영문 원문(`11.5px`)을 바로 아래에 속삭이듯 배치. 3단 명도 감쇠 적용.
+  - **대기 vs 발화**: 대기 시 90% 이상 순수 자막 리본 + 하단 중앙 플로팅 세이지-틸(`#2DD4BF`) 알약 버튼(`답변 추천 Ctrl+Alt+R`). 발화 시 단일 매트 다크 웰(`#161B1F`, 중첩 카드 0개)이 하단에 떠서 3개 발화문을 제시.
+  - **트레이드오프**: `no-frame: true`이므로 Windows 11 네이티브 리사이즈/Snap을 되살리려면 Win32 `WM_NCHITTEST` 구현 비용이 추가된다.
+
+### 후보 R2-3: **Live Stage** — 3단 고정 포커스 통역 모니터
+> **한 문장 관점(POV)**: *"지나간 기록은 위로 조용히 흘려보내고, 지금 말하는 '현재 한 문장'을 중앙의 대형 포커스 스테이지에 고정해 곁눈 한 번으로 현재 맥락과 답변 3개를 한눈에 잡는다."*
+
+- **뼈대·정보 구조 혁신 (2분할 → 3단 고정 포커스)**:
+  - **Tier 1 (상단)**: 지나간 과거 맥락만 저명도·소형으로 스크롤(현재 문장과 중복 없음).
+  - **Tier 2 (중앙 고정 포커스 스테이지 `#1A1F1C`)**: 지금 들리는 단 한 문장이 항상 화면의 정확히 같은 높이에서 **15.5px 굵은 한국어(`#F5F2EB`) + 12.5px 영어**로 고정 표시(상단 1px 세이지 헤어라인으로 라이브/확정 상태 구분).
+  - **Tier 3 (하단 직결 답변 스트립)**: 포커스 스테이지가 곧 대상 문장 역할을 겸하므로 **대상 문장 중복 인용이 0건**! 바로 아래에 3개 답변이 이어져 "지나간 맥락 → 지금 들은 말 → 바로 할 말 3개"가 하나의 수직 시선으로 완성된다.
+  - **크롬·색**: 네이티브 Win11 DWM 딥 그라파이트-파인 타이틀바(`#121513`) + `logo-c.svg` (Cue R 모노그램, 16px 검증) + 단일 세이지 액션(`#7CC49E`).
+
+### 2.1 2차 후보 3안 비교표
+
+| 항목 | **R2-1: Cue Sheet (추천)** | R2-2: Whisper Ribbon | R2-3: Live Stage |
 |---|---|---|---|
-| **창 크롬** | 네이티브 + Win32 DWM 다크 타이틀바 + SVG 아이콘 | 프레임리스(`no-frame: true`) + 커스텀 28px 바 | 네이티브 + Win32 DWM 웜 다크 타이틀바 + SVG 아이콘 |
-| **색 온도·액센트** | 쿨 슬레이트(`#111318`/`#151820`) + 블루(`#2563EB`)/앰버(`#F5B942`) | 딥 차콜(`#0D0F13`) + 시안(`#22D3EE`) | 웜 차콜(`#181715`/`#211F1C`) + 앰버(`#D99026`) |
-| **글꼴 조합** | `Malgun Gothic` + `Segoe UI` + `Cascadia Mono` | `Malgun Gothic` + `Segoe UI` + `Cascadia Mono` | `Noto Sans KR` + `Cascadia Mono` |
-| **자막 밀도 (520×620)** | 높음 (5~6문장 + 3장 카드 무스크롤) | 매우 높음 (6~7문장 + 3행 리스트) | 보통 (4~5문장 + 3장 카드 무스크롤) |
-| **Windows 11 Snap/리사이즈** | 네이티브 100% 유지 | Win32 `WM_NCHITTEST` 직접 구현 필요 | 네이티브 100% 유지 |
-| **실측 Working Set (300행)** | **37.66 MB** (Private 10.02 MB) | **37.49 MB** (Private 10.20 MB) | **37.82 MB** (Private 10.15 MB) |
-| **구현 난이도 / 위험** | 낮음~보통 (계약 변경 0건 가능) | 높음 (프레임리스 Win32 엣지 케이스) | 낮음~보통 (계약 변경 0건 가능) |
-
-### 2.3 추천 근거 (왜 방향 A인가)
-
-1. **가독성과 정보 밀도의 최적 균형**: 기본 `520×620`에서 상단 최근 발화 5개(완료·실패·진행·열림 포함)와 하단 대상 문장 + 답변 3장이 **단 한 줄의 잘림도 없이** 동시에 표시된다.
-2. **네이티브 완성도와 낮은 구현 위험**: Win32 DWM 4개 속성만으로 흰 타이틀바 문제를 0ms·~0MB 비용으로 해결하면서 Windows 11 Snap·그림자·리사이즈·단일 실행을 모두 유지한다.
-3. **최소 창 크기(`360×300`) 대응력**: 430px 미만 브레이크포인트에서 키캡·토큰 통계를 깔끔히 접어 좁은 창에서도 레이아웃이 깨지지 않는다.
-4. **향후 확장 여지**: 취향에 따라 방향 C의 웜 팔레트나 `Noto Sans KR` 글꼴은 추후 테마/글꼴 토큰 교체만으로 손쉽게 얹을 수 있다(사용자 결정 Q1·Q2).
+| **핵심 구조** | **이중 자세**(대기 88% 자막 → 발화 시 상승 큐 시트) | **프레임리스 시네마 리본** + 플로팅 답변 웰 | **3단 고정 포커스**(과거 → 중앙 현재 문장 → 직결 답변) |
+| **창 크롬** | 네이티브 Win11 DWM + `Echo Bars` 아이콘 | 프레임리스(`no-frame: true`) + 벡터 미니 제어 | 네이티브 Win11 DWM + `Cue R` 아이콘 |
+| **색 온도·액션색** | 웜 에스프레소(`#151412`/`#1F1D1A`) + 앰버(`#E5A243`) | 스모크 차콜(`#0F1215`) + 세이지-틸(`#2DD4BF`) | 딥 그라파이트-파인(`#121513`/`#1A1F1C`) + 세이지(`#7CC49E`) |
+| **자막 순서** | 영문(위, 12px) → 한글(아래, 14.5px) + 시간 감쇠 | **한글(위, 15px) → 영문(아래, 11.5px)** + 3단 감쇠 | 과거(위) → **중앙 고정 현재 문장(15.5px)** |
+| **대기(Idle) 시 자막 비율** | **~88%** (50px 하단 도크) | **~90%** (플로팅 알약) | **~75%** (과거 + 고정 포커스 스테이지 + 48px 바) |
+| **답변 표현** | 보더리스 텔레프롬프터 3행 + 1px 헤어라인 | 단일 매트 웰 안 3행(중첩 카드 0개) | 포커스 스테이지 직결 3행(대상 문장 중복 없음) |
+| **Win11 Snap/리사이즈** | 네이티브 100% 유지 | `WM_NCHITTEST` 추가 구현 필요 | 네이티브 100% 유지 |
+| **실측 Working Set (300행)** | **38.37 MB** (Private 10.36 MB) | **37.29 MB** (Private 9.57 MB) | **37.22 MB** (Private 9.60 MB) |
+| **실측 Idle CPU (1코어)** | **0.00%** | **0.10%** | **0.21%** |
 
 ---
 
-## 3. 목업 및 메모리·CPU 실측 결과
+## 3. 2차 목업 목록, 앱 아이콘 검증 및 메모리·CPU 실측
 
-### 3.1 프로토타입 위치 및 재현 방법
+### 3.1 2차 목업 이미지 전체 (`C:\Users\user\source\evidence\rtt\ui-plan\r2\`, 150% DPI)
 
-- 독립 프로토타입 crate: `probes/ui-mock/` (자체 `[workspace]`, 루트 workspace·`Cargo.lock`·`crates/` 미접촉)
-- 슬린트 구성: `slint 1.19.1` (`std`, `backend-winit`, `renderer-software`, `compat-1-18`) + `windows 0.62.2` (`Win32_Graphics_Dwm` 포함), Release 프로필(`lto = true`, `strip = true`), 바이너리 크기 **12,607,488 bytes (12.02 MiB)**
-- 캡처·측정 일괄 재현:
-  ```powershell
-  Set-Location -LiteralPath 'C:\Users\user\source\RTT\.worktrees\w5\probes\ui-mock'
-  cargo build --release
-  .\capture_and_measure.ps1
-  ```
+| 후보 | 상태 | 해상도 | 절대 경로 |
+|---|---|---:|---|
+| **전체 비교** | **3안 답변 완료 나란히 비교** | 2574×1286 | `C:\Users\user\source\evidence\rtt\ui-plan\r2\r2-compare.png` |
+| **앱 아이콘** | **3안 16/32/64px 검증 시트** | — | `C:\Users\user\source\evidence\rtt\ui-plan\r2\logo-concepts.png` |
+| **R2-1 Cue Sheet** | 답변 완료 (상승 큐 시트) | 802×986 | `C:\Users\user\source\evidence\rtt\ui-plan\r2\r2-1-cuesheet-done.png` |
+| **R2-1 Cue Sheet** | 대기 (88% 전면 자막 + 50px 도크) | 802×986 | `C:\Users\user\source\evidence\rtt\ui-plan\r2\r2-1-cuesheet-idle.png` |
+| **R2-1 Cue Sheet** | 생성 중 (컴팩트 148px 시트 + 연결 중) | 802×986 | `C:\Users\user\source\evidence\rtt\ui-plan\r2\r2-1-cuesheet-streaming.png` |
+| **R2-1 Cue Sheet** | 복합 경고 (`Lost` + `Notice` + `Reply::Failed`) | 802×986 | `C:\Users\user\source\evidence\rtt\ui-plan\r2\r2-1-cuesheet-alert.png` |
+| **R2-1 Cue Sheet** | 최소 크기 (`360×300`) | 562×506 | `C:\Users\user\source\evidence\rtt\ui-plan\r2\r2-1-cuesheet-minsize.png` |
+| R2-2 Whisper Ribbon | 답변 완료 (플로팅 매트 웰) | 780×930 | `C:\Users\user\source\evidence\rtt\ui-plan\r2\r2-2-whisper-done.png` |
+| R2-2 Whisper Ribbon | 대기 (90% 시네마 리본 + 플로팅 알약) | 780×930 | `C:\Users\user\source\evidence\rtt\ui-plan\r2\r2-2-whisper-idle.png` |
+| R2-2 Whisper Ribbon | 복합 경고 (`Lost` + `Notice` + `Failed`) | 780×930 | `C:\Users\user\source\evidence\rtt\ui-plan\r2\r2-2-whisper-alert.png` |
+| R2-2 Whisper Ribbon | 최소 크기 (`360×300`) | 540×450 | `C:\Users\user\source\evidence\rtt\ui-plan\r2\r2-2-whisper-minsize.png` |
+| R2-3 Live Stage | 답변 완료 (3단 직결 스테이지) | 802×986 | `C:\Users\user\source\evidence\rtt\ui-plan\r2\r2-3-livestage-done.png` |
+| R2-3 Live Stage | 대기 (과거 + 중앙 라이브 스테이지) | 802×986 | `C:\Users\user\source\evidence\rtt\ui-plan\r2\r2-3-livestage-idle.png` |
+| R2-3 Live Stage | 복합 경고 (`Lost` + `Notice` + `Failed`) | 802×986 | `C:\Users\user\source\evidence\rtt\ui-plan\r2\r2-3-livestage-alert.png` |
+| R2-3 Live Stage | 최소 크기 (`360×300`) | 562×506 | `C:\Users\user\source\evidence\rtt\ui-plan\r2\r2-3-livestage-minsize.png` |
 
-### 3.2 렌더링 목업 이미지 목록 (`C:\Users\user\source\evidence\rtt\ui-plan\`)
+### 3.2 앱 아이콘 16px 검증 (`logo-design` skill 적용)
 
-| 구분 | 상태 / 시나리오 | 해상도 (150% DPI) | 절대 경로 |
-|---|---|---|---|
-| 현재 UI 진단 | 최소 크기(360×300) 깨짐 확인 | 562×506 | `C:\Users\user\source\evidence\rtt\ui-plan\diag-current-minsize.png` |
-| 현재 UI 진단 | 복합 배너(Lost + Notice) 확인 | 802×986 | `C:\Users\user\source\evidence\rtt\ui-plan\diag-current-banners.png` |
-| **방향 A (추천)** | **정상 LIVE + 기록 4상태 + 답변 3카드 완료** | 802×986 | `C:\Users\user\source\evidence\rtt\ui-plan\mock-a-done.png` |
-| **방향 A (추천)** | **답변 Idle 안내 카드 + `↓ 최신 자막` 플로팅 버튼** | 802×986 | `C:\Users\user\source\evidence\rtt\ui-plan\mock-a-idle.png` |
-| **방향 A (추천)** | **연결 중 배너 + 답변 `Generating` 스트리밍 + 버튼 로딩** | 802×986 | `C:\Users\user\source\evidence\rtt\ui-plan\mock-a-streaming.png` |
-| **방향 A (추천)** | **복합 경고(Lost + 닫기 가능 Notice + 단축키 실패 + Reply Failed + 오류/중간번역 꺼짐)** | 802×986 | `C:\Users\user\source\evidence\rtt\ui-plan\mock-a-alert.png` |
-| **방향 A (추천)** | **최소 크기(360×300) 반응형 축약** | 562×506 | `C:\Users\user\source\evidence\rtt\ui-plan\mock-a-minsize.png` |
-| **방향 B (HUD)** | **프레임리스(`no-frame: true`) + IRC 좌측 시각 컬럼 + 콤팩트 답변** | 780×930 | `C:\Users\user\source\evidence\rtt\ui-plan\mock-b-hud.png` |
-| **방향 C (Warm)** | **웜 다크 DWM 타이틀바 + `Noto Sans KR` + 여유로운 리더 시트** | 802×986 | `C:\Users\user\source\evidence\rtt\ui-plan\mock-c-warm.png` |
+`logo-design`의 라이브러리 조사(`search_library.py --subject speech/wave`)로 클리셰(말풍선 100%, 파랑 40.7%)를 회피하고 3개 기하 마크를 256×256 정수 그리드·플랫 3색·`<text>` 0개로 제작했다.
+- `svg_audit.py` 결과: `logo-a.svg` (Echo Bars), `logo-b.svg` (Relay), `logo-c.svg` (Cue R) **3종 모두 100/100 (이슈 0건)**.
+- Chrome 16×16 / 32×32 / 64×64 실렌더링(`logo-concepts.png`) 육안 판정:
+  - **Logo A (`Echo Bars`)**: 16px에서도 44u 두께의 상·하 어긋난 두 바가 또렷하게 식별됨(R2-1 적용).
+  - **Logo C (`Cue R`)**: 16px 타이틀바에서 앰버 다리가 달린 기하 `R`이 즉각 "RTT"로 읽힘(R2-3 적용).
+  - Logo B (`Relay`): 16px에서 중앙 대각 노치가 미세하게 뭉개져 보류.
 
-### 3.3 새 기능별 메모리·CPU 실측 (`scripts\measure.ps1`)
+### 3.3 메모리·CPU 실측 (`scripts\measure.ps1`) 및 글꼴 라이선스·비용 분석
 
-각 변형을 **Release 빌드 + 기록 300행 적재 + 520×620 창 표시** 상태에서 2초 안정화 후 `scripts\measure.ps1 -DurationSeconds 15 -IntervalSeconds 1`로 실측했다.
+모든 후보는 `probes/ui-mock/` Release 빌드(`lto = true`, `strip = true`, `slint 1.19.1` software renderer)에서 **기록 300행 적재 + `520×620` 표시** 상태로 2초 안정화 후 `scripts\measure.ps1 -DurationSeconds 15 -IntervalSeconds 1`을 실행했다.
 
-| 대상 | 도입한 새 기능 | Working Set 평균 / 최대 (MB) | Private Bytes 평균 (MB) | CPU 평균 (1코어 %) | G-UI 기준선(35.59 MB) 대비 | 측정 CSV |
+| 대상 | 도입한 새 기능 | Working Set 평균 / 최대 (MB) | Private Bytes 평균 (MB) | CPU 평균 (1코어 %) | G-UI 기준(35.59 MB) 대비 | 측정 CSV |
 |---|---|---:|---:|---:|---:|---|
-| 기준선 (`probes/g-ui`, W3 보고) | 단일 `Malgun Gothic`, 흰 기본 타이틀바, 아이콘 없음 | 35.59 / — | 9.64 | 0.078% | 0.00 MB | `reports/W3-G-UI.md` |
-| **방향 A (`Studio Cue`)** | DWM 다크 타이틀바 + SVG 아이콘(`@image-url`) + 3글꼴(`Malgun Gothic`/`Segoe UI`/`Cascadia Mono`) + 카드/테두리 + `drop-shadow` 지원 | **37.66 / 37.66** | **10.02** | **0.21%** *(δCPU 0.0312s)* | **+2.07 MB** | `C:\Users\user\source\evidence\rtt\ui-plan\measure-dir-a-studio-cue.csv` |
-| **방향 B (`Compact HUD`)** | 프레임리스(`no-frame: true`) + 커스텀 타이틀바 + 3글꼴 | **37.49 / 37.50** | **10.20** | **0.00%** *(δCPU 0.0000s)* | **+1.90 MB** | `C:\Users\user\source\evidence\rtt\ui-plan\measure-dir-b-compact-hud.csv` |
-| **방향 C (`Warm Reader`)** | DWM 웜 다크 타이틀바 + SVG 아이콘 + **`Noto Sans KR` 가변 글꼴** + `Cascadia Mono` | **37.82 / 37.82** | **10.15** | **0.10%** *(δCPU 0.0156s)* | **+2.23 MB** | `C:\Users\user\source\evidence\rtt\ui-plan\measure-dir-c-warm-reader.csv` |
+| 기준선 (`probes/g-ui`) | 단일 `Malgun Gothic`, 흰 타이틀바, 아이콘 없음 | 35.59 / — | 9.64 | 0.078% | 0.00 MB | `reports/W3-G-UI.md` |
+| **R2-1 `Cue Sheet`** | DWM 웜 다크 타이틀바 + `logo-a.svg` + `Noto Sans KR` + `Segoe UI` + Slint `Path` 벡터 아이콘 + 둥근 상승 시트 + `drop-shadow`(점프 버튼) | **38.37 / 38.38** | **10.36** | **0.00%** *(δCPU 0.0000s)* | **+2.78 MB** | `C:\Users\user\source\evidence\rtt\ui-plan\r2\measure-r2-1-cuesheet.csv` |
+| **R2-2 `Whisper Ribbon`** | 프레임리스(`no-frame: true`) + 벡터 창 제어 + `Noto Sans KR` + 플로팅 웰 + `drop-shadow` | **37.29 / 37.30** | **9.57** | **0.10%** *(δCPU 0.0157s)* | **+1.70 MB** | `C:\Users\user\source\evidence\rtt\ui-plan\r2\measure-r2-2-whisper.csv` |
+| **R2-3 `Live Stage`** | DWM 딥 그라파이트 타이틀바 + `logo-c.svg` + 3단 레이아웃 + `Noto Sans KR` | **37.22 / 37.23** | **9.60** | **0.21%** *(δCPU 0.0312s)* | **+1.63 MB** | `C:\Users\user\source\evidence\rtt\ui-plan\r2\measure-r2-3-livestage.csv` |
 
-- **핵심 결론**:
-  - 방향 A·B·C 모두 **37.5~37.8 MB**로 60 MB 상한 대비 **22 MB 이상 여유**를 유지했다.
-  - DWM 다크 타이틀바 + SVG 아이콘 + 다중 글꼴(심지어 `Noto Sans KR` 가변 글꼴 포함) 추가 비용은 모두 합쳐 **약 +2.1~2.2 MB** 수준이다.
-  - 유휴 CPU는 0.00%~0.21%로 코어 1개 기준 3% 상한에 비해 무시 가능한 수준이다.
-- **미검증 항목 (솔직 표기)**:
-  - 방향 A의 **2,000행 + 20Hz 스트레스 갱신** 시 Working Set·CPU, **최소화 상태** 10초 CPU, **Acrylic/Mica 반투명 배경** 적용 시 메모리·CPU, **GPU 렌더러(FemtoVG/Skia)** 전환 시 메모리 영향은 이번 프로토타입에서 재지 않았으므로 **미검증**이다. (반투명·GPU 렌더러는 본 추천안에서 사용하지 않는다.)
+- **글꼴 파일 내장 여부 및 라이선스 분석**:
+  - `NotoSansKR-VF.ttf` (Google Noto Sans KR, **SIL Open Font License 1.1**, 상업·개인·재배포 무료)는 이 PC의 `C:\Windows\Fonts\NotoSansKR-VF.ttf`에 이미 설치되어 있으며 파일 크기가 **10.42 MB (`10,415,532 bytes`)**다.
+  - 이를 바이너리에 내장(`import "./fonts/..."`)하면 `rtt.exe` 크기가 ~11 MB → ~21.5 MB로 거의 2배 늘어나고 내장 버퍼만큼 메모리도 증가한다. 반면 Slint `fontique` 시스템 글꼴 경로로 `"Noto Sans KR"`을 지정하면 **바이너리 증가 0 bytes, Working Set 증가 ~+0.2~0.8 MB**로 동일한 렌더링을 얻으며, 미설치 PC에서는 Windows 기본 `"Malgun Gothic"`으로 자동 폴백된다. 따라서 **내장하지 않고 시스템 `Noto Sans KR` 우선 + `Malgun Gothic` 폴백**을 채택한다. (`Segoe UI`, `Cascadia Mono` 역시 Windows 기본 제공; `Cascadia Mono`는 SIL OFL 1.1.)
 
 ---
 
-## 4. 추천안(방향 A: Studio Cue) 상세 명세
+## 4. 추천안(`R2-1 Cue Sheet`) 상세 명세 및 추천 근거
 
-다른 작업자(W3 등)가 이 장만 보고 구현을 완료할 수 있도록 모든 수치·토큰·상태·동작을 명시한다.
+### 4.1 왜 R2-1 `Cue Sheet`를 추천하는가
+1. **실제 사용 시간의 90%(듣기)를 해방**: 대기 시 거대한 빈 답변 영역을 없애고 88% 전체를 고요한 자막 스트림으로 돌려주어, 작은 사이드킥 창에서도 문맥을 2배 가까이 더 길게 읽을 수 있다.
+2. **발화(10%) 순간의 즉각적 명료성**: `Ctrl+Alt+R` 시 올라오는 보더리스 큐 시트는 박스 테두리 소음 없이 14.5px Bold 영어 3줄만 시선에 꽂히게 하며, 말하고 나면 `Esc` 또는 접기 버튼 하나로 즉시 닫힌다.
+3. **네이티브 Windows 11 완성도 + 최저 구현 위험**: Win11 DWM 다크 타이틀바·Snap·리사이즈·단일 실행(`FindWindowW("RTT")`)을 100% 보존하면서, 계약 변경 0건으로 `crates/rtt-ui` 단독 구현이 가능하고 Working Set은 **38.37 MB**로 60 MB 상한 대비 21.6 MB 여유가 있다.
 
-### 4.1 창 구성과 크롬
+### 4.2 창 구성과 크롬
+- **제목**: `"RTT"` 고정(`rtt-app/src/single_instance.rs` `FindWindowW` 호환 필수).
+- **아이콘**: `ui/logo-a.svg` (Echo Bars; 사용자 선택 Q2에 따라 `logo-c.svg` Cue R 교체 가능).
+- **크기**: 기본 `520×620` 논리 px, 최소 `360×300` 논리 px, `always-on-top: config.always_on_top`.
+- **Win32 DWM 다크 크롬 (`src/chrome.rs` 신설)**: `window.show()` 직후 현재 PID 메인 `HWND`에 아래 4속성 적용(Windows 10 비지원 속성은 오류 무시 폴백):
+  - `DWMWA_USE_IMMERSIVE_DARK_MODE (20)` = `1`
+  - `DWMWA_CAPTION_COLOR (35)` = `0x00121415` (`#151412`)
+  - `DWMWA_BORDER_COLOR (34)` = `0x00202427` (`#272420`)
+  - `DWMWA_TEXT_COLOR (36)` = `0x00C6D0D6` (`#D6D0C6`)
 
-| 속성 | 명세 값 | 비고 |
-|---|---|---|
-| 창 제목 (`title`) | `"RTT"` | **변경 금지** — `rtt-app/src/single_instance.rs`의 `FindWindowW(None, "RTT")`가 정확히 이 제목을 찾는다 |
-| 창 아이콘 (`icon`) | `@image-url("rtt-icon.svg")` (64×64 다크 라운드 사각형 + 3단 자막 바) | 기본 Win32 빈 아이콘 대체 |
-| 기본 논리 크기 | `520px × 620px` | 150% DPI에서 클라이언트 780×930, 프레임 포함 약 802×986 물리 px |
-| 최소 논리 크기 | `360px × 300px` | `window_state.rs` `MIN_WIDTH`/`MIN_HEIGHT` 유지 |
-| 항상 위 (`always-on-top`) | `Config.always_on_top` 반영 (기본 `true`) | 상단 상태 바 우측 `PIN` 배지로 현재 상태 시각화 |
-| 루트 배경 (`background`) | `#111318` | DWM 타이틀바 색과 1:1 일치시켜 경계선 제거 |
-| 프레임 | 네이티브 OS 프레임 유지 (`no-frame: false`) | Windows 11 Snap, 둥근 모서리, 그림자, 리사이즈 100% 유지 |
+### 4.3 레이아웃과 간격 규칙 (이중 자세)
+- **상단 인라인 알림 스트립**: 정상(`SourceStatus::Ready` && `notice == ""`)일 때는 **0px(완전 숨김)**. 비정상 시에만 `padding: 7px 18px` 1~2줄 스트립 표시(우측 벡터 `×`로 `Notice` 닫기 가능).
+- **자막 캔버스 (`#151412`, `vertical-stretch: 1`)**:
+  - 행 패딩: 완료 행 `top: 8px, bottom: 9px, left/right: 20px`(좁은 창 `14px`), 진행 중(`Open`/`Translating`) 행 `top: 10px, bottom: 11px`, 행간 구분선 **없음**.
+  - `Open`/`Translating` 행만 `#1D1B17` 배경 + 5px 앰버 점으로 라이브 엣지 표시(좌측 컬러 세로바 금지).
+  - 타임스탬프(`HH:MM:SS`, `Cascadia Mono 10px`): 매 행 반복하지 않고 라이브(`Open`) 또는 `Failed` 행 우상단에만 표시(또는 60초 이상 침묵 간격 시만 표시).
+  - 스크롤 업(`!at_bottom`) 시 우하단(`right: 14px, bottom: 10px`)에 `108×28px` 플로팅 `↓ 최신 자막` 알약 표시(`drop-shadow-blur: 14px, y: 4px, #000000A0`).
+- **자세 1 — Idle 하단 도크 (`height: 50px`, `#1A1815`)**: 상단 1px `#282520`, 좌측 `6px` 연결 상태 점 + `오늘 $0.048`(클릭 시 세션·시간당·번역·토큰 인라인 상세 토글), 우측 단일 앰버 액션 버튼(`height: 32px, radius: 8px`, `답변 추천  Ctrl+Alt+R`).
+- **자세 2 — Speaking 상승 Cue Sheet (`#1F1D1A`, `border-top-left/right-radius: 14px`, `1px #2E2A24`)**:
+  - 높이 규칙: `Done(Some)`일 때 `clamp(height * sheet_ratio, min_sheet_h, height - min_transcript_h)`(기본 `sheet_ratio = 0.56`, 상단 `34×3px` 핸들 드래그 조절 가능); `Generating` / `Raw` / `Failed`일 때는 컴팩트 `148px`(좁은 창 `132px`)로 자동 축소해 자막 75% 유지.
+  - 내부 본문(`padding: 2px 18px 8px 20px`, 좁은 창 `14px`):
+    - 상단: 대상 문장(`target_en` 12px + `target_ko` 11px) 좌측 + 벡터 접기 화살표(`26×26px`) 우측, 하단 1px `#2D2923`.
+    - 답변 3행: 박스 없음, `padding-y: 10px`(좁은 창 `8px`), 좌측 `14px` 여백에 unboxed 번호(`1`/`2`/`3`), 우측 `14.5px Bold` 영어 + `12px` 한국어, 행 사이 `x: 26px` 1px `#282520` 헤어라인.
+  - 시트 하단 40px 바(`#1A1815`): 좌측 `오늘 $0.048`(경고 시 `오늘 $0.214 · 중간 번역 꺼짐` 앰버 표시), 우측 `새 답변 Ctrl+Alt+R` (`Generating` 중에는 색을 완전히 빼고 `#2C2924` 비활성 `생성 중…`).
 
-**Win32 DWM 다크 크롬 적용 (`crates/rtt-ui/src/chrome.rs` 신설)**
+### 4.4 글꼴·색 토큰·WCAG 대비비
+상세 토큰표와 Python 실측 WCAG 2.1 대비비는 [DESIGN.md](file:///C:/Users/user/source/RTT/.worktrees/w5/DESIGN.md)를 단일 진실 원천으로 사용한다. 핵심 요약:
+- **본문/발화 대비비**: 최신 한국어 번역 **16.33:1 (AAA)**, 발화 영어 답변 **15.72:1 (AAA)**, 라이브 중간 번역 **10.48:1 (AAA)**, 액션 버튼 **8.39:1 (AAA)**, 도크 비용 **4.86:1 (AA)**, 오래된 감쇠 자막 **5.39:1 (AA)**.
+- **3단 시간 감쇠(Recency Fade)**: 목록 끝에서 `0`번째 완료 행 `#F5F1E8` (14.5px 500) → `1~2`번째 `#C7C0B5` (13.5px 400) → `3+`번째 `#918A80` (13.5px 400).
 
-`window.show()` 직후(첫 이벤트 루프 틱 또는 직후 동기 호출) 현재 프로세스(`GetCurrentProcessId`)의 가시 메인 `HWND`를 찾아 아래 4개 속성을 순서대로 적용한다. 모든 호출은 `Result`를 무시(로그만 `debug`)해 Windows 10 구버전이나 비지원 환경에서도 절대 실패하지 않게 한다.
+### 4.5 컴포넌트별 전 상태 문구
+- **`SourceStatus`**: `Ready`(스트립 숨김, 도크 6px 초록 점 `#6BBF8E`) / `Starting`(`라이브 캡션 연결 중…`) / `Lost`(`라이브 캡션이 끊겼습니다. 다시 연결 중…`) / `Unavailable`(`라이브 캡션을 사용할 수 없습니다: {reason}`, 오류 배경 `#291816`).
+- **`EntryState`**: `Done`(번역문) / `Translating`(`{부분번역} …` 또는 `번역 중…`) / `Open`(`번역 중…`) / `Failed`(`번역 실패` 또는 `(번역 실패)`, `#E88A7E`).
+- **`ReplyState`**:
+  - `Idle`: 시트 닫힘 → 50px 도크만 표시(거대 안내 박스 폐지).
+  - `Generating { text }`: 컴팩트 148px 시트 열림, `답변을 만들고 있습니다…` + 스트리밍 누적 텍스트, 버튼 `#2C2924` 비활성 `생성 중…`.
+  - `Done(Some(ReplySet))`: 전체 큐 시트 열림, 대상 문장 + 보더리스 3행.
+  - `Done(None)` (raw): 컴팩트 148px 시트에 `output.raw` 원문 표시.
+  - `Failed { message }`: 컴팩트 148px 시트에 `{message}` (`#F2A89E`) + 복구 안내 `자막이 한 문장 이상 쌓인 뒤 다시 눌러 주세요.` (`#9A9186`).
+- **비용 상세 팝오버/토글**: 평상시는 `오늘 $0.048` 1개만 표시(`unpriced_model_seen`이면 `*` 부여). 사용자가 좌하단 비용을 클릭하면 1줄 상세(`세션 $0.012 · 시간당 ~$0.34 · 번역 312회 · 토큰 42.1k/11.8k`)가 인라인으로 펼쳐지고 다시 클릭하면 접힌다.
 
-| Win32 속성 | 상수 값 | 설정 값 | 비고 |
-|---|---:|---|---|
-| `DWMWA_USE_IMMERSIVE_DARK_MODE` | 20 | `BOOL(1)` (`i32 = 1`) | Windows 10 20H1+ / Windows 11 다크 캡션 활성 |
-| `DWMWA_CAPTION_COLOR` | 35 | `0x00181311` (`RGB(0x11, 0x13, 0x18)`) | Windows 11 타이틀바 배경 `#111318` 통일 |
-| `DWMWA_BORDER_COLOR` | 34 | `0x003D2D26` (`RGB(0x26, 0x2D, 0x3D)`) | Windows 11 1px 외곽 테두리 `#262D3D` |
-| `DWMWA_TEXT_COLOR` | 36 | `0x00E1D5CB` (`RGB(0xCB, 0xD5, 0xE1)`) | Windows 11 타이틀 텍스트 `#CBD5E1` |
-
-*(COLORREF는 리틀엔디언 `0x00BBGGRR` 순서임에 주의.)*
-
-### 4.2 레이아웃과 간격 규칙
-
-루트는 5개 영역의 수직 스택(`VerticalLayout { x: 0px; y: 0px; padding: 0px; spacing: 0px; }`)으로 구성한다.
-
-```text
-┌───────────────────────────────────────────────────────────┐
-│ [OS DWM 다크 타이틀바: 아이콘 + RTT         ─   □   × ] │  ← Win32 네이티브 (#111318)
-├───────────────────────────────────────────────────────────┤
-│ 1. 상단 상태 바 (28px, #111318)                           │  ● LIVE · 라이브 캡션 연결됨    [PIN] [단축키 실패?]
-├───────────────────────────────────────────────────────────┤
-│ 2. 상단 기록 패널 (가변, 기본 split_ratio = 0.49, min 90) │  [Source 배너?] / [Notice 배너?]
-│    배경 #151820, 가상화 ListView                          │  각 항목: EN + 인라인 HH:MM:SS / KO 번역
-│                                              [↓ 최신 자막]│  (at_bottom == false 일 때만 오버레이)
-├────────────────────────── ─── ────────────────────────────┤  3. 스플리터 (10px 히트 영역, 36×3px 그립 알약)
-│ 4. 하단 답변 패널 (가변, min 136px, #13161E)              │  답변 후보 [생성 중?]        [답변 추천 | Ctrl+Alt+R]
-│    ScrollView (width: visible-width - 4px)                │  [대상 문장 앰버 인용 스트립]
-│                                                           │  [1] 영어(Bold) / 한국어  (카드 × 3)
-├───────────────────────────────────────────────────────────┤
-│ 5. 최하단 텔레메트리 푸터 (24px, #0E1015)                 │  세션 $0.012 · 오늘 $0.048 · ~$0.34/h   번역 312 · 42.1k/11.8k
-└───────────────────────────────────────────────────────────┘
-```
-
-| 영역 / 요소 | 수치 명세 |
-|---|---|
-| 상단 상태 바 | 높이 `28px`, 좌우 패딩 `12px`, 하단 `1px` 구분선 `#1F2430` |
-| 기록 행 (`HistoryRow`) | 패딩 `top: 7px, bottom: 8px, left: 12px, right: 12px`, 내부 `spacing: 3px`, 하단 구분선 `1px` (`x: 12px`, `width: parent.width - 24px`, `#1D212D`) |
-| 기록 행 좌측 상태 바 | `x: 0px, y: 4px, width: 2.5px, height: parent.height - 8px, radius: 1.25px` (`Open`/`Translating`/`Failed`에만 표시) |
-| `↓ 최신 자막` 플로팅 버튼 | `width: 106px, height: 26px, radius: 13px`, 우하단 오프셋 `right: 14px, bottom: 10px`, `drop-shadow-blur: 8px, offset-y: 2px, color: #00000088` |
-| 스플리터 | 히트 영역 높이 `10px`, 상하 `1px` 보더 `#222736`, 중앙 그립 `36px × 3px, radius: 1.5px` |
-| 기본 분할 비율 | `DEFAULT_SPLIT_RATIO = 0.49` (`window_state.rs` 기본값; 기존 `window.json`이 있는 사용자는 저장값 유지, `MIN=0.18, MAX=0.82`) |
-| 하단 답변 패널 | 패딩 `left/right: 12px, top/bottom: 6px`, 헤더-본문 `spacing: 6px` |
-| 답변 스크롤 뷰 내부 | `width: reply-scroll.visible-width - 4px`, `alignment: start`, `padding-right: 6px`, `spacing: 6px` |
-| 대상 문장 인용 스트립 | `radius: 6px`, 좌측 `3px` 앰버 바, 패딩 `left: 11px, right: 10px, top/bottom: 5px`, 내부 `spacing: 1px` |
-| 답변 큐 카드 (×3) | `radius: 7px`, 패딩 `left: 9px, right: 10px, top: 6px, bottom: 7px`, 배지-텍스트 `spacing: 9px`, 번호 배지 `20×20px, radius: 5px`, 영/한 `spacing: 1px` |
-| 프라이머리 버튼 | 높이 `28px, radius: 6px`, 패딩 `left: 10px, right: 8px`(좁은 창 `10px`), 텍스트-키캡 `spacing: 7px`, 키캡 높이 `18px, radius: 4px, padding-x: 5px` |
-| 최하단 텔레메트리 푸터 | 높이 `24px`, 좌우 패딩 `10px`, 상단 `1px` 구분선 `#1F2430` |
-
-### 4.3 글꼴·크기·굵기 규칙
-
-Windows 11 기본 내장 글꼴 3종을 역할별로 조합한다(별도 폰트 파일 배포 불필요).
-
-| 역할 | 글꼴 (`font-family`) | 폴백 | 크기 | 굵기 | 비고 |
-|---|---|---|---:|---:|---|
-| 기본/한국어 UI | `"Malgun Gothic"` | 시스템 기본 | 아래 표 | 400 / 700 | `Malgun Gothic`은 Windows에서 400/700만 실재(500 지정 시 400 폴백 실측 확인) |
-| 영문 원문·답변 | `"Segoe UI"` | `"Malgun Gothic"` | 12~13.5px | 400 / 600 / 700 | 영문 자간·소문자 조형이 `Malgun Gothic`보다 월등히 정돈됨 |
-| 시각·비용·번호·키캡 | `"Cascadia Mono"` | `"Consolas"` | 9.5~11px | 400 / 600 / 700 | 고정폭 숫자로 1초마다 비용 갱신 시 좌우 떨림(jitter) 완전 제거 |
-
-**슬롯별 타이포그래피 스케일**
-
-| 슬롯 | 글꼴 | 크기 | 굵기 | 줄바꿈 |
-|---|---|---:|---:|---|
-| 자막 한국어 번역 (주 시선) | `Malgun Gothic` | `13.5px` | `400` | `word-wrap` |
-| 자막 영어 원문 (보조) | `Segoe UI` | `12.5px` | `400` | `word-wrap` |
-| 자막 인라인 시각 (`HH:MM:SS`) | `Cascadia Mono` | `10px` | `400` | 없음(1줄 고정) |
-| 답변 후보 영어 문장 (말할 대본) | `Segoe UI` | `13.5px` | `700` | `word-wrap` |
-| 답변 후보 한국어 뜻 | `Malgun Gothic` | `12px` | `400` | `word-wrap` |
-| 대상 문장 영어 (`target_en`) | `Segoe UI` | `12px` | `600` | `word-wrap` |
-| 대상 문장 한국어 (`target_ko`) | `Malgun Gothic` | `11px` | `400` | `word-wrap` |
-| 섹션 제목 (`답변 후보`) / 버튼 라벨 | `Malgun Gothic` | `12px` | `700` | 없음 |
-| 상단 상태 / 배너 본문 | `Malgun Gothic` | `11~11.5px` | `400` / `600` | 배너 `word-wrap` |
-| 푸터 비용 / 통계 / 키캡 / 번호 | `Cascadia Mono` | `10~11px` | `400` / `700` | 없음 |
-
-*(참고: 사용자가 Q2에서 `Noto Sans KR`을 선택하면 한국어·영문 기본 글꼴을 `"Noto Sans KR"` 400/500/700으로 단일화하고 숫자/메타만 `"Cascadia Mono"`를 유지한다. 프로토타입 실측상 메모리 차이는 +0.16 MB에 불과하다.)*
-
-### 4.4 색 토큰 및 WCAG 2.1 대비비
-
-모든 본문 텍스트는 WCAG 2.1 **AA(4.5:1) 이상**, 핵심 읽기 텍스트는 **AAA(7.0:1) 이상**을 충족한다. *(목업 프로토타입에서 대비비가 낮았던 타임스탬프 `#555E70`(2.72:1)과 푸터 통계 `#6B7280`(3.94:1)은 최종 명세에서 AA 이상인 `#768296`·`#848E9F`로 상향 조정했다.)*
-
-#### 표면·테두리 토큰
-
-| 토큰명 | HEX | 용도 |
-|---|---|---|
-| `surface.chrome` | `#111318` | DWM 타이틀바, 상단 상태 바, 스플리터 배경 |
-| `surface.footer` | `#0E1015` | 최하단 텔레메트리 푸터 배경 |
-| `surface.transcript` | `#151820` | 상단 자막 리스트 캔버스 |
-| `surface.transcript-live` | `#1B2230` | `Open`/`Translating` 활성 자막 행 배경 |
-| `surface.reply-pane` | `#13161E` | 하단 답변 패널 배경 |
-| `surface.card` | `#1A1F2B` | 답변 큐 카드 / Raw 카드 기본 배경 |
-| `surface.card-hover` | `#212736` | 답변 큐 카드 호버 배경 |
-| `surface.card-muted` | `#181C26` | `Idle` / `Generating` 카드 배경 |
-| `surface.target` | `#1E1C16` | 대상 문장 인용 스트립 배경 |
-| `surface.banner-warn` | `#262015` | `Starting` / `Lost` 경고 배너 배경 |
-| `surface.banner-err` | `#2C171B` | `Unavailable` 오류 배너 배경 (`Reply::Failed` 카드 `#2A171B`) |
-| `surface.banner-info` | `#1A2130` | `Notice` 알림 배너 배경 |
-| `border.subtle` | `#1D212D` | 자막 행 간 1px 구분선 |
-| `border.chrome` | `#1F2430` | 상단 바·푸터 경계선 |
-| `border.card` | `#262D3D` | 카드 기본 1px 테두리, DWM 창 외곽선 |
-| `border.card-hover` | `#3B4966` | 카드 호버 1px 테두리 |
-
-#### 텍스트·시맨틱 토큰 및 실측 대비비
-
-| 토큰명 | 전경 HEX | 기준 배경 HEX | WCAG 2.1 대비비 | 등급 | 용도 |
-|---|---|---|---:|:---:|---|
-| `text.ko-done` | `#E8F1FF` | `#151820` | **15.60 : 1** | AAA | 완료된 한국어 번역 (주 시선) |
-| `text.en-done` | `#949EB0` | `#151820` | **6.57 : 1** | AA | 완료된 영어 원문 (보조) |
-| `text.en-live` | `#C5D0E0` | `#1B2230` | **10.22 : 1** | AAA | `Open`/`Translating` 영어 원문 |
-| `text.ko-live` | `#93B4E8` | `#1B2230` | **7.54 : 1** | AAA | `Open`/`Translating` 중간 번역·대기 문구 |
-| `text.failed` | `#FCA5A5` | `#151820` | **9.35 : 1** | AAA | `(번역 실패)` |
-| `text.timestamp` | `#768296` | `#151820` | **4.53 : 1** | AA | 인라인 `HH:MM:SS` *(목업 `#555E70`에서 상향)* |
-| `text.reply-en` | `#F8FAFC` | `#1A1F2B` | **15.74 : 1** | AAA | 답변 후보 영어 문장 (Bold) |
-| `text.reply-ko` | `#93C5FD` | `#1A1F2B` | **9.14 : 1** | AAA | 답변 후보 한국어 뜻 |
-| `text.reply-idx` | `#93C5FD` | `#252E42` | **7.52 : 1** | AAA | 번호 배지 `1` `2` `3` |
-| `text.target-en` | `#FDE08D` | `#1E1C16` | **13.16 : 1** | AAA | 대상 문장 영어 |
-| `text.target-ko` | `#B8B2A2` | `#1E1C16` | **8.05 : 1** | AAA | 대상 문장 한국어 |
-| `text.btn-primary` | `#FFFFFF` | `#2563EB` | **5.17 : 1** | AA | 프라이머리 버튼 라벨 (`hover #3B82F6`, `pressed #1D4ED8`) |
-| `text.keycap` | `#DBEAFE` | `#1E40AF` | **7.15 : 1** | AAA | 버튼 내 단축키 키캡 |
-| `text.cost` | `#5CC98B` | `#0E1015` | **9.23 : 1** | AAA | 푸터 비용 요약 (형광 `#69db7c` 완화) |
-| `text.footer-stats` | `#848E9F` | `#0E1015` | **5.75 : 1** | AA | 푸터 번역 수·토큰 *(목업 `#6B7280`에서 상향)* |
-| `text.footer-warn` | `#FBBF24` | `#0E1015` | **11.40 : 1** | AAA | 푸터 오류·중간 번역 꺼짐 경고 |
-| `text.banner-warn` | `#FDE68A` | `#262015` | **12.97 : 1** | AAA | `Starting` / `Lost` 배너 텍스트 |
-| `text.banner-err` | `#FECACA` | `#2C171B` | **11.65 : 1** | AAA | `Unavailable` 배너 / `Reply::Failed` (`11.74:1`) |
-| `text.banner-info` | `#CBD5E1` | `#1A2130` | **10.85 : 1** | AAA | `Notice` 알림 배너 텍스트 |
-
-### 4.5 컴포넌트별 모든 상태의 모습과 문구
-
-#### (1) 상단 상태 바 & `SourceStatus` 배너
-
-| `SourceStatus` | 상태 도트 색 | 좌측 라벨 문구 | 상단 배너 표시 여부 및 문구 |
-|---|---|---|---|
-| `Ready` | `#34D399` (초록) | `LIVE · 라이브 캡션 연결됨` *(좁은 창: `LIVE`)* | 숨김 (0px) |
-| `Starting` | `#FBBF24` (호박) | `연결 중…` | 경고 배너(`#262015` + 좌측 3px `#F5B942`): `라이브 캡션 연결 중…` |
-| `Lost { .. }` | `#FBBF24` (호박) | `재연결 중…` | 경고 배너(`#262015` + 좌측 3px `#F5B942`): `라이브 캡션이 끊겼습니다. 다시 연결 중…` |
-| `Unavailable { reason }` | `#F87171` (빨강) | `캡션 사용 불가` | 오류 배너(`#2C171B` + 좌측 3px `#F87171`): `라이브 캡션을 사용할 수 없습니다: {reason}` |
-
-- 우측 칩:
-  - `always_on_top == true`: `PIN` 배지(`#1B202C`, 보더 `#262D3D`, 텍스트 `#7C8CA8`)
-  - `hotkey_failed == true`: `단축키 실패` 오류 칩(`#351C21`, 보더 `#6E323C`, 텍스트 `#FCA5A5`)
-
-#### (2) `Notice` 배너
-- `notice_text`가 비어 있지 않으면 `SourceStatus` 배너 바로 아래에 표시(`#1A2130` + 좌측 3px `#60A5FA`).
-- 우측 끝에 `18×18px` 닫기 버튼(`×`)을 두어 사용자가 확인 후 닫을 수 있게 한다(새 `UiUpdate::Notice`가 도착하면 다시 표시, 빈 문자열이면 숨김).
-
-#### (3) 상단 기록 행 (`EntryState` 4상태)
-
-| `EntryState` | 행 배경 / 좌측 바 | 원문 색 | 번역 자리 표시 및 색 |
-|---|---|---|---|
-| `Done` | 투명 / 없음 | `#949EB0` | 번역문 그대로 (`#E8F1FF`, 13.5px) |
-| `Translating` | `#1B2230` / 2.5px `#3B82F6` | `#C5D0E0` | 부분 번역이 있으면 `{부분 번역} …`, 없으면 `번역 중…` (`#93B4E8`) |
-| `Open` | `#1B2230` / 2.5px `#3B82F6` | `#C5D0E0` | 부분 번역이 있으면 `{부분 번역} …`, 없으면 `번역 대기 중…` (`#93B4E8`) |
-| `Failed` | 투명 / 2.5px `#F87171` | `#949EB0` | `(번역 실패)` (`#FCA5A5`) |
-
-- 기록이 0건일 때(초기 빈 화면): 리스트 중앙에 `라이브 캡션 자막을 기다리고 있습니다…` 안내 문구 표시(`#7E8A9E`, 12px).
-
-#### (4) 하단 답변 패널 (`ReplyState` 5경로)
-
-| `ReplyState` | 헤더 배지 | 프라이머리 버튼 상태 | 본문 모습 및 문구 |
-|---|---|---|---|
-| `Idle` | 없음 | 활성 (`#2563EB`): `답변 추천` + 키캡 `Ctrl+Alt+R` | 컴팩트 안내 카드(`#181C26`): 굵은 제목 `마지막 문장에 바로 쓸 영어 답변 3개를 추천합니다` + 보조 문구 `방송을 보다가 말할 타이밍에 {단축키} 또는 위 버튼을 누르세요.` |
-| `Generating { text }` | `생성 중…` 알약(`#1E293B`) | 로딩/비활성(`#243047`, 커서 `default`): `생성 중…` (키캡 숨김, 클릭 무시 — R1과 일관) | 컴팩트 카드(`#181C26`, 보더 `#2A3852`)에 스트리밍 누적 텍스트 표시(빈 문자열이면 `답변 생성 중…`) |
-| `Done(Some(ReplySet))` | 없음 | 활성 | ① 대상 문장 인용 스트립(`#1E1C16`, 좌측 3px `#F5B942`): 영어(`#FDE08D` 12px 600) + 한국어(`#B8B2A2` 11px) ② 번호 배지 `1`·`2`·`3` 큐 카드 3장(`#1A1F2B`): 영어(`#F8FAFC` 13.5px Bold) + 한국어(`#93C5FD` 12px) |
-| `Done(None)` (raw) | 없음 | 활성 | 컴팩트 카드(`#1A1F2B`)에 `output.raw` 원문 표시(`#E2E8F0` 13px) |
-| `Failed { message }` | 없음 | 활성 | 컴팩트 오류 카드(`#2A171B`, 보더 `#5E2831`, 좌측 3px `#F87171`): `오류: {message}` (`#FECACA` 12.5px) |
-
-#### (5) 최하단 텔레메트리 푸터 (`StatsSnapshot`)
-- 좌측(비용, `#5CC98B` 고정폭):
-  - 기본(`width >= 430px`): `세션 $0.012 · 오늘 $0.048 · ~$0.34/h` (`unpriced_model_seen == true`이면 끝에 `*` 부여, 예: `~$0.92/h*` — 긴 문자열 `· 단가 없는 모델 제외`로 인한 줄바꿈 붕괴 방지. 필요 시 툴팁/호버 또는 Notice로 안내)
-  - 좁은 창(`width < 430px`): `$0.012 · 오늘 $0.048` (`unpriced_model_seen`이면 `*`)
-- 우측(통계, `width >= 430px`에서만 표시):
-  - 정상(`errors == 0 && partial_translation_on`): `번역 312 · 42.1k/11.8k` (`#848E9F`, 토큰은 10,000 미만은 천 단위 쉼표 `9,850`, 10,000 이상은 소수 1자리 축약 `42.1k`로 표시해 폭 고정)
-  - 경고 있음(`errors > 0 || !partial_translation_on`): 경고 항목을 `#FBBF24`로 강조 표시(예: `오류 3 · 중간 번역 꺼짐`).
-
-### 4.6 상호작용 명세
-
-- **기존 유지**: 스플리터 드래그, 맨 아래일 때만 자동 따라가기, 버튼/전역 단축키 → `UiCommand::RequestReply`, 창 닫기 → `window.json` 1회 저장 후 `UiCommand::Quit`, 전역 단축키 포커스 미탈취.
-- **추가 제안 (전부 `rtt-ui` 단독 구현 가능, 계약 변경 없음)**:
-  1. **`↓ 최신 자막` 플로팅 점프 버튼** *(강력 추천)*: 사용자가 과거 자막을 보려고 위로 스크롤(`!at_bottom`)했을 때만 우하단에 노출. 클릭 시 `scroll-to-bottom()` 즉시 실행 후 자동 따라가기 재개. *(근거: 현재는 따라가기가 멈췄는지조차 시각 단서가 없고 수동으로 바닥까지 내려야 함.)*
-  2. **`Notice` 배너 닫기(`×`)** *(강력 추천)*: 한 번 표시된 알림이 세션 내내 상단 자막 1줄을 잡아먹는 문제 해소.
-  3. **`Generating` 중 버튼 로딩/비활성 피드백** *(강력 추천)*: 파이프라인 규칙 R1(생성 중 재요청 무시)을 UI에 정직하게 반영.
-  4. **답변 카드 클릭 시 영어 문장 클립보드 복사** *(선택 — Q4)*: 방송 중 말로 하기 애매할 때 Discord 채팅창에 바로 붙여넣는 용도. 클릭 시 Win32 클립보드에 `card.en` 복사 후 1.2초간 카드 번호 배지가 `✓`로 변경.
-  5. **상단 `PIN` 배지 클릭으로 `always-on-top` 임시 토글** *(선택 — Q5)*: 잠깐 다른 창을 전체 화면으로 볼 때 `config.json` 편집 없이 즉시 핀 해제/복원.
-
-### 4.7 150% DPI 및 최소 창 크기(`360×300`) 동작
-
-- **150% DPI**: 모든 좌표·글꼴은 Slint 논리 px(`px`) 기준이며 `winit`이 Per-Monitor DPI v2로 자동 스케일링한다(`520×620` → `802×986`, `360×300` → `562×506` 실측 확인). `1px` 구분선과 `2.5px` 강조 바가 150%에서 뭉개지지 않음을 `mock-a-*.png` 전 이미지에서 확인했다.
-- **반응형 브레이크포인트 (`is-narrow: root.width < 430px`)**:
-  - 상단 상태 바: `LIVE · 라이브 캡션 연결됨` → `LIVE`로 축약.
-  - 프라이머리 버튼: 키캡 배지(`Ctrl+Alt+R`) 숨기고 `답변 추천`만 표시해 버튼 폭 고정.
-  - 하단 푸터: 우측 통계 문자열 숨기고 좌측을 `$0.012 · 오늘 $0.048` 1줄 고정 표시(줄바꿈 0건 — `mock-a-minsize.png` 실증 완료).
-- **최소 높이(`300px`)**: 상단 바 `28` + 스플리터 `10` + 푸터 `24` = 고정 크롬 `62px`, 잔여 `238px`를 기록(`min-top: 90px`)과 답변(`min-bottom: 136px`)에 할당해 양쪽 모두 스크롤 가능하며 어떤 텍스트도 겹치지 않는다.
+### 4.6 상호작용 & 150% DPI / 최소 크기(`360×300`) 동작
+- **새 상호작용 (모두 `rtt-ui` 단독, 계약 변경 0건)**:
+  1. **시트 접기 (`Esc` 키 또는 우상단 `⌄` 버튼)**: 발화 완료 후 1초 만에 88% 전면 자막 모드로 복귀.
+  2. **비용 클릭 상세 토글**: 평상시 텔레메트리 소음 제거 + 필요 시 세션·시간당·번역·토큰 전체 확인 가능.
+  3. **`↓ 최신 자막` 플로팅 점프 버튼** (`!at_bottom` 시 우하단 노출) 및 **`Notice` 닫기(`×`)**.
+  4. **(선택 Q4) 답변 행 클릭 → 영어 문장 클립보드 복사** + 1.2초 `복사됨` 피드백.
+- **`360×300` 반응형 (`is-narrow: root.width < 430px`)**: 좌우 여백 `20px → 14px`, 버튼 내 단축키 힌트 숨김, 영어 답변 `14.5px → 13.5px`, `min_transcript_h: 96px` / `min_sheet_h: 164px`로 축소해 줄바꿈 붕괴 0건(`r2-1-cuesheet-minsize.png` 실증).
 
 ---
 
 ## 5. 계약 영향 분석
 
-### 5.1 Phase 1 (추천 기본 구현): 계약 변경 **0건**
+### 5.1 Phase 1 (추천 기본 범위): 계약 변경 **0건**
+- `crates/rtt-core` (`UiUpdate`, `UiCommand`, `UiSink`, `Config`, `CONTRACT_VERSION`), `rtt-pipeline`, `rtt-store`, `rtt-captions`, `rtt-llm`, `rtt-app`, 루트 `Cargo.toml`, `Cargo.lock`: **변경 없음**.
+- `crates/rtt-ui/Cargo.toml`: 이미 workspace에 있는 `windows = "0.62.2"`에 `"Win32_Graphics_Dwm"` feature만 추가(클립보드 복사 채택 시 `"Win32_System_DataExchange"`, `"Win32_System_Memory"` 추가). 새 외부 crate **0개**.
+- `crates/rtt-ui/` 내부 변경: `ui/main.slint` 전면 개편, `ui/logo-a.svg`(또는 `logo-c.svg`) 추가, `src/chrome.rs` 신설(DWM 다크 크롬), `src/format.rs` 포맷 갱신(Recency 계산 + 비용 요약/상세 분리), `src/window_state.rs` `split_ratio`를 시트 비율(`sheet_ratio`, 기존 JSON 키 하위 호환 유지)로 연결, `examples/demo.rs` 갱신.
+- **문서 정합성**: 구현 착수 전 계획서 7.3절의 기존 고정 문구 테스트(`format.rs`의 비용·상태 줄 직렬화 문자열 등) 변경에 대한 W0 확인 필요.
 
-방향 A의 핵심 개선 전체(DWM 다크 타이틀바, SVG 아이콘, 3단 표면·색 토큰, 인라인 시각, 3장 큐 카드, `↓ 최신 자막`, `Notice` 닫기, `Generating` 버튼 로딩, 24px 텔레메트리 푸터, 360px 반응형, 선택적 클립보드 복사·세션 내 PIN 토글)는 **`rtt-core` / `rtt-pipeline` / `rtt-store` / `rtt-captions` / `rtt-llm` / `rtt-app`을 단 한 줄도 고치지 않고 구현할 수 있다.**
-
-| 대상 | 변경 필요 여부 | 세부 내용 |
-|---|---|---|
-| `crates/rtt-core` (`UiUpdate`, `UiCommand`, `UiSink`, `Config`, `CONTRACT_VERSION`) | **변경 없음** | 기존 `UiUpdate` 6종·`UiCommand` 2종·`StatsSnapshot` 필드만으로 100% 표현 가능 |
-| `crates/rtt-pipeline`, `rtt-store`, `rtt-captions`, `rtt-llm`, `rtt-app` | **변경 없음** | `MainWindow.title`을 `"RTT"`로 유지하므로 `rtt-app`의 `focus_existing_window("RTT")`도 그대로 동작 |
-| 루트 `Cargo.toml`, `Cargo.lock` | **변경 없음** | 새 외부 crate 없음 (`windows = "0.62.2"`는 이미 `[workspace.dependencies]`에 등록됨) |
-| `crates/rtt-ui/Cargo.toml` | **Feature 추가** | 기존 `windows` 의존성에 `"Win32_Graphics_Dwm"` 추가 (클립보드 복사 포함 시 `"Win32_System_DataExchange"`, `"Win32_System_Memory"` 추가) |
-| `crates/rtt-ui/` 소스·UI | **수정/추가** | `ui/main.slint` 전면 개편, `ui/rtt-icon.svg` 추가, `src/chrome.rs` 신설(DWM 다크 크롬), `src/format.rs` 포맷 헬퍼 확장, `src/window_state.rs` 기본 분할 비율 `0.49` 조정, `src/lib.rs` 연결, `examples/demo.rs` 시나리오 보강 |
-| 기존 문서/테스트 영향 | **확인 필요** | 계획서 7.3절의 기존 문구 테스트(`format.rs`의 `format_cost_line` / `format_status_line` / `format_reply_button` / `IDLE_REPLY_TEXT` 등)가 새 포맷에 맞춰 갱신돼야 하므로, 7.3절 UI 명세 업데이트(문서 정합성)를 W0 승인 하에 동반 진행 |
-
-### 5.2 Phase 2 (선택 확장 — 사용자 요청 시 C-CCR 필요)
-
-아래 기능은 사용자가 원할 경우에만 별도 계약 변경 요청(C-CCR)으로 진행한다.
-
-| 선택 기능 | 영향받는 계약 / crate | 변경 내용 |
-|---|---|---|
-| 테마 선택 (`studio` / `warm`) 또는 글꼴 크기 배율 (`0.85~1.30`) 영구 설정 | `rtt-core` (`Config`), `rtt-store` (`config.rs`), `rtt-ui` (`UiOptions`), `rtt-app` (`assembly.rs`) | `config.json` 선택 키 `ui_theme`, `ui_font_scale`, `ui_korean_emphasis` 추가 (전부 선택 키·기본값 유지 → 기존 `config.json` 하위 호환 100%) |
-| `always-on-top` 토글의 `config.json` 영구 저장 | `rtt-core` (`UiCommand`), `rtt-store`, `rtt-pipeline` | 세션 내 임시 토글만 하면 계약 변경 불필요; 영구 저장을 원하면 `UiCommand::SetAlwaysOnTop(bool)` 추가 필요 |
-| 실패한 자막 행 개별 재번역 버튼 | `rtt-core` (`UiCommand::RetrySentence(SentenceId)`), `rtt-pipeline` (`engine.rs`), `rtt-ui` | `EntryState::Failed` 행에 `재시도` 미니 버튼 배치 시 필요 |
+### 5.2 Phase 2 (선택 확장 — 사용자 요청 시 C-CCR)
+- `config.json`에 `ui_variant` (`cue_sheet` / `whisper_ribbon` / `live_stage`), `ui_font_scale` (`0.85~1.30`) 등을 추가하려면 `rtt-core/src/config.rs`, `rtt-store/src/config.rs`, `rtt-app/src/assembly.rs`에 선택 키 추가 필요(하위 호환 100%).
+- 만약 사용자가 **R2-2 (`Whisper Ribbon`, 프레임리스)**를 선택하면 `crates/rtt-ui/src/chrome.rs`에 Win32 `WM_NCHITTEST` 8방향 리사이즈·드래그 서브클래싱 구현이 추가된다(계약 변경은 여전히 0건이나 `rtt-ui` 내부 Win32 `unsafe` 복잡도 증가).
 
 ---
 
-## 6. 작업 분해 및 검증 계획
-
-### 6.1 구현 작업 분해 (Phase 1 기준)
+## 6. 작업 분해 및 검증 계획 (Phase 1 기준)
 
 | ID | 작업 내용 | 소유 경로 | 선행 조건 | 병렬 가능 | 측정 가능한 인수 기준 | 검증 방법 |
 |---|---|---|---|---|---|---|
-| **U1** | DWM 다크 크롬 모듈(`src/chrome.rs`) 및 커스텀 SVG 아이콘(`ui/rtt-icon.svg`) 추가, `Cargo.toml`에 `Win32_Graphics_Dwm` feature 추가 | `crates/rtt-ui/` | 사용자 방향 확정(Q1) | U2와 병렬 가능 | Windows 11에서 흰 타이틀바·기본 아이콘 미노출, `FindWindowW("RTT")` 정상 탐색, `unsafe` 블록마다 `// SAFETY:` 주석, Windows 10 폴백 무패닉 | `demo --scene done` 캡처 육안 확인 + `cargo clippy -- -D warnings` + 단일 실행 중복 기동 테스트 |
-| **U2** | 포맷·축약 로직(`src/format.rs`) 및 기본 분할 비율(`src/window_state.rs` `0.49`) 갱신 | `crates/rtt-ui/` | Q2·Q3 확정 | U1과 병렬 가능 | 비용 2종(기본/좁은 창), 토큰 `k` 축약, `EntryState` 4종(`Open` vs `Translating` 구분), `SourceStatus` 4종, `ReplyState` 5경로 단위 테스트 100% 통과 | `cargo test -p rtt-ui` |
-| **U3** | `ui/main.slint` 전면 개편(5단 레이아웃, 색 토큰, 3글꼴, 인라인 시각, 큐 카드, 스플리터 그립, `↓ 최신 자막`, `Notice` 닫기, 430px 반응형) 및 `src/lib.rs` 바인딩 | `crates/rtt-ui/` | U1, U2 | 직렬(U1·U2 이후) | 기본 `520×620`에서 답변 3장 무스크롤 표시, `360×300`에서 헤더/푸터 줄바꿈 0건, 모든 상태(`Idle`/`Generating`/`Done`/`Raw`/`Failed`/`Starting`/`Lost`/`Unavailable`/`Notice`/`단축키 실패`) 정상 표시 | `demo` 전 시나리오(520×620 및 360×300) 150% DPI 캡처 검수 |
-| **U4** | (선택) 답변 카드 클릭 클립보드 복사 및/또는 `PIN` 임시 토글 구현 | `crates/rtt-ui/` | U3, Q4·Q5 승인 | U5와 병렬 가능 | 카드 클릭 시 `card.en` 정확 복사 + 1.2초 피드백, `PIN` 클릭 시 `always_on_top` 전환 및 시각 상태 동기화 | 수동 확인 + 단위 테스트 |
-| **U5** | `examples/demo.rs`에 새 시나리오(`minsize`, `scrolled-up` 등) 보강 및 `probes/ui-mock/` 정리 여부 결정 | `crates/rtt-ui/examples/`, `probes/ui-mock/` | U3 | U4와 병렬 가능 | `demo`로 모든 UI 상태 재현 가능 | `cargo run -p rtt-ui --example demo -- --scene <all>` |
-| **U6** | 성능·메모리·품질 게이트 검증 및 통합 확인 | `crates/rtt-ui/` (W3) → 통합 검증(W0) | U3~U5 | 직렬 | 아래 6.2절 수치 전부 PASS + `scripts\check.ps1` 전부 PASS | `scripts\check.ps1`, `scripts\measure.ps1` |
-| **U7** | (Phase 2 승인 시) `config.json` UI 선택 키 C-CCR 반영 | `crates/rtt-core/`, `crates/rtt-store/`, `crates/rtt-app/`, `crates/rtt-ui/` | Q6 승인 + W0 C-CCR | W0·W4·W3 순차 | 누락/오타입 키 폴백 + `Notice` 출력 단위 테스트 통과 | `scripts\check.ps1` |
-
-### 6.2 메모리·CPU·품질 검증 절차
-
-구현 완료 후 반드시 아래 4단계 게이트를 순서대로 통과해야 한다.
-
-1. **정적·단위 게이트**: `.\scripts\check.ps1` (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`) 통과.
-2. **스트레스 메모리·CPU 게이트 (A3.2)**:
-   - Release 빌드 `cargo build --release -p rtt-ui --example demo`
-   - `demo --scene stress --no-hotkey` (2,000행 적재 + 초당 20회 `EntryUpsert`) 실행 후 `.\scripts\measure.ps1 -TargetPid <pid> -DurationSeconds 15 -IntervalSeconds 1`
-   - **통과 기준**: Working Set **≤ 60.0 MB** (목표 ≤ 42 MB), 1코어 CPU 평균 **≤ 3.0%**, 15초간 메모리 우상향 추세 없음.
-3. **최소화 유휴 CPU 게이트 (A3.3)**:
-   - Release `demo --scene done` 최소화 후 `.\scripts\measure.ps1 -DurationSeconds 10 -IntervalSeconds 1`
-   - **통과 기준**: 1코어 CPU 평균 **≤ 0.5%**.
-4. **시각·150% DPI 회귀 게이트 (A3.1, A3.5, A3.6)**:
-   - 150% DPI에서 `520×620` 5상태 + `360×300` 1상태 스크린샷을 `C:\Users\user\source\evidence\rtt\`에 저장해 육안 검수.
-   - `window.json` 저장·복원 및 화면 밖 폴백 확인.
-   - 실제 `rtt.exe` 통합 빌드 후 10분 실사용 시 Working Set ≤ 60 MB, 평균 CPU ≤ 3%(계획서 8장 I1·I2) 재확인.
+| **U1** | `src/chrome.rs` (DWM 다크 4속성 + Windows 10 폴백) 및 확정 아이콘(`ui/logo-*.svg`) 추가, `Cargo.toml` feature 추가 | `crates/rtt-ui/` | Q1·Q2 확정 | U2와 병렬 | Win11 흰 타이틀바·기본 아이콘 제거, `FindWindowW("RTT")` 정상, `unsafe`마다 `// SAFETY:` | `demo` 캡처 + `clippy -D warnings` + 단일 실행 중복 기동 확인 |
+| **U2** | `src/format.rs` (3단 `recency` 계산, 비용 요약/상세 분리, 상태 문구) 및 `src/window_state.rs` 호환 갱신 | `crates/rtt-ui/` | Q1 확정 | U1과 병렬 | 모든 상태·비용 포맷·`window.json` 하위 호환 단위 테스트 통과 | `cargo test -p rtt-ui` |
+| **U3** | `ui/main.slint` 및 `src/lib.rs` 전면 개편(이중 자세 `Idle` 88% / `Active` 큐 시트, `Esc`/접기, 비용 상세 토글, `↓ 최신 자막`, `Notice` 닫기, 430px 반응형) | `crates/rtt-ui/` | U1, U2 | 직렬 | `520×620`에서 `Done` 3행 무스크롤·`Idle` 88% 자막, `360×300` 깨짐 0건 | `demo` 전 시나리오 150% DPI 캡처 육안 검수 |
+| **U4** | (선택) 답변 행 클릭 클립보드 복사 + 1.2초 피드백 | `crates/rtt-ui/` | U3, Q4 승인 | U5와 병렬 | 클릭 시 `card.en` 정확 복사, 새 crate 0개 | 수동 확인 + 단위 테스트 |
+| **U5** | `examples/demo.rs` 시나리오 보강 및 `probes/ui-mock/` 유지/제거 정리 | `crates/rtt-ui/examples/`, `probes/ui-mock/` | U3 | U4와 병렬 | `demo`로 전 상태·스트레스 재현 | `cargo run -p rtt-ui --example demo` |
+| **U6** | 품질·성능·메모리 최종 게이트 검증 | `crates/rtt-ui/` (W3) → 통합(W0) | U3~U5 | 직렬 | `check.ps1` PASS + 2,000행 20Hz WS **≤ 60 MB**·CPU **≤ 3%** + 최소화 CPU **≤ 0.5%** | `.\scripts\check.ps1`, `demo --scene stress` + `.\scripts\measure.ps1` |
 
 ---
 
-## 7. 위험, 미검증 사항, 사용자 결정이 필요한 질문
+## 7. 위험, 미검증 사항, 사용자 결정 질문
 
-### 7.1 기술적 위험 및 완화 방안
-
-| 위험 | 영향 | 완화 방안 |
-|---|---|---|
-| **Windows 10 구버전 DWM 속성 미지원** | `DWMWA_CAPTION_COLOR`(35)·`DWMWA_BORDER_COLOR`(34)는 Windows 11(Build 22000+) 전용. Windows 10에서는 `DWMWA_USE_IMMERSIVE_DARK_MODE`(20)만 적용되거나 무시됨 | 반환 오류를 무시(graceful fallback)하므로 크래시 없음. Windows 10에서는 기본 다크 캡션으로 안전 폴백 |
-| **`Cascadia Mono` 미설치 환경** | 일부 Windows 10 PC에 `Cascadia Mono`가 없을 수 있음 | `Consolas`로 폴백되므로 고정폭 특성 유지. 단, 현재 사용자 PC에는 `CascadiaMono.ttf` 설치 확인됨 |
-| **`Malgun Gothic` 중간 굵기(500/600) 부재** | Windows 기본 `Malgun Gothic`은 300/400/700만 제공해 500·600이 400으로 폴백됨 | 색 명도(`#E8F1FF` vs `#949EB0`)와 크기(`13.5px` vs `12.5px`) 차이로 위계를 확보해 굵기 폴백에 의존하지 않음 |
-| **Slint software renderer의 `drop-shadow-blur` 부하** | 매 프레임 광범위한 그림자를 그리면 CPU 사용량이 증가할 수 있음 | 그림자는 평소 숨겨진 `↓ 최신 자막` 플로팅 버튼 1곳에만 제한 적용(유휴 시 0회 렌더링). 카드에는 1px 테두리와 배경 명도 차만 사용 |
-| **기존 사용자의 `window.json` 분할 비율** | 기존 `window.json`에 `split_ratio: 0.56`이 저장된 경우 첫 실행 시 3번 카드 하단이 살짝 스크롤 영역에 걸릴 수 있음 | 사용자가 스플리터를 한 번 조절하면 즉시 원하는 비율이 저장됨. 신규 기본값은 `0.49`로 설정 |
-| **기존 7.3절 UI 문구와의 미세 차이** | 비용 줄의 `단가 없는 모델 제외`를 `*` 축약하고 `Open` 상태를 `번역 대기 중…`으로 구체화함 | W0 승인 후 계획서 7.3절 및 `format.rs` 단위 테스트를 함께 갱신해 계약-구현 불일치 방지 |
+### 7.1 위험 및 완화
+- **Windows 10 DWM 속성 미지원**: `DWMWA_CAPTION_COLOR`·`BORDER_COLOR` 실패를 무시하고 `DWMWA_USE_IMMERSIVE_DARK_MODE`로 안전 폴백.
+- **`Noto Sans KR` 미설치 PC**: 시스템 글꼴 폴백으로 `Malgun Gothic` 자동 적용(바이너리 10.4 MB 비대화 방지).
+- **`Esc` 키 전역 충돌 방지**: `Esc` 접기는 **RTT 창에 포커스가 있을 때만**(Slint `FocusScope`) 동작하도록 제한해 Discord 등 다른 앱 입력을 절대 가로채지 않는다.
+- **과거 행 `recency` 갱신 비용**: `EntryUpsert`로 새 행이 추가될 때 전체 2,000행을 재계산하지 않고 **마지막 4개 행의 `recency` 필드만 O(1) 갱신**해 20Hz 스트레스에서도 CPU 오버헤드를 0에 가깝게 유지한다.
 
 ### 7.2 미검증 사항
-
-1. **2,000행 + 20Hz 스트레스 상태에서의 방향 A 실측**: 이번 프로토타입 측정은 **300행 유휴 15초** 기준이다(37.66 MB). 2,000행 20Hz 갱신과 최소화 CPU는 구현 단계(U6)에서 `demo --scene stress`로 검증해야 한다.
-2. **방향 B(`no-frame: true`)의 Win32 리사이즈·드래그·Snap 동작**: 목업은 렌더링과 메모리(37.49 MB)만 검증했고, 커스텀 타이틀바 드래그·8방향 리사이즈(`WM_NCHITTEST`)는 구현·검증하지 않았다.
-3. **실제 10분 Discord 방송 시청 환경에서의 가독성**: 정적/샘플 문장 목업만 확인했으며, 빠른 실시간 자막 수정(S4) 시 행 높이 변동과 시선 안정성은 실사용 통합 테스트(M2)에서 확인해야 한다.
-4. **반투명(Acrylic/Mica) 및 GPU 렌더러 전환**: 이번 계획의 추천안 범위 밖이며 메모리·CPU 영향은 미검증이다.
+1. **2,000행 + 20Hz 스트레스 갱신 및 최소화 CPU**: 이번 R2 측정은 300행 15초 유휴 기준(37.2~38.4 MB, 0.00~0.21% CPU)이다. 2,000행 20Hz와 최소화 10초는 구현 단계(U6)에서 검증해야 한다.
+2. **R2-2 (`Whisper Ribbon`) 프레임리스 `WM_NCHITTEST` 리사이즈/Snap**: 목업은 시각·메모리만 검증했고 Win32 프레임리스 리사이즈/드래그는 미검증이다.
+3. **실제 10분 Discord 방송 시청 중 시선 이동과 이중 자세(`Idle ↔ Speaking`) 전환 체감**: 정적 목업만 확인했으며, 실제 방송 통합 테스트에서 확인이 필요하다.
+4. **Slint 시트 높이 애니메이션(`animate height`) 적용 시 소프트웨어 렌더러 프레임률**: 목업에서는 정적 자세 전환만 검증했고, 180ms 슬라이드 애니메이션의 CPU 비용은 미검증이다(저사양·CPU 부담 시 즉시 전환으로 단순화 가능).
 
 ### 7.3 사용자 결정이 필요한 질문
 
-구현 착수 전 아래 6개 항목에 대한 선호를 선택해 주세요. (답변이 없으면 각 항목의 **기본 추천안**으로 진행할 수 있습니다.)
+먼저 **`C:\Users\user\source\evidence\rtt\ui-plan\r2\r2-compare.png`**(3안 비교)와 **`logo-concepts.png`**(아이콘 3안)를 보신 뒤 아래를 정해 주세요.
 
-| # | 결정 항목 | 선택지 | 기본 추천안 |
+| # | 결정 항목 | 선택지 | 추천안 |
 |---|---|---|---|
-| **Q1** | **전체 시각 방향** | **A.** Studio Cue (네이티브 다크 + 3단 슬레이트 + 큐 카드) / **B.** Compact HUD (프레임리스 초슬림 고밀도) / **C.** Warm Editorial Reader (웜 다크 + 앰버 + 여유로운 호흡) *(목업 3장 비교 참고)* | **A (Studio Cue)** |
-| **Q2** | **한국어 글꼴** | **1.** Windows 기본 조합 (`Malgun Gothic` + `Segoe UI` + `Cascadia Mono`) / **2.** `Noto Sans KR` + `Cascadia Mono` *(현재 PC 설치 확인, +0.16 MB)* | **1** *(단, `mock-c-warm.png`의 `Noto Sans KR` 조형이 더 마음에 들면 2 선택 가능)* |
-| **Q3** | **상단 자막 행의 언어 비중** | **1.** 한국어 번역 우선 (한국어 13.5px 밝게, 영어 12.5px 차분하게) / **2.** 영어·한국어 동등 비중 / **3.** 영어 원문 우선 (영어 밝게, 한국어 보조) | **1 (한국어 번역 우선)** |
-| **Q4** | **답변 카드 클릭 시 클립보드 복사** | **1.** 넣는다 (카드 클릭 → 영어 문장 복사 + 1.2초 `✓` 피드백, 새 crate 없음) / **2.** 넣지 않는다 (말로만 읽으므로 불필요) | **1 (넣는다)** |
-| **Q5** | **상단 `PIN` 배지 클릭으로 항상-위 임시 토글** | **1.** 넣는다 (세션 내 즉시 토글, 계약 변경 없음) / **2.** 상태 표시만 두고 클릭은 막는다 (`config.json` 기준 유지) | **1 (넣는다)** |
-| **Q6** | **적용 범위 (계약 변경 여부)** | **1.** Phase 1 먼저 — 계약 변경 0건으로 `rtt-ui`만 즉시 개편 / **2.** Phase 1 + Phase 2 동시 — `config.json`에 `ui_theme`·`ui_font_scale` 등 설정 키까지 함께 추가(C-CCR 필요) | **1 (Phase 1 먼저)** |
+| **Q1** | **2차 후보 선택** | **R2-1 Cue Sheet** (웜 다크 · 대기 88% 자막 → 상승 보더리스 시트) / **R2-2 Whisper Ribbon** (프레임리스 시네마 리본 · 한글 위/영어 아래) / **R2-3 Live Stage** (3단 고정 중앙 포커스 스테이지) | **R2-1 Cue Sheet** |
+| **Q2** | **앱 아이콘 선택** | **Logo A (Echo Bars)** (상·하 어긋난 두 바) / **Logo C (Cue R)** (앰버 다리 기하 R 모노그램) | **Logo A** *(R2-3 선택 시 Logo C 추천)* |
+| **Q3** | **자막 언어 순서 (R2-1 기준)** | **1.** 영문(위, 작게) → 한국어(아래, 크게) / **2.** R2-2처럼 한국어(위, 크게) → 영문(아래, 작게) | **1** *(R2-2 스타일 순서가 편하면 2)* |
+| **Q4** | **답변 행 클릭 시 클립보드 복사** | **1.** 넣는다 (영어 문장 복사 + 1.2초 피드백) / **2.** 넣지 않는다 | **1 (넣는다)** |
+| **Q5** | **비용 상세 확인 방식** | **1.** 평소 `오늘 $0.048`만 두고 클릭 시 세션·시간당·토큰 확장 / **2.** 항상 1줄 전체 표시 | **1 (클릭 확장)** |
+| **Q6** | **착수 범위** | **1.** Phase 1(`crates/rtt-ui` 단독, 계약 변경 0건) 즉시 구현 / **2.** `config.json` 테마·글꼴 배율 키(Phase 2 C-CCR) 동시 진행 | **1 (Phase 1 먼저)** |

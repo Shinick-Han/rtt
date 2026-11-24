@@ -4,6 +4,8 @@ export struct MockHistoryRow {
     translation: string,
     /// 0 = Done, 1 = Translating (partial), 2 = Open (live), 3 = Failed
     state-kind: int,
+    /// 0 = older (dimmed), 1 = recent, 2 = latest/live (brightest)
+    recency: int,
 }
 
 export struct MockReplyCard {
