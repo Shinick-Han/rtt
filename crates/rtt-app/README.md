@@ -1,6 +1,6 @@
 # `rtt-app`
 
-Single-executable RTT desktop application (`rtt.exe`) assembling `rtt-store`, `rtt-llm`, `rtt-pipeline`, `rtt-ui`, and a `CaptionSource` (`rtt-captions` once merged).
+Single-executable RTT desktop application (`rtt.exe`) assembling `rtt-captions`, `rtt-store`, `rtt-llm`, `rtt-pipeline`, and `rtt-ui`.
 
 ## Runtime Data Directory & `RTT_DATA_DIR`
 
@@ -29,7 +29,7 @@ Resolution order (`rtt_app::resolve_data_dir`):
 - `logging` (T0.9): Rotating file logger writing `<data_dir>\rtt.log` with a single rotation at 5 MiB (`rtt.log.1`).
 - `panic_guard` (T0.9): `spawn_guarded` catches worker thread panics via `catch_unwind`, logs them with `log::error!`, and forwards a `UiUpdate::Notice`.
 - `startup` (T0.10): `OpenAiClient` key check and missing-key degradation notice.
-- `assembly` (T0.7): `AssembledRuntime` and `run_desktop_app` connecting `rtt-store` + `rtt-llm` + `rtt-pipeline` + `rtt-ui` + `Box<dyn CaptionSource>` with deterministic startup/shutdown order.
+- `assembly` (T0.7): `AssembledRuntime` and `run_desktop_app` connecting `rtt-captions` (`LiveCaptionsSource`), `rtt-store`, `rtt-llm`, `rtt-pipeline`, and `rtt-ui` with deterministic startup/shutdown order.
 
 ## Running Tests
 

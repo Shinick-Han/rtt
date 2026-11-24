@@ -3365,6 +3365,7 @@ name = "rtt-app"
 version = "0.1.0"
 dependencies = [
  "log",
+ "rtt-captions",
  "rtt-core",
  "rtt-llm",
  "rtt-pipeline",
@@ -3379,8 +3380,14 @@ dependencies = [
 name = "rtt-captions"
 version = "0.1.0"
 dependencies = [
+ "log",
+ "regex",
  "rtt-core",
  "rtt-testkit",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "windows",
 ]
 
 [[package]]

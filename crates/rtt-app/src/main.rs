@@ -2,18 +2,19 @@
 
 //! RTT single-executable desktop entrypoint (T0.7–T0.10).
 //!
-//! Connects `rtt-store`, `rtt-llm`, `rtt-pipeline`, and `rtt-ui`. The caption source
-//! slot currently uses [`PendingCaptionSource`] until `rtt-captions` (W1) is merged.
+//! Connects `rtt-captions` (`LiveCaptionsSource`), `rtt-store`, `rtt-llm`,
+//! `rtt-pipeline`, and `rtt-ui`.
 
 use std::process::ExitCode;
 
 use log::LevelFilter;
-use rtt_app::assembly::{run_desktop_app, PendingCaptionSource};
+use rtt_app::assembly::run_desktop_app;
 use rtt_app::logging::init_file_logger;
 use rtt_app::resolve_data_dir;
 use rtt_app::single_instance::{
     focus_existing_window, InstanceAcquire, SingleInstanceGuard, DEFAULT_WINDOW_TITLE,
 };
+use rtt_captions::LiveCaptionsSource;
 use rtt_llm::KeySource;
 
 fn main() -> ExitCode {
@@ -41,8 +42,9 @@ fn main() -> ExitCode {
         data_dir.display()
     );
 
-    let caption_source = Box::new(PendingCaptionSource::default());
-    match run_desktop_app(&data_dir, KeySource::System, caption_source) {
+    match run_desktop_app(&data_dir, KeySource::System, |config| {
+        Box::new(LiveCaptionsSource::from_config(config))
+    }) {
         Ok(()) => {
             log::info!(target: "rtt_app", "RTT exited cleanly");
             ExitCode::SUCCESS

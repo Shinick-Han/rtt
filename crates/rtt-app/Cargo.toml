@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 log = { workspace = true, features = ["std"] }
+rtt-captions.workspace = true
 rtt-core.workspace = true
 rtt-llm.workspace = true
 rtt-pipeline.workspace = true

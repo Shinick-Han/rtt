@@ -1,15 +1,13 @@
-//! Full application assembly connecting `rtt-store`, `rtt-llm`, `rtt-pipeline`, `rtt-ui`,
-//! and an injectable [`rtt_core::CaptionSource`] (T0.7–T0.10).
+//! Full application assembly connecting `rtt-captions`, `rtt-store`, `rtt-llm`,
+//! `rtt-pipeline`, and `rtt-ui` (T0.7–T0.10).
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
 
 use rtt_core::{
-    CaptionEvent, CaptionSink, CaptionSource, Clock, Config, ReplySuggester, SourceStatus,
-    StopToken, SystemClock, Timestamp, Translator, UiCommand, UiCommandSink, UiSink,
+    CaptionEvent, CaptionSink, CaptionSource, Clock, Config, ReplySuggester, StopToken,
+    SystemClock, Timestamp, Translator, UiCommand, UiCommandSink, UiSink,
 };
 use rtt_llm::{KeySource, OpenAiClient};
 use rtt_pipeline::{spawn_pipeline, PipelineDeps, PipelineHandle};
@@ -17,43 +15,6 @@ use rtt_store::{load_config, DataStore, UtcOffset};
 use rtt_ui::{create_ui, UiError, UiOptions};
 
 use crate::panic_guard::{spawn_guarded, GuardedThread, ThreadExit};
-
-const IDLE_POLL_SLICE: Duration = Duration::from_millis(50);
-
-/// Placeholder [`CaptionSource`] used until `rtt-captions` (W1) is merged.
-///
-/// Emits `SourceStatus::Unavailable` once and waits cooperatively on [`StopToken`].
-#[derive(Debug, Clone)]
-pub struct PendingCaptionSource {
-    reason: String,
-}
-
-impl PendingCaptionSource {
-    /// Creates a placeholder source reporting `reason`.
-    #[must_use]
-    pub fn new(reason: impl Into<String>) -> Self {
-        Self {
-            reason: reason.into(),
-        }
-    }
-}
-
-impl Default for PendingCaptionSource {
-    fn default() -> Self {
-        Self::new("자막 소스(rtt-captions) 통합 대기 중")
-    }
-}
-
-impl CaptionSource for PendingCaptionSource {
-    fn run(self: Box<Self>, sink: CaptionSink, stop: StopToken) {
-        sink(CaptionEvent::Status(SourceStatus::Unavailable {
-            reason: self.reason,
-        }));
-        while !stop.is_stopped() {
-            thread::sleep(IDLE_POLL_SLICE);
-        }
-    }
-}
 
 /// Dependencies needed to run the real `rtt-store` + `rtt-pipeline` + `CaptionSource` runtime.
 pub struct AssemblyConfig {
@@ -92,7 +53,7 @@ pub struct AssembledShutdownReport {
 ///
 /// Shutdown order:
 /// 1. `StopToken::stop()` is triggered.
-/// 2. `captions` thread is joined first so no new events arrive.
+/// 2. `captions` thread is joined first so no new events arrive and owned Live Captions closes.
 /// 3. `PipelineHandle::join()` flushes `usage.json` and joins all LLM worker threads.
 pub struct AssembledRuntime {
     stop: StopToken,
@@ -125,12 +86,20 @@ impl AssembledRuntime {
         deps.clock = cfg.clock;
 
         let pipeline = spawn_pipeline(deps)?;
-        let caption_sink = pipeline.caption_sink();
+        let pipeline_caption_sink = pipeline.caption_sink();
         let pipeline_cmd_sink = pipeline.ui_command_sink();
+
+        // Log SourceStatus transitions at info level without ever logging caption text (C-SEC-4).
+        let logging_caption_sink: CaptionSink = Box::new(move |event: CaptionEvent| {
+            if let CaptionEvent::Status(ref status) = event {
+                log::info!(target: "rtt_app::captions", "SourceStatus::{status:?}");
+            }
+            pipeline_caption_sink(event);
+        });
 
         let captions_stop = stop.clone();
         let captions_thread = match spawn_guarded("captions", Arc::clone(&ui_sink), move || {
-            caption_source.run(caption_sink, captions_stop);
+            caption_source.run(logging_caption_sink, captions_stop);
         }) {
             Ok(handle) => handle,
             Err(err) => {
@@ -220,13 +189,15 @@ impl From<UiError> for AppError {
 
 /// Runs the complete RTT desktop application on the main thread:
 /// loads `config.json`, creates `rtt-ui`, wires `OpenAiClient`, starts `rtt-pipeline` and
-/// `caption_source`, runs the Slint event loop, and performs ordered shutdown on exit.
+/// the caption source built from the loaded [`Config`], runs the Slint event loop, and
+/// performs ordered shutdown on exit.
 pub fn run_desktop_app(
     data_dir: &Path,
     key_source: KeySource,
-    caption_source: Box<dyn CaptionSource>,
+    make_caption_source: impl FnOnce(&Config) -> Box<dyn CaptionSource>,
 ) -> Result<(), AppError> {
     let loaded = load_config(data_dir);
+    let caption_source = make_caption_source(&loaded.config);
     let client = Arc::new(OpenAiClient::new(&loaded.config, key_source));
     let has_api_key = client.has_key();
 

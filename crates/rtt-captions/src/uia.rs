@@ -269,6 +269,7 @@ impl UiaCaptionReader {
             // SAFETY: Traversing raw UIA tree children via valid `walker` and `node`.
             let mut child = unsafe { walker.GetFirstChildElement(&node) }.ok();
             while let Some(c) = child {
+                // SAFETY: `walker` and sibling element `c` are valid UIA COM objects.
                 let next = unsafe { walker.GetNextSiblingElement(&c) }.ok();
                 stack.push(c);
                 child = next;
