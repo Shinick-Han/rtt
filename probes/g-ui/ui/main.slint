@@ -1,0 +1,287 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+
+export struct HistoryRow {
+    timestamp: string,
+    source: string,
+    translation: string,
+}
+
+export struct ReplyOption {
+    en: string,
+    ko: string,
+}
+
+export component MainWindow inherits Window {
+    title: "RTT";
+    preferred-width: 520px;
+    preferred-height: 620px;
+    min-width: 360px;
+    min-height: 300px;
+    always-on-top: true;
+    background: #1e1f22;
+    default-font-family: "Malgun Gothic";
+
+    in property <[HistoryRow]> history-rows;
+    in property <string> cost-text: "세션 $0.012 · 오늘 $0.048 · 시간당 ~$0.34";
+    in property <string> status-text: "번역 300회 · 토큰 42,150/11,820";
+    in property <string> target-en: "▶ Did you see how fast that build finished after switching renderers?";
+    in property <string> target-ko: "렌더러 바꾸고 나서 빌드 얼마나 빨리 끝났는지 봤어?";
+    in property <[ReplyOption]> reply-options: [
+        {
+            en: "Yeah, it was way faster than I expected.",
+            ko: "응, 생각했던 것보다 훨씬 빠르더라.",
+        },
+        {
+            en: "Wait, did memory usage drop too?",
+            ko: "잠깐, 메모리 사용량도 줄었어?",
+        },
+        {
+            en: "Nice, let's keep that setup if nothing breaks.",
+            ko: "좋네, 문제 없으면 그 설정으로 계속 가자.",
+        },
+    ];
+
+    in-out property <float> split-ratio: 0.56;
+    out property <bool> at-bottom: true;
+
+    callback request-reply();
+
+    public function scroll-to-bottom() {
+        history-list.content-y = min(0px, history-list.visible-height - history-list.content-height);
+        root.at-bottom = true;
+    }
+
+    public function scroll-to-top() {
+        history-list.content-y = 0px;
+        root.update-at-bottom();
+    }
+
+    public function set-scroll-fraction(fraction: float) {
+        let max-scroll = max(0px, history-list.content-height - history-list.visible-height);
+        history-list.content-y = -max-scroll * clamp(fraction, 0.0, 1.0);
+        root.update-at-bottom();
+    }
+
+    public function get-viewport-y() -> length {
+        history-list.content-y
+    }
+
+    public function get-viewport-height() -> length {
+        history-list.content-height
+    }
+
+    public function get-visible-height() -> length {
+        history-list.visible-height
+    }
+
+    function update-at-bottom() {
+        let bottom-y = min(0px, history-list.visible-height - history-list.content-height);
+        root.at-bottom = history-list.content-y <= bottom-y + 24px;
+    }
+
+    property <length> splitter-height: 6px;
+    property <length> min-top: 80px;
+    property <length> min-bottom: 150px;
+    property <length> usable-height: max(root.min-top + root.min-bottom, root.height - root.splitter-height);
+    property <length> top-height: clamp(
+        root.usable-height * root.split-ratio,
+        root.min-top,
+        max(root.min-top, root.usable-height - root.min-bottom)
+    );
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        padding: 0px;
+        spacing: 0px;
+
+        // Upper pane: scrollable caption history (virtualized ListView).
+        Rectangle {
+            height: root.top-height;
+            background: #1e1f22;
+            clip: true;
+
+            history-list := ListView {
+                width: 100%;
+                height: 100%;
+                scrolled => {
+                    root.update-at-bottom();
+                }
+
+                for row in root.history-rows: Rectangle {
+                    width: history-list.visible-width;
+                    background: transparent;
+
+                    VerticalLayout {
+                        padding-left: 10px;
+                        padding-right: 12px;
+                        padding-top: 4px;
+                        padding-bottom: 6px;
+                        spacing: 1px;
+
+                        Text {
+                            text: row.timestamp;
+                            color: #6c7079;
+                            font-size: 11px;
+                        }
+
+                        Text {
+                            text: row.source;
+                            color: #c9ccd1;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: row.translation;
+                            color: #a5d8ff;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Draggable splitter between upper and lower panes.
+        Rectangle {
+            height: root.splitter-height;
+            background: splitter-touch.pressed ? #4c6ef5 : (splitter-touch.has-hover ? #3d4048 : #2b2d31);
+
+            splitter-touch := TouchArea {
+                mouse-cursor: row-resize;
+
+                moved => {
+                    if (self.pressed) {
+                        let dy = self.mouse-y - self.pressed-y;
+                        let next-top = clamp(
+                            root.top-height + dy,
+                            root.min-top,
+                            max(root.min-top, root.usable-height - root.min-bottom)
+                        );
+                        root.split-ratio = next-top / root.usable-height;
+                    }
+                }
+            }
+        }
+
+        // Lower pane: reply controls, cost/status, and suggested replies.
+        Rectangle {
+            vertical-stretch: 1;
+            background: #1e1f22;
+            clip: true;
+
+            VerticalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 8px;
+                padding-bottom: 6px;
+                spacing: 6px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: stretch;
+
+                    Rectangle {
+                        height: 30px;
+                        background: reply-btn.pressed ? #364fc7 : (reply-btn.has-hover ? #4c6ef5 : #3b5bdb);
+                        border-radius: 3px;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            alignment: center;
+
+                            Text {
+                                text: "답변 추천 (Ctrl+Alt+R)";
+                                color: #ffffff;
+                                font-size: 13px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        reply-btn := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.request-reply();
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 1px;
+
+                        Text {
+                            text: root.cost-text;
+                            color: #69db7c;
+                            font-size: 13px;
+                            font-weight: 700;
+                            horizontal-alignment: right;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: root.status-text;
+                            color: #8b8f97;
+                            font-size: 11px;
+                            horizontal-alignment: right;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                ScrollView {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        width: parent.width - 14px;
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        padding-top: 2px;
+                        padding-bottom: 4px;
+                        spacing: 2px;
+
+                        Text {
+                            text: root.target-en;
+                            color: #ffd43b;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: root.target-ko;
+                            color: #a5d8ff;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+
+                        for opt in root.reply-options: VerticalLayout {
+                            padding-top: 8px;
+                            spacing: 2px;
+
+                            Text {
+                                text: opt.en;
+                                color: #ffffff;
+                                font-size: 14px;
+                                font-weight: 700;
+                                wrap: word-wrap;
+                            }
+
+                            Text {
+                                text: opt.ko;
+                                color: #a5d8ff;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
