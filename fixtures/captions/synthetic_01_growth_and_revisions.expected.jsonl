@@ -1,0 +1,15 @@
+{"t_ms":0,"event":{"Status":"Starting"}}
+{"t_ms":0,"event":{"Status":"Ready"}}
+{"t_ms":50,"event":{"Sentence":{"id":1,"text":"H","phase":"Open","at":1700000000050}}}
+{"t_ms":100,"event":{"Sentence":{"id":1,"text":"He","phase":"Open","at":1700000000100}}}
+{"t_ms":150,"event":{"Sentence":{"id":1,"text":"Hel","phase":"Open","at":1700000000150}}}
+{"t_ms":200,"event":{"Sentence":{"id":1,"text":"Hello","phase":"Open","at":1700000000200}}}
+{"t_ms":250,"event":{"Sentence":{"id":1,"text":"Hello.","phase":"Closed","at":1700000000250}}}
+{"t_ms":300,"event":{"Sentence":{"id":1,"text":"Hello everyone","phase":"Open","at":1700000000300}}}
+{"t_ms":350,"event":{"Sentence":{"id":1,"text":"Hello everyone.","phase":"Closed","at":1700000000350}}}
+{"t_ms":550,"event":{"Sentence":{"id":2,"text":"See the cat.","phase":"Closed","at":1700000000550}}}
+{"t_ms":600,"event":{"Sentence":{"id":2,"text":"See the hat.","phase":"Closed","at":1700000000600}}}
+{"t_ms":650,"event":{"Sentence":{"id":3,"text":"Now let","phase":"Open","at":1700000000650}}}
+{"t_ms":700,"event":{"Sentence":{"id":2,"text":"See the mat.","phase":"Closed","at":1700000000700}}}
+{"t_ms":700,"event":{"Sentence":{"id":3,"text":"Now let us begin.","phase":"Closed","at":1700000000700}}}
+{"t_ms":750,"event":{"Sentence":{"id":4,"text":"Short line—Next part.","phase":"Closed","at":1700000000750}}}

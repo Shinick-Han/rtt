@@ -1,0 +1,8 @@
+{"t_ms":0,"event":{"Status":"Starting"}}
+{"t_ms":0,"event":{"Status":"Ready"}}
+{"t_ms":100,"event":{"Sentence":{"id":1,"text":"The US economy grew, eg in software.","phase":"Closed","at":1700000000100}}}
+{"t_ms":150,"event":{"Sentence":{"id":2,"text":"Dr Smith cited version 3.14.","phase":"Closed","at":1700000000150}}}
+{"t_ms":200,"event":{"Sentence":{"id":3,"text":"We visited the USA yesterday.","phase":"Closed","at":1700000000200}}}
+{"t_ms":250,"event":{"Sentence":{"id":4,"text":"Fourth line starts","phase":"Open","at":1700000000250}}}
+{"t_ms":300,"event":{"Sentence":{"id":4,"text":"Fourth line starts now.","phase":"Closed","at":1700000000300}}}
+{"t_ms":350,"event":{"Sentence":{"id":5,"text":"Fifth line ends here!","phase":"Closed","at":1700000000350}}}
