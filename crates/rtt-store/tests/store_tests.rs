@@ -1,0 +1,301 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rtt_core::{Config, EntryState, Price, SentenceId, Timestamp};
+use rtt_store::{
+    format_rfc3339_millis, load_config, load_recent_history, load_usage, parse_rfc3339_timestamp,
+    prune_history, round_usd_6, save_day_cost, DataStore, HISTORY_ID_BASE,
+};
+use time::UtcOffset;
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rtt-store-test-{prefix}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn kst() -> UtcOffset {
+    UtcOffset::from_hms(9, 0, 0).expect("valid +09:00 offset")
+}
+
+#[test]
+fn config_missing_returns_default_without_creating_file() {
+    let dir = TempDir::new("cfg-missing");
+    let loaded = load_config(dir.path());
+    assert_eq!(loaded.config, Config::default());
+    assert!(loaded.notices.is_empty());
+    assert!(!dir.path().join("config.json").exists());
+}
+
+#[test]
+fn config_ignores_unknown_keys_and_falls_back_per_invalid_field() {
+    let dir = TempDir::new("cfg-partial");
+    let raw = r#"{
+        "unknown_future_flag": true,
+        "translate_model": "gpt-5.4-nano",
+        "context_pairs": "not-a-number",
+        "partial_translation": false,
+        "max_hourly_usd": 1.25,
+        "poll_interval_ms": -5,
+        "prices": {
+            "gpt-5.4-nano": {"input": 0.2, "cached_input": 0.02, "output": 1.0},
+            "broken-model": {"input": "bad"}
+        }
+    }"#;
+    fs::write(dir.path().join("config.json"), raw).expect("write config");
+
+    let loaded = load_config(dir.path());
+    assert_eq!(loaded.config.translate_model, "gpt-5.4-nano");
+    assert_eq!(loaded.config.context_pairs, Config::default().context_pairs);
+    assert!(!loaded.config.partial_translation);
+    assert_eq!(loaded.config.max_hourly_usd, Some(1.25));
+    assert_eq!(
+        loaded.config.poll_interval_ms,
+        Config::default().poll_interval_ms
+    );
+    assert_eq!(
+        loaded.config.prices.get("gpt-5.4-nano"),
+        Some(&Price {
+            input: 0.2,
+            cached_input: 0.02,
+            output: 1.0,
+        })
+    );
+    assert_eq!(loaded.config.prices.get("broken-model"), None);
+    // 3 invalid items: context_pairs, poll_interval_ms, prices.broken-model
+    assert_eq!(loaded.notices.len(), 3);
+}
+
+#[test]
+fn a4_4_broken_config_json_uses_defaults_and_emits_notice() {
+    let dir = TempDir::new("cfg-broken");
+    fs::write(dir.path().join("config.json"), "{ invalid json !!!").expect("write broken config");
+
+    let loaded = load_config(dir.path());
+    assert_eq!(loaded.config, Config::default());
+    assert_eq!(loaded.notices.len(), 1);
+}
+
+#[test]
+fn a4_4_broken_usage_json_falls_back_to_empty_with_notice() {
+    let dir = TempDir::new("usage-broken");
+    fs::write(dir.path().join("usage.json"), "not json").expect("write broken usage");
+
+    let loaded = load_usage(dir.path());
+    assert!(loaded.days.is_empty());
+    assert_eq!(loaded.notices.len(), 1);
+}
+
+#[test]
+fn usage_round_and_atomic_save_preserves_other_days() {
+    let dir = TempDir::new("usage-save");
+
+    save_day_cost(dir.path(), "2026-11-23", 0.0123456).expect("save day 1");
+    save_day_cost(dir.path(), "2026-11-24", 0.0188834).expect("save day 2");
+
+    let loaded = load_usage(dir.path());
+    assert!(loaded.notices.is_empty());
+    let mut expected = BTreeMap::new();
+    expected.insert("2026-11-23".to_string(), round_usd_6(0.0123456));
+    expected.insert("2026-11-24".to_string(), round_usd_6(0.0188834));
+    assert_eq!(loaded.days, expected);
+
+    // Ensure no temp file left behind.
+    let entries: Vec<_> = fs::read_dir(dir.path())
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].file_name(), "usage.json");
+}
+
+#[test]
+fn a4_4_write_failures_return_error_without_panicking() {
+    let dir = TempDir::new("write-fail");
+    // Block data_dir creation by placing a regular file where a directory is expected.
+    let blocked_dir = dir.path().join("blocked");
+    fs::write(&blocked_dir, "i am a file").expect("write blocker file");
+
+    let store = DataStore::with_offset(&blocked_dir, "sess-1", kst());
+    assert!(store.save_day_cost("2026-11-24", 0.01).is_err());
+    assert!(store
+        .append_history(
+            SentenceId(1),
+            Timestamp::from_millis(1_795_520_712_345),
+            "Hello.",
+            "안녕.",
+            "gpt-5.4-mini",
+        )
+        .is_err());
+
+    // Also test read-only existing usage.json file.
+    let ro_dir = dir.path().join("ro");
+    fs::create_dir_all(&ro_dir).expect("create ro dir");
+    let usage_path = ro_dir.join("usage.json");
+    fs::write(&usage_path, "{}").expect("write usage");
+    let mut perms = fs::metadata(&usage_path).expect("meta").permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&usage_path, perms).expect("set readonly");
+
+    // Ensure cleanup can remove it later.
+    let res = save_day_cost(&ro_dir, "2026-11-24", 0.05);
+    let mut clear_perms = fs::metadata(&usage_path).expect("meta").permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    clear_perms.set_readonly(false);
+    let _ = fs::set_permissions(&usage_path, clear_perms);
+
+    // On Windows, renaming over a read-only file returns AccessDenied; accept either Err or Ok
+    // if platform allows atomic replace, while the blocked_dir assertion above guarantees Err.
+    let _ = res;
+}
+
+#[test]
+fn history_rfc3339_roundtrip_and_dedup_revisions_in_place() {
+    let dir = TempDir::new("history-dedup");
+    let ts1 = parse_rfc3339_timestamp("2026-11-24T20:45:12.345+09:00").expect("parse ts1");
+    let ts2 = parse_rfc3339_timestamp("2026-11-24T20:45:15.000+09:00").expect("parse ts2");
+    assert_eq!(
+        format_rfc3339_millis(ts1, kst()),
+        "2026-11-24T20:45:12.345+09:00"
+    );
+
+    let store1 = DataStore::with_offset(dir.path(), "s1", kst());
+    store1
+        .append_history(
+            SentenceId(1),
+            ts1,
+            "Well, that was.",
+            "음, 그건.",
+            "gpt-5.4-mini",
+        )
+        .expect("append 1");
+    store1
+        .append_history(SentenceId(2), ts2, "Second.", "둘째.", "gpt-5.4-mini")
+        .expect("append 2");
+    // Revision of id=1 in the same session should replace id=1 in place (staying before id=2).
+    store1
+        .append_history(
+            SentenceId(1),
+            ts1.add_ms(500),
+            "Well, that was fast.",
+            "와, 빠르네.",
+            "gpt-5.4-mini",
+        )
+        .expect("append 1 rev");
+
+    // Different session with same id=1 must NOT overwrite session s1's id=1.
+    let store2 = DataStore::with_offset(dir.path(), "s2", kst());
+    store2
+        .append_history(
+            SentenceId(1),
+            ts2.add_ms(1000),
+            "New session.",
+            "새 세션.",
+            "gpt-5.4-mini",
+        )
+        .expect("append s2 id 1");
+
+    let loaded = load_recent_history(dir.path(), 10);
+    assert!(loaded.notices.is_empty());
+    assert_eq!(loaded.entries.len(), 3);
+    assert_eq!(loaded.entries[0].source, "Well, that was fast.");
+    assert_eq!(
+        loaded.entries[0].translation.as_deref(),
+        Some("와, 빠르네.")
+    );
+    assert_eq!(loaded.entries[1].source, "Second.");
+    assert_eq!(loaded.entries[2].source, "New session.");
+    assert_eq!(loaded.entries[0].id, SentenceId(HISTORY_ID_BASE));
+    assert_eq!(loaded.entries[1].id, SentenceId(HISTORY_ID_BASE + 1));
+    assert_eq!(loaded.entries[2].id, SentenceId(HISTORY_ID_BASE + 2));
+    assert!(loaded.entries.iter().all(|e| e.state == EntryState::Done));
+}
+
+#[test]
+fn history_loads_recent_limit_across_days_oldest_first_and_skips_corrupt_lines() {
+    let dir = TempDir::new("history-multi");
+    let store = DataStore::with_offset(dir.path(), "s1", kst());
+
+    let day1 = parse_rfc3339_timestamp("2026-11-23T23:59:50.000+09:00").expect("day1");
+    let day2 = parse_rfc3339_timestamp("2026-11-24T00:00:10.000+09:00").expect("day2");
+
+    store
+        .append_history(SentenceId(1), day1, "D1-1", "번역1", "gpt-5.4-mini")
+        .expect("d1-1");
+    store
+        .append_history(
+            SentenceId(2),
+            day1.add_ms(1000),
+            "D1-2",
+            "번역2",
+            "gpt-5.4-mini",
+        )
+        .expect("d1-2");
+    store
+        .append_history(SentenceId(1), day2, "D2-1", "번역3", "gpt-5.4-mini")
+        .expect("d2-1");
+    store
+        .append_history(SentenceId(2), day2.add_ms(1000), "D2-2", "", "gpt-5.4-mini")
+        .expect("d2-2");
+
+    // Inject one corrupted line into day2 file.
+    let day2_file = dir.path().join("history").join("2026-11-24.jsonl");
+    let mut existing = fs::read_to_string(&day2_file).expect("read day2");
+    existing.push_str("{corrupted line\n");
+    fs::write(&day2_file, existing).expect("write corrupt line");
+
+    let loaded = load_recent_history(dir.path(), 3);
+    assert_eq!(loaded.notices.len(), 1);
+    assert_eq!(loaded.entries.len(), 3);
+    assert_eq!(loaded.entries[0].source, "D1-2");
+    assert_eq!(loaded.entries[1].source, "D2-1");
+    assert_eq!(loaded.entries[2].source, "D2-2");
+    assert_eq!(loaded.entries[2].translation, None);
+}
+
+#[test]
+fn history_prunes_files_older_than_retention_days() {
+    let dir = TempDir::new("history-prune");
+    let history_dir = dir.path().join("history");
+    fs::create_dir_all(&history_dir).expect("create history dir");
+
+    fs::write(history_dir.join("2026-10-24.jsonl"), "").expect("old 31d");
+    fs::write(history_dir.join("2026-10-25.jsonl"), "").expect("old 30d");
+    fs::write(history_dir.join("2026-10-26.jsonl"), "").expect("keep 29d");
+    fs::write(history_dir.join("2026-11-24.jsonl"), "").expect("today");
+    fs::write(history_dir.join("notes.txt"), "keep non-jsonl").expect("other file");
+
+    let now = parse_rfc3339_timestamp("2026-11-24T12:00:00.000+09:00").expect("now");
+    let removed = prune_history(dir.path(), now, kst(), 30).expect("prune");
+    assert_eq!(removed, 2);
+    assert!(!history_dir.join("2026-10-24.jsonl").exists());
+    assert!(!history_dir.join("2026-10-25.jsonl").exists());
+    assert!(history_dir.join("2026-10-26.jsonl").exists());
+    assert!(history_dir.join("2026-11-24.jsonl").exists());
+    assert!(history_dir.join("notes.txt").exists());
+}
