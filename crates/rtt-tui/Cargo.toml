@@ -1,0 +1,24 @@
+[package]
+name = "rtt-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rtt-tui"
+path = "src/main.rs"
+
+[dependencies]
+log = { workspace = true, features = ["std"] }
+ratatui.workspace = true
+rtt-captions.workspace = true
+rtt-core.workspace = true
+rtt-llm.workspace = true
+rtt-runtime.workspace = true
+rtt-uicommon.workspace = true
+time.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+rtt-testkit.workspace = true

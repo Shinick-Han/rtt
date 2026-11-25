@@ -21,6 +21,8 @@ regex = "1"
 thiserror = "2.0.21"
 time = "0.3.55"
 log = "0.4"
+ratatui = "0.30.2"
+unicode-width = "0.2"
 
 # Internal workspace crates
 rtt-core = { path = "crates/rtt-core" }
@@ -33,6 +35,7 @@ rtt-store = { path = "crates/rtt-store" }
 rtt-pipeline = { path = "crates/rtt-pipeline" }
 rtt-runtime = { path = "crates/rtt-runtime" }
 rtt-app = { path = "crates/rtt-app" }
+rtt-tui = { path = "crates/rtt-tui" }
 
 [profile.release]
 lto = true

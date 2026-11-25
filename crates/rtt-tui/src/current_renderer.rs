@@ -1,0 +1,137 @@
+//! Pluggable renderer for the newest (current) caption entry (docs/tui-plan.md 3.4).
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use rtt_uicommon::format::RowStateKind;
+
+use crate::wrap::wrap_text;
+
+/// Input passed to a [`CurrentSentenceRenderer`] for measuring and drawing the current sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CurrentSentenceInput<'a> {
+    /// Formatted Korean translation text (may be empty when pending and untranslated).
+    pub korean: &'a str,
+    /// Original English caption text.
+    pub english: &'a str,
+    /// Visual state category from `rtt_uicommon::format`.
+    pub state: RowStateKind,
+    /// Available horizontal width in terminal cells.
+    pub width: u16,
+}
+
+/// Extension point separating how the newest caption entry is measured and drawn from the rest
+/// of the history viewport layout and scrolling logic.
+///
+/// Alternative renderers (such as double-height terminal text or graphics protocols) can
+/// implement this trait without modifying layout or scroll code.
+pub trait CurrentSentenceRenderer {
+    /// Returns the total number of terminal rows needed to draw `input`.
+    fn measure_height(&self, input: CurrentSentenceInput<'_>) -> usize;
+
+    /// Renders the visible slice of `input` into `area` of `buf`, skipping `skip_rows` leading
+    /// rows when the entry is partially scrolled off the top edge.
+    fn render(
+        &self,
+        input: CurrentSentenceInput<'_>,
+        area: Rect,
+        skip_rows: usize,
+        buf: &mut Buffer,
+    );
+}
+
+/// Default current-sentence renderer: bold Korean translation (or dim when pending/failed)
+/// above dim English source text (docs/tui-plan.md 3.2 & 3.4).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BoldCurrentRenderer;
+
+impl BoldCurrentRenderer {
+    fn build_lines(&self, input: CurrentSentenceInput<'_>) -> Vec<(String, Style)> {
+        let width = usize::from(input.width);
+        if width == 0 {
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        let show_korean = !input.korean.is_empty();
+        if show_korean {
+            let ko_style = match input.state {
+                RowStateKind::Done => Style::default().add_modifier(Modifier::BOLD),
+                RowStateKind::Pending | RowStateKind::Failed => {
+                    Style::default().add_modifier(Modifier::DIM)
+                }
+            };
+            for line in wrap_text(input.korean, width) {
+                out.push((line, ko_style));
+            }
+        }
+
+        let en_style = Style::default().add_modifier(Modifier::DIM);
+        for line in wrap_text(input.english, width) {
+            out.push((line, en_style));
+        }
+
+        out
+    }
+}
+
+impl CurrentSentenceRenderer for BoldCurrentRenderer {
+    fn measure_height(&self, input: CurrentSentenceInput<'_>) -> usize {
+        self.build_lines(input).len()
+    }
+
+    fn render(
+        &self,
+        input: CurrentSentenceInput<'_>,
+        area: Rect,
+        skip_rows: usize,
+        buf: &mut Buffer,
+    ) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let lines = self.build_lines(input);
+        for (offset, (text, style)) in lines
+            .into_iter()
+            .skip(skip_rows)
+            .take(usize::from(area.height))
+            .enumerate()
+        {
+            let y = area.y.saturating_add(offset as u16);
+            buf.set_stringn(area.x, y, text, usize::from(area.width), style);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bold_renderer_omits_empty_pending_korean_and_bolds_done_korean() {
+        let renderer = BoldCurrentRenderer;
+
+        let pending_empty = CurrentSentenceInput {
+            korean: "",
+            english: "Hello world.",
+            state: RowStateKind::Pending,
+            width: 40,
+        };
+        assert_eq!(renderer.measure_height(pending_empty), 1);
+
+        let done = CurrentSentenceInput {
+            korean: "안녕 세상.",
+            english: "Hello world.",
+            state: RowStateKind::Done,
+            width: 40,
+        };
+        assert_eq!(renderer.measure_height(done), 2);
+
+        let area = Rect::new(0, 0, 40, 2);
+        let mut buf = Buffer::empty(area);
+        renderer.render(done, area, 0, &mut buf);
+
+        assert!(buf[(0, 0)].modifier.contains(Modifier::BOLD));
+        assert!(buf[(0, 1)].modifier.contains(Modifier::DIM));
+    }
+}
