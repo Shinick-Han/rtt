@@ -59,12 +59,16 @@ const MICROPHONE_NAMES: &[&str] = &["마이크 오디오 포함", "Include micro
 const MICROPHONE_ERROR_TIP_AID: &str = "MicrophoneErrorTip";
 
 /// Temporary reveal strategy when the Live Captions window is hidden/minimized.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum RevealStrategy {
-    Restore,
     #[allow(dead_code)]
+    Restore,
+    #[default]
     Offscreen,
 }
+
+/// Default hidden-window reveal strategy selected by P-1 empirical measurement.
+pub(crate) const DEFAULT_REVEAL_STRATEGY: RevealStrategy = RevealStrategy::Offscreen;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToggleVal {
@@ -514,7 +518,7 @@ pub(crate) fn win32_include_microphone(
     hid_window: bool,
 ) -> Result<bool, ControllerError> {
     let mut backend = Win32MenuBackend::attach(hwnd, hid_window)?;
-    read_include_microphone_with_backend(&mut backend, RevealStrategy::Restore, MENU_WAIT_TIMEOUT)
+    read_include_microphone_with_backend(&mut backend, DEFAULT_REVEAL_STRATEGY, MENU_WAIT_TIMEOUT)
 }
 
 /// Public crate-internal entry point for [`crate::LiveCaptionsController::set_include_microphone`].
@@ -527,7 +531,7 @@ pub(crate) fn win32_set_include_microphone(
     set_include_microphone_with_backend(
         &mut backend,
         on,
-        RevealStrategy::Restore,
+        DEFAULT_REVEAL_STRATEGY,
         MENU_WAIT_TIMEOUT,
     )
 }
@@ -1320,5 +1324,11 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn cap1_default_reveal_strategy_is_offscreen() {
+        assert_eq!(DEFAULT_REVEAL_STRATEGY, RevealStrategy::Offscreen);
+        assert_eq!(RevealStrategy::default(), RevealStrategy::Offscreen);
     }
 }

@@ -31,7 +31,7 @@
   - `LiveCaptionsController::include_microphone(&self) -> Result<bool, ControllerError>`
   - `LiveCaptionsController::set_include_microphone(&mut self, on: bool) -> Result<(), ControllerError>`
   - `self.hid_window || IsIconic(self.hwnd)`이면 비활성 복원 후 `SW_SHOWMINNOACTIVE` + `WS_EX_TOOLWINDOW`(`fix_and_hide` 상태)로 원복.
-  - 현재 CAP-1 기본 전략은 `RevealStrategy::Restore`이며, 오케스트레이터의 P-1 실측 결과에 따라 `RevealStrategy::Offscreen`으로 1줄 전환 가능하도록 동일 구조로 구현했다.
+  - 오케스트레이터의 P-1 실측 결과(아래 4절)에 따라 CAP-1 기본 전략을 `RevealStrategy::Offscreen`으로 전환했다(`RevealStrategy::Restore` 경로는 삭제하지 않고 유지).
   - COM 초기화는 `S_OK`/`S_FALSE`뿐 아니라 `RPC_E_CHANGED_MODE`도 안전 처리하여 STA/MTA 어느 스레드에서도 동작한다.
 
 ### 1.3 `probes/lc-mic` 새 명령
@@ -52,6 +52,7 @@
 | 숨김 전략·오류 복구 | `restore`·`offscreen` 두 전략 모두 정상/오류(`PreferencesButton` 누락, `Toggle` 실패) 시 메뉴 닫기 → 재숨김 순서 검증 | `probes/lc-mic/src/mic.rs` | `set_closes_menus_and_rehides_for_both_hide_strategies_even_on_error` | 통과 |
 | CAP-1 경로·로케일·토글 | `rtt-captions` 내부 드라이버: AutomationId, 한국어/영어 대체, 다를 때만 Toggle | `crates/rtt-captions/src/mic_menu.rs` | `cap1_reads_and_toggles_via_automation_id_korean_and_english_fallbacks` | 통과 |
 | CAP-1 숨김·오류 복구 | `rtt-captions` 내부 드라이버: `Restore`·`Offscreen` 정상/오류 시 메뉴 닫기 → 재숨김 순서 검증 | `crates/rtt-captions/src/mic_menu.rs` | `cap1_hidden_window_reveals_closes_menus_and_rehides_even_on_error` | 통과 |
+| CAP-1 기본 전략 | CAP-1 기본 `RevealStrategy`가 `Offscreen`임을 검증(`Restore` 경로 유지) | `crates/rtt-captions/src/mic_menu.rs` | `cap1_default_reveal_strategy_is_offscreen` | 통과 |
 | 기존 자막/레지스트리 | `CaptionsScrollViewer` 가리기, `dump --invoke`, `reg get/set/restore` | `probes/lc-mic/src/{tree,reg}.rs` | 기존 12개 테스트 | 통과 |
 
 ---
@@ -95,7 +96,23 @@ foreach ($target in @("on", "off", "on", "off", "on")) {
 
 ---
 
-## 4. 품질 게이트 및 안전 확인
+## 4. P-1 실측 (오케스트레이터 실행, `lc-mic.exe` `556ae8e` 빌드)
+
+- **종료 코드 및 일치율**: 33회 전부 종료 코드 0. `set` → `get` 일치: 보이는 상태 5/5, `--hide --hide-strategy restore` 5/5, `--hide --hide-strategy offscreen` 5/5.
+- **최대 소요 시간 (벽시계, 기준 ≤ 3000ms)**:
+  - 보이는 상태 `set`: 822ms
+  - `--hide restore` `set`: 975ms
+  - `--hide offscreen` `set`: 1450ms (`elapsed_ms=1055`)
+- **창 상태 복원**: 모든 명령 전후 LiveCaptions 창 rect·exstyle·최소화 상태 동일 (`96,18,3744,138`, `ex=0x80108`).
+- **포커스**: LiveCaptions 실행 직후 첫 `get` 1회를 제외하면 명령 전후 전경 창 변경 없음.
+- **`mic_error_tip`**: 전 회차 `hidden`.
+- **창 상태 추적 (15ms 간격, `set --hide`)**:
+  - `restore`: 메뉴 조작 구간(약 190~900ms) 동안 원래 화면 위치(`96,18,3744,138`)에 최소화 해제 상태로 약 0.7초 노출.
+  - `offscreen`: 같은 구간 동안 화면 밖 좌표(`-4398,-990`)에 위치하여 화면 안 위치에 나타나지 않음 → CAP-1 기본 전략으로 `Offscreen` 채택.
+
+---
+
+## 5. 품질 게이트 및 안전 확인
 
 - **`probes/lc-mic`**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (15/15), `cargo build --release` 모두 통과.
 - **워크스페이스 `pwsh -NoProfile -File scripts\check.ps1`**: `ALL CHECKS PASSED`.
@@ -103,12 +120,11 @@ foreach ($target in @("on", "off", "on", "off", "on")) {
   - 비-테스트 코드 `unwrap`/`expect`/`panic!`/`todo!`/`unimplemented!`: **0건**.
   - `SetForegroundWindow` / `SW_RESTORE` 호출(`probes/lc-mic`, `crates/rtt-captions/src/mic_menu.rs`): **0건**.
   - 외부 crate 추가: **0건** (`Cargo.toml`·`Cargo.lock` 변경 없음).
-- **실행 제한 준수**: 실제 `LiveCaptions.exe` 연결/조작 0회, 마이크/스피커 사용 0회, OpenAI API 호출 0회.
+- **실행 제한 준수**: W9 측 실제 `LiveCaptions.exe` 연결/조작 0회, 마이크/스피커 사용 0회, OpenAI API 호출 0회.
 
 ---
 
-## 5. 미검증 항목
+## 6. 미검증 항목
 
-1. **실제 Windows 11 LiveCaptions 대상 `lc-mic get` / `lc-mic set on|off` 실행** (보이는 상태 5회, 숨긴 상태 `restore` 5회, 숨긴 상태 `offscreen` 5회, 소요 시간 3초 이내, 포커스 비탈취, 창 상태 복원): **미검증** (오케스트레이터가 위 3절 명령으로 실측).
-2. **`LiveCaptionsController::include_microphone` / `set_include_microphone` 실기기 실행**: **미검증** (위 `lc-mic` 실측 결과를 바탕으로 `restore` vs `offscreen` 전략 확정 예정).
-3. **`MicrophoneErrorTip` 실기기 오류 표시 시 동작**: **미검증**.
+1. **`rtt-tui` 내부에서의 `LiveCaptionsController::include_microphone` / `set_include_microphone` (CAP-1 `Offscreen` 기본값) 실기기 실행**: **미검증** (main 병합 후 오케스트레이터 실기기 확인 예정).
+2. **`MicrophoneErrorTip` 실기기 오류 표시 시 동작**: **미검증**.
