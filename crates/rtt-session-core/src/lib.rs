@@ -332,7 +332,7 @@ pub struct SessionSummary {
 /// One persisted transcript sentence tied to a position in a session recording.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptLine {
-    /// Sentence identifier matching `rtt_core::SentenceId.0`.
+    /// Session-unique transcript line number (assigned monotonically per session, starting from 1).
     pub sentence: u64,
     /// Start position of the sentence within the session audio.
     pub pos: AudioPos,
