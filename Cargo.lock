@@ -4091,6 +4091,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtt-session"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "rtt-core",
+ "rtt-session-core",
+ "rtt-testkit",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "time",
+]
+
+[[package]]
 name = "rtt-session-core"
 version = "0.1.0"
 dependencies = [
