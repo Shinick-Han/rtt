@@ -187,6 +187,12 @@ impl Recorder for FakeRecorder {
                 "recorder already active",
             ));
         }
+        if out_path.exists() {
+            return Err(AudioError::new(
+                AudioErrorKind::Io,
+                "output path already exists",
+            ));
+        }
         if g.create_stub_files {
             write_stub_audio_file(out_path, cfg.codec, g.sample_rate, cfg.channels, 0).map_err(
                 |e| AudioError::new(AudioErrorKind::Io, format!("stub write failed: {e}")),

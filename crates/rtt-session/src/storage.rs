@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rtt_core::Timestamp;
@@ -49,7 +49,7 @@ impl SessionManifest {
             .any(|p| matches!(p.origin, PartOrigin::External { .. }))
     }
 
-    /// Returns the next 1-based part index for appending a new recorded part.
+    /// Returns the next 1-based part index based on manifest records alone.
     #[must_use]
     pub fn next_part_index(&self) -> u32 {
         self.parts
@@ -72,6 +72,30 @@ impl SessionManifest {
         prior_ms.saturating_add(pos.offset_ms)
     }
 
+    /// Computes cumulative milliseconds using `effective_part_durations` (aligned with `self.parts`)
+    /// so zero-duration parts never cause later parts to move backwards (R1-7).
+    #[must_use]
+    pub fn cumulative_ms_with_durations(
+        &self,
+        pos: AudioPos,
+        effective_part_durations: &[u64],
+    ) -> u64 {
+        let prior_ms: u64 = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.index < pos.part)
+            .map(|(idx, p)| {
+                effective_part_durations
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(p.duration_ms)
+                    .max(p.duration_ms)
+            })
+            .fold(0u64, u64::saturating_add);
+        prior_ms.saturating_add(pos.offset_ms)
+    }
+
     /// Returns the total known duration across all parts in milliseconds.
     #[must_use]
     pub fn total_duration_ms(&self) -> u64 {
@@ -80,6 +104,38 @@ impl SessionManifest {
             .map(|p| p.duration_ms)
             .fold(0u64, u64::saturating_add)
     }
+}
+
+/// Computes per-part effective durations (aligned with `manifest.parts`) that incorporate both
+/// recorded manifest durations and transcript line extents, preventing backward jumps when a
+/// part has `duration_ms == 0` (R1-7).
+#[must_use]
+pub(crate) fn effective_part_durations_from_lines(
+    manifest: &SessionManifest,
+    lines: &[TranscriptLine],
+) -> Vec<u64> {
+    let mut max_line_ms: HashMap<u32, u64> = HashMap::new();
+    for line in lines {
+        let extent = line
+            .end_ms
+            .unwrap_or(line.pos.offset_ms)
+            .max(line.pos.offset_ms);
+        let entry = max_line_ms.entry(line.pos.part).or_insert(0);
+        if extent > *entry {
+            *entry = extent;
+        }
+    }
+    manifest
+        .parts
+        .iter()
+        .map(|part| {
+            if part.duration_ms > 0 {
+                part.duration_ms
+            } else {
+                max_line_ms.get(&part.index).copied().unwrap_or(0)
+            }
+        })
+        .collect()
 }
 
 /// One audio part entry inside `session.json` (S-3).
@@ -111,7 +167,7 @@ pub struct PartRecord {
 pub struct TranscriptLoadResult {
     /// Deduplicated transcript lines sorted by `(part, offset_ms, sentence)`.
     pub lines: Vec<TranscriptLine>,
-    /// Number of malformed JSONL lines skipped.
+    /// Number of malformed JSONL or invalid UTF-8 lines skipped.
     pub skipped_lines: usize,
 }
 
@@ -128,6 +184,40 @@ pub struct ScanResult {
     pub corrupt_transcript_lines: usize,
     /// Number of incomplete parts whose duration was recovered on startup.
     pub recovered_parts: usize,
+}
+
+/// Validates that a session folder identifier is a safe single path component with no
+/// separators, drive prefixes, leading dot, or `..` traversal (R1-9).
+#[must_use]
+pub fn is_valid_session_id(id: &str) -> bool {
+    if id.is_empty() || id.starts_with('.') || id.contains("..") {
+        return false;
+    }
+    if id.contains('/') || id.contains('\\') || id.contains('\0') || id.contains(':') {
+        return false;
+    }
+    let mut comps = Path::new(id).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+fn is_safe_recorded_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains(':')
+        || name.contains("..")
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    )
 }
 
 /// Disk persistence manager for all sessions under a `sessions_dir`.
@@ -160,9 +250,36 @@ impl SessionStore {
     }
 
     /// Returns the directory path for a given session ID.
+    ///
+    /// Callers performing filesystem writes should prefer validated store methods.
     #[must_use]
     pub fn session_dir(&self, id: &SessionId) -> PathBuf {
         self.sessions_dir.join(&id.0)
+    }
+
+    /// Validates `id` (R1-9) and returns its confined directory path inside `sessions_dir`.
+    pub fn validated_session_dir(&self, id: &SessionId) -> Result<PathBuf, SessionError> {
+        if !is_valid_session_id(&id.0) {
+            return Err(SessionError::InvalidSessionId);
+        }
+        Ok(self.sessions_dir.join(&id.0))
+    }
+
+    /// Resolves the on-disk audio file path for `part` inside session `id`.
+    ///
+    /// Returns `None` if `id` is invalid or a `Recorded` part filename attempts path traversal (R1-9).
+    #[must_use]
+    pub fn checked_part_path(&self, id: &SessionId, part: &PartRecord) -> Option<PathBuf> {
+        let dir = self.validated_session_dir(id).ok()?;
+        match &part.origin {
+            PartOrigin::Recorded => {
+                if !is_safe_recorded_filename(&part.file) {
+                    return None;
+                }
+                Some(dir.join(&part.file))
+            }
+            PartOrigin::External { path } => Some(path.clone()),
+        }
     }
 
     /// Resolves the on-disk audio file path for `part` inside session `id`.
@@ -172,6 +289,26 @@ impl SessionStore {
             PartOrigin::Recorded => self.session_dir(id).join(&part.file),
             PartOrigin::External { path } => path.clone(),
         }
+    }
+
+    /// Computes the next safe 1-based part number as
+    /// `max(manifest max index, max part-NNN.* on disk) + 1` (R1-11).
+    pub fn next_part_index_safe(&self, manifest: &SessionManifest) -> Result<u32, SessionError> {
+        let dir = self.validated_session_dir(&manifest.id)?;
+        let manifest_max = manifest.parts.iter().map(|p| p.index).max().unwrap_or(0);
+        let mut disk_max = 0u32;
+
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some(n) = parse_part_filename_index(name) {
+                        disk_max = disk_max.max(n);
+                    }
+                }
+            }
+        }
+
+        Ok(manifest_max.max(disk_max).saturating_add(1))
     }
 
     /// Creates a new uniquely named session directory (`YYYYMMDD-HHMMSS` with `-2`, `-3`, ...
@@ -226,9 +363,9 @@ impl SessionStore {
         Ok(manifest)
     }
 
-    /// Atomically persists `manifest` to `<sessions_dir>/<id>/session.json` via temp file + rename (S-3).
+    /// Atomically persists `manifest` to `<sessions_dir>/<id>/session.json` via temp file + rename (S-3, R1-9).
     pub fn save_manifest(&self, manifest: &SessionManifest) -> Result<(), SessionError> {
-        let dir = self.session_dir(&manifest.id);
+        let dir = self.validated_session_dir(&manifest.id)?;
         fs::create_dir_all(&dir).map_err(|source| SessionError::Io {
             op: "create_dir_all(session)",
             source,
@@ -239,9 +376,10 @@ impl SessionStore {
         atomic_write_bytes(&dir, "session.json", &payload)
     }
 
-    /// Loads `<sessions_dir>/<id>/session.json`.
+    /// Loads `<sessions_dir>/<id>/session.json` and enforces `manifest.id == id` (folder name, R1-9).
     pub fn load_manifest(&self, id: &SessionId) -> Result<SessionManifest, SessionError> {
-        let path = self.session_dir(id).join("session.json");
+        let dir = self.validated_session_dir(id)?;
+        let path = dir.join("session.json");
         let raw = fs::read_to_string(&path).map_err(|source| {
             if source.kind() == ErrorKind::NotFound {
                 SessionError::NotFound(id.clone())
@@ -252,17 +390,19 @@ impl SessionStore {
                 }
             }
         })?;
-        let manifest: SessionManifest = serde_json::from_str(&raw)?;
+        let mut manifest: SessionManifest = serde_json::from_str(&raw)?;
+        // R1-9: folder name is authoritative over any `id` written inside session.json.
+        manifest.id = id.clone();
         Ok(manifest)
     }
 
-    /// Appends a single [`TranscriptLine`] to `<session_dir>/transcript.jsonl` and flushes (S-4).
+    /// Appends a single [`TranscriptLine`] to `<session_dir>/transcript.jsonl` and flushes (S-4, R1-9).
     pub fn append_transcript_line(
         &self,
         id: &SessionId,
         line: &TranscriptLine,
     ) -> Result<(), SessionError> {
-        let dir = self.session_dir(id);
+        let dir = self.validated_session_dir(id)?;
         fs::create_dir_all(&dir).map_err(|source| SessionError::Io {
             op: "create_dir_all(session)",
             source,
@@ -289,10 +429,12 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Reads `<session_dir>/transcript.jsonl`, deduplicating by `sentence` (last wins) and
-    /// sorting by `(part, offset_ms, sentence)` (S-4).
+    /// Reads `<session_dir>/transcript.jsonl` byte-line by byte-line, skipping invalid UTF-8 or
+    /// malformed JSON lines individually, deduplicating by `sentence` (last wins), and sorting
+    /// by `(part, offset_ms, sentence)` (S-4, R1-8, R1-9).
     pub fn load_transcript(&self, id: &SessionId) -> Result<TranscriptLoadResult, SessionError> {
-        let path = self.session_dir(id).join("transcript.jsonl");
+        let dir = self.validated_session_dir(id)?;
+        let path = dir.join("transcript.jsonl");
         let file = match File::open(&path) {
             Ok(f) => f,
             Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -306,16 +448,33 @@ impl SessionStore {
             }
         };
 
-        let reader = BufReader::new(file);
+        let mut reader = BufReader::new(file);
         let mut by_sentence: HashMap<u64, TranscriptLine> = HashMap::new();
         let mut skipped_lines = 0usize;
+        let mut raw_buf = Vec::new();
 
-        for line_res in reader.lines() {
-            let line = line_res.map_err(|source| SessionError::Io {
-                op: "read_line(transcript.jsonl)",
-                source,
-            })?;
-            let trimmed = line.trim();
+        loop {
+            raw_buf.clear();
+            let n = reader
+                .read_until(b'\n', &mut raw_buf)
+                .map_err(|source| SessionError::Io {
+                    op: "read_until(transcript.jsonl)",
+                    source,
+                })?;
+            if n == 0 {
+                break;
+            }
+            while matches!(raw_buf.last(), Some(b'\n' | b'\r')) {
+                raw_buf.pop();
+            }
+            if raw_buf.is_empty() {
+                continue;
+            }
+            let Ok(line_str) = std::str::from_utf8(&raw_buf) else {
+                skipped_lines += 1;
+                continue;
+            };
+            let trimmed = line_str.trim();
             if trimmed.is_empty() {
                 continue;
             }
@@ -345,13 +504,13 @@ impl SessionStore {
         })
     }
 
-    /// Regenerates `<session_dir>/transcript.txt` atomically from `manifest` and `lines` (S-5).
+    /// Regenerates `<session_dir>/transcript.txt` atomically from `manifest` and `lines` (S-5, R1-9).
     pub fn write_transcript_txt(
         &self,
         manifest: &SessionManifest,
         lines: &[TranscriptLine],
     ) -> Result<(), SessionError> {
-        let dir = self.session_dir(&manifest.id);
+        let dir = self.validated_session_dir(&manifest.id)?;
         fs::create_dir_all(&dir).map_err(|source| SessionError::Io {
             op: "create_dir_all(session)",
             source,
@@ -360,9 +519,9 @@ impl SessionStore {
         atomic_write_bytes(&dir, "transcript.txt", text.as_bytes())
     }
 
-    /// Moves a session directory into `<sessions_dir>/.trash/<id>-<unix_secs>` without deleting (S-6).
+    /// Moves a session directory into `<sessions_dir>/.trash/<id>-<unix_secs>` without deleting (S-6, R1-9).
     pub fn trash_session(&self, id: &SessionId, now: Timestamp) -> Result<PathBuf, SessionError> {
-        let src = self.session_dir(id);
+        let src = self.validated_session_dir(id)?;
         if !src.is_dir() {
             return Err(SessionError::NotFound(id.clone()));
         }
@@ -434,7 +593,7 @@ impl SessionStore {
         Ok((manifest, true))
     }
 
-    /// Searches existing sessions for an external session pointing to `normalized_path` (S-7).
+    /// Searches existing sessions for an external session pointing to `normalized_path` (S-7, R1-9).
     #[must_use]
     pub fn find_external_session(&self, normalized_path: &Path) -> Option<SessionManifest> {
         let entries = fs::read_dir(&self.sessions_dir).ok()?;
@@ -442,16 +601,24 @@ impl SessionStore {
 
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_dir() || is_hidden_entry(&path) {
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(folder_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_valid_session_id(folder_name) {
                 continue;
             }
             let manifest_path = path.join("session.json");
             let Ok(raw) = fs::read_to_string(&manifest_path) else {
                 continue;
             };
-            let Ok(manifest) = serde_json::from_str::<SessionManifest>(&raw) else {
+            let Ok(mut manifest) = serde_json::from_str::<SessionManifest>(&raw) else {
                 continue;
             };
+            manifest.id = SessionId(folder_name.to_string());
+
             let matches_path = manifest.parts.iter().any(|part| match &part.origin {
                 PartOrigin::External { path: ext_path } => {
                     external_paths_equal(ext_path, normalized_path)
@@ -459,7 +626,6 @@ impl SessionStore {
                 PartOrigin::Recorded => false,
             });
             if matches_path {
-                // Prefer the oldest matching session deterministically if duplicates exist.
                 let replace = matched
                     .as_ref()
                     .is_none_or(|prev| manifest.created_at < prev.created_at);
@@ -474,9 +640,11 @@ impl SessionStore {
 
     /// Scans `sessions_dir` and builds summaries sorted newest-first.
     ///
-    /// When `recover_incomplete` is `true`, parts with `complete: false` whose files exist on
-    /// disk are probed for audio duration and updated in `session.json` without deleting any
-    /// user files (S-8).
+    /// When `recover_incomplete` is `true`:
+    /// - Parts with `complete: false` whose files exist on disk are probed for audio duration and
+    ///   updated in `session.json` without deleting any user files (S-8).
+    /// - Sessions missing `transcript.txt` but having lines in `transcript.jsonl` have
+    ///   `transcript.txt` generated (R1-6).
     #[must_use]
     pub fn scan_sessions(&self, recover_incomplete: bool) -> ScanResult {
         let dir_iter = match fs::read_dir(&self.sessions_dir) {
@@ -501,9 +669,17 @@ impl SessionStore {
 
         for entry in dir_iter.flatten() {
             let dir_path = entry.path();
-            if !dir_path.is_dir() || is_hidden_entry(&dir_path) {
+            if !dir_path.is_dir() {
                 continue;
             }
+            let Some(folder_name) = dir_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_valid_session_id(folder_name) {
+                continue;
+            }
+            let folder_id = SessionId(folder_name.to_string());
+
             let manifest_path = dir_path.join("session.json");
             let raw = match fs::read_to_string(&manifest_path) {
                 Ok(s) => s,
@@ -514,7 +690,11 @@ impl SessionStore {
                 }
             };
             let mut manifest = match serde_json::from_str::<SessionManifest>(&raw) {
-                Ok(m) => m,
+                Ok(mut m) => {
+                    // R1-9: always use the scanned folder name as session ID.
+                    m.id = folder_id.clone();
+                    m
+                }
                 Err(_) => {
                     corrupt_manifests += 1;
                     continue;
@@ -525,9 +705,8 @@ impl SessionStore {
                 let mut changed = false;
                 for part in &mut manifest.parts {
                     if !part.complete {
-                        let audio_path = match &part.origin {
-                            PartOrigin::Recorded => dir_path.join(&part.file),
-                            PartOrigin::External { path } => path.clone(),
+                        let Some(audio_path) = self.checked_part_path(&folder_id, part) else {
+                            continue;
                         };
                         if audio_path.is_file() {
                             if let Some(probed) = probe_audio_file(&audio_path) {
@@ -560,27 +739,42 @@ impl SessionStore {
                 }
             }
 
-            let (lines_count, has_translation) = match self.load_transcript(&manifest.id) {
+            let loaded_transcript = match self.load_transcript(&folder_id) {
                 Ok(res) => {
                     corrupt_transcript_lines += res.skipped_lines;
-                    let has_tr = res
-                        .lines
-                        .iter()
-                        .any(|l| l.translation.as_deref().is_some_and(|t| !t.is_empty()));
-                    (u32::try_from(res.lines.len()).unwrap_or(u32::MAX), has_tr)
+                    res
                 }
                 Err(_) => {
                     corrupt_transcript_lines += 1;
-                    (0, false)
+                    TranscriptLoadResult::default()
                 }
             };
 
+            // R1-6: during startup recovery, create transcript.txt if missing and jsonl has lines.
+            if recover_incomplete
+                && !loaded_transcript.lines.is_empty()
+                && !dir_path.join("transcript.txt").exists()
+            {
+                if let Err(err) = self.write_transcript_txt(&manifest, &loaded_transcript.lines) {
+                    log::warn!(
+                        "session {}: failed to create missing transcript.txt on startup: {err}",
+                        manifest.id.0
+                    );
+                }
+            }
+
+            let lines_count = u32::try_from(loaded_transcript.lines.len()).unwrap_or(u32::MAX);
+            let has_translation = loaded_transcript
+                .lines
+                .iter()
+                .any(|l| l.translation.as_deref().is_some_and(|t| !t.is_empty()));
+
             let external = manifest.is_external();
             let missing_media = !manifest.parts.is_empty()
-                && manifest
-                    .parts
-                    .iter()
-                    .any(|p| !self.part_path(&manifest.id, p).is_file());
+                && manifest.parts.iter().any(|p| {
+                    self.checked_part_path(&folder_id, p)
+                        .is_none_or(|path| !path.is_file())
+                });
 
             summaries.push(SessionSummary {
                 id: manifest.id.clone(),
@@ -623,6 +817,16 @@ impl SessionStore {
             recovered_parts,
         }
     }
+}
+
+/// Parses a part number from filenames of the form `part-<digits>.<ext>` (R1-11).
+fn parse_part_filename_index(file_name: &str) -> Option<u32> {
+    let rest = file_name.strip_prefix("part-")?;
+    let (digits, _ext) = rest.split_once('.')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
 }
 
 /// Formats `at` in `offset` as `YYYYMMDD-HHMMSS` for session folder IDs (S-1).
@@ -679,6 +883,7 @@ pub fn format_transcript_txt(manifest: &SessionManifest, lines: &[TranscriptLine
 
     let mut sorted = lines.to_vec();
     sort_transcript_lines(&mut sorted);
+    let effective_durations = effective_part_durations_from_lines(manifest, &sorted);
 
     let multi_part = manifest.parts.len() >= 2 || sorted.iter().any(|l| l.pos.part >= 2);
     let mut out = String::new();
@@ -696,7 +901,7 @@ pub fn format_transcript_txt(manifest: &SessionManifest, lines: &[TranscriptLine
             out.push('\n');
         }
 
-        let cum_ms = manifest.cumulative_ms(line.pos);
+        let cum_ms = manifest.cumulative_ms_with_durations(line.pos, &effective_durations);
         let total_secs = cum_ms / 1_000;
         let hours = total_secs / 3_600;
         let mins = (total_secs % 3_600) / 60;
@@ -770,12 +975,6 @@ fn codec_from_extension(path: &Path) -> Option<AudioCodec> {
         "wav" => Some(AudioCodec::Wav),
         _ => None,
     }
-}
-
-fn is_hidden_entry(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with('.'))
 }
 
 fn atomic_write_bytes(dir: &Path, file_name: &str, bytes: &[u8]) -> Result<(), SessionError> {

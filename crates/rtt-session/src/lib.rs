@@ -15,14 +15,15 @@ use thiserror::Error;
 
 pub use config::{
     default_sessions_dir, load_tui_config, parse_tui_config_str, resolve_default_sessions_dir,
-    save_tui_config, TuiConfig, TuiConfigLoadResult, DEFAULT_CAPTION_LATENCY_MS,
+    save_tui_config, update_tui_config_key, TuiConfig, TuiConfigLoadResult,
+    DEFAULT_CAPTION_LATENCY_MS,
 };
 pub use controller::{current_line_index, SessionController, SessionControllerConfig};
 pub use media_probe::{probe_audio_file, ProbedAudio};
 pub use storage::{
-    external_paths_equal, format_session_id_base, format_transcript_txt, normalize_external_path,
-    part_filename, sort_transcript_lines, upsert_transcript_line, PartRecord, ScanResult,
-    SessionManifest, SessionStore, TranscriptLoadResult, MANIFEST_VERSION,
+    external_paths_equal, format_session_id_base, format_transcript_txt, is_valid_session_id,
+    normalize_external_path, part_filename, sort_transcript_lines, upsert_transcript_line,
+    PartRecord, ScanResult, SessionManifest, SessionStore, TranscriptLoadResult, MANIFEST_VERSION,
 };
 pub use time::UtcOffset;
 
@@ -52,4 +53,7 @@ pub enum SessionError {
     /// Requested session ID does not exist.
     #[error("session not found: {0}")]
     NotFound(SessionId),
+    /// Session identifier contains disallowed path traversal or separator characters.
+    #[error("invalid session id")]
+    InvalidSessionId,
 }

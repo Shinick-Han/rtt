@@ -1,22 +1,23 @@
-//! Single-threaded [`SessionController`] implementing [`SessionBackend`] (rules C-1 ~ C-10).
+//! Single-threaded [`SessionController`] implementing [`SessionBackend`] (rules C-1 ~ C-10, R1).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rtt_core::{Clock, EntryState, LogEntry, Timestamp, UiUpdate};
 use rtt_session_core::{
-    AudioCodec, AudioErrorKind, AudioPos, CaptureSource, EngineGate, Level, PartOrigin, Player,
-    PlayerStatus, Recorder, RecorderConfig, RecordingStatus, SessionBackend, SessionCommand,
-    SessionId, SessionSummary, SessionUpdate, TranscriptLine, WorkMode,
+    AudioCodec, AudioError, AudioErrorKind, AudioPos, CaptureSource, EngineGate, Level, MediaInfo,
+    PartOrigin, Player, PlayerStatus, Recorder, RecorderConfig, RecordingStatus, SessionBackend,
+    SessionCommand, SessionId, SessionSummary, SessionUpdate, TranscriptLine, WorkMode,
 };
 use time::UtcOffset;
 
-use crate::config::{load_tui_config, save_tui_config, TuiConfig, DEFAULT_CAPTION_LATENCY_MS};
+use crate::config::{update_tui_config_key, TuiConfig, DEFAULT_CAPTION_LATENCY_MS};
 use crate::media_probe::probe_audio_file;
 use crate::storage::{
-    normalize_external_path, part_filename, upsert_transcript_line, PartRecord, SessionManifest,
-    SessionStore,
+    effective_part_durations_from_lines, normalize_external_path, part_filename,
+    upsert_transcript_line, PartRecord, SessionManifest, SessionStore,
 };
 
 /// Minimum interval between periodic UI tick emissions (4 Hz max, C-9).
@@ -81,16 +82,50 @@ impl SessionControllerConfig {
     }
 }
 
+/// Maps runtime engine sentence IDs to session-unique transcript line numbers (R1-1).
 #[derive(Debug, Default)]
 struct TranscriptTap {
+    session_id: Option<SessionId>,
+    next_line_no: u64,
+    engine_to_line: HashMap<u64, u64>,
     seen_starts: HashMap<u64, AudioPos>,
     pending: BTreeMap<u64, LogEntry>,
 }
 
 impl TranscriptTap {
-    fn clear(&mut self) {
+    fn begin_timeline(&mut self, store: &SessionStore, session_id: &SessionId) {
+        self.engine_to_line.clear();
         self.seen_starts.clear();
         self.pending.clear();
+
+        let disk_max = store
+            .load_transcript(session_id)
+            .ok()
+            .and_then(|res| res.lines.iter().map(|l| l.sentence).max())
+            .unwrap_or(0);
+        let candidate = disk_max.saturating_add(1);
+        if self.session_id.as_ref() == Some(session_id) {
+            self.next_line_no = self.next_line_no.max(candidate);
+        } else {
+            self.session_id = Some(session_id.clone());
+            self.next_line_no = candidate;
+        }
+    }
+
+    fn clear_engine_map(&mut self) {
+        self.engine_to_line.clear();
+        self.seen_starts.clear();
+        self.pending.clear();
+    }
+
+    fn line_no_for_engine_id(&mut self, engine_id: u64) -> u64 {
+        if let Some(&existing) = self.engine_to_line.get(&engine_id) {
+            return existing;
+        }
+        let assigned = self.next_line_no.max(1);
+        self.next_line_no = assigned.saturating_add(1);
+        self.engine_to_line.insert(engine_id, assigned);
+        assigned
     }
 }
 
@@ -121,7 +156,9 @@ impl ActiveRecording {
 struct OpenPlayer {
     manifest: SessionManifest,
     part_paths: Vec<PathBuf>,
+    observed_part_durations: Vec<u64>,
     current_part_idx: usize,
+    current_part_max_pos_ms: u64,
     total_duration_ms: Option<u64>,
     position_ms: u64,
     playing: bool,
@@ -139,12 +176,24 @@ struct OpenPlayer {
 }
 
 impl OpenPlayer {
-    fn part_base_ms(&self, part_idx: usize) -> u64 {
+    fn effective_part_durations(&self) -> Vec<u64> {
+        let from_lines = effective_part_durations_from_lines(&self.manifest, &self.transcript);
         self.manifest
             .parts
             .iter()
+            .enumerate()
+            .map(|(idx, part)| {
+                let line_dur = from_lines.get(idx).copied().unwrap_or(0);
+                let obs_dur = self.observed_part_durations.get(idx).copied().unwrap_or(0);
+                part.duration_ms.max(obs_dur).max(line_dur)
+            })
+            .collect()
+    }
+
+    fn part_base_ms(&self, part_idx: usize) -> u64 {
+        let eff = self.effective_part_durations();
+        eff.into_iter()
             .take(part_idx)
-            .map(|p| p.duration_ms)
             .fold(0u64, u64::saturating_add)
     }
 
@@ -155,8 +204,53 @@ impl OpenPlayer {
             .map_or(1, |p| p.index)
     }
 
+    fn recompute_total_duration(&mut self) {
+        if !self.manifest.parts.is_empty() && self.manifest.parts.iter().all(|p| p.duration_ms > 0)
+        {
+            self.total_duration_ms = Some(self.manifest.total_duration_ms());
+        } else {
+            self.total_duration_ms = None;
+        }
+    }
+
+    fn apply_loaded_media_info(
+        &mut self,
+        store: &SessionStore,
+        clock: &dyn Clock,
+        part_idx: usize,
+        info: MediaInfo,
+    ) -> bool {
+        let mut changed = false;
+        if let Some(part) = self.manifest.parts.get_mut(part_idx) {
+            if part.duration_ms == 0 {
+                if let Some(dur) = info.duration_ms.filter(|&d| d > 0) {
+                    part.duration_ms = dur;
+                    changed = true;
+                }
+            }
+            if part.sample_rate == 0 && info.sample_rate > 0 {
+                part.sample_rate = info.sample_rate;
+                changed = true;
+            }
+            if part.channels == 0 && info.channels > 0 {
+                part.channels = info.channels;
+                changed = true;
+            }
+            if let Some(slot) = self.observed_part_durations.get_mut(part_idx) {
+                *slot = (*slot).max(part.duration_ms);
+            }
+        }
+        if changed {
+            self.manifest.updated_at = clock.now();
+            let _ = store.save_manifest(&self.manifest);
+            self.recompute_total_duration();
+        }
+        changed
+    }
+
     fn compute_current_line(&self, position_ms: u64) -> Option<usize> {
-        current_line_index(&self.manifest, &self.transcript, position_ms)
+        let eff = self.effective_part_durations();
+        current_line_index_with_durations(&self.manifest, &self.transcript, &eff, position_ms)
     }
 
     fn status(&self) -> PlayerStatus {
@@ -188,10 +282,12 @@ pub struct SessionController {
     tap: TranscriptTap,
     summaries: Vec<SessionSummary>,
     startup_notice: Option<String>,
+    corrupt_notice_emitted: AtomicBool,
+    flac_fallback_notified: bool,
 }
 
 impl SessionController {
-    /// Creates a new [`SessionController`], runs S-8 startup recovery/scan, and syncs [`EngineGate`].
+    /// Creates a new [`SessionController`], runs S-8/R1-6 startup recovery/scan, and syncs [`EngineGate`].
     #[must_use]
     pub fn new(
         cfg: SessionControllerConfig,
@@ -218,6 +314,8 @@ impl SessionController {
             tap: TranscriptTap::default(),
             summaries: scan.summaries,
             startup_notice: scan.notice,
+            corrupt_notice_emitted: AtomicBool::new(false),
+            flac_fallback_notified: false,
         };
         ctrl.sync_gate();
         ctrl
@@ -276,25 +374,47 @@ impl SessionController {
         scan.notice
     }
 
+    fn maybe_push_corrupt_notice(&self, notice: Option<String>, updates: &mut Vec<SessionUpdate>) {
+        if let Some(msg) = notice {
+            if !self.corrupt_notice_emitted.swap(true, Ordering::Relaxed) {
+                updates.push(SessionUpdate::Notice(msg));
+            }
+        }
+    }
+
     fn set_mode(&mut self, next_mode: WorkMode) -> Vec<SessionUpdate> {
         let mut updates = Vec::new();
+        let prev_captions = self.mode.captions();
+        let next_captions = next_mode.captions();
+
+        // R1-4: flush pending sentences BEFORE the timeline/captions disappear!
+        let player_will_stop_live = self
+            .player_state
+            .as_ref()
+            .is_some_and(|p| p.live_transcribing && !next_captions);
+        let recording_loses_captions = self.recording.is_some() && prev_captions && !next_captions;
+
+        if player_will_stop_live || recording_loses_captions {
+            self.flush_pending_tap(&mut updates);
+            self.tap.clear_engine_map();
+        }
+
         self.mode = next_mode;
 
         let mut player_changed = false;
-        let mut should_flush_player_tap = false;
+        let mut resume_player_tap_for: Option<SessionId> = None;
         if let Some(p) = &mut self.player_state {
             let new_live = !p.had_transcript_on_open && self.mode.captions();
-            if p.live_transcribing && !new_live {
-                should_flush_player_tap = true;
+            if !p.live_transcribing && new_live {
+                resume_player_tap_for = Some(p.manifest.id.clone());
             }
             if p.live_transcribing != new_live {
                 p.live_transcribing = new_live;
                 player_changed = true;
             }
         }
-
-        if should_flush_player_tap {
-            self.flush_pending_tap(&mut updates);
+        if let Some(sid) = resume_player_tap_for {
+            self.tap.begin_timeline(&self.store, &sid);
         }
 
         self.sync_gate();
@@ -337,42 +457,40 @@ impl SessionController {
             },
         };
 
-        let part_index = manifest.next_part_index();
+        // R1-13: keep session active even if recording start fails so 0-part sessions are reused.
+        self.active_session = Some(manifest.id.clone());
+
+        let session_dir = match self.store.validated_session_dir(&manifest.id) {
+            Ok(d) => d,
+            Err(err) => {
+                updates.push(SessionUpdate::Error(format!("세션 경로 오류: {err}")));
+                return false;
+            }
+        };
+
+        // R1-11: next part index = max(manifest max index, max part-NNN.* on disk) + 1.
+        let mut part_index = match self.store.next_part_index_safe(&manifest) {
+            Ok(idx) => idx,
+            Err(err) => {
+                updates.push(SessionUpdate::Error(format!("파트 번호 계산 실패: {err}")));
+                return false;
+            }
+        };
+
         let channels = if self.cfg.record_channels == 2 { 2 } else { 1 };
         let mut codec = self.cfg.record_codec;
         let mut file_name = part_filename(part_index, codec);
-        let mut part_path = self.store.session_dir(&manifest.id).join(&file_name);
-        let mut rec_cfg = RecorderConfig {
-            source: self.cfg.record_source,
-            channels,
-            codec,
-        };
-
-        let start_res = match self.recorder.start(&part_path, &rec_cfg) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind == AudioErrorKind::Unsupported && codec == AudioCodec::Flac => {
-                codec = AudioCodec::Wav;
-                file_name = part_filename(part_index, codec);
-                part_path = self.store.session_dir(&manifest.id).join(&file_name);
-                rec_cfg.codec = codec;
-                self.recorder.start(&part_path, &rec_cfg)
-            }
-            Err(err) => Err(err),
-        };
-
-        if let Err(err) = start_res {
-            log::warn!(
-                "session {}: recorder.start failed ({:?})",
-                manifest.id.0,
-                err.kind
-            );
-            updates.push(SessionUpdate::Error(format!("녹음 시작 실패: {err}")));
-            return false;
+        let mut part_path = session_dir.join(&file_name);
+        while part_path.exists() {
+            part_index = part_index.saturating_add(1);
+            file_name = part_filename(part_index, codec);
+            part_path = session_dir.join(&file_name);
         }
 
+        // R1-11: persist complete: false in session.json BEFORE calling recorder.start.
         manifest.parts.push(PartRecord {
             index: part_index,
-            file: file_name,
+            file: file_name.clone(),
             origin: PartOrigin::Recorded,
             codec: Some(codec),
             sample_rate: 0,
@@ -384,17 +502,68 @@ impl SessionController {
         manifest.updated_at = now;
         if let Err(err) = self.store.save_manifest(&manifest) {
             log::warn!(
-                "session {}: failed to save manifest on start: {err}",
+                "session {}: failed to save manifest before start: {err}",
                 manifest.id.0
             );
             updates.push(SessionUpdate::Error(format!("세션 저장 실패: {err}")));
+            return false;
         }
 
-        self.active_session = Some(manifest.id.clone());
+        let mut rec_cfg = RecorderConfig {
+            source: self.cfg.record_source,
+            channels,
+            codec,
+        };
+
+        let mut used_flac_fallback = false;
+        let orig_path = part_path.clone();
+        let start_res = match self.recorder.start(&part_path, &rec_cfg) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind == AudioErrorKind::Unsupported && codec == AudioCodec::Flac => {
+                used_flac_fallback = true;
+                codec = AudioCodec::Wav;
+                file_name = part_filename(part_index, codec);
+                part_path = session_dir.join(&file_name);
+                while part_path.exists() {
+                    part_index = part_index.saturating_add(1);
+                    file_name = part_filename(part_index, codec);
+                    part_path = session_dir.join(&file_name);
+                }
+                rec_cfg.codec = codec;
+                if let Some(last) = manifest.parts.last_mut() {
+                    last.index = part_index;
+                    last.file = file_name.clone();
+                    last.codec = Some(codec);
+                }
+                manifest.updated_at = self.clock.now();
+                let _ = self.store.save_manifest(&manifest);
+                self.recorder.start(&part_path, &rec_cfg)
+            }
+            Err(err) => Err(err),
+        };
+
+        if let Err(err) = start_res {
+            log::warn!(
+                "session {}: recorder.start failed ({:?})",
+                manifest.id.0,
+                err.kind
+            );
+            // R1-11: if start failed and no audio file was created, remove the pending part entry.
+            if !part_path.exists() && !orig_path.exists() {
+                manifest.parts.pop();
+                manifest.updated_at = self.clock.now();
+                let _ = self.store.save_manifest(&manifest);
+            }
+            let _ = self.refresh_summaries();
+            updates.push(SessionUpdate::List(self.summaries.clone()));
+            updates.push(SessionUpdate::Error(format!("녹음 시작 실패: {err}")));
+            return false;
+        }
+
         let level = self.recorder.level();
         let elapsed_ms = self.recorder.elapsed_ms();
         let active = ActiveRecording {
-            manifest,
+            manifest: manifest.clone(),
             part_index,
             part_path,
             last_elapsed_ms: elapsed_ms,
@@ -404,11 +573,17 @@ impl SessionController {
         };
         let status = active.status(elapsed_ms, level);
         self.recording = Some(active);
-        self.tap.clear();
+        self.tap.begin_timeline(&self.store, &manifest.id);
 
         let _ = self.refresh_summaries();
         updates.push(SessionUpdate::Recording(status));
         updates.push(SessionUpdate::List(self.summaries.clone()));
+        if used_flac_fallback && !self.flac_fallback_notified {
+            self.flac_fallback_notified = true;
+            updates.push(SessionUpdate::Notice(
+                "FLAC 인코딩을 지원하지 않아 WAV 형식으로 녹음합니다.".to_string(),
+            ));
+        }
         true
     }
 
@@ -417,8 +592,15 @@ impl SessionController {
             return;
         }
 
-        // Flush any open/translating sentences at current recording timeline before stopping (C-6).
+        // R1-14: if the recorder already died asynchronously, finalize once with its single Error.
+        if let Some(err) = self.recorder.take_failure() {
+            self.finalize_recording_after_failure(err, updates);
+            return;
+        }
+
+        // Flush any open/translating sentences at current recording timeline before stopping (C-6, R1-4).
         self.flush_pending_tap(updates);
+        self.tap.clear_engine_map();
 
         let Some(mut rec) = self.recording.take() else {
             return;
@@ -482,7 +664,7 @@ impl SessionController {
 
     fn finalize_recording_after_failure(
         &mut self,
-        err: rtt_session_core::AudioError,
+        err: AudioError,
         updates: &mut Vec<SessionUpdate>,
     ) {
         if self.recording.is_none() {
@@ -491,6 +673,8 @@ impl SessionController {
         }
 
         self.flush_pending_tap(updates);
+        self.tap.clear_engine_map();
+
         let Some(mut rec) = self.recording.take() else {
             updates.push(SessionUpdate::Error(format!("녹음 오류: {err}")));
             return;
@@ -537,6 +721,7 @@ impl SessionController {
         updates.push(SessionUpdate::Error(format!("녹음 오류: {err}")));
     }
 
+    /// Rewrites `transcript.txt` whenever `transcript.jsonl` has at least one line (R1-6).
     fn regenerate_transcript_txt(
         &self,
         manifest: &SessionManifest,
@@ -544,6 +729,9 @@ impl SessionController {
     ) {
         match self.store.load_transcript(&manifest.id) {
             Ok(loaded) => {
+                if loaded.lines.is_empty() {
+                    return;
+                }
                 if let Err(err) = self.store.write_transcript_txt(manifest, &loaded.lines) {
                     log::warn!(
                         "session {}: failed to write transcript.txt: {err}",
@@ -587,22 +775,20 @@ impl SessionController {
 
     fn flush_pending_tap(&mut self, updates: &mut Vec<SessionUpdate>) {
         if self.tap.pending.is_empty() {
-            self.tap.clear();
             return;
         }
         let Some((session_id, timeline_pos)) = self.timeline_target() else {
-            self.tap.clear();
+            self.tap.pending.clear();
             return;
         };
 
-        let pending: Vec<LogEntry> = std::mem::take(&mut self.tap.pending)
-            .into_values()
-            .collect();
-        for entry in pending {
+        let pending: Vec<(u64, LogEntry)> =
+            std::mem::take(&mut self.tap.pending).into_iter().collect();
+        for (line_no, entry) in pending {
             let start_pos = self
                 .tap
                 .seen_starts
-                .get(&entry.id.0)
+                .get(&line_no)
                 .copied()
                 .unwrap_or(AudioPos {
                     part: timeline_pos.part,
@@ -616,7 +802,7 @@ impl SessionController {
                 entry.translation.filter(|s| !s.is_empty())
             };
             let line = TranscriptLine {
-                sentence: entry.id.0,
+                sentence: line_no,
                 pos: start_pos,
                 end_ms: Some(timeline_pos.offset_ms),
                 at: entry.at,
@@ -625,7 +811,6 @@ impl SessionController {
             };
             self.commit_transcript_line(&session_id, line, updates);
         }
-        self.tap.clear();
     }
 
     fn commit_transcript_line(
@@ -651,36 +836,49 @@ impl SessionController {
         updates.push(SessionUpdate::TranscriptUpsert(line));
     }
 
+    fn close_previous_for_failed_open(&mut self, updates: &mut Vec<SessionUpdate>) {
+        if self.player_state.is_some() {
+            self.close_player_internal(updates, false);
+            self.sync_gate();
+            updates.push(SessionUpdate::Transcript(Vec::new()));
+            updates.push(SessionUpdate::Player(PlayerStatus::Closed));
+        }
+    }
+
     fn open_manifest_in_player(
         &mut self,
-        mut manifest: SessionManifest,
+        manifest: SessionManifest,
         list_needs_emit: bool,
         updates: &mut Vec<SessionUpdate>,
     ) {
         if manifest.parts.is_empty() {
+            self.close_previous_for_failed_open(updates);
             updates.push(SessionUpdate::Error(
                 "재생할 오디오 파트가 없는 세션입니다.".to_string(),
             ));
             return;
         }
 
-        let part_paths: Vec<PathBuf> = manifest
-            .parts
-            .iter()
-            .map(|p| self.store.part_path(&manifest.id, p))
-            .collect();
-
-        if part_paths.iter().any(|p| !p.is_file()) {
-            updates.push(SessionUpdate::Error(
-                "원본 오디오 파일을 찾을 수 없습니다.".to_string(),
-            ));
-            return;
+        let mut part_paths = Vec::with_capacity(manifest.parts.len());
+        for part in &manifest.parts {
+            match self.store.checked_part_path(&manifest.id, part) {
+                Some(path) if path.is_file() => part_paths.push(path),
+                _ => {
+                    self.close_previous_for_failed_open(updates);
+                    updates.push(SessionUpdate::Error(
+                        "원본 오디오 파일을 찾을 수 없습니다.".to_string(),
+                    ));
+                    return;
+                }
+            }
         }
 
-        // Close any previously open session cleanly before loading the new one.
-        if self.player_state.is_some() {
+        let closed_previous = if self.player_state.is_some() {
             self.close_player_internal(updates, false);
-        }
+            true
+        } else {
+            false
+        };
 
         let media_info = match self.player.load(&part_paths[0]) {
             Ok(info) => info,
@@ -690,32 +888,16 @@ impl SessionController {
                     manifest.id.0,
                     err.kind
                 );
+                if closed_previous {
+                    // R1-5: notify UI that previous session was closed and recompute gate.
+                    self.sync_gate();
+                    updates.push(SessionUpdate::Transcript(Vec::new()));
+                    updates.push(SessionUpdate::Player(PlayerStatus::Closed));
+                }
                 updates.push(SessionUpdate::Error(format!("오디오 열기 실패: {err}")));
                 return;
             }
         };
-
-        let mut manifest_updated = false;
-        if let Some(first_part) = manifest.parts.first_mut() {
-            if first_part.duration_ms == 0 {
-                if let Some(dur) = media_info.duration_ms {
-                    first_part.duration_ms = dur;
-                    manifest_updated = true;
-                }
-            }
-            if first_part.sample_rate == 0 && media_info.sample_rate > 0 {
-                first_part.sample_rate = media_info.sample_rate;
-                manifest_updated = true;
-            }
-            if first_part.channels == 0 && media_info.channels > 0 {
-                first_part.channels = media_info.channels;
-                manifest_updated = true;
-            }
-        }
-        if manifest_updated {
-            manifest.updated_at = self.clock.now();
-            let _ = self.store.save_manifest(&manifest);
-        }
 
         let loaded = match self.store.load_transcript(&manifest.id) {
             Ok(res) => res,
@@ -724,44 +906,36 @@ impl SessionController {
                     "session {}: failed to load transcript: {err}",
                     manifest.id.0
                 );
-                updates.push(SessionUpdate::Notice(
-                    "전사 파일을 읽지 못해 빈 전사로 엽니다.".to_string(),
-                ));
+                self.maybe_push_corrupt_notice(
+                    Some("전사 파일을 읽지 못해 빈 전사로 엽니다.".to_string()),
+                    updates,
+                );
                 crate::storage::TranscriptLoadResult::default()
             }
         };
         if loaded.skipped_lines > 0 {
-            updates.push(SessionUpdate::Notice(format!(
-                "손상된 전사 줄 {}개를 건너뛰었습니다.",
-                loaded.skipped_lines
-            )));
+            self.maybe_push_corrupt_notice(
+                Some(format!(
+                    "손상된 전사 줄 {}개를 건너뛰었습니다.",
+                    loaded.skipped_lines
+                )),
+                updates,
+            );
         }
 
-        let total_duration_ms = if manifest.parts.len() == 1 {
-            if manifest.parts[0].duration_ms > 0 {
-                Some(manifest.parts[0].duration_ms)
-            } else {
-                media_info.duration_ms
-            }
-        } else {
-            let sum = manifest.total_duration_ms();
-            if sum > 0 {
-                Some(sum)
-            } else {
-                media_info.duration_ms
-            }
-        };
-
+        let observed_part_durations: Vec<u64> =
+            manifest.parts.iter().map(|p| p.duration_ms).collect();
         let had_transcript_on_open = !loaded.lines.is_empty();
         let live_transcribing = !had_transcript_on_open && self.mode.captions();
-        let current_line = current_line_index(&manifest, &loaded.lines, 0);
         let now = self.clock.now();
 
-        let state = OpenPlayer {
+        let mut state = OpenPlayer {
             manifest,
             part_paths,
+            observed_part_durations,
             current_part_idx: 0,
-            total_duration_ms,
+            current_part_max_pos_ms: 0,
+            total_duration_ms: None,
             position_ms: 0,
             playing: false,
             finished: false,
@@ -769,16 +943,27 @@ impl SessionController {
             had_transcript_on_open,
             live_transcribing,
             transcript_dirty: false,
-            current_line,
+            current_line: None,
             last_emitted_sec: 0,
             last_emitted_playing: false,
             last_emitted_finished: false,
-            last_emitted_line: current_line,
+            last_emitted_line: None,
             last_emit_at: now,
         };
+        let manifest_updated =
+            state.apply_loaded_media_info(&self.store, self.clock.as_ref(), 0, media_info);
+        state.recompute_total_duration();
+        state.current_line = state.compute_current_line(0);
+        state.last_emitted_line = state.current_line;
+
+        let sid = state.manifest.id.clone();
         let status = state.status();
         self.player_state = Some(state);
-        self.tap.clear();
+        if live_transcribing {
+            self.tap.begin_timeline(&self.store, &sid);
+        } else {
+            self.tap.clear_engine_map();
+        }
         self.sync_gate();
 
         if list_needs_emit || manifest_updated {
@@ -793,14 +978,16 @@ impl SessionController {
         if self.player_state.is_none() {
             return;
         }
+        // R1-4: flush pending sentences BEFORE player timeline disappears.
         self.flush_pending_tap(updates);
+        self.tap.clear_engine_map();
+
         let Some(state) = self.player_state.take() else {
             return;
         };
 
-        if state.transcript_dirty {
-            self.regenerate_transcript_txt(&state.manifest, updates);
-        }
+        // R1-6: always regenerate transcript.txt on close whenever jsonl has lines.
+        self.regenerate_transcript_txt(&state.manifest, updates);
 
         self.player.unload();
         self.sync_gate();
@@ -814,6 +1001,29 @@ impl SessionController {
         }
     }
 
+    fn sync_player_after_seek_error(&mut self, updates: &mut Vec<SessionUpdate>, err_msg: String) {
+        if let Some(state) = &mut self.player_state {
+            let local_pos = self.player.position_ms();
+            state.current_part_max_pos_ms = state.current_part_max_pos_ms.max(local_pos);
+            let actual_pos = state
+                .part_base_ms(state.current_part_idx)
+                .saturating_add(local_pos);
+            state.position_ms = actual_pos;
+            state.playing = self.player.is_playing();
+            state.finished =
+                self.player.is_finished() && state.current_part_idx + 1 >= state.part_paths.len();
+            state.current_line = state.compute_current_line(actual_pos);
+            state.last_emitted_sec = actual_pos / 1_000;
+            state.last_emitted_playing = state.playing;
+            state.last_emitted_finished = state.finished;
+            state.last_emitted_line = state.current_line;
+            state.last_emit_at = self.clock.now();
+            // R1-14: re-emit Player status even when seek fails.
+            updates.push(SessionUpdate::Player(state.status()));
+        }
+        updates.push(SessionUpdate::Error(err_msg));
+    }
+
     fn seek_to_cumulative(&mut self, target_ms: u64, updates: &mut Vec<SessionUpdate>) {
         let Some(state) = &mut self.player_state else {
             return;
@@ -824,22 +1034,35 @@ impl SessionController {
             None => target_ms,
         };
 
-        let (target_part_idx, local_offset) = resolve_part_and_offset(&state.manifest, clamped);
-        let was_playing = self.player.is_playing();
+        let eff = state.effective_part_durations();
+        let (target_part_idx, local_offset) = resolve_part_and_offset(&eff, clamped);
+        let was_playing = state.playing;
+        let mut manifest_updated = false;
 
         if target_part_idx != state.current_part_idx {
-            let Some(path) = state.part_paths.get(target_part_idx) else {
+            let Some(path) = state.part_paths.get(target_part_idx).cloned() else {
                 return;
             };
-            if let Err(err) = self.player.load(path) {
-                updates.push(SessionUpdate::Error(format!("파트 전환 실패: {err}")));
-                return;
+            match self.player.load(&path) {
+                Ok(info) => {
+                    state.current_part_idx = target_part_idx;
+                    state.current_part_max_pos_ms = 0;
+                    manifest_updated = state.apply_loaded_media_info(
+                        &self.store,
+                        self.clock.as_ref(),
+                        target_part_idx,
+                        info,
+                    );
+                }
+                Err(err) => {
+                    self.sync_player_after_seek_error(updates, format!("파트 전환 실패: {err}"));
+                    return;
+                }
             }
-            state.current_part_idx = target_part_idx;
         }
 
         if let Err(err) = self.player.seek_to(local_offset) {
-            updates.push(SessionUpdate::Error(format!("위치 이동 실패: {err}")));
+            self.sync_player_after_seek_error(updates, format!("위치 이동 실패: {err}"));
             return;
         }
 
@@ -847,9 +1070,11 @@ impl SessionController {
             self.player.play();
         }
 
+        let local_pos = self.player.position_ms();
+        state.current_part_max_pos_ms = state.current_part_max_pos_ms.max(local_pos);
         let actual_pos = state
             .part_base_ms(state.current_part_idx)
-            .saturating_add(self.player.position_ms());
+            .saturating_add(local_pos);
         state.position_ms = actual_pos;
         state.playing = self.player.is_playing();
         state.finished =
@@ -860,8 +1085,13 @@ impl SessionController {
         state.last_emitted_finished = state.finished;
         state.last_emitted_line = state.current_line;
         state.last_emit_at = self.clock.now();
+        let status = state.status();
 
-        updates.push(SessionUpdate::Player(state.status()));
+        if manifest_updated {
+            let _ = self.refresh_summaries();
+            updates.push(SessionUpdate::List(self.summaries.clone()));
+        }
+        updates.push(SessionUpdate::Player(status));
     }
 
     fn seek_to_line_index(&mut self, line_idx: usize, updates: &mut Vec<SessionUpdate>) {
@@ -878,21 +1108,33 @@ impl SessionController {
             .iter()
             .position(|p| p.index == line.pos.part)
             .unwrap_or(0);
-        let was_playing = self.player.is_playing();
+        let was_playing = state.playing;
+        let mut manifest_updated = false;
 
         if target_part_idx != state.current_part_idx {
-            let Some(path) = state.part_paths.get(target_part_idx) else {
+            let Some(path) = state.part_paths.get(target_part_idx).cloned() else {
                 return;
             };
-            if let Err(err) = self.player.load(path) {
-                updates.push(SessionUpdate::Error(format!("파트 전환 실패: {err}")));
-                return;
+            match self.player.load(&path) {
+                Ok(info) => {
+                    state.current_part_idx = target_part_idx;
+                    state.current_part_max_pos_ms = 0;
+                    manifest_updated = state.apply_loaded_media_info(
+                        &self.store,
+                        self.clock.as_ref(),
+                        target_part_idx,
+                        info,
+                    );
+                }
+                Err(err) => {
+                    self.sync_player_after_seek_error(updates, format!("파트 전환 실패: {err}"));
+                    return;
+                }
             }
-            state.current_part_idx = target_part_idx;
         }
 
         if let Err(err) = self.player.seek_to(line.pos.offset_ms) {
-            updates.push(SessionUpdate::Error(format!("문장 이동 실패: {err}")));
+            self.sync_player_after_seek_error(updates, format!("문장 이동 실패: {err}"));
             return;
         }
 
@@ -900,9 +1142,11 @@ impl SessionController {
             self.player.play();
         }
 
+        let local_pos = self.player.position_ms();
+        state.current_part_max_pos_ms = state.current_part_max_pos_ms.max(local_pos);
         let actual_pos = state
             .part_base_ms(state.current_part_idx)
-            .saturating_add(self.player.position_ms());
+            .saturating_add(local_pos);
         state.position_ms = actual_pos;
         state.playing = self.player.is_playing();
         state.finished =
@@ -913,8 +1157,13 @@ impl SessionController {
         state.last_emitted_finished = state.finished;
         state.last_emitted_line = state.current_line;
         state.last_emit_at = self.clock.now();
+        let status = state.status();
 
-        updates.push(SessionUpdate::Player(state.status()));
+        if manifest_updated {
+            let _ = self.refresh_summaries();
+            updates.push(SessionUpdate::List(self.summaries.clone()));
+        }
+        updates.push(SessionUpdate::Player(status));
     }
 
     fn persist_last_open_dir(&self, file_path: &std::path::Path) {
@@ -924,9 +1173,12 @@ impl SessionController {
         let Some(parent) = file_path.parent() else {
             return;
         };
-        let mut cfg = load_tui_config(data_dir).config;
-        cfg.last_open_dir = Some(parent.to_path_buf());
-        if let Err(err) = save_tui_config(data_dir, &cfg) {
+        let parent_str = parent.to_string_lossy().into_owned();
+        if let Err(err) = update_tui_config_key(
+            data_dir,
+            "last_open_dir",
+            serde_json::Value::String(parent_str),
+        ) {
             log::warn!("failed to persist last_open_dir in tui.json: {err}");
         }
     }
@@ -954,10 +1206,8 @@ impl SessionBackend for SessionController {
                 if self.recording.is_some() {
                     self.stop_recording(&mut updates);
                     self.active_session = None;
-                    // Remove redundant Idle update if new recording starts cleanly right away.
                     let prev_len = updates.len();
                     if self.start_recording_into(None, &mut updates) {
-                        // Keep any flushed TranscriptUpsert entries, drop the intermediate Idle & old List.
                         let mut filtered = Vec::with_capacity(updates.len());
                         for (idx, u) in updates.into_iter().enumerate() {
                             if idx < prev_len
@@ -1010,9 +1260,7 @@ impl SessionBackend for SessionController {
             SessionCommand::RefreshList => {
                 let notice = self.refresh_summaries();
                 updates.push(SessionUpdate::List(self.summaries.clone()));
-                if let Some(n) = notice {
-                    updates.push(SessionUpdate::Notice(n));
-                }
+                self.maybe_push_corrupt_notice(notice, &mut updates);
             }
             SessionCommand::Rename { id, name } => {
                 let trimmed = name.trim();
@@ -1088,6 +1336,7 @@ impl SessionBackend for SessionController {
                 match self.store.load_manifest(&id) {
                     Ok(manifest) => self.open_manifest_in_player(manifest, false, &mut updates),
                     Err(err) => {
+                        self.close_previous_for_failed_open(&mut updates);
                         updates.push(SessionUpdate::Error(format!("세션 열기 실패: {err}")));
                     }
                 }
@@ -1101,6 +1350,7 @@ impl SessionBackend for SessionController {
                 }
                 let normalized = normalize_external_path(&path);
                 if !normalized.is_file() {
+                    self.close_previous_for_failed_open(&mut updates);
                     updates.push(SessionUpdate::Error(
                         "원본 오디오 파일을 찾을 수 없습니다.".to_string(),
                     ));
@@ -1115,6 +1365,7 @@ impl SessionBackend for SessionController {
                         self.open_manifest_in_player(manifest, created, &mut updates);
                     }
                     Err(err) => {
+                        self.close_previous_for_failed_open(&mut updates);
                         updates.push(SessionUpdate::Error(format!("외부 파일 열기 실패: {err}")));
                     }
                 }
@@ -1126,14 +1377,26 @@ impl SessionBackend for SessionController {
                 let Some(state) = &mut self.player_state else {
                     return updates;
                 };
+                let mut manifest_updated = false;
                 if state.finished {
                     if state.current_part_idx != 0 {
-                        if let Some(first) = state.part_paths.first() {
-                            if let Err(err) = self.player.load(first) {
-                                updates.push(SessionUpdate::Error(format!("재생 실패: {err}")));
-                                return updates;
+                        if let Some(first) = state.part_paths.first().cloned() {
+                            match self.player.load(&first) {
+                                Ok(info) => {
+                                    state.current_part_idx = 0;
+                                    state.current_part_max_pos_ms = 0;
+                                    manifest_updated = state.apply_loaded_media_info(
+                                        &self.store,
+                                        self.clock.as_ref(),
+                                        0,
+                                        info,
+                                    );
+                                }
+                                Err(err) => {
+                                    updates.push(SessionUpdate::Error(format!("재생 실패: {err}")));
+                                    return updates;
+                                }
                             }
-                            state.current_part_idx = 0;
                         }
                     }
                     let _ = self.player.seek_to(0);
@@ -1153,7 +1416,12 @@ impl SessionBackend for SessionController {
                 state.last_emitted_finished = state.finished;
                 state.last_emitted_line = state.current_line;
                 state.last_emit_at = self.clock.now();
-                updates.push(SessionUpdate::Player(state.status()));
+                let status = state.status();
+                if manifest_updated {
+                    let _ = self.refresh_summaries();
+                    updates.push(SessionUpdate::List(self.summaries.clone()));
+                }
+                updates.push(SessionUpdate::Player(status));
             }
             SessionCommand::SeekBy(delta_ms) => {
                 let Some(current) = self.player_state.as_ref().map(|p| p.position_ms) else {
@@ -1184,11 +1452,12 @@ impl SessionBackend for SessionController {
             return Vec::new();
         };
 
-        let sentence = entry.id.0;
+        // R1-1: map engine sentence ID to session-unique line number.
+        let line_no = self.tap.line_no_for_engine_id(entry.id.0);
         let start_pos = *self
             .tap
             .seen_starts
-            .entry(sentence)
+            .entry(line_no)
             .or_insert_with(|| AudioPos {
                 part: timeline_pos.part,
                 offset_ms: timeline_pos
@@ -1199,10 +1468,10 @@ impl SessionBackend for SessionController {
         let mut updates = Vec::new();
         match entry.state {
             EntryState::Open | EntryState::Translating => {
-                self.tap.pending.insert(sentence, entry.clone());
+                self.tap.pending.insert(line_no, entry.clone());
             }
             EntryState::Done | EntryState::Failed => {
-                self.tap.pending.remove(&sentence);
+                self.tap.pending.remove(&line_no);
                 let translation = if entry.state == EntryState::Failed {
                     None
                 } else {
@@ -1213,7 +1482,7 @@ impl SessionBackend for SessionController {
                         .map(ToOwned::to_owned)
                 };
                 let line = TranscriptLine {
-                    sentence,
+                    sentence: line_no,
                     pos: start_pos,
                     end_ms: Some(timeline_pos.offset_ms),
                     at: entry.at,
@@ -1261,15 +1530,45 @@ impl SessionBackend for SessionController {
             }
         }
 
+        let mut list_needs_refresh = false;
         if let Some(state) = &mut self.player_state {
             let mut force_emit = false;
+            let local_pos = self.player.position_ms();
+            state.current_part_max_pos_ms = state.current_part_max_pos_ms.max(local_pos);
+
             if self.player.is_finished() && !state.finished {
-                if state.current_part_idx + 1 < state.part_paths.len() {
-                    let next_idx = state.current_part_idx + 1;
+                let idx = state.current_part_idx;
+                let end_pos = local_pos.max(state.current_part_max_pos_ms);
+                if let Some(slot) = state.observed_part_durations.get_mut(idx) {
+                    *slot = (*slot).max(end_pos);
+                }
+
+                // R1-7: if this part's duration was still unknown (0), record its end position.
+                if let Some(part) = state.manifest.parts.get_mut(idx) {
+                    if part.duration_ms == 0 && end_pos > 0 {
+                        part.duration_ms = end_pos;
+                        state.manifest.updated_at = now;
+                        let _ = self.store.save_manifest(&state.manifest);
+                        state.recompute_total_duration();
+                        list_needs_refresh = true;
+                    }
+                }
+
+                if idx + 1 < state.part_paths.len() {
+                    let next_idx = idx + 1;
                     let next_path = state.part_paths[next_idx].clone();
                     match self.player.load(&next_path) {
-                        Ok(_) => {
+                        Ok(info) => {
                             state.current_part_idx = next_idx;
+                            state.current_part_max_pos_ms = 0;
+                            if state.apply_loaded_media_info(
+                                &self.store,
+                                self.clock.as_ref(),
+                                next_idx,
+                                info,
+                            ) {
+                                list_needs_refresh = true;
+                            }
                             self.player.play();
                             state.finished = false;
                             force_emit = true;
@@ -1285,17 +1584,19 @@ impl SessionBackend for SessionController {
                 } else {
                     state.finished = true;
                     state.playing = false;
-                    if let Some(total) = state.total_duration_ms {
-                        state.position_ms = total;
-                    }
+                    state.position_ms = state
+                        .total_duration_ms
+                        .unwrap_or_else(|| state.part_base_ms(idx).saturating_add(end_pos));
                     force_emit = true;
                 }
             }
 
             if !state.finished {
+                let cur_local = self.player.position_ms();
+                state.current_part_max_pos_ms = state.current_part_max_pos_ms.max(cur_local);
                 state.position_ms = state
                     .part_base_ms(state.current_part_idx)
-                    .saturating_add(self.player.position_ms());
+                    .saturating_add(cur_local);
                 state.playing = self.player.is_playing();
             }
             state.current_line = state.compute_current_line(state.position_ms);
@@ -1321,15 +1622,22 @@ impl SessionBackend for SessionController {
             }
         }
 
+        if list_needs_refresh {
+            let _ = self.refresh_summaries();
+            updates.push(SessionUpdate::List(self.summaries.clone()));
+        }
+
         updates
     }
 
     fn wants_tick(&self) -> bool {
+        // R1-3: judge solely by last-reported controller state so tick() can observe
+        // part completion, finished, or async player failures even after player.is_playing() drops.
         self.recording.is_some()
             || self
                 .player_state
                 .as_ref()
-                .is_some_and(|p| !p.finished && self.player.is_playing())
+                .is_some_and(|p| p.playing && !p.finished)
     }
 
     fn snapshot(&self) -> Vec<SessionUpdate> {
@@ -1339,9 +1647,8 @@ impl SessionBackend for SessionController {
             SessionUpdate::List(self.summaries.clone()),
             SessionUpdate::Player(self.current_player_status()),
         ];
-        if let Some(notice) = &self.startup_notice {
-            updates.push(SessionUpdate::Notice(notice.clone()));
-        }
+        // R1-14: emit corrupt-file notice at most once per app run.
+        self.maybe_push_corrupt_notice(self.startup_notice.clone(), &mut updates);
         updates
     }
 
@@ -1364,21 +1671,33 @@ pub fn current_line_index(
     lines: &[TranscriptLine],
     position_ms: u64,
 ) -> Option<usize> {
+    let eff = effective_part_durations_from_lines(manifest, lines);
+    current_line_index_with_durations(manifest, lines, &eff, position_ms)
+}
+
+fn current_line_index_with_durations(
+    manifest: &SessionManifest,
+    lines: &[TranscriptLine],
+    effective_part_durations: &[u64],
+    position_ms: u64,
+) -> Option<usize> {
     if lines.is_empty() {
         return None;
     }
-    let count_le = lines.partition_point(|line| manifest.cumulative_ms(line.pos) <= position_ms);
+    let count_le = lines.partition_point(|line| {
+        manifest.cumulative_ms_with_durations(line.pos, effective_part_durations) <= position_ms
+    });
     count_le.checked_sub(1)
 }
 
-fn resolve_part_and_offset(manifest: &SessionManifest, cumulative_ms: u64) -> (usize, u64) {
-    if manifest.parts.is_empty() {
+fn resolve_part_and_offset(effective_part_durations: &[u64], cumulative_ms: u64) -> (usize, u64) {
+    if effective_part_durations.is_empty() {
         return (0, cumulative_ms);
     }
     let mut base = 0u64;
-    for (idx, part) in manifest.parts.iter().enumerate() {
-        let end = base.saturating_add(part.duration_ms);
-        let is_last = idx + 1 >= manifest.parts.len();
+    for (idx, &dur) in effective_part_durations.iter().enumerate() {
+        let end = base.saturating_add(dur);
+        let is_last = idx + 1 >= effective_part_durations.len();
         if cumulative_ms < end || is_last {
             return (idx, cumulative_ms.saturating_sub(base));
         }
