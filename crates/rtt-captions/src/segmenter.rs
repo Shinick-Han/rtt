@@ -10,6 +10,10 @@ use crate::preprocess::{
 /// Maximum character count allowed in a single [`SentenceUpdate::text`] (invariant S5).
 pub const MAX_SENTENCE_CHARS: usize = 400;
 
+/// Default settle delay in milliseconds before promoting the trailing punctuated sentence
+/// in the Live Captions window from [`Phase::Open`] to [`Phase::Closed`].
+pub const CLOSE_SETTLE_MS: u64 = 400;
+
 /// Maximum number of recent tracked sentences retained for rolling-window alignment.
 const MAX_TRACKED_HISTORY: usize = 128;
 
@@ -43,6 +47,13 @@ struct BaselineChunk {
     phase: Phase,
 }
 
+#[derive(Debug, Clone)]
+struct PendingClose {
+    id: SentenceId,
+    text: String,
+    since: Timestamp,
+}
+
 /// Pure caption sentence segmenter converting rolling Live Captions text snapshots into
 /// [`SentenceUpdate`] streams that strictly satisfy invariants S1–S7.
 ///
@@ -57,6 +68,8 @@ pub struct Segmenter {
     last_anchor_start_h: usize,
     saw_empty_gap: bool,
     filter_initial_guidance: bool,
+    close_settle_ms: u64,
+    pending_close: Option<PendingClose>,
 }
 
 impl Default for Segmenter {
@@ -66,7 +79,8 @@ impl Default for Segmenter {
 }
 
 impl Segmenter {
-    /// Creates a fresh segmenter with an empty startup baseline.
+    /// Creates a fresh segmenter with an empty startup baseline and the default trailing close
+    /// settle delay ([`CLOSE_SETTLE_MS`]).
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -78,6 +92,8 @@ impl Segmenter {
             last_anchor_start_h: 0,
             saw_empty_gap: false,
             filter_initial_guidance: true,
+            close_settle_ms: CLOSE_SETTLE_MS,
+            pending_close: None,
         }
     }
 
@@ -98,6 +114,23 @@ impl Segmenter {
         self
     }
 
+    /// Overrides the trailing-sentence close settle delay in milliseconds (defaults to
+    /// [`CLOSE_SETTLE_MS`]). Setting `0` disables the settle delay.
+    #[must_use]
+    pub fn with_close_settle_ms(mut self, ms: u64) -> Self {
+        self.close_settle_ms = ms;
+        if ms == 0 {
+            self.pending_close = None;
+        }
+        self
+    }
+
+    /// Returns the configured trailing-sentence close settle delay in milliseconds.
+    #[must_use]
+    pub const fn close_settle_ms(&self) -> u64 {
+        self.close_settle_ms
+    }
+
     /// Seeds the S7 startup baseline from an initial raw caption snapshot.
     pub fn seed_baseline(&mut self, raw: &str) {
         let processed = preprocess_caption(raw);
@@ -107,6 +140,7 @@ impl Segmenter {
             .collect();
         self.last_raw = Some(raw.to_string());
         self.saw_empty_gap = false;
+        self.pending_close = None;
     }
 
     /// Resets rolling-window alignment after a `Lost -> Ready` reconnect while preserving
@@ -114,6 +148,7 @@ impl Segmenter {
     pub fn reset_for_reconnect(&mut self, initial_raw: &str) {
         self.history.clear();
         self.last_anchor_start_h = 0;
+        self.pending_close = None;
         self.seed_baseline(initial_raw);
     }
 
@@ -121,13 +156,14 @@ impl Segmenter {
     /// [`SentenceUpdate`] events in emission order.
     pub fn push_snapshot(&mut self, raw: &str, at: Timestamp) -> Vec<SentenceUpdate> {
         if self.last_raw.as_deref() == Some(raw) {
-            return Vec::new();
+            return self.check_pending_close_on_unchanged(at);
         }
         self.last_raw = Some(raw.to_string());
 
         let processed = preprocess_caption(raw);
         if processed.is_empty() {
             self.saw_empty_gap = true;
+            self.pending_close = None;
             return Vec::new();
         }
 
@@ -143,11 +179,13 @@ impl Segmenter {
         let chunks = split_into_chunks(&processed);
         if chunks.is_empty() {
             self.saw_empty_gap = true;
+            self.pending_close = None;
             return Vec::new();
         }
 
         let incoming = self.strip_baseline(&chunks);
         if incoming.is_empty() {
+            self.pending_close = None;
             return Vec::new();
         }
 
@@ -155,9 +193,16 @@ impl Segmenter {
         self.saw_empty_gap = false;
 
         if self.history.is_empty() {
-            let mut events = Vec::with_capacity(incoming.len());
-            for (text, phase) in incoming {
-                events.push(self.emit_new(text, phase, at));
+            let m = incoming.len();
+            let mut events = Vec::with_capacity(m);
+            for (idx, (text, phase)) in incoming.into_iter().enumerate() {
+                let effective = if idx + 1 == m {
+                    let next_id = SentenceId(self.next_id);
+                    self.resolve_trailing_phase(Some(next_id), false, &text, phase, at)
+                } else {
+                    phase
+                };
+                events.push(self.emit_new(text, effective, at));
             }
             return events;
         }
@@ -182,6 +227,76 @@ impl Segmenter {
 
         self.trim_history();
         events
+    }
+
+    /// Checks whether a pending trailing close has matured while the raw snapshot stayed identical.
+    fn check_pending_close_on_unchanged(&mut self, at: Timestamp) -> Vec<SentenceUpdate> {
+        let Some(ref pending) = self.pending_close else {
+            return Vec::new();
+        };
+        if at.saturating_elapsed_ms(pending.since) < self.close_settle_ms {
+            return Vec::new();
+        }
+
+        let pending = match self.pending_close.take() {
+            Some(p) => p,
+            None => return Vec::new(),
+        };
+        let min_mutable_id = self.max_emitted_id.saturating_sub(1);
+        if let Some(slot) = self
+            .history
+            .iter_mut()
+            .rev()
+            .find(|s| s.id == Some(pending.id))
+        {
+            if slot.match_text == pending.text {
+                if let Some(ev) =
+                    update_slot(slot, &pending.text, Phase::Closed, min_mutable_id, at)
+                {
+                    return vec![ev];
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// Computes the effective phase for the trailing chunk of `incoming` and updates
+    /// `self.pending_close`. Non-trailing chunks always close immediately without calling this.
+    fn resolve_trailing_phase(
+        &mut self,
+        id: Option<SentenceId>,
+        already_closed: bool,
+        text: &str,
+        raw_phase: Phase,
+        at: Timestamp,
+    ) -> Phase {
+        if self.close_settle_ms == 0 || raw_phase == Phase::Open {
+            self.pending_close = None;
+            return raw_phase;
+        }
+        let Some(sid) = id else {
+            self.pending_close = None;
+            return raw_phase;
+        };
+        if already_closed {
+            self.pending_close = None;
+            return Phase::Closed;
+        }
+        if let Some(ref pending) = self.pending_close {
+            if pending.id == sid && pending.text == text {
+                if at.saturating_elapsed_ms(pending.since) >= self.close_settle_ms {
+                    self.pending_close = None;
+                    return Phase::Closed;
+                }
+                return Phase::Open;
+            }
+        }
+        self.pending_close = Some(PendingClose {
+            id: sid,
+            text: text.to_string(),
+            since: at,
+        });
+        Phase::Open
     }
 
     /// O(M) fast path for steady-state ticks where `incoming[..m-1]` is an exact contiguous
@@ -212,10 +327,30 @@ impl Segmenter {
                 if tail_matches_or_is_mutable_replace {
                     self.last_anchor_start_h = start_h;
                     let mut events = Vec::new();
+                    // Promote any non-trailing matched slot that was still Open to Closed first.
+                    for (slot, (inc_text, inc_phase)) in self.history[start_h..n - 1]
+                        .iter_mut()
+                        .zip(incoming[..m - 1].iter())
+                    {
+                        if let Some(ev) =
+                            update_slot(slot, inc_text, *inc_phase, min_mutable_id, at)
+                        {
+                            events.push(ev);
+                        }
+                    }
+                    let tail_id = self.history[n - 1].id;
+                    let already_closed = self.history[n - 1].emitted_phase == Phase::Closed;
+                    let effective_phase = self.resolve_trailing_phase(
+                        tail_id,
+                        already_closed,
+                        tail_text,
+                        *tail_phase,
+                        at,
+                    );
                     if let Some(ev) = update_slot(
                         &mut self.history[n - 1],
                         tail_text,
-                        *tail_phase,
+                        effective_phase,
                         min_mutable_id,
                         at,
                     ) {
@@ -231,9 +366,24 @@ impl Segmenter {
             let start_h = n - (m - 1);
             if prefix_exact_match(&self.history[start_h..n], &incoming[..m - 1]) {
                 self.last_anchor_start_h = start_h;
+                let min_mutable_id = self.max_emitted_id.saturating_sub(1);
+                let mut events = Vec::new();
+                // Immediately close any preceding slot that was waiting in close-settle BEFORE
+                // allocating the new id for the newly started trailing sentence.
+                for (slot, (inc_text, inc_phase)) in self.history[start_h..n]
+                    .iter_mut()
+                    .zip(incoming[..m - 1].iter())
+                {
+                    if let Some(ev) = update_slot(slot, inc_text, *inc_phase, min_mutable_id, at) {
+                        events.push(ev);
+                    }
+                }
                 let (tail_text, tail_phase) = &incoming[m - 1];
-                let ev = self.emit_new(tail_text.clone(), *tail_phase, at);
-                return Some(vec![ev]);
+                let next_id = SentenceId(self.next_id);
+                let effective_phase =
+                    self.resolve_trailing_phase(Some(next_id), false, tail_text, *tail_phase, at);
+                events.push(self.emit_new(tail_text.clone(), effective_phase, at));
+                return Some(events);
             }
         }
 
@@ -252,6 +402,7 @@ impl Segmenter {
             && self.history[0].emitted_phase == Phase::Open
             && incoming[0].1 == Phase::Open
         {
+            self.pending_close = None;
             let min_mutable_id = self.max_emitted_id.saturating_sub(1);
             if let Some(ev) = update_slot(
                 &mut self.history[0],
@@ -265,9 +416,16 @@ impl Segmenter {
             return Vec::new();
         }
 
-        let mut events = Vec::with_capacity(incoming.len());
-        for (text, phase) in incoming {
-            events.push(self.emit_new(text, phase, at));
+        let m = incoming.len();
+        let mut events = Vec::with_capacity(m);
+        for (idx, (text, phase)) in incoming.into_iter().enumerate() {
+            let effective = if idx + 1 == m {
+                let next_id = SentenceId(self.next_id);
+                self.resolve_trailing_phase(Some(next_id), false, &text, phase, at)
+            } else {
+                phase
+            };
+            events.push(self.emit_new(text, effective, at));
         }
         events
     }
@@ -282,6 +440,7 @@ impl Segmenter {
         let first_h = anchors[0].0;
         let last_h = anchors[anchors.len() - 1].0;
         let last_inc = anchors[anchors.len() - 1].1;
+        let total_inc = incoming.len();
         self.last_anchor_start_h = first_h;
 
         // Compute S3 boundary BEFORE allocating any new ids so updates to `max_emitted_id - 1`
@@ -296,7 +455,14 @@ impl Segmenter {
         for (idx, &(ah, ai)) in anchors.iter().enumerate() {
             let mut slot = self.history[ah].clone();
             let (ref inc_text, inc_phase) = incoming[ai];
-            if let Some(ev) = update_slot(&mut slot, inc_text, inc_phase, min_mutable_id, at) {
+            let effective_phase = if ai + 1 == total_inc {
+                let already_closed = slot.emitted_phase == Phase::Closed;
+                self.resolve_trailing_phase(slot.id, already_closed, inc_text, inc_phase, at)
+            } else {
+                inc_phase
+            };
+            if let Some(ev) = update_slot(&mut slot, inc_text, effective_phase, min_mutable_id, at)
+            {
                 events.push(ev);
             }
             updated_span.push(slot);
@@ -322,11 +488,18 @@ impl Segmenter {
         let tail_h_start = new_last_h + 1;
         let rem_h_len = self.history.len().saturating_sub(tail_h_start);
         let rem_inc_start = last_inc + 1;
-        let rem_inc_len = incoming.len().saturating_sub(rem_inc_start);
+        let rem_inc_len = total_inc.saturating_sub(rem_inc_start);
 
         if rem_h_len == 0 && rem_inc_len > 0 {
-            for (text, phase) in incoming.into_iter().skip(rem_inc_start) {
-                events.push(self.emit_new(text, phase, at));
+            for (offset, (text, phase)) in incoming.into_iter().skip(rem_inc_start).enumerate() {
+                let is_trailing = rem_inc_start + offset + 1 == total_inc;
+                let effective = if is_trailing {
+                    let next_id = SentenceId(self.next_id);
+                    self.resolve_trailing_phase(Some(next_id), false, &text, phase, at)
+                } else {
+                    phase
+                };
+                events.push(self.emit_new(text, effective, at));
             }
         } else if rem_h_len > 0 && rem_inc_len == 0 {
             // Trailing speculative sentences vanished (e.g. Live Captions dropped short tail
@@ -353,7 +526,7 @@ impl Segmenter {
                 }
                 let mut h_idx = tail_h_start;
                 let mut i_idx = rem_inc_start;
-                while h_idx < self.history.len() && i_idx < incoming.len() {
+                while h_idx < self.history.len() && i_idx < total_inc {
                     let (ref inc_text, inc_phase) = incoming[i_idx];
                     let (ref h_text, ref h_key) = (
                         self.history[h_idx].match_text.clone(),
@@ -366,10 +539,23 @@ impl Segmenter {
                             .id
                             .is_some_and(|sid| sid.0 >= min_mutable_id);
                     if fits {
+                        let effective = if i_idx + 1 == total_inc {
+                            let slot_id = self.history[h_idx].id;
+                            let already_closed = self.history[h_idx].emitted_phase == Phase::Closed;
+                            self.resolve_trailing_phase(
+                                slot_id,
+                                already_closed,
+                                inc_text,
+                                inc_phase,
+                                at,
+                            )
+                        } else {
+                            inc_phase
+                        };
                         if let Some(ev) = update_slot(
                             &mut self.history[h_idx],
                             inc_text,
-                            inc_phase,
+                            effective,
                             min_mutable_id,
                             at,
                         ) {
@@ -384,25 +570,55 @@ impl Segmenter {
                 if h_idx < self.history.len() {
                     self.history.truncate(h_idx);
                 }
-                for (text, phase) in incoming.into_iter().skip(i_idx) {
-                    events.push(self.emit_new(text, phase, at));
+                for (offset, (text, phase)) in incoming.into_iter().skip(i_idx).enumerate() {
+                    let is_trailing = i_idx + offset + 1 == total_inc;
+                    let effective = if is_trailing {
+                        let next_id = SentenceId(self.next_id);
+                        self.resolve_trailing_phase(Some(next_id), false, &text, phase, at)
+                    } else {
+                        phase
+                    };
+                    events.push(self.emit_new(text, effective, at));
                 }
             } else {
                 // True tail replacement with low edit-distance similarity (e.g. "Not not." ->
                 // "Not even."): update `history[tail_h_start]` in-place within S3, drop any
                 // superseded extra tail slots, and emit any additional trailing chunks as new ids.
+                let first_is_trailing = rem_inc_start + 1 == total_inc;
+                let first_effective = if first_is_trailing {
+                    let slot_id = self.history[tail_h_start].id;
+                    let already_closed = self.history[tail_h_start].emitted_phase == Phase::Closed;
+                    self.resolve_trailing_phase(
+                        slot_id,
+                        already_closed,
+                        &first_rem_inc.0,
+                        first_rem_inc.1,
+                        at,
+                    )
+                } else {
+                    first_rem_inc.1
+                };
                 if let Some(ev) = update_slot(
                     &mut self.history[tail_h_start],
                     &first_rem_inc.0,
-                    first_rem_inc.1,
+                    first_effective,
                     min_mutable_id,
                     at,
                 ) {
                     events.push(ev);
                 }
                 self.history.truncate(tail_h_start + 1);
-                for (text, phase) in incoming.into_iter().skip(rem_inc_start + 1) {
-                    events.push(self.emit_new(text, phase, at));
+                for (offset, (text, phase)) in
+                    incoming.into_iter().skip(rem_inc_start + 1).enumerate()
+                {
+                    let is_trailing = rem_inc_start + 1 + offset + 1 == total_inc;
+                    let effective = if is_trailing {
+                        let next_id = SentenceId(self.next_id);
+                        self.resolve_trailing_phase(Some(next_id), false, &text, phase, at)
+                    } else {
+                        phase
+                    };
+                    events.push(self.emit_new(text, effective, at));
                 }
             }
         }
@@ -456,8 +672,6 @@ impl Segmenter {
                 if suffix_len > avail {
                     continue;
                 }
-                // Only skip clipped leading debris if we match at least 1 full baseline chunk
-                // (or 2+ when skip_c > 0 if baseline has multiple chunks).
                 if skip_c > 0 && b_len >= 2 && suffix_len < 1 {
                     continue;
                 }
@@ -931,16 +1145,60 @@ mod tests {
     }
 
     #[test]
-    fn sentence_grows_closes_reverts_on_pause_period_and_recloses() {
+    fn trailing_close_settle_prevents_short_reopen_and_closes_after_400ms() {
+        let mut seg = Segmenter::new();
+        assert_eq!(seg.close_settle_ms(), CLOSE_SETTLE_MS);
+        let mut stream = vec![CaptionEvent::Status(SourceStatus::Ready)];
+
+        let snapshots = [
+            (100, "I think"),
+            // Brief pause period (250ms < 400ms) -> stays Open, never Closed!
+            (200, "I think."),
+            (400, "I think."),
+            (450, "I think we should go"),
+            // Final period -> Open immediately at 500, Closed after 400ms unchanged at 900.
+            (500, "I think we should go."),
+            (850, "I think we should go."),
+            (900, "I think we should go."),
+        ];
+
+        for (t, raw) in snapshots {
+            for u in seg.push_snapshot(raw, ts(t)) {
+                stream.push(CaptionEvent::Sentence(u));
+            }
+        }
+
+        assert_invariants(&stream, &[]);
+        let updates: Vec<(u64, &str, Phase, i64)> = stream
+            .iter()
+            .filter_map(|e| match e {
+                CaptionEvent::Sentence(u) => Some((u.id.0, u.text.as_str(), u.phase, u.at.0)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            updates,
+            vec![
+                (1, "I think", Phase::Open, 100),
+                (1, "I think.", Phase::Open, 200),
+                (1, "I think we should go", Phase::Open, 450),
+                (1, "I think we should go.", Phase::Open, 500),
+                (1, "I think we should go.", Phase::Closed, 900),
+            ]
+        );
+    }
+
+    #[test]
+    fn sentence_reverts_to_open_after_settled_close_s4() {
         let mut seg = Segmenter::new();
         let mut stream = vec![CaptionEvent::Status(SourceStatus::Ready)];
 
         let snapshots = [
-            (100, "I"),
-            (150, "I think"),
-            (200, "I think."),
-            (250, "I think we should go"),
-            (300, "I think we should go."),
+            (100, "I think."),
+            (500, "I think."),             // >= 400ms -> Closed
+            (600, "I think we should go"), // S4 reopen -> Open
+            (700, "I think we should go."),
+            (1100, "I think we should go."), // >= 400ms -> Closed
         ];
 
         for (t, raw) in snapshots {
@@ -960,10 +1218,46 @@ mod tests {
 
         assert_eq!(updates.len(), 5);
         assert!(updates.iter().all(|u| u.id == SentenceId(1)));
-        assert_eq!(updates[2].phase, Phase::Closed);
+        assert_eq!(updates[0].phase, Phase::Open);
+        assert_eq!(updates[1].phase, Phase::Closed);
+        assert_eq!(updates[2].phase, Phase::Open);
         assert_eq!(updates[3].phase, Phase::Open);
         assert_eq!(updates[4].phase, Phase::Closed);
-        assert_eq!(updates[4].text, "I think we should go.");
+    }
+
+    #[test]
+    fn trailing_closes_immediately_when_next_sentence_starts_during_settle() {
+        let mut seg = Segmenter::new();
+        let mut stream = vec![CaptionEvent::Status(SourceStatus::Ready)];
+
+        let snapshots = [
+            (100, "First done."),
+            // Only 50ms later, second sentence starts -> first must close IMMEDIATELY!
+            (150, "First done. Second begins"),
+        ];
+
+        for (t, raw) in snapshots {
+            for u in seg.push_snapshot(raw, ts(t)) {
+                stream.push(CaptionEvent::Sentence(u));
+            }
+        }
+
+        assert_invariants(&stream, &[]);
+        let updates: Vec<(u64, &str, Phase, i64)> = stream
+            .iter()
+            .filter_map(|e| match e {
+                CaptionEvent::Sentence(u) => Some((u.id.0, u.text.as_str(), u.phase, u.at.0)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            updates,
+            vec![
+                (1, "First done.", Phase::Open, 100),
+                (1, "First done.", Phase::Closed, 150),
+                (2, "Second begins", Phase::Open, 150),
+            ]
+        );
     }
 
     #[test]
@@ -975,6 +1269,7 @@ mod tests {
             (100, "First cat. Second dog. Third bird"),
             // Revise id=1 (frozen: 1 < 3 - 1) and id=2 (mutable: 2 >= 3 - 1) simultaneously.
             (200, "First hat. Second fog. Third bird flies."),
+            (600, "First hat. Second fog. Third bird flies."),
         ] {
             for u in seg.push_snapshot(raw, ts(t)) {
                 stream.push(CaptionEvent::Sentence(u));
@@ -993,8 +1288,10 @@ mod tests {
         assert_eq!(second_tick.len(), 2);
         assert_eq!(second_tick[0].id, SentenceId(2));
         assert_eq!(second_tick[0].text, "Second fog.");
+        assert_eq!(second_tick[0].phase, Phase::Closed);
         assert_eq!(second_tick[1].id, SentenceId(3));
         assert_eq!(second_tick[1].text, "Third bird flies.");
+        assert_eq!(second_tick[1].phase, Phase::Open);
     }
 
     #[test]
@@ -1008,6 +1305,7 @@ mod tests {
             (200, "Old sentence two. Fresh start."),
             (300, "Fresh start. Second new sentence."),
             (400, "Second new sentence. Third new sentence."),
+            (800, "Second new sentence. Third new sentence."),
         ];
 
         for (t, raw) in snapshots {
@@ -1028,8 +1326,11 @@ mod tests {
             texts,
             vec![
                 (1, "Fresh start", Phase::Open),
+                (1, "Fresh start.", Phase::Open),
                 (1, "Fresh start.", Phase::Closed),
+                (2, "Second new sentence.", Phase::Open),
                 (2, "Second new sentence.", Phase::Closed),
+                (3, "Third new sentence.", Phase::Open),
                 (3, "Third new sentence.", Phase::Closed),
             ]
         );
@@ -1053,6 +1354,7 @@ mod tests {
             (100, partial_350.as_str()),
             (200, base_words.as_str()),
             (300, extended.as_str()),
+            (700, extended.as_str()),
         ] {
             for u in seg.push_snapshot(raw, ts(t)) {
                 stream.push(CaptionEvent::Sentence(u));
@@ -1123,13 +1425,21 @@ mod tests {
         }
 
         assert_invariants(&stream, &[]);
-        let second_tick: Vec<(u64, &str)> = stream
+        let second_tick: Vec<(u64, &str, Phase)> = stream
             .iter()
             .filter_map(|e| match e {
-                CaptionEvent::Sentence(u) if u.at == ts(200) => Some((u.id.0, u.text.as_str())),
+                CaptionEvent::Sentence(u) if u.at == ts(200) => {
+                    Some((u.id.0, u.text.as_str(), u.phase))
+                }
                 _ => None,
             })
             .collect();
-        assert_eq!(second_tick, vec![(4, "Yeah.")]);
+        assert_eq!(
+            second_tick,
+            vec![
+                (3, "Third full sentence.", Phase::Closed),
+                (4, "Yeah.", Phase::Open),
+            ]
+        );
     }
 }

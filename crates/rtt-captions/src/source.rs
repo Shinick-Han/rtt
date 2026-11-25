@@ -10,7 +10,7 @@ use rtt_core::{
 };
 
 use crate::controller::{ControllerError, LiveCaptionsController};
-use crate::segmenter::Segmenter;
+use crate::segmenter::{Segmenter, CLOSE_SETTLE_MS};
 use crate::uia::{UiaCaptionReader, UiaError};
 
 /// Reconnect backoff schedule in seconds after `SourceStatus::Lost` (section 7.1).
@@ -31,6 +31,9 @@ pub struct LiveCaptionsConfig {
     /// is empty, allowing Windows Live Captions' initial idle/guidance string (observed in G-UIA)
     /// to populate before sealing the S7 baseline and emitting `SourceStatus::Ready`.
     pub baseline_settle_timeout: Duration,
+    /// Settle delay in milliseconds before promoting the trailing punctuated sentence in the
+    /// window to `Phase::Closed` (default: [`CLOSE_SETTLE_MS`] = 400 ms).
+    pub close_settle_ms: u64,
     /// Backoff delays applied between reconnect attempts after `SourceStatus::Lost`.
     pub reconnect_backoff: Vec<Duration>,
 }
@@ -42,6 +45,7 @@ impl Default for LiveCaptionsConfig {
             hide_live_captions: true,
             startup_timeout: Duration::from_secs(15),
             baseline_settle_timeout: Duration::from_millis(1500),
+            close_settle_ms: CLOSE_SETTLE_MS,
             reconnect_backoff: RECONNECT_BACKOFF_SECS
                 .iter()
                 .map(|&s| Duration::from_secs(s))
@@ -262,7 +266,7 @@ impl CaptionSource for LiveCaptionsSource {
 
         sink(CaptionEvent::Status(SourceStatus::Starting));
 
-        let mut segmenter = Segmenter::new();
+        let mut segmenter = Segmenter::new().with_close_settle_ms(config.close_settle_ms);
         let mut backoff_idx = 0usize;
         let mut ever_connected = false;
         let poll_interval = Duration::from_millis(config.poll_interval_ms.max(1));
@@ -513,6 +517,7 @@ mod tests {
             hide_live_captions: true,
             startup_timeout: Duration::from_secs(1),
             baseline_settle_timeout: Duration::from_millis(200),
+            close_settle_ms: 0,
             reconnect_backoff: vec![Duration::from_millis(10)],
         };
 
@@ -710,6 +715,82 @@ mod tests {
         assert!(
             latency <= Duration::from_millis(100),
             "A1.4 violated: snapshot->event latency was {latency:?} (> 100ms)"
+        );
+    }
+
+    #[test]
+    fn trailing_sentence_closes_after_settle_on_unchanged_polls() {
+        struct ConstantTextBackend {
+            text: String,
+        }
+        impl CaptionBackend for ConstantTextBackend {
+            fn connect(
+                &mut self,
+                _timeout: Duration,
+                _hide: bool,
+                _stop: &StopToken,
+            ) -> Result<ConnectedSnapshot, ConnectError> {
+                Ok(ConnectedSnapshot {
+                    initial_text: String::new(),
+                    launched_by_us: false,
+                })
+            }
+            fn read_text(&mut self) -> Result<String, String> {
+                Ok(self.text.clone())
+            }
+            fn disconnect(&mut self) {}
+        }
+
+        let cfg = LiveCaptionsConfig {
+            poll_interval_ms: 50,
+            baseline_settle_timeout: Duration::ZERO,
+            close_settle_ms: CLOSE_SETTLE_MS,
+            ..LiveCaptionsConfig::default()
+        };
+        let source = Box::new(LiveCaptionsSource::with_backend(
+            cfg,
+            Arc::new(SystemClock),
+            ConstantTextBackend {
+                text: "Settling trailing sentence.".to_string(),
+            },
+        ));
+
+        let events = Arc::new(Mutex::new(Vec::<(Instant, CaptionEvent)>::new()));
+        let sink_events = Arc::clone(&events);
+        let stop = StopToken::new();
+        let stop_on_closed = stop.clone();
+
+        source.run(
+            Box::new(move |ev| {
+                let done = matches!(
+                    &ev,
+                    CaptionEvent::Sentence(u) if u.phase == Phase::Closed
+                );
+                sink_events.lock().unwrap().push((Instant::now(), ev));
+                if done {
+                    stop_on_closed.stop();
+                }
+            }),
+            stop,
+        );
+
+        let recorded = events.lock().unwrap();
+        let sentence_events: Vec<(Instant, &rtt_core::SentenceUpdate)> = recorded
+            .iter()
+            .filter_map(|(t, ev)| match ev {
+                CaptionEvent::Sentence(u) => Some((*t, u)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sentence_events.len(), 2);
+        assert_eq!(sentence_events[0].1.phase, Phase::Open);
+        assert_eq!(sentence_events[1].1.phase, Phase::Closed);
+        let settle_dt = sentence_events[1]
+            .0
+            .saturating_duration_since(sentence_events[0].0);
+        assert!(
+            settle_dt >= Duration::from_millis(380) && settle_dt <= Duration::from_millis(600),
+            "expected trailing close settle ~400-500ms, got {settle_dt:?}"
         );
     }
 
