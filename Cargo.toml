@@ -27,7 +27,15 @@ terminal-colorsaurus = "1.0.3"
 throbber-widgets-tui = "0.11.1"
 unicode-width = "0.2"
 
+# Audio dependencies (W8, session-plan.md 4.3)
+cpal = "0.18.2"
+flacenc = { version = "0.5.1", default-features = false }
+hound = "3.5.1"
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "wav", "flac", "mp3", "mp4", "vorbis"] }
+rtrb = "0.3.6"
+
 # Internal workspace crates
+rtt-audio = { path = "crates/rtt-audio" }
 rtt-core = { path = "crates/rtt-core" }
 rtt-testkit = { path = "crates/rtt-testkit" }
 rtt-captions = { path = "crates/rtt-captions" }
@@ -39,6 +47,7 @@ rtt-pipeline = { path = "crates/rtt-pipeline" }
 rtt-runtime = { path = "crates/rtt-runtime" }
 rtt-app = { path = "crates/rtt-app" }
 rtt-tui = { path = "crates/rtt-tui" }
+rtt-session = { path = "crates/rtt-session" }
 rtt-session-core = { path = "crates/rtt-session-core" }
 
 [profile.release]

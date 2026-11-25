@@ -4,11 +4,14 @@
 //! thread panic supervision, and startup wiring shared by `rtt-app` and `rtt-tui`.
 
 pub mod assembly;
+pub mod gate;
 pub mod logging;
 pub mod panic_guard;
 pub mod runtime;
 pub mod single_instance;
 pub mod startup;
+
+pub use gate::{SharedEngineGate, CAPTION_GATE_DEBOUNCE};
 
 use std::path::PathBuf;
 

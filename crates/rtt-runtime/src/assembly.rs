@@ -3,16 +3,19 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rtt_core::{
     CaptionEvent, CaptionSink, CaptionSource, Clock, Config, ReplySuggester, StopToken,
     SystemClock, Timestamp, Translator, UiCommand, UiCommandSink, UiSink,
 };
 use rtt_llm::{KeySource, OpenAiClient};
-use rtt_pipeline::{spawn_pipeline, PipelineDeps, PipelineHandle};
+use rtt_pipeline::{spawn_pipeline, spawn_pipeline_gated, PipelineDeps, PipelineHandle};
 use rtt_store::{load_config, DataStore, UtcOffset};
 
+use crate::gate::{GateAction, SharedEngineGate, CAPTION_GATE_DEBOUNCE};
 use crate::panic_guard::{spawn_guarded, GuardedThread, ThreadExit};
 
 /// Dependencies needed to run the real `rtt-store` + `rtt-pipeline` + `CaptionSource` runtime.
@@ -85,8 +88,28 @@ pub struct AssembledShutdownReport {
 /// 3. `PipelineHandle::join()` flushes `usage.json` and joins all LLM worker threads.
 pub struct AssembledRuntime {
     stop: StopToken,
+    gate: Option<Arc<SharedEngineGate>>,
     captions_thread: GuardedThread,
     pipeline: PipelineHandle,
+}
+
+/// Factory closure producing a fresh [`CaptionSource`] each time the caption gate opens (G-3).
+pub type CaptionSourceFactory = Box<dyn Fn() -> Box<dyn CaptionSource> + Send>;
+
+struct ActiveCaptionSource {
+    stop: StopToken,
+    gate_stopped: Arc<AtomicBool>,
+    thread: GuardedThread,
+}
+
+impl ActiveCaptionSource {
+    fn stop_and_join(self) -> ThreadExit {
+        // G-5: Mark intentional gate stop BEFORE signalling StopToken so any trailing
+        // Lost/Unavailable status emitted during source teardown is suppressed.
+        self.gate_stopped.store(true, Ordering::Release);
+        self.stop.stop();
+        self.thread.join()
+    }
 }
 
 impl AssembledRuntime {
@@ -148,6 +171,85 @@ impl AssembledRuntime {
         Ok((
             Self {
                 stop,
+                gate: None,
+                captions_thread,
+                pipeline,
+            },
+            command_sink,
+        ))
+    }
+
+    /// Starts the real `rtt-pipeline` and a gated, supervised [`CaptionSource`] supervisor
+    /// controlled by `gate` (G-3 through G-6).
+    ///
+    /// When `gate.captions()` is `false`, `make_source` is not invoked. Toggling captions on
+    /// creates a fresh source via `make_source`; toggling captions off signals its per-source
+    /// [`StopToken`], suppresses teardown `Lost`/`Unavailable` statuses, and joins the source
+    /// thread. Rapid transitions within 200ms apply only the final state (G-6).
+    pub fn start_gated(
+        cfg: AssemblyConfig,
+        make_source: Box<dyn Fn() -> Box<dyn CaptionSource> + Send>,
+        ui_sink: Arc<dyn UiSink>,
+        gate: Arc<SharedEngineGate>,
+    ) -> io::Result<(Self, UiCommandSink)> {
+        let stop = StopToken::new();
+        let pipeline_stop = StopToken::new();
+        let session_id = cfg.session_id.unwrap_or_else(generate_session_id);
+        let store = DataStore::with_offset(&cfg.data_dir, session_id, cfg.utc_offset);
+
+        let mut deps = PipelineDeps::production(
+            cfg.config,
+            store,
+            cfg.translator,
+            cfg.reply_suggester,
+            Arc::clone(&ui_sink),
+            pipeline_stop,
+        )
+        .with_api_key_state(cfg.has_api_key)
+        .with_startup_notices(cfg.startup_notices)
+        .with_utc_offset(cfg.utc_offset);
+        deps.clock = cfg.clock;
+
+        let pipeline = spawn_pipeline_gated(deps, gate.translation_switch())?;
+        let shared_caption_sink = Arc::new(Mutex::new(pipeline.caption_sink()));
+        let pipeline_cmd_sink = pipeline.ui_command_sink();
+
+        let supervisor_stop = stop.clone();
+        let supervisor_gate = Arc::clone(&gate);
+        let supervisor_ui = Arc::clone(&ui_sink);
+        let captions_thread = match spawn_guarded("captions", Arc::clone(&ui_sink), move || {
+            run_caption_gate_loop(
+                supervisor_gate,
+                make_source,
+                shared_caption_sink,
+                supervisor_ui,
+                supervisor_stop,
+                CAPTION_GATE_DEBOUNCE,
+            );
+        }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                stop.stop();
+                gate.wake();
+                pipeline.join();
+                return Err(err);
+            }
+        };
+
+        let cmd_stop = stop.clone();
+        let cmd_gate = Arc::clone(&gate);
+        let command_sink: UiCommandSink = Box::new(move |cmd: UiCommand| {
+            if cmd == UiCommand::Quit {
+                cmd_stop.stop();
+                cmd_gate.wake();
+            }
+            pipeline_cmd_sink(cmd);
+        });
+
+        Ok((
+            Self {
+                stop,
+                gate: Some(gate),
                 captions_thread,
                 pipeline,
             },
@@ -164,6 +266,9 @@ impl AssembledRuntime {
     /// Triggers shutdown without blocking.
     pub fn request_stop(&self) {
         self.stop.stop();
+        if let Some(ref gate) = self.gate {
+            gate.wake();
+        }
         self.pipeline.stop();
     }
 
@@ -172,6 +277,9 @@ impl AssembledRuntime {
     pub fn shutdown(self) -> AssembledShutdownReport {
         log::info!(target: "rtt_app::assembly", "shutting down assembled runtime");
         self.stop.stop();
+        if let Some(ref gate) = self.gate {
+            gate.wake();
+        }
         let captions = self.captions_thread.join();
         self.pipeline.join();
         log::info!(
@@ -180,6 +288,103 @@ impl AssembledRuntime {
             captions
         );
         AssembledShutdownReport { captions }
+    }
+}
+
+fn run_caption_gate_loop(
+    gate: Arc<SharedEngineGate>,
+    make_source: CaptionSourceFactory,
+    shared_caption_sink: Arc<Mutex<CaptionSink>>,
+    ui_sink: Arc<dyn UiSink>,
+    global_stop: StopToken,
+    debounce: Duration,
+) {
+    let mut active: Option<ActiveCaptionSource> = None;
+
+    loop {
+        if global_stop.is_stopped() {
+            break;
+        }
+
+        match gate.next_caption_action(active.is_some(), &global_stop, debounce) {
+            GateAction::Shutdown => break,
+            GateAction::Start => {
+                if active.is_none() && !global_stop.is_stopped() {
+                    active = start_gated_caption_source(
+                        make_source.as_ref(),
+                        &shared_caption_sink,
+                        &ui_sink,
+                        &global_stop,
+                    );
+                }
+            }
+            GateAction::Stop => {
+                if let Some(running) = active.take() {
+                    let exit = running.stop_and_join();
+                    log::info!(
+                        target: "rtt_app::captions",
+                        "gated caption source stopped (exit={:?})",
+                        exit
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(running) = active.take() {
+        let exit = running.stop_and_join();
+        log::info!(
+            target: "rtt_app::captions",
+            "gated caption source joined on shutdown (exit={:?})",
+            exit
+        );
+    }
+}
+
+fn start_gated_caption_source(
+    make_source: &(dyn Fn() -> Box<dyn CaptionSource> + Send),
+    shared_caption_sink: &Arc<Mutex<CaptionSink>>,
+    ui_sink: &Arc<dyn UiSink>,
+    global_stop: &StopToken,
+) -> Option<ActiveCaptionSource> {
+    let source = make_source();
+    let source_stop = StopToken::new();
+    let gate_stopped = Arc::new(AtomicBool::new(false));
+
+    let sink_target = Arc::clone(shared_caption_sink);
+    let sink_gate_stopped = Arc::clone(&gate_stopped);
+    let sink_global_stop = global_stop.clone();
+
+    let filtered_sink: CaptionSink = Box::new(move |event: CaptionEvent| {
+        // G-5: Intentional gate stop or shutdown is not a source failure; suppress
+        // Lost/Unavailable and trailing events once stop has been requested.
+        if sink_gate_stopped.load(Ordering::Acquire) || sink_global_stop.is_stopped() {
+            return;
+        }
+        if let CaptionEvent::Status(ref status) = event {
+            log::info!(target: "rtt_app::captions", "SourceStatus::{status:?}");
+        }
+        if let Ok(sink) = sink_target.lock() {
+            sink(event);
+        }
+    });
+
+    let run_stop = source_stop.clone();
+    match spawn_guarded("captions-source", Arc::clone(ui_sink), move || {
+        source.run(filtered_sink, run_stop);
+    }) {
+        Ok(thread) => Some(ActiveCaptionSource {
+            stop: source_stop,
+            gate_stopped,
+            thread,
+        }),
+        Err(err) => {
+            log::error!(
+                target: "rtt_app::captions",
+                "failed to spawn gated caption source thread: {err}"
+            );
+            None
+        }
     }
 }
 
