@@ -4385,6 +4385,7 @@ dependencies = [
  "rtt-core",
  "rtt-llm",
  "rtt-pipeline",
+ "rtt-session-core",
  "rtt-store",
  "rtt-testkit",
  "time",
