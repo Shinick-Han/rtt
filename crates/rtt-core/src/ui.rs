@@ -17,6 +17,18 @@ pub enum EntryState {
     Failed,
 }
 
+/// Who said a caption sentence. Set only when speaker attribution is active (TUI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Speaker {
+    /// Heard through the system output (the other side).
+    Them,
+    /// Captured by the user's microphone.
+    Me,
+    /// Attribution ran but could not decide.
+    Unknown,
+}
+
 /// One row shown in the caption/translation history panel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
@@ -30,6 +42,9 @@ pub struct LogEntry {
     pub translation: Option<String>,
     /// Current lifecycle state of this entry.
     pub state: EntryState,
+    /// Speaker attribution; `None` when attribution is off (always `None` in the window app).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<Speaker>,
 }
 
 /// State of the reply suggestion panel.

@@ -92,6 +92,7 @@ impl FakeSessionBackend {
                 translation: Some(
                     "모두 환영합니다, 오늘 터미널 마일스톤을 함께 점검해 보죠.".to_string(),
                 ),
+                speaker: None,
             },
             TranscriptLine {
                 sentence: 2,
@@ -106,6 +107,7 @@ impl FakeSessionBackend {
                 translation: Some(
                     "녹음과 재생이 이제 단일 스레드 세션 상태를 공유합니다.".to_string(),
                 ),
+                speaker: None,
             },
             TranscriptLine {
                 sentence: 3,
@@ -121,6 +123,7 @@ impl FakeSessionBackend {
                     "Space로 일시정지하거나 문장에서 Enter를 눌러 그 시점으로 이동할 수 있습니다."
                         .to_string(),
                 ),
+                speaker: None,
             },
             TranscriptLine {
                 sentence: 4,
@@ -135,6 +138,7 @@ impl FakeSessionBackend {
                 translation: Some(
                     "F3으로 번역, 전사, 녹음만 모드를 바로 전환할 수 있습니다.".to_string(),
                 ),
+                speaker: None,
             },
             TranscriptLine {
                 sentence: 5,
@@ -148,6 +152,7 @@ impl FakeSessionBackend {
                 translation: Some(
                     "이 시연의 모든 기능은 네트워크 호출 없이 오프라인으로 동작합니다.".to_string(),
                 ),
+                speaker: None,
             },
         ];
 
@@ -229,6 +234,7 @@ impl FakeSessionBackend {
                     part: rec.part,
                     elapsed_ms: rec.elapsed_ms,
                     level,
+                    mic_level: None,
                 }
             }
         }
@@ -360,6 +366,7 @@ impl SessionBackend for FakeSessionBackend {
                 self.mode = self.mode.next();
                 vec![SessionUpdate::Mode(self.mode)]
             }
+            SessionCommand::SetMic(_) | SessionCommand::CycleMic => Vec::new(),
             SessionCommand::ToggleRecording => {
                 if self.player.is_some() {
                     return vec![SessionUpdate::Notice(
@@ -650,6 +657,7 @@ impl SessionBackend for FakeSessionBackend {
             } else {
                 None
             },
+            speaker: None,
         };
 
         if let Some(session) = self
@@ -809,6 +817,7 @@ mod tests {
             source: "External clip sentence.".to_string(),
             translation: Some("외부 클립 문장.".to_string()),
             state: EntryState::Done,
+            speaker: None,
         }));
         assert!(up
             .iter()

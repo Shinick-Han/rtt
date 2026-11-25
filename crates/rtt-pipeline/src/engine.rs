@@ -188,6 +188,7 @@ impl SentenceState {
             source: self.latest_text.clone(),
             translation: self.translation.clone(),
             state: self.entry_state,
+            speaker: None,
         }
     }
 }
