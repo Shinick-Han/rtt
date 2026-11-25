@@ -25,6 +25,93 @@ pub const SPINNER_TICK_INTERVAL: Duration = Duration::from_millis(100);
 /// Display label shown at the end of a copied reply line.
 pub const COPIED_LABEL: &str = "복사됨";
 
+/// Top-level tab shown in the top border of the framed TUI (session-plan.md U-1, U-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActiveTab {
+    /// Real-time caption, translation, and reply screen.
+    #[default]
+    Live,
+    /// Saved sessions list screen.
+    Sessions,
+    /// Audio/transcript player screen (visible only while a player session is open).
+    Player,
+}
+
+impl ActiveTab {
+    /// Korean tab label rendered inside the top frame border.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Live => "실시간",
+            Self::Sessions => "세션",
+            Self::Player => "재생",
+        }
+    }
+}
+
+/// Displayed work mode label shown on the right of the outer status bar (session-plan.md U-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DisplayMode {
+    /// Captions + translation (`"번역"`).
+    #[default]
+    Translate,
+    /// Captions only (`"전사"`).
+    Transcribe,
+    /// Audio recording only (`"녹음만"`).
+    RecordOnly,
+}
+
+impl DisplayMode {
+    /// Korean mode label shown on the status bar.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Translate => "번역",
+            Self::Transcribe => "전사",
+            Self::RecordOnly => "녹음만",
+        }
+    }
+}
+
+/// Active recording indicator displayed on the left of the outer status bar (session-plan.md U-3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordingBadge {
+    /// Session display name (e.g. `"회의-1125"`).
+    pub name: String,
+    /// Elapsed recording time in milliseconds (`HH:MM:SS`).
+    pub elapsed_ms: u64,
+    /// Three normalized audio level samples in `0.0..=1.0`, rendered as 3 block bars.
+    pub level_bars: [f32; 3],
+}
+
+const LEVEL_BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// Formats elapsed milliseconds as `HH:MM:SS` for the status bar recording clock.
+#[must_use]
+pub fn format_elapsed_hms(elapsed_ms: u64) -> String {
+    let total_secs = elapsed_ms / 1_000;
+    let hours = total_secs / 3_600;
+    let minutes = (total_secs % 3_600) / 60;
+    let seconds = total_secs % 60;
+    format!("{hours:02}:{minutes:02}:{seconds:02}")
+}
+
+/// Renders 3 linear level values (`0.0..=1.0`) as a 3-cell Unicode block meter (`▁`..`█`).
+#[must_use]
+pub fn format_level_meter(bars: [f32; 3]) -> String {
+    let mut out = String::with_capacity(9);
+    for val in bars {
+        let clamped = if val.is_finite() {
+            val.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let idx = ((clamped * 7.0).round() as usize).min(LEVEL_BLOCKS.len() - 1);
+        out.push(LEVEL_BLOCKS[idx]);
+    }
+    out
+}
+
 /// Resolved alert/info line shown directly above the bottom bar (priority matches `rtt-ui`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlertLine {
@@ -52,6 +139,10 @@ pub enum TuiAction {
 pub struct TuiState {
     local_offset: UtcOffset,
     theme: Theme,
+    active_tab: ActiveTab,
+    player_open: bool,
+    display_mode: DisplayMode,
+    recording_badge: Option<RecordingBadge>,
     history_index: HistoryIndex,
     rows: Vec<FormattedRow>,
 
@@ -93,6 +184,10 @@ impl TuiState {
         Self {
             local_offset,
             theme,
+            active_tab: ActiveTab::Live,
+            player_open: false,
+            display_mode: DisplayMode::Translate,
+            recording_badge: None,
             history_index: HistoryIndex::new(),
             rows: Vec::new(),
             source_banner: String::new(),
@@ -130,6 +225,84 @@ impl TuiState {
     /// Updates the active resolved [`Theme`].
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
+    }
+
+    /// Returns the currently selected screen tab.
+    #[must_use]
+    pub fn active_tab(&self) -> ActiveTab {
+        self.active_tab
+    }
+
+    /// Sets the active screen tab (ignores `ActiveTab::Player` if the player is closed).
+    pub fn set_active_tab(&mut self, tab: ActiveTab) {
+        if tab == ActiveTab::Player && !self.player_open {
+            return;
+        }
+        self.active_tab = tab;
+    }
+
+    /// Returns whether the audio player tab is open and visible in the top border (U-2).
+    #[must_use]
+    pub fn is_player_open(&self) -> bool {
+        self.player_open
+    }
+
+    /// Sets whether the audio player is open. Closing while on the Player tab switches to Sessions.
+    pub fn set_player_open(&mut self, open: bool) {
+        self.player_open = open;
+        if !open && self.active_tab == ActiveTab::Player {
+            self.active_tab = ActiveTab::Sessions;
+        }
+    }
+
+    /// Returns the ordered list of currently visible tabs (omitting `Player` when closed, U-2).
+    #[must_use]
+    pub fn visible_tabs(&self) -> &'static [ActiveTab] {
+        if self.player_open {
+            &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Player]
+        } else {
+            &[ActiveTab::Live, ActiveTab::Sessions]
+        }
+    }
+
+    /// Cycles to the next (`forward = true`) or previous (`forward = false`) visible tab.
+    pub fn cycle_tab(&mut self, forward: bool) -> bool {
+        let tabs = self.visible_tabs();
+        let cur = tabs.iter().position(|&t| t == self.active_tab).unwrap_or(0);
+        let next = if forward {
+            (cur + 1) % tabs.len()
+        } else {
+            (cur + tabs.len() - 1) % tabs.len()
+        };
+        let target = tabs[next];
+        if target != self.active_tab {
+            self.active_tab = target;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the current work mode label for the status bar.
+    #[must_use]
+    pub fn display_mode(&self) -> DisplayMode {
+        self.display_mode
+    }
+
+    /// Sets the displayed work mode label for the status bar.
+    pub fn set_display_mode(&mut self, mode: DisplayMode) {
+        self.display_mode = mode;
+    }
+
+    /// Returns the active recording badge for the status bar, or `None` when idle.
+    #[must_use]
+    pub fn recording_badge(&self) -> Option<&RecordingBadge> {
+        self.recording_badge.as_ref()
+    }
+
+    /// Sets or clears the active recording badge shown on the status bar.
+    pub fn set_recording_badge(&mut self, badge: Option<RecordingBadge>) {
+        self.recording_badge = badge;
     }
 
     /// Returns the formatted history rows in chronological order (oldest first).
@@ -465,7 +638,7 @@ impl TuiState {
             return (false, TuiAction::None);
         }
 
-        // Ctrl+C -> Quit
+        // Ctrl+C -> Quit (global)
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c' | 'C'))
         {
@@ -476,10 +649,27 @@ impl TuiState {
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
 
+        // Global keys (U-6): Tab / Shift+Tab switch screen, q/Q/ㅂ quit.
         match key.code {
-            KeyCode::Char('q' | 'Q' | 'ㅂ') if no_ctrl_alt => {
-                (false, TuiAction::Command(UiCommand::Quit))
+            KeyCode::BackTab if no_ctrl_alt => {
+                return (self.cycle_tab(false), TuiAction::None);
             }
+            KeyCode::Tab if no_ctrl_alt => {
+                let forward = !key.modifiers.contains(KeyModifiers::SHIFT);
+                return (self.cycle_tab(forward), TuiAction::None);
+            }
+            KeyCode::Char('q' | 'Q' | 'ㅂ') if no_ctrl_alt => {
+                return (false, TuiAction::Command(UiCommand::Quit));
+            }
+            _ => {}
+        }
+
+        // Remaining keys currently belong to the Live screen.
+        if self.active_tab != ActiveTab::Live {
+            return (false, TuiAction::None);
+        }
+
+        match key.code {
             KeyCode::Enter | KeyCode::Char(' ' | 'r' | 'R' | 'ㄱ') if no_ctrl_alt => {
                 if let Some(cmd) = self.trigger_reply_request() {
                     (false, TuiAction::Command(cmd))
@@ -898,6 +1088,74 @@ mod tests {
             st.apply_update(UiUpdate::Reply(reply_state));
             assert_eq!(st.next_timer_deadline(), None);
             assert!(!st.tick(Instant::now() + Duration::from_secs(10)));
+        }
+    }
+
+    #[test]
+    fn tab_and_shift_tab_cycle_visible_tabs_and_hide_player_when_closed() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        let now = Instant::now();
+
+        assert_eq!(st.active_tab(), ActiveTab::Live);
+        assert_eq!(st.visible_tabs(), &[ActiveTab::Live, ActiveTab::Sessions]);
+
+        // Tab cycles Live -> Sessions -> Live when player is closed
+        assert_eq!(
+            st.handle_key(press(KeyCode::Tab), now),
+            (true, TuiAction::None)
+        );
+        assert_eq!(st.active_tab(), ActiveTab::Sessions);
+        // Live-only keys (Enter/r) do not trigger replies while on Sessions tab
+        assert_eq!(
+            st.handle_key(press(KeyCode::Enter), now),
+            (false, TuiAction::None)
+        );
+        // Global quit still works on Sessions tab
+        assert_eq!(
+            st.handle_key(press(KeyCode::Char('q')), now),
+            (false, TuiAction::Command(UiCommand::Quit))
+        );
+        assert_eq!(
+            st.handle_key(press(KeyCode::Tab), now),
+            (true, TuiAction::None)
+        );
+        assert_eq!(st.active_tab(), ActiveTab::Live);
+
+        // Open player -> 3 tabs visible; Shift+Tab (BackTab) moves backward Live -> Player -> Sessions
+        st.set_player_open(true);
+        assert_eq!(
+            st.visible_tabs(),
+            &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Player]
+        );
+        assert_eq!(
+            st.handle_key(press(KeyCode::BackTab), now),
+            (true, TuiAction::None)
+        );
+        assert_eq!(st.active_tab(), ActiveTab::Player);
+        assert_eq!(
+            st.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT), now),
+            (true, TuiAction::None)
+        );
+        assert_eq!(st.active_tab(), ActiveTab::Sessions);
+
+        // Closing player while on Player tab falls back to Sessions
+        st.set_active_tab(ActiveTab::Player);
+        st.set_player_open(false);
+        assert_eq!(st.active_tab(), ActiveTab::Sessions);
+    }
+
+    #[test]
+    fn formats_recording_hms_and_single_cell_level_meter() {
+        assert_eq!(format_elapsed_hms(0), "00:00:00");
+        assert_eq!(format_elapsed_hms(754_000), "00:12:34");
+        assert_eq!(format_elapsed_hms(3_661_500), "01:01:01");
+
+        let meter = format_level_meter([0.0, 0.5, 1.0]);
+        assert_eq!(meter.chars().count(), 3);
+        assert_eq!(meter, "▁▅█");
+        for ch in LEVEL_BLOCKS {
+            let s = ch.to_string();
+            assert_eq!(crate::wrap::display_width(&s), 1);
         }
     }
 }

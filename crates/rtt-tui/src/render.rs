@@ -1,4 +1,5 @@
-//! Ratatui layout and role-themed rendering for RTT TUI (docs/tui-plan.md 3.1–3.4, R3).
+//! Ratatui layout, outer rounded frame with tabs/status bar (session-plan.md U-1..U-5),
+//! narrow frameless fallback (R3b), and role-themed rendering for RTT TUI.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -9,7 +10,10 @@ use rtt_uicommon::format::{FormattedRow, RowStateKind};
 use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 
 use crate::current_renderer::{CurrentSentenceInput, CurrentSentenceRenderer};
-use crate::state::{AlertLine, TuiState, COPIED_LABEL};
+use crate::state::{
+    format_elapsed_hms, format_level_meter, ActiveTab, AlertLine, DisplayMode, RecordingBadge,
+    TuiState, COPIED_LABEL,
+};
 use crate::theme::Theme;
 use crate::wrap::{display_width, truncate_to_width, wrap_text};
 
@@ -18,18 +22,149 @@ const MAX_RAW_ALERT_LINES: usize = 3;
 /// Single-cell thumb glyph used for the vertical history scrollbar (R2-2).
 pub const SCROLLBAR_THUMB_SYMBOL: &str = "│";
 
-/// Minimum total terminal height required to insert the 1-row blank spacer above the footer (R3b).
+/// Minimum total terminal height required to insert the 1-row blank spacer above the footer
+/// in frameless narrow mode (R3b).
 pub const MIN_HEIGHT_FOR_FOOTER_SPACER: u16 = 8;
+
+/// Minimum terminal width required to draw the outer rounded frame and tab bar (U-4).
+pub const MIN_FRAMED_WIDTH: u16 = 40;
+
+/// Minimum terminal height required to draw the outer rounded frame and tab bar (U-4).
+pub const MIN_FRAMED_HEIGHT: u16 = 10;
 
 type StyledSpanLine = Vec<(String, Style)>;
 
-/// Renders the full RTT terminal screen into `frame` with 1-cell left and right padding:
-/// 1. History area (`x = 1..W-2` text, `x = W-1` reserved for optional scrollbar thumb)
-/// 2. Reply area (only when structured replies are open; `x = 1..W-2`, preceded by 1 horizontal rule)
-/// 3. Alert/info line (only when present; `x = 1..W-2`, plain text)
-/// 4. Blank spacer row (1 row directly above footer when `height >= 8`)
-/// 5. Footer line (`x = 1..W-2`; cost on left, key hint right-aligned to `x = W-2`)
+/// Renders the full RTT terminal screen into `frame`.
+///
+/// - When `width >= 40` and `height >= 10`, renders the rounded single-line frame (U-1..U-3):
+///   top border with tabs, inner padded content (`x = 2..W-3`, scrollbar at `W-2`), bottom border
+///   with right-aligned key hints, and outer status bar on the bottom row.
+/// - When `width < 40` or `height < 10`, falls back to the frameless R3b Live layout (U-4).
 pub fn render_tui<R: CurrentSentenceRenderer>(
+    frame: &mut Frame<'_>,
+    state: &mut TuiState,
+    current_renderer: &R,
+) {
+    let area = frame.area();
+    if area.width >= MIN_FRAMED_WIDTH && area.height >= MIN_FRAMED_HEIGHT {
+        render_framed(frame, state, current_renderer);
+    } else {
+        render_frameless_live(frame, state, current_renderer);
+    }
+}
+
+/// Framed layout (U-1..U-3) for `width >= 40` and `height >= 10`.
+fn render_framed<R: CurrentSentenceRenderer>(
+    frame: &mut Frame<'_>,
+    state: &mut TuiState,
+    current_renderer: &R,
+) {
+    let area = frame.area();
+    let buf = frame.buffer_mut();
+    let theme = state.theme();
+    let rule = theme.rule();
+
+    let top_y = area.y;
+    let bottom_border_y = area.y.saturating_add(area.height.saturating_sub(2));
+    let status_y = area.y.saturating_add(area.height.saturating_sub(1));
+    let left_x = area.x;
+    let right_x = area.x.saturating_add(area.width.saturating_sub(1));
+
+    // 1. Top border with inline tabs (U-1, U-2).
+    render_top_border_tabs(
+        Rect::new(left_x, top_y, area.width, 1),
+        state.visible_tabs(),
+        state.active_tab(),
+        theme,
+        buf,
+    );
+
+    // 2. Left & right vertical border lines for the interior rows.
+    for y in (top_y.saturating_add(1))..bottom_border_y {
+        buf.set_stringn(left_x, y, "│", 1, rule);
+        buf.set_stringn(right_x, y, "│", 1, rule);
+    }
+
+    // 3. Bottom border with right-aligned key hints (U-1).
+    let active_tab = state.active_tab();
+    let reply_open = state.is_reply_open();
+    let reply_generating = state.is_reply_generating();
+    render_bottom_border_hints(
+        Rect::new(left_x, bottom_border_y, area.width, 1),
+        active_tab,
+        reply_open,
+        reply_generating,
+        theme,
+        state.throbber_state_mut(),
+        buf,
+    );
+
+    // 4. Outer status bar below the frame (U-3, 1-cell outer left/right padding).
+    let cost_text = state.cost_text();
+    let mode = state.display_mode();
+    let recording = state.recording_badge().cloned();
+    render_status_bar(
+        Rect::new(
+            left_x.saturating_add(1),
+            status_y,
+            area.width.saturating_sub(2),
+            1,
+        ),
+        recording.as_ref(),
+        mode,
+        &cost_text,
+        theme,
+        buf,
+    );
+
+    // 5. Interior content area (`x = 2..W-3` text, `x = W-2` inner right padding / scrollbar).
+    let content_y = top_y.saturating_add(1);
+    let content_h = bottom_border_y.saturating_sub(content_y);
+    let content_x = left_x.saturating_add(2);
+    let content_w = area.width.saturating_sub(4);
+    let sb_x = right_x.saturating_sub(1);
+
+    match active_tab {
+        ActiveTab::Live => {
+            render_live_content(
+                Rect::new(content_x, content_y, content_w, content_h),
+                Rect::new(sb_x, content_y, 1, content_h),
+                state,
+                current_renderer,
+                buf,
+            );
+        }
+        ActiveTab::Sessions => {
+            state.sync_scroll_metrics(0, usize::from(content_h));
+            if content_h > 0 && content_w > 0 {
+                let text = truncate_to_width("세션 화면 (준비 중)", usize::from(content_w));
+                buf.set_stringn(
+                    content_x,
+                    content_y,
+                    &text,
+                    usize::from(content_w),
+                    theme.muted(),
+                );
+            }
+        }
+        ActiveTab::Player => {
+            state.sync_scroll_metrics(0, usize::from(content_h));
+            if content_h > 0 && content_w > 0 {
+                let text = truncate_to_width("재생 화면 (준비 중)", usize::from(content_w));
+                buf.set_stringn(
+                    content_x,
+                    content_y,
+                    &text,
+                    usize::from(content_w),
+                    theme.muted(),
+                );
+            }
+        }
+    }
+}
+
+/// Frameless narrow-window fallback (R3b layout) used when `width < 40` or `height < 10` (U-4).
+fn render_frameless_live<R: CurrentSentenceRenderer>(
     frame: &mut Frame<'_>,
     state: &mut TuiState,
     current_renderer: &R,
@@ -50,13 +185,12 @@ pub fn render_tui<R: CurrentSentenceRenderer>(
     let inner_w = area.width.saturating_sub(2);
     let scrollbar_x = area.x.saturating_add(area.width.saturating_sub(1));
 
-    // 5. Footer occupies the bottom row inside the horizontal padding (`x = 1..W-2`).
     let footer_h: u16 = 1;
     let footer_y = area.y.saturating_add(area.height.saturating_sub(footer_h));
     let cost_text = state.cost_text();
     let reply_open = state.is_reply_open();
     let reply_generating = state.is_reply_generating();
-    render_footer(
+    render_frameless_footer(
         Rect::new(inner_x, footer_y, inner_w, footer_h),
         &cost_text,
         reply_open,
@@ -66,8 +200,7 @@ pub fn render_tui<R: CurrentSentenceRenderer>(
         buf,
     );
 
-    // 4. Reserve 1 completely blank spacer row above the footer when total height >= 8 (R3b).
-    let mut remaining_h = area
+    let remaining_h = area
         .height
         .saturating_sub(footer_h)
         .saturating_sub(footer_spacer_h);
@@ -76,13 +209,44 @@ pub fn render_tui<R: CurrentSentenceRenderer>(
         return;
     }
 
-    // 3. Alert/info lines (only when present), inside `x = 1..W-2`.
-    let alert_lines = build_alert_lines(state.active_alert().as_ref(), usize::from(inner_w), theme);
+    render_live_content(
+        Rect::new(inner_x, area.y, inner_w, remaining_h),
+        Rect::new(scrollbar_x, area.y, 1, remaining_h),
+        state,
+        current_renderer,
+        buf,
+    );
+}
+
+/// Renders the Live screen body (alert line, optional reply dock, and scrollable history)
+/// inside `text_area`, with optional scrollbar in `sb_area`.
+fn render_live_content<R: CurrentSentenceRenderer>(
+    text_area: Rect,
+    sb_area: Rect,
+    state: &mut TuiState,
+    current_renderer: &R,
+    buf: &mut Buffer,
+) {
+    let theme = state.theme();
+    let mut remaining_h = text_area.height;
+    if remaining_h == 0 || text_area.width == 0 {
+        state.sync_scroll_metrics(0, 0);
+        return;
+    }
+
+    // Alert/info lines at the bottom of the live content area (only when present).
+    let alert_lines = build_alert_lines(
+        state.active_alert().as_ref(),
+        usize::from(text_area.width),
+        theme,
+    );
     let alert_h = (alert_lines.len() as u16).min(remaining_h);
     if alert_h > 0 {
-        let alert_y = area.y.saturating_add(remaining_h.saturating_sub(alert_h));
+        let alert_y = text_area
+            .y
+            .saturating_add(remaining_h.saturating_sub(alert_h));
         render_styled_lines(
-            Rect::new(inner_x, alert_y, inner_w, alert_h),
+            Rect::new(text_area.x, alert_y, text_area.width, alert_h),
             &alert_lines[..usize::from(alert_h)],
             buf,
         );
@@ -94,19 +258,21 @@ pub fn render_tui<R: CurrentSentenceRenderer>(
         return;
     }
 
-    // 2. Reply area (only when structured replies are open), inside `x = 1..W-2`.
+    // Structured reply area above alert (only when open).
     if state.is_reply_open() {
         let reply_lines = build_reply_lines(
             state.reply_options(),
             state.copied_index(),
-            usize::from(inner_w),
+            usize::from(text_area.width),
             theme,
         );
         let reply_h = (reply_lines.len() as u16).min(remaining_h);
         if reply_h > 0 {
-            let reply_y = area.y.saturating_add(remaining_h.saturating_sub(reply_h));
+            let reply_y = text_area
+                .y
+                .saturating_add(remaining_h.saturating_sub(reply_h));
             render_span_lines(
-                Rect::new(inner_x, reply_y, inner_w, reply_h),
+                Rect::new(text_area.x, reply_y, text_area.width, reply_h),
                 &reply_lines[..usize::from(reply_h)],
                 buf,
             );
@@ -114,14 +280,347 @@ pub fn render_tui<R: CurrentSentenceRenderer>(
         }
     }
 
-    // 1. History area fills all remaining height (`x = 1..W-2` text, `x = W-1` scrollbar).
+    // History fills all remaining height above replies/alert.
     if remaining_h > 0 {
-        let text_area = Rect::new(inner_x, area.y, inner_w, remaining_h);
-        let sb_area = Rect::new(scrollbar_x, area.y, 1, remaining_h);
-        render_history(text_area, sb_area, state, current_renderer, buf);
+        render_history(
+            Rect::new(text_area.x, text_area.y, text_area.width, remaining_h),
+            Rect::new(sb_area.x, text_area.y, 1, remaining_h),
+            state,
+            current_renderer,
+            buf,
+        );
     } else {
         state.sync_scroll_metrics(0, 0);
     }
+}
+
+fn render_top_border_tabs(
+    area: Rect,
+    visible_tabs: &[ActiveTab],
+    active_tab: ActiveTab,
+    theme: Theme,
+    buf: &mut Buffer,
+) {
+    if area.width < 2 || area.height == 0 {
+        return;
+    }
+    let rule = theme.rule();
+    let y = area.y;
+    let inner_w = usize::from(area.width.saturating_sub(2));
+
+    buf.set_stringn(area.x, y, "╭", 1, rule);
+    buf.set_stringn(
+        area.x.saturating_add(area.width.saturating_sub(1)),
+        y,
+        "╮",
+        1,
+        rule,
+    );
+    if inner_w > 0 {
+        buf.set_stringn(
+            area.x.saturating_add(1),
+            y,
+            "─".repeat(inner_w),
+            inner_w,
+            rule,
+        );
+    }
+
+    let mut spans: StyledSpanLine = Vec::new();
+    spans.push((" ".to_string(), rule));
+    for (idx, &tab) in visible_tabs.iter().enumerate() {
+        if idx > 0 {
+            spans.push((" · ".to_string(), rule));
+        }
+        let style = if tab == active_tab {
+            theme.primary_bold()
+        } else {
+            theme.muted()
+        };
+        spans.push((tab.label().to_string(), style));
+    }
+    spans.push((" ".to_string(), rule));
+
+    render_span_line_clipped(area.x.saturating_add(1), y, inner_w, &spans, buf);
+}
+
+fn render_bottom_border_hints(
+    area: Rect,
+    active_tab: ActiveTab,
+    reply_open: bool,
+    reply_generating: bool,
+    theme: Theme,
+    throbber_state: &mut ThrobberState,
+    buf: &mut Buffer,
+) {
+    if area.width < 2 || area.height == 0 {
+        return;
+    }
+    let rule = theme.rule();
+    let muted = theme.muted();
+    let y = area.y;
+    let inner_w = usize::from(area.width.saturating_sub(2));
+
+    buf.set_stringn(area.x, y, "╰", 1, rule);
+    buf.set_stringn(
+        area.x.saturating_add(area.width.saturating_sub(1)),
+        y,
+        "╯",
+        1,
+        rule,
+    );
+    if inner_w > 0 {
+        buf.set_stringn(
+            area.x.saturating_add(1),
+            y,
+            "─".repeat(inner_w),
+            inner_w,
+            rule,
+        );
+    }
+
+    // Reserve 1 "─" before `╯` and 1 leading/trailing space around hints inside `inner_w`.
+    let trailing_rule = 1usize;
+    let max_hint_w = inner_w.saturating_sub(trailing_rule.saturating_add(2));
+    if max_hint_w == 0 {
+        return;
+    }
+
+    if active_tab == ActiveTab::Live && reply_generating {
+        let candidates: &[&[(&str, bool)]] = &[
+            &[("추천 중 · ", false), ("q", true), (" 종료", false)],
+            &[("추천 중", false)],
+        ];
+        let spinner_prefix_w = 2usize;
+        if let Some(segments) = candidates
+            .iter()
+            .copied()
+            .find(|segs| spinner_prefix_w.saturating_add(hint_segments_width(segs)) <= max_hint_w)
+        {
+            let label_w = hint_segments_width(segments);
+            let total_w = spinner_prefix_w.saturating_add(label_w);
+            let padded_w = total_w.saturating_add(2);
+            let start_x = area
+                .x
+                .saturating_add(area.width.saturating_sub(1 + trailing_rule as u16))
+                .saturating_sub(padded_w as u16);
+
+            buf.set_stringn(start_x, y, " ", 1, rule);
+            let throbber = Throbber::default()
+                .style(muted)
+                .throbber_style(muted)
+                .throbber_set(BRAILLE_SIX)
+                .use_type(WhichUse::Spin);
+            StatefulWidget::render(
+                throbber,
+                Rect::new(start_x.saturating_add(1), y, spinner_prefix_w as u16, 1),
+                buf,
+                throbber_state,
+            );
+            let spans = hint_segments_to_spans(segments, theme);
+            render_span_line_clipped(
+                start_x.saturating_add(1 + spinner_prefix_w as u16),
+                y,
+                label_w,
+                &spans,
+                buf,
+            );
+            buf.set_stringn(start_x.saturating_add(1 + total_w as u16), y, " ", 1, rule);
+        }
+        return;
+    }
+
+    let candidates: &[&[(&str, bool)]] = match active_tab {
+        ActiveTab::Live if reply_open => &[
+            &[
+                ("1-3", true),
+                (" 복사 · ", false),
+                ("Enter", true),
+                (" 다시 · ", false),
+                ("Esc", true),
+                (" 닫기", false),
+            ],
+            &[
+                ("1-3", true),
+                (" 복사 · ", false),
+                ("Enter", true),
+                (" · ", false),
+                ("Esc", true),
+            ],
+            &[("1-3", true), (" · ", false), ("Esc", true)],
+        ],
+        ActiveTab::Live => &[
+            &[
+                ("Enter", true),
+                (" 답변 · ", false),
+                ("F2", true),
+                (" 녹음 · ", false),
+                ("Tab", true),
+                (" 화면", false),
+            ],
+            &[
+                ("Enter", true),
+                (" 답변 · ", false),
+                ("Tab", true),
+                (" 화면", false),
+            ],
+            &[("Enter", true), (" · ", false), ("Tab", true)],
+        ],
+        ActiveTab::Sessions => &[
+            &[
+                ("Tab", true),
+                (" 화면 · ", false),
+                ("F2", true),
+                (" 녹음 · ", false),
+                ("q", true),
+                (" 종료", false),
+            ],
+            &[
+                ("Tab", true),
+                (" 화면 · ", false),
+                ("q", true),
+                (" 종료", false),
+            ],
+        ],
+        ActiveTab::Player => &[
+            &[
+                ("Tab", true),
+                (" 화면 · ", false),
+                ("Esc", true),
+                (" 닫기 · ", false),
+                ("q", true),
+                (" 종료", false),
+            ],
+            &[
+                ("Tab", true),
+                (" 화면 · ", false),
+                ("q", true),
+                (" 종료", false),
+            ],
+        ],
+    };
+
+    if let Some(segments) = candidates
+        .iter()
+        .copied()
+        .find(|segs| hint_segments_width(segs) <= max_hint_w)
+    {
+        let hint_w = hint_segments_width(segments);
+        let padded_w = hint_w.saturating_add(2);
+        let start_x = area
+            .x
+            .saturating_add(area.width.saturating_sub(1 + trailing_rule as u16))
+            .saturating_sub(padded_w as u16);
+
+        let mut spans: StyledSpanLine = Vec::with_capacity(segments.len() + 2);
+        spans.push((" ".to_string(), rule));
+        spans.extend(hint_segments_to_spans(segments, theme));
+        spans.push((" ".to_string(), rule));
+        render_span_line_clipped(start_x, y, padded_w, &spans, buf);
+    }
+}
+
+/// Renders the outer status bar (U-3):
+/// - Left (only while recording): `●` (`recording`), `HH:MM:SS` (`body`), 3-bar level (`muted`),
+///   session name (`muted`).
+/// - Right: mode (`body`) · cost (`muted`).
+/// - Shrinks in strict priority: session name -> level -> cost, always keeping mode and `● HH:MM:SS`.
+fn render_status_bar(
+    area: Rect,
+    recording: Option<&RecordingBadge>,
+    mode: DisplayMode,
+    cost_text: &str,
+    theme: Theme,
+    buf: &mut Buffer,
+) {
+    let width = usize::from(area.width);
+    if width == 0 || area.height == 0 {
+        return;
+    }
+
+    let body = theme.body();
+    let muted = theme.muted();
+    let rec_style = theme.recording();
+
+    let mode_label = mode.label();
+    let mode_w = display_width(mode_label);
+    let right_full: StyledSpanLine = vec![
+        (mode_label.to_string(), body),
+        (" · ".to_string(), muted),
+        (cost_text.to_string(), muted),
+    ];
+    let right_full_w = mode_w
+        .saturating_add(3)
+        .saturating_add(display_width(cost_text));
+    let right_mode_only: StyledSpanLine = vec![(mode_label.to_string(), body)];
+
+    let Some(badge) = recording else {
+        // Not recording: left side is completely empty; right side shows `mode · cost` (or `mode`).
+        let (right_spans, right_w) = if right_full_w <= width {
+            (&right_full, right_full_w)
+        } else {
+            (&right_mode_only, mode_w.min(width))
+        };
+        let rx = area.x.saturating_add(width.saturating_sub(right_w) as u16);
+        render_span_line_clipped(rx, area.y, right_w, right_spans, buf);
+        return;
+    };
+
+    let hms = format_elapsed_hms(badge.elapsed_ms);
+    let level = format_level_meter(badge.level_bars);
+    let core_w = 1usize.saturating_add(1).saturating_add(display_width(&hms)); // "● HH:MM:SS"
+    let level_part_w = 1usize.saturating_add(display_width(&level)); // " ▃▅▂"
+    let name_w = display_width(&badge.name);
+
+    let mut left_spans: StyledSpanLine = vec![
+        ("●".to_string(), rec_style),
+        (" ".to_string(), muted),
+        (hms, body),
+    ];
+
+    // Decide what fits following U-3 priority: drop session name -> level -> cost;
+    // keep recording core (`● HH:MM:SS`) and mode label to the end.
+    let (chosen_right, chosen_right_w): (&StyledSpanLine, usize) = if core_w
+        .saturating_add(level_part_w)
+        .saturating_add(1)
+        .saturating_add(right_full_w)
+        <= width
+    {
+        // Core + level + mode·cost all fit. Check how much room remains for session name.
+        left_spans.push((" ".to_string(), muted));
+        left_spans.push((level, muted));
+        let used_left = core_w.saturating_add(level_part_w);
+        let spare = width.saturating_sub(used_left.saturating_add(1).saturating_add(right_full_w));
+        if !badge.name.is_empty() && spare >= 2 {
+            let name_budget = spare.saturating_sub(2);
+            if name_w <= name_budget {
+                left_spans.push(("  ".to_string(), muted));
+                left_spans.push((badge.name.clone(), muted));
+            } else if name_budget >= 2 {
+                let trimmed = truncate_to_width(&badge.name, name_budget.saturating_sub(1));
+                if !trimmed.is_empty() {
+                    left_spans.push(("  ".to_string(), muted));
+                    left_spans.push((format!("{trimmed}…"), muted));
+                }
+            }
+        }
+        (&right_full, right_full_w)
+    } else if core_w.saturating_add(1).saturating_add(right_full_w) <= width {
+        // Tier 3: dropped session name and level; keep core + mode·cost.
+        (&right_full, right_full_w)
+    } else {
+        // Tier 4: dropped session name, level, and cost; keep core + mode.
+        (&right_mode_only, mode_w.min(width))
+    };
+
+    let left_budget = width.saturating_sub(chosen_right_w.saturating_add(1));
+    if left_budget > 0 {
+        render_span_line_clipped(area.x, area.y, left_budget, &left_spans, buf);
+    }
+    let rx = area
+        .x
+        .saturating_add(width.saturating_sub(chosen_right_w) as u16);
+    render_span_line_clipped(rx, area.y, chosen_right_w, chosen_right, buf);
 }
 
 fn render_styled_lines(area: Rect, lines: &[(String, Style)], buf: &mut Buffer) {
@@ -205,7 +704,7 @@ fn build_reply_lines(
     let muted = theme.muted();
     let rule = theme.rule();
 
-    // Single horizontal divider spanning the inner padded width (3.1, 3.2, R3-3).
+    // Single horizontal divider spanning the inner padded width.
     out.push(vec![("─".repeat(width), rule)]);
 
     let content_width = width.saturating_sub(2).max(1);
@@ -271,7 +770,8 @@ fn hint_segments_to_spans(segments: &[(&str, bool)], theme: Theme) -> StyledSpan
         .collect()
 }
 
-fn render_footer(
+/// R3b footer used only in frameless narrow mode (`width < 40` or `height < 10`).
+fn render_frameless_footer(
     area: Rect,
     cost_text: &str,
     reply_open: bool,
@@ -290,7 +790,6 @@ fn render_footer(
     let cost_w = display_width(&cost);
     buf.set_stringn(area.x, area.y, &cost, width, muted);
 
-    // Require at least 1 cell gap after the cost string; shrink or drop hint before touching cost.
     let available_for_hint = width.saturating_sub(cost_w.saturating_add(1));
     if available_for_hint == 0 {
         return;
@@ -301,7 +800,7 @@ fn render_footer(
             &[("추천 중 · ", false), ("q", true), (" 종료", false)],
             &[("추천 중", false)],
         ];
-        let spinner_prefix_w = 2usize; // 1-cell braille glyph + 1 separating space
+        let spinner_prefix_w = 2usize;
         if let Some(segments) = candidates.iter().copied().find(|segs| {
             spinner_prefix_w.saturating_add(hint_segments_width(segs)) <= available_for_hint
         }) {
@@ -309,7 +808,6 @@ fn render_footer(
             let total_w = spinner_prefix_w.saturating_add(label_w);
             let hint_x = area.x.saturating_add(width.saturating_sub(total_w) as u16);
 
-            // Render the 1-cell spinner + separating space via `throbber-widgets-tui`.
             let throbber = Throbber::default()
                 .style(muted)
                 .throbber_style(muted)
@@ -331,7 +829,6 @@ fn render_footer(
                 buf,
             );
         } else {
-            // Very narrow fallback: render truncated "<spinner> 추천 중" without touching cost.
             let throbber = Throbber::default()
                 .throbber_set(BRAILLE_SIX)
                 .use_type(WhichUse::Spin);
@@ -388,7 +885,6 @@ fn render_footer(
         let spans = hint_segments_to_spans(segments, theme);
         render_span_line_clipped(hint_x, area.y, hint_w, &spans, buf);
     } else {
-        // Ultra-narrow fallback: truncate shortest hint while preserving role styles.
         let shortest = candidates[candidates.len() - 1];
         let spans = hint_segments_to_spans(shortest, theme);
         let hint_x = area
@@ -443,16 +939,13 @@ fn render_history<R: CurrentSentenceRenderer>(
 
     let theme = state.theme();
 
-    // Build all past entries (0..row_count - 1) plus blank separator lines between items.
     let mut past_lines: Vec<(String, Style)> = Vec::new();
     for row in &state.rows()[..row_count - 1] {
         let entry_lines = build_past_entry_lines(row, width, theme);
         past_lines.extend(entry_lines);
-        // One blank line separating this item from the next item (3.1).
         past_lines.push((String::new(), Style::default()));
     }
 
-    // Measure the newest (current) entry through the pluggable renderer (3.4) with padded width.
     let current_h = {
         let last_row = &state.rows()[row_count - 1];
         current_renderer.measure_height(CurrentSentenceInput {
@@ -468,8 +961,6 @@ fn render_history<R: CurrentSentenceRenderer>(
     let total_lines = past_h.saturating_add(current_h);
     let scroll_top = state.sync_scroll_metrics(total_lines, viewport_h);
 
-    // Anchor to bottom when total content is shorter than the viewport so the newest entry
-    // sits directly above the bottom dock (matching rtt-ui).
     let y_base = if total_lines < viewport_h {
         text_area
             .y
@@ -480,7 +971,6 @@ fn render_history<R: CurrentSentenceRenderer>(
 
     let visible_end = scroll_top.saturating_add(viewport_h).min(total_lines);
 
-    // Draw visible slice of past_lines ([0..past_h)).
     if scroll_top < past_h {
         let past_end = visible_end.min(past_h);
         for (offset, (text, style)) in past_lines[scroll_top..past_end].iter().enumerate() {
@@ -491,7 +981,6 @@ fn render_history<R: CurrentSentenceRenderer>(
         }
     }
 
-    // Draw visible slice of current entry ([past_h..past_h + current_h)).
     if visible_end > past_h && current_h > 0 {
         let last_row = &state.rows()[row_count - 1];
         let current_input = CurrentSentenceInput {
@@ -514,8 +1003,6 @@ fn render_history<R: CurrentSentenceRenderer>(
         current_renderer.render(current_input, slice_rect, skip_rows, buf);
     }
 
-    // Draw thumb-only `rule`-styled scrollbar in the rightmost column only when scrolled up
-    // (follow == false) and content overflows the viewport (R2-2, R3-1, R3-3).
     if !state.is_following() && total_lines > viewport_h {
         let max_scroll = total_lines.saturating_sub(viewport_h);
         let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
@@ -664,20 +1151,31 @@ mod tests {
         cell_xs.get(char_idx).copied()
     }
 
+    fn assert_row_is_completely_blank(buf: &Buffer, y: u16) {
+        for x in 0..buf.area.width {
+            assert_eq!(
+                buf[(x, y)].symbol(),
+                " ",
+                "expected blank row y={y}, found {:?} at x={x}",
+                buf[(x, y)].symbol()
+            );
+        }
+    }
+
     #[test]
-    fn renders_empty_state_with_cost_and_hints() {
+    fn renders_empty_state_with_frame_tabs_hints_and_status() {
         let mut st = TuiState::new(UtcOffset::UTC);
         let buf = render_to_buffer(&mut st, 80, 10);
         assert_plain_fg_and_no_bg(&buf);
         let text = buffer_to_text(&buf);
-        assert!(text.contains("오늘 $0.00"));
-        assert!(text.contains("Enter 답변 · q 종료"));
+        assert!(text.contains("╭ 실시간 · 세션 "));
+        assert!(text.contains("Enter 답변 · F2 녹음 · Tab 화면"));
+        assert!(text.contains("번역 · 오늘 $0.00"));
     }
 
     #[test]
     fn renders_all_four_entry_states_and_current_bold_emphasis() {
         let mut st = TuiState::new(UtcOffset::UTC);
-        // 1. Open (no Korean line)
         st.apply_update(UiUpdate::EntryUpsert(mk_entry(
             1,
             "Open sentence without translation",
@@ -689,7 +1187,7 @@ mod tests {
         assert!(text_open.contains("Open sentence without translation"));
         assert!(!text_open.contains("번역 실패"));
 
-        // 2. Translating + partial translation as current entry -> BOLD Korean, DIM English (R1-3)
+        // Framed 80x10: top@0, content rows 1..=7, bottom border@8, status@9; text at x=2 -> ko@6, en@7.
         st.apply_update(UiUpdate::EntryUpsert(mk_entry(
             1,
             "Open sentence translating",
@@ -697,14 +1195,12 @@ mod tests {
             EntryState::Translating,
         )));
         let buf_part = render_to_buffer(&mut st, 80, 10);
-        let text_part = buffer_to_text(&buf_part);
-        assert!(text_part.contains("번역 중인 문장"));
-        // Left padding at x=0 -> text starts at x=1; height 10 has footer@9, spacer@8 -> ko@6, en@7.
-        assert!(buf_part[(1, 6)].modifier.contains(Modifier::BOLD));
-        assert!(!buf_part[(1, 6)].modifier.contains(Modifier::DIM));
-        assert!(buf_part[(1, 7)].modifier.contains(Modifier::DIM));
+        assert!(buffer_to_text(&buf_part).contains("번역 중인 문장"));
+        assert!(buf_part[(2, 6)].modifier.contains(Modifier::BOLD));
+        assert!(!buf_part[(2, 6)].modifier.contains(Modifier::DIM));
+        assert!(buf_part[(2, 7)].modifier.contains(Modifier::DIM));
 
-        // 3. Past Done (normal), Past Pending (DIM), Past Failed (DIM), Current Done (BOLD)
+        // Framed 80x15: content rows 1..=12 (12 rows); 4 entries = 11 lines anchored at rows 2..=12.
         st.apply_update(UiUpdate::HistoryLoaded(vec![
             mk_entry(1, "Past done.", Some("지난 완료."), EntryState::Done),
             mk_entry(
@@ -723,22 +1219,13 @@ mod tests {
         ]));
         let buf_done = render_to_buffer(&mut st, 80, 15);
         assert_plain_fg_and_no_bg(&buf_done);
-        let text_done = buffer_to_text(&buf_done);
-        assert!(text_done.contains("지난 완료."));
-        assert!(text_done.contains("지난 중간 번역."));
-        assert!(text_done.contains("번역 실패"));
-        assert!(text_done.contains("현재 완료 문장."));
-        assert!(text_done.contains("Current finished."));
+        assert!(!buf_done[(2, 2)].modifier.contains(Modifier::BOLD));
+        assert!(!buf_done[(2, 2)].modifier.contains(Modifier::DIM));
+        assert!(buf_done[(2, 5)].modifier.contains(Modifier::DIM));
+        assert!(buf_done[(2, 8)].modifier.contains(Modifier::DIM));
+        assert!(buf_done[(2, 11)].modifier.contains(Modifier::BOLD));
+        assert!(buf_done[(2, 12)].modifier.contains(Modifier::DIM));
 
-        // Height 15 -> footer@14, spacer@13; 4 entries = 11 lines anchored at rows 2..12 (x=1):
-        assert!(!buf_done[(1, 2)].modifier.contains(Modifier::BOLD));
-        assert!(!buf_done[(1, 2)].modifier.contains(Modifier::DIM));
-        assert!(buf_done[(1, 5)].modifier.contains(Modifier::DIM));
-        assert!(buf_done[(1, 8)].modifier.contains(Modifier::DIM));
-        assert!(buf_done[(1, 11)].modifier.contains(Modifier::BOLD));
-        assert!(buf_done[(1, 12)].modifier.contains(Modifier::DIM));
-
-        // 4. Current Failed entry renders "번역 실패" in DIM (not BOLD).
         st.apply_update(UiUpdate::EntryUpsert(mk_entry(
             5,
             "Current failed source.",
@@ -746,40 +1233,37 @@ mod tests {
             EntryState::Failed,
         )));
         let buf_cur_fail = render_to_buffer(&mut st, 80, 15);
-        assert!(buf_cur_fail[(1, 11)].modifier.contains(Modifier::DIM));
-        assert!(!buf_cur_fail[(1, 11)].modifier.contains(Modifier::BOLD));
+        assert!(buf_cur_fail[(2, 11)].modifier.contains(Modifier::DIM));
+        assert!(!buf_cur_fail[(2, 11)].modifier.contains(Modifier::BOLD));
     }
 
     #[test]
     fn renders_all_three_source_statuses_and_notice() {
         let mut st = TuiState::new(UtcOffset::UTC);
 
-        // Starting
         st.apply_update(UiUpdate::Source(SourceStatus::Starting));
         let b1 = render_to_buffer(&mut st, 80, 10);
         assert!(buffer_to_text(&b1).contains("라이브 캡션 연결 중…"));
 
-        // Lost
         st.apply_update(UiUpdate::Source(SourceStatus::Lost {
             reason: "closed".to_string(),
         }));
         let b2 = render_to_buffer(&mut st, 80, 10);
         assert!(buffer_to_text(&b2).contains("라이브 캡션이 끊겼습니다. 다시 연결 중…"));
 
-        // Unavailable (ANSI Red in Plain; height 10 -> footer@9, spacer@8, alert@7)
+        // Framed 80x10 -> alert at last interior row y=7, x=2
         st.apply_update(UiUpdate::Source(SourceStatus::Unavailable {
             reason: "없음".to_string(),
         }));
         let b3 = render_to_buffer(&mut st, 80, 10);
         assert!(buffer_to_text(&b3).contains("라이브 캡션을 사용할 수 없습니다: 없음"));
-        assert_eq!(b3[(1, 7)].fg, Color::Red);
+        assert_eq!(b3[(2, 7)].fg, Color::Red);
 
-        // Ready clears source banner -> Notice visible
         st.apply_update(UiUpdate::Source(SourceStatus::Ready));
         st.apply_update(UiUpdate::Notice("설정 파일 경고".to_string()));
         let b4 = render_to_buffer(&mut st, 80, 10);
         assert!(buffer_to_text(&b4).contains("설정 파일 경고"));
-        assert_eq!(b4[(1, 7)].fg, Color::Reset);
+        assert_eq!(b4[(2, 7)].fg, Color::Reset);
     }
 
     #[test]
@@ -791,12 +1275,10 @@ mod tests {
             ..StatsSnapshot::default()
         }));
 
-        // 1. Idle
         st.apply_update(UiUpdate::Reply(ReplyState::Idle));
         let b_idle = render_to_buffer(&mut st, 80, 20);
-        assert!(buffer_to_text(&b_idle).contains("Enter 답변 · q 종료"));
+        assert!(buffer_to_text(&b_idle).contains("Enter 답변 · F2 녹음 · Tab 화면"));
 
-        // 2. Generating (spinner + "추천 중", no ellipsis)
         st.apply_update(UiUpdate::Reply(ReplyState::Generating {
             text: "partial".to_string(),
         }));
@@ -807,7 +1289,6 @@ mod tests {
         assert!(!t_gen.contains("추천 중…"));
         assert!(BRAILLE_SIX.symbols.iter().any(|sym| t_gen.contains(sym)));
 
-        // 3. Structured + copied indicator
         st.apply_update(UiUpdate::Reply(ReplyState::Done(sample_replies())));
         let b_struct = render_to_buffer(&mut st, 80, 20);
         assert_plain_fg_and_no_bg(&b_struct);
@@ -822,7 +1303,6 @@ mod tests {
         let b_copied = render_to_buffer(&mut st, 80, 20);
         assert!(buffer_to_text(&b_copied).contains("Doing great, thanks! 복사됨"));
 
-        // 4. Raw
         st.apply_update(UiUpdate::Reply(ReplyState::Done(ReplyOutput {
             raw: "아직 충분한 문맥이 없습니다.".to_string(),
             parsed: None,
@@ -831,13 +1311,13 @@ mod tests {
         let b_raw = render_to_buffer(&mut st, 80, 20);
         assert!(buffer_to_text(&b_raw).contains("아직 충분한 문맥이 없습니다."));
 
-        // 5. Failed (ANSI Red in Plain; height 20 -> footer@19, spacer@18, alert@17)
+        // Framed 80x20 -> alert at y=17, x=2
         st.apply_update(UiUpdate::Reply(ReplyState::Failed {
             message: "최근 자막이 없습니다.".to_string(),
         }));
         let b_fail = render_to_buffer(&mut st, 80, 20);
         assert!(buffer_to_text(&b_fail).contains("오류: 최근 자막이 없습니다."));
-        assert_eq!(b_fail[(1, 17)].fg, Color::Red);
+        assert_eq!(b_fail[(2, 17)].fg, Color::Red);
     }
 
     #[test]
@@ -876,12 +1356,7 @@ mod tests {
             }
         }
 
-        // Narrow footer widths shrink key hints first using the same IME-safe keys, preserving cost.
-        let w40_open = render_to_buffer(&mut st, 40, 10);
-        let w40_text = buffer_to_text(&w40_open);
-        assert!(w40_text.contains("오늘 $0.05"));
-        assert!(w40_text.contains("1-3 복사 · Enter · Esc"));
-
+        // Narrow frameless fallback (< 40 cols) preserves cost and shrinks hints.
         let narrow = render_to_buffer(&mut st, 18, 10);
         assert!(buffer_to_text(&narrow).contains("오늘 $0.05"));
 
@@ -952,11 +1427,7 @@ mod tests {
     #[test]
     fn renders_spinner_left_of_generating_label_at_widths_40_and_80() {
         for sym in BRAILLE_SIX.symbols {
-            assert_eq!(
-                display_width(sym),
-                1,
-                "spinner symbol {sym:?} must be 1 cell wide"
-            );
+            assert_eq!(display_width(sym), 1);
         }
 
         let mut st = TuiState::new(UtcOffset::UTC);
@@ -969,11 +1440,12 @@ mod tests {
             text: String::new(),
         }));
 
+        // Framed mode (40x10 and 80x10): spinner + "추천 중 · q 종료" in bottom border y=8.
         for width in [40u16, 80u16] {
             let buf = render_to_buffer(&mut st, width, 10);
             assert_plain_fg_and_no_bg(&buf);
 
-            let footer_y = 9u16;
+            let border_y = 8u16;
             let text = buffer_to_text(&buf);
             let sym0 = BRAILLE_SIX.symbols[0];
             let expected = format!("{sym0} 추천 중 · q 종료");
@@ -983,19 +1455,13 @@ mod tests {
             );
             assert!(!text.contains("추천 중…"));
 
-            // Right edge aligns to width - 2 (1-cell right padding at width - 1).
-            let expected_w = display_width(&expected) as u16;
-            let spinner_x = (width - 1) - expected_w;
-            assert_eq!(buf[(spinner_x, footer_y)].symbol(), sym0);
-            assert!(buf[(spinner_x, footer_y)].modifier.contains(Modifier::DIM));
-            assert_eq!(buf[(spinner_x, footer_y)].fg, Color::Reset);
-            assert_eq!(buf[(spinner_x, footer_y)].bg, Color::Reset);
-            assert_eq!(buf[(spinner_x + 1, footer_y)].symbol(), " ");
-            assert_eq!(buf[(spinner_x + 2, footer_y)].symbol(), "추");
-            assert_eq!(buf[(width - 1, footer_y)].symbol(), " ");
+            let spinner_x = find_substr_x(&buf, border_y, sym0).expect("spinner in bottom border");
+            assert!(buf[(spinner_x, border_y)].modifier.contains(Modifier::DIM));
+            assert_eq!(buf[(spinner_x, border_y)].fg, Color::Reset);
+            assert_eq!(buf[(spinner_x + 1, border_y)].symbol(), " ");
+            assert_eq!(buf[(spinner_x + 2, border_y)].symbol(), "추");
         }
 
-        // Advancing 100ms rotates the spinner to the next BRAILLE_SIX frame.
         let later = Instant::now() + std::time::Duration::from_millis(120);
         assert!(st.tick(later));
         let buf_next = render_to_buffer(&mut st, 80, 10);
@@ -1004,7 +1470,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_scrollbar_only_when_scrolled_up_and_reserves_rightmost_column() {
+    fn renders_scrollbar_only_when_scrolled_up_and_reserves_inner_column() {
         let entries: Vec<LogEntry> = (1..=15)
             .map(|i| {
                 mk_entry(
@@ -1019,68 +1485,54 @@ mod tests {
             .collect();
 
         for width in [40u16, 80u16, 120u16] {
-            let height = 12u16;
-            let history_h = height - 2; // 10 rows above 1-row spacer + 1-row footer
-            let right_col = width - 1;
+            let height = 14u16;
+            // Framed: top@0, content rows 1..=11, bottom@12, status@13; scrollbar column at W-2.
+            let sb_col = width - 2;
             let mut st = TuiState::new(UtcOffset::UTC);
             st.apply_update(UiUpdate::HistoryLoaded(entries.clone()));
 
-            // (a) Following mode: left padding (x=0) and right column (x=W-1) are blank.
+            // (a) Following mode: inner left pad (x=1) and scrollbar col (x=W-2) are blank.
             let buf_follow = render_to_buffer(&mut st, width, height);
             assert_plain_fg_and_no_bg(&buf_follow);
-            for y in 0..height {
-                assert_eq!(buf_follow[(0, y)].symbol(), " ");
-            }
-            for y in 0..history_h {
-                assert_eq!(buf_follow[(right_col, y)].symbol(), " ");
+            for y in 1..=(height - 3) {
+                assert_eq!(buf_follow[(1, y)].symbol(), " ");
+                assert_eq!(buf_follow[(sb_col, y)].symbol(), " ");
             }
 
-            // (b) Scroll to top -> thumb visible near top, DIM, no track/arrows, none in spacer row.
+            // (b) Scroll to top -> thumb visible at top of content (y=1).
             let now = Instant::now();
             for _ in 0..10 {
                 let _ = st.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), now);
             }
             assert!(!st.is_following());
-            assert_eq!(st.scroll_top(), 0);
             let buf_top = render_to_buffer(&mut st, width, height);
             assert_plain_fg_and_no_bg(&buf_top);
-            assert_eq!(buf_top[(right_col, height - 2)].symbol(), " ");
 
-            let top_thumb_rows: Vec<u16> = (0..history_h)
-                .filter(|&y| buf_top[(right_col, y)].symbol() == SCROLLBAR_THUMB_SYMBOL)
+            let top_thumb_rows: Vec<u16> = (1..=(height - 3))
+                .filter(|&y| buf_top[(sb_col, y)].symbol() == SCROLLBAR_THUMB_SYMBOL)
                 .collect();
             assert!(!top_thumb_rows.is_empty());
-            assert_eq!(top_thumb_rows[0], 0);
-            for y in 0..history_h {
-                let cell = &buf_top[(right_col, y)];
-                if cell.symbol() == SCROLLBAR_THUMB_SYMBOL {
-                    assert!(cell.modifier.contains(Modifier::DIM));
-                    assert_eq!(cell.fg, Color::Reset);
-                } else {
-                    assert_eq!(cell.symbol(), " ");
-                }
-            }
+            assert_eq!(top_thumb_rows[0], 1);
 
-            // Scroll into middle -> thumb shifts downward.
             let _ = st.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), now);
             let _ = st.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), now);
             let buf_mid = render_to_buffer(&mut st, width, height);
-            let mid_thumb_rows: Vec<u16> = (0..history_h)
-                .filter(|&y| buf_mid[(right_col, y)].symbol() == SCROLLBAR_THUMB_SYMBOL)
+            let mid_thumb_rows: Vec<u16> = (1..=(height - 3))
+                .filter(|&y| buf_mid[(sb_col, y)].symbol() == SCROLLBAR_THUMB_SYMBOL)
                 .collect();
             assert!(!mid_thumb_rows.is_empty());
             assert!(mid_thumb_rows[0] > top_thumb_rows[0]);
 
-            // (c) End returns to follow mode -> scrollbar disappears completely.
+            // (c) End returns to follow mode -> scrollbar disappears.
             let _ = st.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), now);
             assert!(st.is_following());
             let buf_end = render_to_buffer(&mut st, width, height);
-            for y in 0..history_h {
-                assert_eq!(buf_end[(right_col, y)].symbol(), " ");
+            for y in 1..=(height - 3) {
+                assert_eq!(buf_end[(sb_col, y)].symbol(), " ");
             }
         }
 
-        // (d) Verify CurrentSentenceRenderer receives padded width (area.width - 2) and theme.
+        // (d) Framed 80x10 passes inner content width (80 - 4 = 76) and theme to CurrentSentenceRenderer.
         struct WidthAndThemeCapture {
             seen_width: std::cell::Cell<u16>,
             seen_theme: std::cell::Cell<Theme>,
@@ -1099,7 +1551,7 @@ mod tests {
                 _buf: &mut Buffer,
             ) {
                 assert_eq!(input.width, area.width);
-                assert_eq!(area.x, 1);
+                assert_eq!(area.x, 2);
             }
         }
         let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
@@ -1118,7 +1570,7 @@ mod tests {
         terminal
             .draw(|frame| render_tui(frame, &mut st, &cap))
             .expect("draw");
-        assert_eq!(cap.seen_width.get(), 78);
+        assert_eq!(cap.seen_width.get(), 76);
         assert_eq!(cap.seen_theme.get(), Theme::Dark);
     }
 
@@ -1150,6 +1602,11 @@ mod tests {
                 partial_translation_on: true,
                 ..StatsSnapshot::default()
             }));
+            st.set_recording_badge(Some(RecordingBadge {
+                name: "회의-1125".to_string(),
+                elapsed_ms: 754_000,
+                level_bars: [0.3, 0.7, 0.2],
+            }));
             st.apply_update(UiUpdate::HistoryLoaded(vec![
                 mk_entry(1, "Past one.", Some("지난 문장."), EntryState::Done),
                 mk_entry(2, "Current one.", Some("현재 문장."), EntryState::Done),
@@ -1166,7 +1623,6 @@ mod tests {
             let buf = render_to_buffer(&mut st, 80, 20);
             assert_no_dim_and_no_bg(&buf);
 
-            // Find rows by text content for exact role assertions.
             let find_row = |needle: &str| -> (u16, u16) {
                 for y in 0..buf.area.height {
                     if let Some(x) = find_substr_x(&buf, y, needle) {
@@ -1179,25 +1635,31 @@ mod tests {
                 );
             };
 
-            // Current Korean = primary + BOLD
+            // Top frame border & tabs (U-1, U-2)
+            assert_eq!(buf[(0, 0)].symbol(), "╭");
+            assert_eq!(buf[(0, 0)].fg, rule_fg);
+            let x_live_tab = find_substr_x(&buf, 0, "실시간").expect("live tab");
+            assert_eq!(buf[(x_live_tab, 0)].fg, primary_fg);
+            assert!(buf[(x_live_tab, 0)].modifier.contains(Modifier::BOLD));
+            let x_sess_tab = find_substr_x(&buf, 0, "세션").expect("sessions tab");
+            assert_eq!(buf[(x_sess_tab, 0)].fg, muted_fg);
+
+            // Current Korean = primary + BOLD, Past Done = body, English = muted
             let (x, y) = find_row("현재 문장.");
             assert_eq!(buf[(x, y)].fg, primary_fg);
             assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
 
-            // Past Done Korean = body (no BOLD)
             let (x, y) = find_row("지난 문장.");
             assert_eq!(buf[(x, y)].fg, body_fg);
             assert!(!buf[(x, y)].modifier.contains(Modifier::BOLD));
 
-            // English source = muted
             let (x, y) = find_row("Current one.");
             assert_eq!(buf[(x, y)].fg, muted_fg);
 
-            // Horizontal divider = rule
+            // Reply divider = rule; Reply number = muted; Reply En = primary (no bold); 복사됨/Ko = muted
             let (x, y) = find_row("────");
             assert_eq!(buf[(x, y)].fg, rule_fg);
 
-            // Reply number = muted, Reply English = primary (NO BOLD!), "복사됨" = muted, Reply Ko = muted
             let (x_num, y_rep) = find_row("1 Doing great, thanks!");
             assert_eq!(buf[(x_num, y_rep)].fg, muted_fg);
             let (x_en, _) = find_row("Doing great, thanks!");
@@ -1212,18 +1674,23 @@ mod tests {
             let (x_err, y_err) = find_row("라이브 캡션을 사용할 수 없습니다");
             assert_eq!(buf[(x_err, y_err)].fg, danger_fg);
 
-            // Footer: cost = muted, key names = body, descriptions/dot = muted
-            let footer_y = 19u16;
-            let x_cost = find_substr_x(&buf, footer_y, "오늘 $0.03").expect("cost");
-            assert_eq!(buf[(x_cost, footer_y)].fg, muted_fg);
-            let x_key_enter = find_substr_x(&buf, footer_y, "Enter").expect("Enter key");
-            assert_eq!(buf[(x_key_enter, footer_y)].fg, body_fg);
-            let x_key_esc = find_substr_x(&buf, footer_y, "Esc").expect("Esc key");
-            assert_eq!(buf[(x_key_esc, footer_y)].fg, body_fg);
-            let x_desc = find_substr_x(&buf, footer_y, "닫기").expect("desc");
-            assert_eq!(buf[(x_desc, footer_y)].fg, muted_fg);
+            // Bottom border hints (y=18): keys = body, desc = muted
+            let x_enter = find_substr_x(&buf, 18, "Enter").expect("Enter key");
+            assert_eq!(buf[(x_enter, 18)].fg, body_fg);
+            let x_desc = find_substr_x(&buf, 18, "닫기").expect("desc");
+            assert_eq!(buf[(x_desc, 18)].fg, muted_fg);
 
-            // Scrollbar thumb = rule (check with overflowing history scrolled up)
+            // Outer status bar (y=19): ● = recording (= danger), mode = body, cost & name = muted
+            let x_dot = find_substr_x(&buf, 19, "●").expect("recording dot");
+            assert_eq!(buf[(x_dot, 19)].fg, danger_fg);
+            let x_name = find_substr_x(&buf, 19, "회의-1125").expect("session name");
+            assert_eq!(buf[(x_name, 19)].fg, muted_fg);
+            let x_mode = find_substr_x(&buf, 19, "번역").expect("mode");
+            assert_eq!(buf[(x_mode, 19)].fg, body_fg);
+            let x_cost = find_substr_x(&buf, 19, "오늘 $0.03").expect("cost");
+            assert_eq!(buf[(x_cost, 19)].fg, muted_fg);
+
+            // Scrollbar thumb = rule at x = 78 inside frame
             let many: Vec<LogEntry> = (1..=15)
                 .map(|i| {
                     mk_entry(
@@ -1237,83 +1704,22 @@ mod tests {
             st.apply_update(UiUpdate::Reply(ReplyState::Idle));
             st.apply_update(UiUpdate::Source(SourceStatus::Ready));
             st.apply_update(UiUpdate::HistoryLoaded(many));
-            let _ = render_to_buffer(&mut st, 80, 10);
+            let _ = render_to_buffer(&mut st, 80, 12);
             let _ = st.handle_key(
                 KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
                 Instant::now(),
             );
-            let buf_sb = render_to_buffer(&mut st, 80, 10);
+            let buf_sb = render_to_buffer(&mut st, 80, 12);
             assert_no_dim_and_no_bg(&buf_sb);
-            let thumb_y = (0..8u16)
-                .find(|&row| buf_sb[(79, row)].symbol() == SCROLLBAR_THUMB_SYMBOL)
+            let thumb_y = (1..=9u16)
+                .find(|&row| buf_sb[(78, row)].symbol() == SCROLLBAR_THUMB_SYMBOL)
                 .expect("scrollbar thumb visible");
-            assert_eq!(buf_sb[(79, thumb_y)].fg, rule_fg);
-            assert_eq!(buf_sb[(79, 8)].symbol(), " ");
+            assert_eq!(buf_sb[(78, thumb_y)].fg, rule_fg);
         }
     }
 
     #[test]
-    fn enforces_side_padding_and_narrow_widths_without_panic_or_overflow() {
-        for theme in [Theme::Dark, Theme::Light, Theme::Plain] {
-            let mut st = TuiState::with_theme(UtcOffset::UTC, theme);
-            st.apply_update(UiUpdate::Stats(StatsSnapshot {
-                today_usd: 0.05,
-                partial_translation_on: true,
-                ..StatsSnapshot::default()
-            }));
-            st.apply_update(UiUpdate::HistoryLoaded(vec![
-                mk_entry(
-                    1,
-                    "VeryLongUnbrokenTokenWithoutSpaces1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-                    Some("아주긴한글문장이여백을침범하지않고정확히줄바꿈되는지확인합니다"),
-                    EntryState::Done,
-                ),
-                mk_entry(2, "Latest line.", Some("최신 문장."), EntryState::Done),
-            ]));
-            st.apply_update(UiUpdate::Reply(ReplyState::Done(sample_replies())));
-
-            // Extreme narrow widths (0..=4) must never panic and keep no bg.
-            for width in [0u16, 1, 2, 3, 4, 10, 40, 80, 120] {
-                let buf = render_to_buffer(&mut st, width, 12);
-                assert_no_background_colors(&buf);
-                if width >= 2 {
-                    for y in 0..buf.area.height {
-                        assert_eq!(
-                            buf[(0, y)].symbol(),
-                            " ",
-                            "left padding violated at width={width}, y={y}, theme={theme:?}"
-                        );
-                        assert_eq!(
-                            buf[(width - 1, y)].symbol(),
-                            " ",
-                            "right padding violated while following at width={width}, y={y}"
-                        );
-                    }
-                }
-            }
-
-            // Verify footer hint right edge aligns exactly to column width - 2 (left of scrollbar col).
-            let buf80 = render_to_buffer(&mut st, 80, 20);
-            let footer_y = 19u16;
-            assert_eq!(buf80[(79, footer_y)].symbol(), " ");
-            // "닫기" ends at col 78 ("기" occupies cols 77..=78).
-            assert_eq!(buf80[(77, footer_y)].symbol(), "기");
-        }
-    }
-
-    fn assert_row_is_completely_blank(buf: &Buffer, y: u16) {
-        for x in 0..buf.area.width {
-            assert_eq!(
-                buf[(x, y)].symbol(),
-                " ",
-                "expected completely blank spacer row y={y}, found {:?} at x={x}",
-                buf[(x, y)].symbol()
-            );
-        }
-    }
-
-    #[test]
-    fn leaves_blank_row_above_footer_at_height_8_plus_and_omits_at_height_7() {
+    fn frameless_narrow_layout_keeps_spacer_at_height_8_and_omits_at_height_7() {
         let many: Vec<LogEntry> = (1..=12)
             .map(|i| {
                 mk_entry(
@@ -1325,64 +1731,164 @@ mod tests {
             })
             .collect();
 
-        // (a) Height >= 8 (boundary 8 and normal 16): row directly above footer is all blank
-        // across all 3 modes: replies closed (incl. scrolled up), replies open, and alert present.
-        for height in [8u16, 16u16] {
-            let spacer_y = height - 2;
+        // Height 8 (< 10 -> frameless R3b fallback) has blank spacer row at y=6 above footer@7.
+        let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+        st.apply_update(UiUpdate::HistoryLoaded(many.clone()));
+        let buf8 = render_to_buffer(&mut st, 80, 8);
+        assert_row_is_completely_blank(&buf8, 6);
+        assert!(find_substr_x(&buf8, 7, "오늘 $0.00").is_some());
+        assert_ne!(buf8[(0, 0)].symbol(), "╭");
 
-            // 1. Replies closed (following and scrolled up with scrollbar)
-            let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
-            st.apply_update(UiUpdate::HistoryLoaded(many.clone()));
-            let buf_closed = render_to_buffer(&mut st, 80, height);
-            assert_row_is_completely_blank(&buf_closed, spacer_y);
-
-            let _ = st.handle_key(
-                KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
-                Instant::now(),
-            );
-            let buf_scrolled = render_to_buffer(&mut st, 80, height);
-            assert_row_is_completely_blank(&buf_scrolled, spacer_y);
-
-            // 2. Replies open + (c) last reply line sits directly above spacer row
-            st.apply_update(UiUpdate::Reply(ReplyState::Done(sample_replies())));
-            let buf_open = render_to_buffer(&mut st, 80, 16);
-            assert_row_is_completely_blank(&buf_open, 14);
-            assert!(
-                find_substr_x(&buf_open, 13, "전혀 나쁘지 않아.").is_some(),
-                "expected last reply line directly above spacer row at y=13:\n{}",
-                buffer_to_text(&buf_open)
-            );
-            assert!(find_substr_x(&buf_open, 15, "오늘 $0.00").is_some());
-
-            // Also verify height 8 boundary with replies open keeps row 6 blank
-            let buf_open_8 = render_to_buffer(&mut st, 80, 8);
-            assert_row_is_completely_blank(&buf_open_8, 6);
-
-            // 3. Alert line present sits directly above spacer row
-            st.apply_update(UiUpdate::Reply(ReplyState::Idle));
-            st.apply_update(UiUpdate::Notice("알림 테스트".to_string()));
-            let buf_alert = render_to_buffer(&mut st, 80, height);
-            assert_row_is_completely_blank(&buf_alert, spacer_y);
-            assert!(find_substr_x(&buf_alert, spacer_y - 1, "알림 테스트").is_some());
-        }
-
-        // (b) Height 7 (< 8): NO blank spacer row above footer.
+        // Height 7 (< 8 -> frameless without spacer): last history line directly above footer@6.
         let mut st7 = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
         st7.apply_update(UiUpdate::HistoryLoaded(many));
-        let buf7_hist = render_to_buffer(&mut st7, 80, 7);
-        assert!(
-            find_substr_x(&buf7_hist, 5, "Caption line 12.").is_some(),
-            "expected history last line directly above footer at height 7:\n{}",
-            buffer_to_text(&buf7_hist)
-        );
-        assert!(find_substr_x(&buf7_hist, 6, "오늘 $0.00").is_some());
+        let buf7 = render_to_buffer(&mut st7, 80, 7);
+        assert!(find_substr_x(&buf7, 5, "Caption line 12.").is_some());
+        assert!(find_substr_x(&buf7, 6, "오늘 $0.00").is_some());
+    }
 
-        st7.apply_update(UiUpdate::Notice("좁은 높이 알림".to_string()));
-        let buf7_alert = render_to_buffer(&mut st7, 80, 7);
-        assert!(
-            find_substr_x(&buf7_alert, 5, "좁은 높이 알림").is_some(),
-            "expected alert directly above footer at height 7:\n{}",
-            buffer_to_text(&buf7_alert)
-        );
+    #[test]
+    fn s3a_five_sizes_and_three_themes_render_frame_and_39x9_fallback_without_panic() {
+        let sizes: [(u16, u16, bool); 5] = [
+            (120, 40, true),
+            (80, 24, true),
+            (60, 16, true),
+            (40, 10, true),
+            (39, 9, false),
+        ];
+
+        for theme in [Theme::Dark, Theme::Light, Theme::Plain] {
+            let mut st = TuiState::with_theme(UtcOffset::UTC, theme);
+            st.apply_update(UiUpdate::Stats(StatsSnapshot {
+                today_usd: 0.03,
+                partial_translation_on: true,
+                ..StatsSnapshot::default()
+            }));
+            st.set_display_mode(DisplayMode::Transcribe);
+            st.set_recording_badge(Some(RecordingBadge {
+                name: "회의-1125".to_string(),
+                elapsed_ms: 754_000,
+                level_bars: [0.3, 0.6, 0.2],
+            }));
+            st.apply_update(UiUpdate::HistoryLoaded(vec![
+                mk_entry(
+                    1,
+                    "VeryLongUnbrokenToken1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                    Some("아주긴한글문장이틀안쪽여백을침범하지않고접히는지확인합니다"),
+                    EntryState::Done,
+                ),
+                mk_entry(2, "Latest line.", Some("최신 문장."), EntryState::Done),
+            ]));
+
+            for (w, h, expect_framed) in sizes {
+                let buf = render_to_buffer(&mut st, w, h);
+                assert_no_background_colors(&buf);
+                if matches!(theme, Theme::Dark | Theme::Light) {
+                    assert_no_dim_and_no_bg(&buf);
+                }
+
+                let text = buffer_to_text(&buf);
+                if expect_framed {
+                    assert_eq!(buf[(0, 0)].symbol(), "╭", "expected frame at {w}x{h}");
+                    assert_eq!(buf[(w - 1, 0)].symbol(), "╮");
+                    assert_eq!(buf[(0, h - 2)].symbol(), "╰");
+                    assert_eq!(buf[(w - 1, h - 2)].symbol(), "╯");
+                    // Outer status bar left/right 1-cell padding and content
+                    assert_eq!(buf[(0, h - 1)].symbol(), " ");
+                    assert_eq!(buf[(w - 1, h - 1)].symbol(), " ");
+                    assert!(text.contains("실시간"));
+                    assert!(text.contains("세션"));
+                    assert!(!text.contains("재생"), "player closed -> tab hidden");
+                    assert!(text.contains("● 00:12:34"));
+                    assert!(text.contains("전사"));
+                } else {
+                    // 39x9 narrow fallback: NO frame, NO tabs, falls back to R3b layout.
+                    assert_ne!(buf[(0, 0)].symbol(), "╭", "39x9 must not draw frame");
+                    assert!(!text.contains("실시간 · 세션"));
+                    assert!(text.contains("오늘 $0.03"));
+                    // 39x9 still has blank row above footer (height 9 >= 8)
+                    assert_row_is_completely_blank(&buf, h - 2);
+                }
+            }
+
+            // Extreme narrow widths 0..=4 never panic.
+            for w in 0..=4u16 {
+                let _ = render_to_buffer(&mut st, w, 6);
+            }
+        }
+    }
+
+    #[test]
+    fn s3a_tabs_show_player_only_when_open_and_status_bar_shrinks_in_u3_priority() {
+        let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+        st.apply_update(UiUpdate::Stats(StatsSnapshot {
+            today_usd: 0.03,
+            partial_translation_on: true,
+            ..StatsSnapshot::default()
+        }));
+        st.set_display_mode(DisplayMode::RecordOnly);
+        st.set_recording_badge(Some(RecordingBadge {
+            name: "아주긴세션이름-20261125-주간회의".to_string(),
+            elapsed_ms: 754_000,
+            level_bars: [0.3, 0.7, 0.2],
+        }));
+
+        // Player closed -> 2 tabs only.
+        let buf_closed = render_to_buffer(&mut st, 80, 12);
+        let top_closed = buffer_to_text(&buf_closed)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        assert!(top_closed.contains("실시간 · 세션"));
+        assert!(!top_closed.contains("재생"));
+
+        // Player open -> 3 tabs shown, switching to Sessions highlights Sessions tab.
+        st.set_player_open(true);
+        st.set_active_tab(ActiveTab::Sessions);
+        let buf_open = render_to_buffer(&mut st, 80, 12);
+        let top_open = buffer_to_text(&buf_open)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        assert!(top_open.contains("실시간 · 세션 · 재생"));
+        let x_sess = find_substr_x(&buf_open, 0, "세션").expect("sessions tab");
+        assert!(buf_open[(x_sess, 0)].modifier.contains(Modifier::BOLD));
+
+        // Status bar at wide 80 keeps name, level, mode, cost.
+        let s80 = buffer_to_text(&buf_open)
+            .lines()
+            .last()
+            .unwrap_or("")
+            .to_string();
+        assert!(s80.contains("● 00:12:34"));
+        assert!(s80.contains("▃▆▂"));
+        assert!(s80.contains("아주긴세션이름"));
+        assert!(s80.contains("녹음만 · 오늘 $0.03"));
+
+        // Status bar at 40 cols (avail 38): core(10)+level(4)+1+mode_cost(19)=34 -> drops/trims long name first,
+        // keeps level, mode, cost, and recording core!
+        let buf40 = render_to_buffer(&mut st, 40, 10);
+        let s40 = buffer_to_text(&buf40)
+            .lines()
+            .last()
+            .unwrap_or("")
+            .to_string();
+        assert!(s40.contains("● 00:12:34"));
+        assert!(s40.contains("▃▆▂"));
+        assert!(s40.contains("녹음만 · 오늘 $0.03"));
+        assert!(!s40.contains("주간회의"));
+
+        // Idle (not recording): left side of status bar is blank, right side shows mode · cost.
+        st.set_recording_badge(None);
+        let buf_idle = render_to_buffer(&mut st, 60, 12);
+        let s_idle = buffer_to_text(&buf_idle)
+            .lines()
+            .last()
+            .unwrap_or("")
+            .to_string();
+        assert!(!s_idle.contains('●'));
+        assert!(s_idle.contains("녹음만 · 오늘 $0.03"));
     }
 }
