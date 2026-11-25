@@ -16,7 +16,9 @@ pub mod wrap;
 pub use current_renderer::{BoldCurrentRenderer, CurrentSentenceInput, CurrentSentenceRenderer};
 pub use render::render_tui;
 pub use runner::{run_tui_app, run_tui_loop, TuiError, TuiOptions, TuiSink};
-pub use state::{AlertLine, TuiAction, TuiState, COPIED_LABEL, COPY_FEEDBACK_DURATION};
+pub use state::{
+    AlertLine, TuiAction, TuiState, COPIED_LABEL, COPY_FEEDBACK_DURATION, SPINNER_TICK_INTERVAL,
+};
 pub use terminal::{
     dispatch_panic_hook, install_panic_restore_hook, is_stdout_terminal, CrosstermOps,
     LiveTerminal, PanicHookAction, TerminalGuard, TerminalOps, TERMINAL_TITLE,

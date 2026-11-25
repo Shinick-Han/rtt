@@ -202,7 +202,7 @@ pub fn run_tui_loop(
         }
 
         // 5. Wait for keyboard/resize events up to IDLE_POLL_INTERVAL (or earlier timer expiry).
-        let wait = match state.copied_until() {
+        let wait = match state.next_timer_deadline() {
             Some(deadline) => deadline
                 .saturating_duration_since(Instant::now())
                 .min(IDLE_POLL_INTERVAL),

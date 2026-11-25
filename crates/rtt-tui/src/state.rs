@@ -11,10 +11,14 @@ use rtt_uicommon::format::{
     FormattedReply, FormattedRow,
 };
 use rtt_uicommon::history::{HistoryIndex, UpsertAction};
+use throbber_widgets_tui::ThrobberState;
 use time::UtcOffset;
 
 /// Duration for which `"복사됨"` remains visible after copying a reply (docs/tui-plan.md 3.5).
 pub const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(1);
+
+/// Animation tick interval for the reply-generating spinner (R2-1).
+pub const SPINNER_TICK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Display label shown at the end of a copied reply line.
 pub const COPIED_LABEL: &str = "복사됨";
@@ -63,6 +67,8 @@ pub struct TuiState {
 
     copied_index: Option<usize>,
     copied_until: Option<Instant>,
+    throbber_state: ThrobberState,
+    next_spinner_tick: Option<Instant>,
 
     follow: bool,
     scroll_top: usize,
@@ -95,6 +101,8 @@ impl TuiState {
             reply_plain_is_raw: false,
             copied_index: None,
             copied_until: None,
+            throbber_state: ThrobberState::default(),
+            next_spinner_tick: None,
             follow: true,
             scroll_top: 0,
             last_viewport_height: 0,
@@ -149,6 +157,29 @@ impl TuiState {
     #[must_use]
     pub fn copied_until(&self) -> Option<Instant> {
         self.copied_until
+    }
+
+    /// Returns the earliest active timer deadline (either copy feedback expiry or the reply
+    /// generating spinner tick), or `None` when no timer is active.
+    #[must_use]
+    pub fn next_timer_deadline(&self) -> Option<Instant> {
+        match (self.copied_until, self.next_spinner_tick) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Returns a reference to the reply spinner state.
+    #[must_use]
+    pub fn throbber_state(&self) -> &ThrobberState {
+        &self.throbber_state
+    }
+
+    /// Returns a mutable reference to the reply spinner state for `StatefulWidget` rendering.
+    pub fn throbber_state_mut(&mut self) -> &mut ThrobberState {
+        &mut self.throbber_state
     }
 
     /// Returns the formatted cost text for the bottom-left footer (`"오늘 $0.05"`).
@@ -287,12 +318,17 @@ impl TuiState {
             FormattedReply::Idle => {
                 self.reply_open = false;
                 self.reply_generating = false;
+                self.next_spinner_tick = None;
                 self.reply_plain_text.clear();
                 self.reply_plain_is_error = false;
                 self.reply_plain_is_raw = false;
             }
             FormattedReply::Generating => {
                 self.reply_open = false;
+                if !self.reply_generating {
+                    self.throbber_state = ThrobberState::default();
+                    self.next_spinner_tick = Some(Instant::now() + SPINNER_TICK_INTERVAL);
+                }
                 self.reply_generating = true;
                 self.reply_plain_text.clear();
                 self.reply_plain_is_error = false;
@@ -300,6 +336,7 @@ impl TuiState {
             }
             FormattedReply::Structured { replies } => {
                 self.reply_generating = false;
+                self.next_spinner_tick = None;
                 self.reply_plain_text.clear();
                 self.reply_plain_is_error = false;
                 self.reply_plain_is_raw = false;
@@ -309,6 +346,7 @@ impl TuiState {
             FormattedReply::Raw { text } => {
                 self.reply_open = false;
                 self.reply_generating = false;
+                self.next_spinner_tick = None;
                 self.reply_plain_text = text;
                 self.reply_plain_is_error = false;
                 self.reply_plain_is_raw = true;
@@ -316,6 +354,7 @@ impl TuiState {
             FormattedReply::Failed { message } => {
                 self.reply_open = false;
                 self.reply_generating = false;
+                self.next_spinner_tick = None;
                 self.reply_plain_text = message;
                 self.reply_plain_is_error = true;
                 self.reply_plain_is_raw = false;
@@ -347,18 +386,33 @@ impl TuiState {
         self.scroll_top
     }
 
-    /// Expires the 1-second `"복사됨"` feedback indicator when `now` has reached `copied_until`.
+    /// Advances active timers:
+    /// - Expires the 1-second `"복사됨"` feedback indicator when `copied_until` is reached.
+    /// - Advances the reply spinner every [`SPINNER_TICK_INTERVAL`] **only** while reply
+    ///   generation is in progress (`reply_generating == true`).
     ///
     /// Returns `true` if state changed and a redraw is required.
     pub fn tick(&mut self, now: Instant) -> bool {
+        let mut changed = false;
         if let Some(deadline) = self.copied_until {
             if now >= deadline {
                 self.copied_index = None;
                 self.copied_until = None;
-                return true;
+                changed = true;
             }
         }
-        false
+        if self.reply_generating {
+            if let Some(deadline) = self.next_spinner_tick {
+                if now >= deadline {
+                    self.throbber_state.calc_next();
+                    self.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
+                    changed = true;
+                }
+            } else {
+                self.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
+            }
+        }
+        changed
     }
 
     /// Requests a reply suggestion (used by both keyboard `r`/`R`/`ㄱ` and global hotkey).
@@ -776,5 +830,53 @@ mod tests {
         assert_eq!(st.rows().len(), 1_501);
         assert_eq!(st.rows()[0].source, "Line 501");
         assert_eq!(st.rows()[1_500].source, "Line 2001");
+    }
+
+    #[test]
+    fn spinner_tick_only_dirties_during_generating_and_is_idle_otherwise() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        let far_future = Instant::now() + Duration::from_secs(60);
+
+        // (b) Idle: no spinner timer, tick never dirties.
+        assert_eq!(st.next_timer_deadline(), None);
+        assert!(!st.tick(far_future));
+
+        // (a) Generating: tick dirties every 100ms and advances throbber state.
+        st.apply_update(UiUpdate::Reply(ReplyState::Generating {
+            text: String::new(),
+        }));
+        let base = Instant::now();
+        assert!(st.next_timer_deadline().is_some());
+        let idx0 = st.throbber_state().index();
+
+        assert!(!st.tick(base + Duration::from_millis(50)));
+        assert_eq!(st.throbber_state().index(), idx0);
+
+        assert!(st.tick(base + Duration::from_millis(100)));
+        let idx1 = st.throbber_state().index();
+        assert_ne!(idx1, idx0);
+
+        assert!(!st.tick(base + Duration::from_millis(150)));
+        assert!(st.tick(base + Duration::from_millis(200)));
+        assert_ne!(st.throbber_state().index(), idx1);
+
+        // (b) Leaving Generating for Structured / Raw / Failed / Idle stops all periodic redraws.
+        let non_generating_states = [
+            ReplyState::Done(sample_reply_output()),
+            ReplyState::Done(ReplyOutput {
+                raw: "raw text".to_string(),
+                parsed: None,
+                usage: Usage::default(),
+            }),
+            ReplyState::Failed {
+                message: "실패".to_string(),
+            },
+            ReplyState::Idle,
+        ];
+        for reply_state in non_generating_states {
+            st.apply_update(UiUpdate::Reply(reply_state));
+            assert_eq!(st.next_timer_deadline(), None);
+            assert!(!st.tick(Instant::now() + Duration::from_secs(10)));
+        }
     }
 }

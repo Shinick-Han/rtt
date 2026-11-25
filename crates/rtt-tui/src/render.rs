@@ -3,14 +3,20 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Span;
+use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
 use ratatui::Frame;
 use rtt_uicommon::format::{FormattedRow, RowStateKind};
+use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 
 use crate::current_renderer::{CurrentSentenceInput, CurrentSentenceRenderer};
 use crate::state::{AlertLine, TuiState, COPIED_LABEL};
 use crate::wrap::{display_width, truncate_to_width, wrap_text};
 
 const MAX_RAW_ALERT_LINES: usize = 3;
+
+/// Single-cell thumb glyph used for the vertical history scrollbar (R2-2).
+pub const SCROLLBAR_THUMB_SYMBOL: &str = "│";
 
 /// Renders the full RTT terminal screen into `frame`:
 /// 1. History area (remaining height; past rows + pluggable current sentence renderer)
@@ -33,11 +39,15 @@ pub fn render_tui<R: CurrentSentenceRenderer>(
     // 4. Footer occupies the bottom row (always 1 row when height >= 1).
     let footer_h: u16 = 1;
     let footer_y = area.y.saturating_add(area.height.saturating_sub(footer_h));
+    let cost_text = state.cost_text();
+    let reply_open = state.is_reply_open();
+    let reply_generating = state.is_reply_generating();
     render_footer(
         Rect::new(area.x, footer_y, area.width, footer_h),
-        &state.cost_text(),
-        state.is_reply_open(),
-        state.is_reply_generating(),
+        &cost_text,
+        reply_open,
+        reply_generating,
+        state.throbber_state_mut(),
         buf,
     );
 
@@ -168,6 +178,7 @@ fn render_footer(
     cost_text: &str,
     reply_open: bool,
     reply_generating: bool,
+    throbber_state: &mut ThrobberState,
     buf: &mut Buffer,
 ) {
     let width = usize::from(area.width);
@@ -180,9 +191,53 @@ fn render_footer(
     let cost_w = display_width(&cost);
     buf.set_stringn(area.x, area.y, &cost, width, dim);
 
-    let candidates: &[&str] = if reply_generating {
-        &["추천 중… · q 종료", "추천 중…"]
-    } else if reply_open {
+    // Require at least 1 cell gap after the cost string; shrink or drop hint before touching cost.
+    let available_for_hint = width.saturating_sub(cost_w.saturating_add(1));
+    if available_for_hint == 0 {
+        return;
+    }
+
+    if reply_generating {
+        // Spinner (1 cell) + 1 space + label ("추천 중 · q 종료" or narrow "추천 중") in DIM.
+        let labels: &[&str] = &["추천 중 · q 종료", "추천 중"];
+        let spinner_prefix_w = 2usize; // 1-cell braille glyph + 1 separating space
+        if let Some(label) = labels
+            .iter()
+            .copied()
+            .find(|l| spinner_prefix_w.saturating_add(display_width(l)) <= available_for_hint)
+        {
+            let total_w = spinner_prefix_w.saturating_add(display_width(label));
+            let hint_x = area.x.saturating_add(width.saturating_sub(total_w) as u16);
+            let throbber = Throbber::default()
+                .label(Span::styled(label, dim))
+                .style(dim)
+                .throbber_style(dim)
+                .throbber_set(BRAILLE_SIX)
+                .use_type(WhichUse::Spin);
+            StatefulWidget::render(
+                throbber,
+                Rect::new(hint_x, area.y, total_w as u16, 1),
+                buf,
+                throbber_state,
+            );
+        } else {
+            // Very narrow fallback: render truncated "<spinner> 추천 중" without touching cost.
+            let throbber = Throbber::default()
+                .throbber_set(BRAILLE_SIX)
+                .use_type(WhichUse::Spin);
+            let sym = throbber.to_symbol_span(throbber_state);
+            let combined = format!("{}추천 중", sym.content);
+            let truncated = truncate_to_width(&combined, available_for_hint);
+            let trunc_w = display_width(&truncated);
+            if trunc_w > 0 && cost_w.saturating_add(1).saturating_add(trunc_w) <= width {
+                let hint_x = area.x.saturating_add(width.saturating_sub(trunc_w) as u16);
+                buf.set_stringn(hint_x, area.y, &truncated, trunc_w, dim);
+            }
+        }
+        return;
+    }
+
+    let candidates: &[&str] = if reply_open {
         &[
             "1-3 복사 · Enter 다시 · Esc 닫기",
             "1-3 복사 · Enter · Esc",
@@ -191,12 +246,6 @@ fn render_footer(
     } else {
         &["Enter 답변 · q 종료", "Enter · q"]
     };
-
-    // Require at least 1 cell gap after the cost string; shrink or drop hint before touching cost.
-    let available_for_hint = width.saturating_sub(cost_w.saturating_add(1));
-    if available_for_hint == 0 {
-        return;
-    }
 
     let chosen_hint = candidates
         .iter()
@@ -240,9 +289,13 @@ fn render_history<R: CurrentSentenceRenderer>(
     current_renderer: &R,
     buf: &mut Buffer,
 ) {
-    let width = usize::from(area.width);
+    // Always reserve the rightmost 1 column for the optional vertical scrollbar so text never
+    // reflows when scrolling up/down (R2-2).
+    let text_w = area.width.saturating_sub(1);
+    let width = usize::from(text_w);
     let viewport_h = usize::from(area.height);
     if width == 0 || viewport_h == 0 {
+        state.sync_scroll_metrics(0, viewport_h);
         return;
     }
 
@@ -261,14 +314,14 @@ fn render_history<R: CurrentSentenceRenderer>(
         past_lines.push((String::new(), Style::default()));
     }
 
-    // Measure the newest (current) entry through the pluggable renderer (3.4).
+    // Measure the newest (current) entry through the pluggable renderer (3.4) with reserved width.
     let current_h = {
         let last_row = &state.rows()[row_count - 1];
         current_renderer.measure_height(CurrentSentenceInput {
             korean: &last_row.translation,
             english: &last_row.source,
             state: last_row.state_kind,
-            width: area.width,
+            width: text_w,
         })
     };
 
@@ -305,7 +358,7 @@ fn render_history<R: CurrentSentenceRenderer>(
             korean: &last_row.translation,
             english: &last_row.source,
             state: last_row.state_kind,
-            width: area.width,
+            width: text_w,
         };
         let cur_start = scroll_top.max(past_h);
         let skip_rows = cur_start.saturating_sub(past_h);
@@ -314,10 +367,27 @@ fn render_history<R: CurrentSentenceRenderer>(
         let slice_rect = Rect::new(
             area.x,
             y_base.saturating_add(y_offset as u16),
-            area.width,
+            text_w,
             visible_rows as u16,
         );
         current_renderer.render(current_input, slice_rect, skip_rows, buf);
+    }
+
+    // Draw thumb-only DIM scrollbar in the reserved rightmost column only when scrolled up
+    // (follow == false) and content overflows the viewport (R2-2).
+    if !state.is_following() && total_lines > viewport_h {
+        let max_scroll = total_lines.saturating_sub(viewport_h);
+        let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
+            .viewport_content_length(viewport_h)
+            .position(scroll_top);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(None)
+            .thumb_symbol(SCROLLBAR_THUMB_SYMBOL)
+            .thumb_style(Style::default().add_modifier(Modifier::DIM));
+        let sb_area = Rect::new(area.x.saturating_add(text_w), area.y, 1, area.height);
+        StatefulWidget::render(scrollbar, sb_area, buf, &mut sb_state);
     }
 }
 
@@ -547,12 +617,16 @@ mod tests {
         let b_idle = render_to_buffer(&mut st, 80, 20);
         assert!(buffer_to_text(&b_idle).contains("Enter 답변 · q 종료"));
 
-        // 2. Generating
+        // 2. Generating (spinner + "추천 중", no ellipsis)
         st.apply_update(UiUpdate::Reply(ReplyState::Generating {
             text: "partial".to_string(),
         }));
         let b_gen = render_to_buffer(&mut st, 80, 20);
-        assert!(buffer_to_text(&b_gen).contains("추천 중…"));
+        assert_no_background_colors_and_only_allowed_fg(&b_gen);
+        let t_gen = buffer_to_text(&b_gen);
+        assert!(t_gen.contains("추천 중"));
+        assert!(!t_gen.contains("추천 중…"));
+        assert!(BRAILLE_SIX.symbols.iter().any(|sym| t_gen.contains(sym)));
 
         // 3. Structured + copied indicator
         st.apply_update(UiUpdate::Reply(ReplyState::Done(sample_replies())));
@@ -694,5 +768,191 @@ mod tests {
         assert!(text.contains("BIG-TOP: 교체 가능"));
         assert!(text.contains("BIG-BOT: 교체 가능"));
         assert!(text.contains("Plugged in."));
+    }
+
+    #[test]
+    fn renders_spinner_left_of_generating_label_at_widths_40_and_80() {
+        // Verify every BRAILLE_SIX symbol is exactly 1 terminal cell wide.
+        for sym in BRAILLE_SIX.symbols {
+            assert_eq!(
+                display_width(sym),
+                1,
+                "spinner symbol {sym:?} must be 1 cell wide"
+            );
+        }
+
+        let mut st = TuiState::new(UtcOffset::UTC);
+        st.apply_update(UiUpdate::Stats(StatsSnapshot {
+            today_usd: 0.05,
+            partial_translation_on: true,
+            ..StatsSnapshot::default()
+        }));
+        st.apply_update(UiUpdate::Reply(ReplyState::Generating {
+            text: String::new(),
+        }));
+
+        for width in [40u16, 80u16] {
+            let buf = render_to_buffer(&mut st, width, 10);
+            assert_no_background_colors_and_only_allowed_fg(&buf);
+
+            let footer_y = 9u16;
+            let text = buffer_to_text(&buf);
+            let sym0 = BRAILLE_SIX.symbols[0];
+            let expected = format!("{sym0} 추천 중 · q 종료");
+            assert!(
+                text.contains(&expected),
+                "expected {expected:?} at width={width}, got:\n{text}"
+            );
+            assert!(!text.contains("추천 중…"));
+
+            // Spinner cell is placed right-aligned before " 추천 중 · q 종료" and styled DIM.
+            let expected_w = display_width(&expected) as u16;
+            let spinner_x = width - expected_w;
+            assert_eq!(buf[(spinner_x, footer_y)].symbol(), sym0);
+            assert!(buf[(spinner_x, footer_y)].modifier.contains(Modifier::DIM));
+            assert_eq!(buf[(spinner_x, footer_y)].fg, Color::Reset);
+            assert_eq!(buf[(spinner_x, footer_y)].bg, Color::Reset);
+            assert_eq!(buf[(spinner_x + 1, footer_y)].symbol(), " ");
+            assert_eq!(buf[(spinner_x + 2, footer_y)].symbol(), "추");
+        }
+
+        // Advancing 100ms rotates the spinner to the next BRAILLE_SIX frame.
+        let later = Instant::now() + std::time::Duration::from_millis(120);
+        assert!(st.tick(later));
+        let buf_next = render_to_buffer(&mut st, 80, 10);
+        let expected_next = format!("{} 추천 중 · q 종료", BRAILLE_SIX.symbols[1]);
+        assert!(buffer_to_text(&buf_next).contains(&expected_next));
+    }
+
+    #[test]
+    fn renders_scrollbar_only_when_scrolled_up_and_reserves_rightmost_column() {
+        let entries: Vec<LogEntry> = (1..=15)
+            .map(|i| {
+                mk_entry(
+                    i,
+                    &format!("Sentence number {i:02} with enough words to test wrapping cleanly."),
+                    Some(&format!(
+                        "{i:02}번 문장입니다. 오른쪽 한 칸 여백과 줄바꿈 폭을 확인합니다."
+                    )),
+                    EntryState::Done,
+                )
+            })
+            .collect();
+
+        for width in [40u16, 80u16, 120u16] {
+            let height = 12u16;
+            let history_h = height - 1; // 11 rows above footer
+            let right_col = width - 1;
+            let mut st = TuiState::new(UtcOffset::UTC);
+            st.apply_update(UiUpdate::HistoryLoaded(entries.clone()));
+
+            // (a) Following mode: rightmost column in history area is completely blank.
+            let buf_follow = render_to_buffer(&mut st, width, height);
+            assert_no_background_colors_and_only_allowed_fg(&buf_follow);
+            for y in 0..history_h {
+                assert_eq!(
+                    buf_follow[(right_col, y)].symbol(),
+                    " ",
+                    "expected blank scrollbar col while following at ({right_col},{y}), width={width}"
+                );
+            }
+
+            // (b) Scroll all the way to the top -> thumb visible near top, DIM, no track/arrows.
+            let now = Instant::now();
+            for _ in 0..10 {
+                let _ = st.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), now);
+            }
+            assert!(!st.is_following());
+            assert_eq!(st.scroll_top(), 0);
+            let buf_top = render_to_buffer(&mut st, width, height);
+            assert_no_background_colors_and_only_allowed_fg(&buf_top);
+
+            let top_thumb_rows: Vec<u16> = (0..history_h)
+                .filter(|&y| buf_top[(right_col, y)].symbol() == SCROLLBAR_THUMB_SYMBOL)
+                .collect();
+            assert!(
+                !top_thumb_rows.is_empty(),
+                "expected scrollbar thumb at top for width={width}"
+            );
+            assert_eq!(top_thumb_rows[0], 0);
+            for y in 0..history_h {
+                let cell = &buf_top[(right_col, y)];
+                if cell.symbol() == SCROLLBAR_THUMB_SYMBOL {
+                    assert!(cell.modifier.contains(Modifier::DIM));
+                    assert_eq!(cell.fg, Color::Reset);
+                } else {
+                    assert_eq!(
+                        cell.symbol(),
+                        " ",
+                        "non-thumb scrollbar cells must be blank (no track/arrows)"
+                    );
+                }
+            }
+
+            // Scroll down into the middle -> thumb moves downward from top.
+            let _ = st.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), now);
+            let _ = st.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), now);
+            assert!(!st.is_following());
+            let buf_mid = render_to_buffer(&mut st, width, height);
+            let mid_thumb_rows: Vec<u16> = (0..history_h)
+                .filter(|&y| buf_mid[(right_col, y)].symbol() == SCROLLBAR_THUMB_SYMBOL)
+                .collect();
+            assert!(!mid_thumb_rows.is_empty());
+            assert!(
+                mid_thumb_rows[0] > top_thumb_rows[0],
+                "expected thumb to move down from {:?} to {:?} at width={width}",
+                top_thumb_rows,
+                mid_thumb_rows
+            );
+
+            // (c) End returns to follow mode -> scrollbar disappears completely.
+            let _ = st.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), now);
+            assert!(st.is_following());
+            let buf_end = render_to_buffer(&mut st, width, height);
+            for y in 0..history_h {
+                assert_eq!(
+                    buf_end[(right_col, y)].symbol(),
+                    " ",
+                    "expected scrollbar to vanish after End at ({right_col},{y}), width={width}"
+                );
+            }
+        }
+
+        // (d) Verify CurrentSentenceRenderer receives reserved width (area.width - 1).
+        struct WidthCapturingRenderer {
+            seen_width: std::cell::Cell<u16>,
+        }
+        impl CurrentSentenceRenderer for WidthCapturingRenderer {
+            fn measure_height(&self, input: CurrentSentenceInput<'_>) -> usize {
+                self.seen_width.set(input.width);
+                1
+            }
+            fn render(
+                &self,
+                input: CurrentSentenceInput<'_>,
+                area: Rect,
+                _skip_rows: usize,
+                _buf: &mut Buffer,
+            ) {
+                assert_eq!(input.width, area.width);
+                self.seen_width.set(input.width);
+            }
+        }
+        let mut st = TuiState::new(UtcOffset::UTC);
+        st.apply_update(UiUpdate::EntryUpsert(mk_entry(
+            1,
+            "Width check.",
+            Some("폭 확인"),
+            EntryState::Done,
+        )));
+        let cap = WidthCapturingRenderer {
+            seen_width: std::cell::Cell::new(0),
+        };
+        let backend = TestBackend::new(80, 10);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| render_tui(frame, &mut st, &cap))
+            .expect("draw");
+        assert_eq!(cap.seen_width.get(), 79);
     }
 }
