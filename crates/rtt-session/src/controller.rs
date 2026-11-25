@@ -826,14 +826,22 @@ impl SessionController {
             );
             updates.push(SessionUpdate::Error(format!("전사 저장 실패: {err}")));
         }
+        let mut player_update = None;
         if let Some(player) = &mut self.player_state {
             if &player.manifest.id == session_id {
                 upsert_transcript_line(&mut player.transcript, line.clone());
                 player.transcript_dirty = true;
                 player.current_line = player.compute_current_line(player.position_ms);
+                if player.current_line != player.last_emitted_line {
+                    player.last_emitted_line = player.current_line;
+                    player_update = Some(player.status());
+                }
             }
         }
         updates.push(SessionUpdate::TranscriptUpsert(line));
+        if let Some(status) = player_update {
+            updates.push(SessionUpdate::Player(status));
+        }
     }
 
     fn close_previous_for_failed_open(&mut self, updates: &mut Vec<SessionUpdate>) {
