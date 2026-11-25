@@ -1,0 +1,351 @@
+//! Integration tests for RT-1, RT-2, and RT-3 wiring between `SharedEngineGate`,
+//! `AssembledRuntime::start_gated`, `ActivityMeter`, and `rtt-pipeline`.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rtt_core::{
+    CaptionEvent, CaptionSink, CaptionSource, Config, EntryState, Phase, SentenceId,
+    SentenceUpdate, SourceStatus, Speaker, StopToken, Timestamp,
+};
+use rtt_runtime::assembly::{AssembledRuntime, AssemblyConfig};
+use rtt_runtime::panic_guard::ThreadExit;
+use rtt_runtime::SharedEngineGate;
+use rtt_session_core::{
+    Activity, ActivityMeter, AudioError, AudioErrorKind, CaptureSource, EngineGate,
+    MicCaptionsState, SpeakerParams,
+};
+use rtt_store::UtcOffset;
+use rtt_testkit::{FakeReplySuggester, FakeTranslator, ManualClock, RecordingUiSink};
+
+static RT_SPEAKER_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let seq = RT_SPEAKER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rtt_runtime_speaker_{tag}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> PathBuf {
+        self.path.clone()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    pred()
+}
+
+struct StubMeter {
+    running: AtomicBool,
+    starts: AtomicUsize,
+    stops: AtomicUsize,
+    sys_act: Mutex<Activity>,
+    mic_act: Mutex<Activity>,
+    failure: Mutex<Option<AudioError>>,
+}
+
+impl StubMeter {
+    fn new(sys: Activity, mic: Activity) -> Self {
+        Self {
+            running: AtomicBool::new(false),
+            starts: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+            sys_act: Mutex::new(sys),
+            mic_act: Mutex::new(mic),
+            failure: Mutex::new(None),
+        }
+    }
+}
+
+impl ActivityMeter for StubMeter {
+    fn start(&self) -> Result<(), AudioError> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        self.running.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn stop(&self) {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+        self.running.store(false, Ordering::SeqCst);
+    }
+
+    fn is_running(&self, _source: CaptureSource) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    fn activity(&self, source: CaptureSource, _from: Timestamp, _to: Timestamp) -> Activity {
+        match source {
+            CaptureSource::SystemOutput => *self.sys_act.lock().expect("lock"),
+            CaptureSource::Microphone => *self.mic_act.lock().expect("lock"),
+        }
+    }
+
+    fn take_failure(&self) -> Option<AudioError> {
+        self.failure.lock().expect("lock").take()
+    }
+}
+
+struct EmittingSource {
+    sentence: (u64, String),
+}
+
+impl CaptionSource for EmittingSource {
+    fn run(self: Box<Self>, sink: CaptionSink, stop: StopToken) {
+        sink(CaptionEvent::Status(SourceStatus::Starting));
+        sink(CaptionEvent::Status(SourceStatus::Ready));
+        sink(CaptionEvent::Sentence(SentenceUpdate {
+            id: SentenceId(self.sentence.0),
+            text: self.sentence.1,
+            phase: Phase::Closed,
+            at: Timestamp::from_millis(1_795_700_005_000),
+        }));
+        while !stop.is_stopped() {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+fn rt1_rt2_start_gated_wires_speaker_attribution_and_skips_me_translation() {
+    let dir = TempDir::new("rt1_rt2");
+    let meter = Arc::new(StubMeter::new(
+        Activity {
+            voiced_ms: 0,
+            covered_ms: 1_500,
+        },
+        Activity {
+            voiced_ms: 900,
+            covered_ms: 1_500,
+        },
+    ));
+    let gate = Arc::new(
+        SharedEngineGate::new(true, true).with_speaker(meter.clone(), SpeakerParams::default()),
+    );
+    gate.set_mic_captions(true);
+    // Simulate caption source reporting MicCaptionsState::On.
+    gate.mic_switch().set_state(MicCaptionsState::On);
+
+    let translator = Arc::new(FakeTranslator::new());
+    let ui = Arc::new(RecordingUiSink::new());
+
+    let cfg = AssemblyConfig {
+        data_dir: dir.path(),
+        config: Config {
+            partial_translation: false,
+            ..Default::default()
+        },
+        startup_notices: Vec::new(),
+        translator: translator.clone(),
+        reply_suggester: Arc::new(FakeReplySuggester::new()),
+        has_api_key: true,
+        clock: Arc::new(ManualClock::from_millis(1_795_700_000_000)),
+        utc_offset: UtcOffset::UTC,
+        session_id: Some("rt2-me".to_string()),
+    };
+
+    let (runtime, _cmd_sink) = AssembledRuntime::start_gated(
+        cfg,
+        Box::new(|| {
+            Box::new(EmittingSource {
+                sentence: (1, "My own microphone sentence.".to_string()),
+            })
+        }),
+        ui.clone(),
+        Arc::clone(&gate),
+    )
+    .expect("start_gated");
+
+    assert!(wait_until(Duration::from_secs(2), || {
+        ui.entries()
+            .iter()
+            .any(|e| e.id == SentenceId(1) && e.state == EntryState::Done)
+    }));
+
+    assert_eq!(translator.call_count(), 0);
+    let entry = ui
+        .entries()
+        .into_iter()
+        .rev()
+        .find(|e| e.id == SentenceId(1))
+        .expect("entry 1");
+    assert_eq!(entry.speaker, Some(Speaker::Me));
+    assert_eq!(entry.translation, None);
+
+    // Inject async meter failure and verify RT-3 Notice arrives on pipeline tick.
+    *meter.failure.lock().expect("lock") =
+        Some(AudioError::new(AudioErrorKind::Backend, "장치 연결 끊김"));
+    assert!(wait_until(Duration::from_secs(2), || {
+        ui.notices()
+            .iter()
+            .any(|n| n.contains("화자 구분을 멈췄습니다: 장치 연결 끊김"))
+    }));
+
+    let report = runtime.shutdown();
+    assert_eq!(report.captions, ThreadExit::Completed);
+    assert_eq!(meter.stops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn rt2_without_speaker_meter_leaves_attribution_off_and_translates_normally() {
+    let dir = TempDir::new("rt2_no_meter");
+    let gate = Arc::new(SharedEngineGate::new(true, true));
+    let translator = Arc::new(FakeTranslator::new());
+    translator.push_ok("정상 번역.");
+    let ui = Arc::new(RecordingUiSink::new());
+
+    let cfg = AssemblyConfig {
+        data_dir: dir.path(),
+        config: Config {
+            partial_translation: false,
+            ..Default::default()
+        },
+        startup_notices: Vec::new(),
+        translator: translator.clone(),
+        reply_suggester: Arc::new(FakeReplySuggester::new()),
+        has_api_key: true,
+        clock: Arc::new(ManualClock::from_millis(1_795_700_000_000)),
+        utc_offset: UtcOffset::UTC,
+        session_id: Some("rt2-nometer".to_string()),
+    };
+
+    let (runtime, _cmd_sink) = AssembledRuntime::start_gated(
+        cfg,
+        Box::new(|| {
+            Box::new(EmittingSource {
+                sentence: (1, "Regular sentence.".to_string()),
+            })
+        }),
+        ui.clone(),
+        gate,
+    )
+    .expect("start_gated");
+
+    assert!(wait_until(Duration::from_secs(2), || {
+        ui.entries()
+            .iter()
+            .any(|e| e.id == SentenceId(1) && e.state == EntryState::Done)
+    }));
+
+    assert_eq!(translator.call_count(), 1);
+    let entry = ui
+        .entries()
+        .into_iter()
+        .rev()
+        .find(|e| e.id == SentenceId(1))
+        .expect("entry 1");
+    assert_eq!(entry.speaker, None);
+    assert_eq!(entry.translation.as_deref(), Some("정상 번역."));
+
+    let report = runtime.shutdown();
+    assert_eq!(report.captions, ThreadExit::Completed);
+}
+
+#[test]
+fn rt1_g6_debounce_preserves_caption_source_and_reconciles_meter() {
+    let dir = TempDir::new("rt1_g6_debounce");
+    let meter = Arc::new(StubMeter::new(
+        Activity {
+            voiced_ms: 800,
+            covered_ms: 1_500,
+        },
+        Activity {
+            voiced_ms: 0,
+            covered_ms: 1_500,
+        },
+    ));
+    let gate = Arc::new(
+        SharedEngineGate::new(true, true).with_speaker(meter.clone(), SpeakerParams::default()),
+    );
+    gate.set_mic_captions(true);
+    gate.mic_switch().set_state(MicCaptionsState::On);
+
+    let starts = Arc::new(AtomicUsize::new(0));
+    let starts_factory = Arc::clone(&starts);
+
+    struct CountingIdleSource {
+        starts: Arc<AtomicUsize>,
+    }
+    impl CaptionSource for CountingIdleSource {
+        fn run(self: Box<Self>, sink: CaptionSink, stop: StopToken) {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            sink(CaptionEvent::Status(SourceStatus::Starting));
+            sink(CaptionEvent::Status(SourceStatus::Ready));
+            while !stop.is_stopped() {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    let ui = Arc::new(RecordingUiSink::new());
+    let cfg = AssemblyConfig {
+        data_dir: dir.path(),
+        config: Config::default(),
+        startup_notices: Vec::new(),
+        translator: Arc::new(FakeTranslator::new()),
+        reply_suggester: Arc::new(FakeReplySuggester::new()),
+        has_api_key: true,
+        clock: Arc::new(ManualClock::from_millis(1_795_700_000_000)),
+        utc_offset: UtcOffset::UTC,
+        session_id: Some("rt1-debounce".to_string()),
+    };
+
+    let (runtime, _cmd_sink) = AssembledRuntime::start_gated(
+        cfg,
+        Box::new(move || {
+            Box::new(CountingIdleSource {
+                starts: Arc::clone(&starts_factory),
+            })
+        }),
+        ui,
+        Arc::clone(&gate),
+    )
+    .expect("start_gated");
+
+    assert!(wait_until(Duration::from_secs(2), || {
+        starts.load(Ordering::SeqCst) == 1
+    }));
+
+    // Rapid off -> on within 200ms G-6 debounce window must NOT restart caption source.
+    gate.set_captions(false);
+    assert_eq!(gate.mic_captions_state(), MicCaptionsState::Off);
+    thread::sleep(Duration::from_millis(50));
+    gate.set_captions(true);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        1,
+        "G-6 debounce should prevent source restart on brief toggle"
+    );
+    assert!(meter.running.load(Ordering::SeqCst));
+
+    let report = runtime.shutdown();
+    assert_eq!(report.captions, ThreadExit::Completed);
+    assert!(!meter.running.load(Ordering::SeqCst));
+}

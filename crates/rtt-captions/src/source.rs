@@ -8,6 +8,7 @@ use log::{debug, info, warn};
 use rtt_core::{
     CaptionEvent, CaptionSink, CaptionSource, Clock, Config, SourceStatus, StopToken, SystemClock,
 };
+use rtt_session_core::{MicCaptionsState, MicCaptionsSwitch};
 
 use crate::controller::{ControllerError, LiveCaptionsController};
 use crate::segmenter::{Segmenter, CLOSE_SETTLE_MS};
@@ -17,6 +18,7 @@ use crate::uia::{UiaCaptionReader, UiaError};
 pub const RECONNECT_BACKOFF_SECS: &[u64] = &[2, 5, 10, 30];
 
 const STOP_POLL_SLICE: Duration = Duration::from_millis(50);
+const MIC_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// Runtime configuration for [`LiveCaptionsSource`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +93,14 @@ trait CaptionBackend {
     fn read_text(&mut self) -> Result<String, String>;
 
     fn disconnect(&mut self);
+
+    fn include_microphone(&self) -> Result<bool, String> {
+        Err("microphone option unsupported by backend".to_string())
+    }
+
+    fn set_include_microphone(&mut self, _on: bool) -> Result<(), String> {
+        Err("microphone option unsupported by backend".to_string())
+    }
 }
 
 trait BackendFactory: Send {
@@ -201,6 +211,169 @@ impl CaptionBackend for Win32Backend {
             controller.shutdown();
         }
     }
+
+    fn include_microphone(&self) -> Result<bool, String> {
+        let controller = self
+            .controller
+            .as_ref()
+            .ok_or_else(|| "Live Captions controller not connected".to_string())?;
+        controller.include_microphone().map_err(|e| e.to_string())
+    }
+
+    fn set_include_microphone(&mut self, on: bool) -> Result<(), String> {
+        let controller = self
+            .controller
+            .as_mut()
+            .ok_or_else(|| "Live Captions controller not connected".to_string())?;
+        controller
+            .set_include_microphone(on)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Manages Live Captions' "Include microphone audio" option lifecycle on the source thread
+/// (CAP-2, CAP-3, CAP-4, CAP-5).
+struct MicOptionSync {
+    switch: Arc<MicCaptionsSwitch>,
+    /// Original setting read before our first change (`None` = settings never touched, CAP-5).
+    original_value: Option<bool>,
+    applied_on: bool,
+    last_desired: bool,
+    retry_at: Option<Instant>,
+    retried_after_failure: bool,
+    retry_interval: Duration,
+}
+
+impl MicOptionSync {
+    fn new(switch: Arc<MicCaptionsSwitch>, retry_interval: Duration) -> Self {
+        Self {
+            switch,
+            original_value: None,
+            applied_on: false,
+            last_desired: false,
+            retry_at: None,
+            retried_after_failure: false,
+            retry_interval,
+        }
+    }
+
+    /// Called immediately after initial connect or reconnect/relaunch (CAP-2).
+    fn on_connected(&mut self, backend: &mut dyn CaptionBackend) {
+        self.applied_on = false;
+        self.retry_at = None;
+        self.retried_after_failure = false;
+
+        let desired = self.switch.desired();
+        self.last_desired = desired;
+        if desired {
+            self.apply_enable(backend);
+        }
+    }
+
+    /// Called on every steady-state poll tick to observe `desired` changes and CAP-4 retry.
+    fn on_poll(&mut self, backend: &mut dyn CaptionBackend) {
+        let desired = self.switch.desired();
+        if desired != self.last_desired {
+            self.last_desired = desired;
+            self.retry_at = None;
+            self.retried_after_failure = false;
+            if desired {
+                self.apply_enable(backend);
+            } else {
+                self.restore_and_mark_off(backend);
+            }
+            return;
+        }
+
+        // CAP-4: Single retry 30 seconds after a failed enable while still desired.
+        if desired && !self.applied_on && !self.retried_after_failure {
+            if let Some(due) = self.retry_at {
+                if Instant::now() >= due {
+                    self.retried_after_failure = true;
+                    self.retry_at = None;
+                    self.apply_enable(backend);
+                }
+            }
+        }
+    }
+
+    /// Called on connection loss before disconnect; clears applied flag so reconnect re-applies.
+    fn on_disconnected(&mut self) {
+        self.applied_on = false;
+        self.retry_at = None;
+        self.retried_after_failure = false;
+        if self.switch.desired() {
+            self.switch.set_state(MicCaptionsState::Pending);
+        }
+    }
+
+    /// Called when the caption source stops cleanly (CAP-3): restores original setting if changed.
+    fn on_shutdown(&mut self, backend: &mut dyn CaptionBackend) {
+        if let Some(orig) = self.original_value {
+            if self.applied_on && !orig {
+                if let Err(err) = backend.set_include_microphone(false) {
+                    warn!("failed to restore Live Captions microphone option on stop: {err}");
+                }
+            }
+            self.applied_on = false;
+        }
+        if !self.switch.desired() {
+            self.switch.set_state(MicCaptionsState::Off);
+        }
+    }
+
+    fn apply_enable(&mut self, backend: &mut dyn CaptionBackend) {
+        self.switch.set_state(MicCaptionsState::Pending);
+
+        if self.original_value.is_none() {
+            match backend.include_microphone() {
+                Ok(orig) => {
+                    self.original_value = Some(orig);
+                    if orig {
+                        self.applied_on = true;
+                        self.switch.set_state(MicCaptionsState::On);
+                        return;
+                    }
+                }
+                Err(reason) => {
+                    warn!("failed to read Live Captions microphone option: {reason}");
+                    self.applied_on = false;
+                    self.switch.set_state(MicCaptionsState::Failed(reason));
+                    if !self.retried_after_failure {
+                        self.retry_at = Some(Instant::now() + self.retry_interval);
+                    }
+                    return;
+                }
+            }
+        }
+
+        match backend.set_include_microphone(true) {
+            Ok(()) => {
+                self.applied_on = true;
+                self.switch.set_state(MicCaptionsState::On);
+            }
+            Err(reason) => {
+                warn!("failed to enable Live Captions microphone option: {reason}");
+                self.applied_on = false;
+                self.switch.set_state(MicCaptionsState::Failed(reason));
+                if !self.retried_after_failure {
+                    self.retry_at = Some(Instant::now() + self.retry_interval);
+                }
+            }
+        }
+    }
+
+    fn restore_and_mark_off(&mut self, backend: &mut dyn CaptionBackend) {
+        if let Some(orig) = self.original_value {
+            if self.applied_on && !orig {
+                if let Err(err) = backend.set_include_microphone(false) {
+                    warn!("failed to restore Live Captions microphone option: {err}");
+                }
+            }
+            self.applied_on = false;
+        }
+        self.switch.set_state(MicCaptionsState::Off);
+    }
 }
 
 /// Live Captions [`CaptionSource`] combining window control, UIA reading, and segmentation.
@@ -208,6 +381,8 @@ pub struct LiveCaptionsSource {
     config: LiveCaptionsConfig,
     clock: Arc<dyn Clock>,
     backend_factory: Box<dyn BackendFactory>,
+    mic_switch: Option<Arc<MicCaptionsSwitch>>,
+    mic_retry_interval: Duration,
 }
 
 impl LiveCaptionsSource {
@@ -218,6 +393,8 @@ impl LiveCaptionsSource {
             config,
             clock: Arc::new(SystemClock),
             backend_factory: Box::new(Win32BackendFactory),
+            mic_switch: None,
+            mic_retry_interval: MIC_RETRY_DELAY,
         }
     }
 
@@ -231,6 +408,20 @@ impl LiveCaptionsSource {
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Attaches a shared [`MicCaptionsSwitch`] for controlling Live Captions' microphone option
+    /// (CAP-2 through CAP-5). Chainable after [`Self::from_config`].
+    #[must_use]
+    pub fn with_mic_switch(mut self, switch: Arc<MicCaptionsSwitch>) -> Self {
+        self.mic_switch = Some(switch);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_mic_retry_interval(mut self, retry_interval: Duration) -> Self {
+        self.mic_retry_interval = retry_interval;
         self
     }
 
@@ -251,6 +442,8 @@ impl LiveCaptionsSource {
             config,
             clock,
             backend_factory: Box::new(ReadyBackend(backend)),
+            mic_switch: None,
+            mic_retry_interval: MIC_RETRY_DELAY,
         }
     }
 }
@@ -261,8 +454,11 @@ impl CaptionSource for LiveCaptionsSource {
             config,
             clock,
             backend_factory,
+            mic_switch,
+            mic_retry_interval,
         } = *self;
         let mut backend = backend_factory.create();
+        let mut mic_sync = mic_switch.map(|sw| MicOptionSync::new(sw, mic_retry_interval));
 
         sink(CaptionEvent::Status(SourceStatus::Starting));
 
@@ -305,9 +501,17 @@ impl CaptionSource for LiveCaptionsSource {
                     );
                     sink(CaptionEvent::Status(SourceStatus::Ready));
 
+                    // CAP-2: Apply requested microphone option right after connect / reconnect.
+                    if let Some(ref mut sync) = mic_sync {
+                        sync.on_connected(backend.as_mut());
+                    }
+
                     // Steady-state polling loop.
                     let mut next_tick = Instant::now();
                     while !stop.is_stopped() {
+                        if let Some(ref mut sync) = mic_sync {
+                            sync.on_poll(backend.as_mut());
+                        }
                         match backend.read_text() {
                             Ok(raw) => {
                                 let at = clock.now();
@@ -324,6 +528,9 @@ impl CaptionSource for LiveCaptionsSource {
                             }
                             Err(reason) => {
                                 warn!("Live Captions connection lost: {reason}");
+                                if let Some(ref mut sync) = mic_sync {
+                                    sync.on_disconnected();
+                                }
                                 backend.disconnect();
                                 if !stop.is_stopped() {
                                     sink(CaptionEvent::Status(SourceStatus::Lost { reason }));
@@ -365,6 +572,10 @@ impl CaptionSource for LiveCaptionsSource {
             sleep_with_stop(delay, &stop);
         }
 
+        // CAP-3: Restore original Live Captions microphone option before disconnecting.
+        if let Some(ref mut sync) = mic_sync {
+            sync.on_shutdown(backend.as_mut());
+        }
         backend.disconnect();
     }
 }
@@ -821,5 +1032,321 @@ mod tests {
             next_backoff_delay(&schedule, &mut idx),
             Duration::from_secs(30)
         );
+    }
+
+    struct MicBackendCounters {
+        read_mic_calls: AtomicUsize,
+        set_mic_calls: Mutex<Vec<bool>>,
+        poll_reads: AtomicUsize,
+        connects: AtomicUsize,
+    }
+
+    impl MicBackendCounters {
+        fn new() -> Self {
+            Self {
+                read_mic_calls: AtomicUsize::new(0),
+                set_mic_calls: Mutex::new(Vec::new()),
+                poll_reads: AtomicUsize::new(0),
+                connects: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakeMicBackend {
+        counters: Arc<MicBackendCounters>,
+        initial_mic: Result<bool, String>,
+        set_results: VecDeque<Result<(), String>>,
+        reads: VecDeque<Result<String, String>>,
+        default_text: String,
+    }
+
+    impl CaptionBackend for FakeMicBackend {
+        fn connect(
+            &mut self,
+            _timeout: Duration,
+            _hide: bool,
+            stop: &StopToken,
+        ) -> Result<ConnectedSnapshot, ConnectError> {
+            if stop.is_stopped() {
+                return Err(ConnectError::Stopped);
+            }
+            self.counters.connects.fetch_add(1, Ordering::SeqCst);
+            Ok(ConnectedSnapshot {
+                initial_text: String::new(),
+                launched_by_us: false,
+            })
+        }
+
+        fn read_text(&mut self) -> Result<String, String> {
+            self.counters.poll_reads.fetch_add(1, Ordering::SeqCst);
+            if let Some(next) = self.reads.pop_front() {
+                next
+            } else {
+                Ok(self.default_text.clone())
+            }
+        }
+
+        fn disconnect(&mut self) {}
+
+        fn include_microphone(&self) -> Result<bool, String> {
+            self.counters.read_mic_calls.fetch_add(1, Ordering::SeqCst);
+            self.initial_mic.clone()
+        }
+
+        fn set_include_microphone(&mut self, on: bool) -> Result<(), String> {
+            self.counters.set_mic_calls.lock().unwrap().push(on);
+            self.set_results.pop_front().unwrap_or(Ok(()))
+        }
+    }
+
+    fn wait_for(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        pred()
+    }
+
+    #[test]
+    fn cap5_never_touches_mic_setting_when_switch_absent_or_never_desired() {
+        for attach_switch in [false, true] {
+            let counters = Arc::new(MicBackendCounters::new());
+            let backend = FakeMicBackend {
+                counters: Arc::clone(&counters),
+                initial_mic: Ok(false),
+                set_results: VecDeque::new(),
+                reads: VecDeque::new(),
+                default_text: String::new(),
+            };
+            let cfg = LiveCaptionsConfig {
+                poll_interval_ms: 10,
+                baseline_settle_timeout: Duration::ZERO,
+                ..LiveCaptionsConfig::default()
+            };
+            let mut source = LiveCaptionsSource::with_backend(cfg, Arc::new(SystemClock), backend);
+            if attach_switch {
+                source = source.with_mic_switch(Arc::new(MicCaptionsSwitch::new()));
+            }
+            let stop = StopToken::new();
+            let stop_clone = stop.clone();
+            let c_wait = Arc::clone(&counters);
+
+            let handle = thread::spawn(move || {
+                Box::new(source).run(Box::new(|_| {}), stop_clone);
+            });
+
+            assert!(wait_for(Duration::from_secs(1), || {
+                c_wait.poll_reads.load(Ordering::SeqCst) >= 5
+            }));
+            stop.stop();
+            handle.join().unwrap();
+
+            assert_eq!(counters.read_mic_calls.load(Ordering::SeqCst), 0);
+            assert!(counters.set_mic_calls.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn cap2_cap3_applies_once_avoids_redundant_sets_and_restores_on_off_and_stop() {
+        // Case A: original=false -> desired=true applies once, steady polls don't repeat,
+        // desired=false restores false and sets Off, re-enable + stop restores false again.
+        let counters = Arc::new(MicBackendCounters::new());
+        let switch = Arc::new(MicCaptionsSwitch::new());
+        switch.set_desired(true);
+
+        let backend = FakeMicBackend {
+            counters: Arc::clone(&counters),
+            initial_mic: Ok(false),
+            set_results: VecDeque::new(),
+            reads: VecDeque::new(),
+            default_text: String::new(),
+        };
+        let cfg = LiveCaptionsConfig {
+            poll_interval_ms: 10,
+            baseline_settle_timeout: Duration::ZERO,
+            ..LiveCaptionsConfig::default()
+        };
+        let source = LiveCaptionsSource::with_backend(cfg, Arc::new(SystemClock), backend)
+            .with_mic_switch(Arc::clone(&switch));
+
+        let stop = StopToken::new();
+        let stop_clone = stop.clone();
+        let handle = thread::spawn(move || {
+            Box::new(source).run(Box::new(|_| {}), stop_clone);
+        });
+
+        assert!(wait_for(Duration::from_secs(1), || {
+            switch.state() == MicCaptionsState::On
+                && counters.poll_reads.load(Ordering::SeqCst) >= 5
+        }));
+        assert_eq!(counters.read_mic_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*counters.set_mic_calls.lock().unwrap(), vec![true]);
+
+        // Turn off -> restores false, state becomes Off.
+        switch.set_desired(false);
+        assert!(wait_for(Duration::from_secs(1), || {
+            switch.state() == MicCaptionsState::Off
+        }));
+        assert_eq!(*counters.set_mic_calls.lock().unwrap(), vec![true, false]);
+
+        // Turn back on -> sets true again; then stop source -> restores false on shutdown.
+        switch.set_desired(true);
+        assert!(wait_for(Duration::from_secs(1), || {
+            switch.state() == MicCaptionsState::On
+        }));
+        assert_eq!(
+            *counters.set_mic_calls.lock().unwrap(),
+            vec![true, false, true]
+        );
+
+        stop.stop();
+        handle.join().unwrap();
+        assert_eq!(
+            *counters.set_mic_calls.lock().unwrap(),
+            vec![true, false, true, false]
+        );
+
+        // Case B: original=true -> never calls set(false) on off or stop.
+        let counters_b = Arc::new(MicBackendCounters::new());
+        let switch_b = Arc::new(MicCaptionsSwitch::new());
+        switch_b.set_desired(true);
+        let backend_b = FakeMicBackend {
+            counters: Arc::clone(&counters_b),
+            initial_mic: Ok(true),
+            set_results: VecDeque::new(),
+            reads: VecDeque::new(),
+            default_text: String::new(),
+        };
+        let cfg_b = LiveCaptionsConfig {
+            poll_interval_ms: 10,
+            baseline_settle_timeout: Duration::ZERO,
+            ..LiveCaptionsConfig::default()
+        };
+        let source_b = LiveCaptionsSource::with_backend(cfg_b, Arc::new(SystemClock), backend_b)
+            .with_mic_switch(Arc::clone(&switch_b));
+        let stop_b = StopToken::new();
+        let stop_b_clone = stop_b.clone();
+        let handle_b = thread::spawn(move || {
+            Box::new(source_b).run(Box::new(|_| {}), stop_b_clone);
+        });
+        assert!(wait_for(Duration::from_secs(1), || {
+            switch_b.state() == MicCaptionsState::On
+        }));
+        switch_b.set_desired(false);
+        assert!(wait_for(Duration::from_secs(1), || {
+            switch_b.state() == MicCaptionsState::Off
+        }));
+        stop_b.stop();
+        handle_b.join().unwrap();
+        assert_eq!(counters_b.read_mic_calls.load(Ordering::SeqCst), 1);
+        assert!(counters_b.set_mic_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cap2_reapplies_mic_option_after_reconnect() {
+        let counters = Arc::new(MicBackendCounters::new());
+        let switch = Arc::new(MicCaptionsSwitch::new());
+        switch.set_desired(true);
+
+        let backend = FakeMicBackend {
+            counters: Arc::clone(&counters),
+            initial_mic: Ok(false),
+            set_results: VecDeque::new(),
+            reads: VecDeque::from([Ok(String::new()), Err("window lost".to_string())]),
+            default_text: String::new(),
+        };
+        let cfg = LiveCaptionsConfig {
+            poll_interval_ms: 10,
+            baseline_settle_timeout: Duration::ZERO,
+            reconnect_backoff: vec![Duration::from_millis(15)],
+            ..LiveCaptionsConfig::default()
+        };
+        let source = LiveCaptionsSource::with_backend(cfg, Arc::new(SystemClock), backend)
+            .with_mic_switch(Arc::clone(&switch));
+        let stop = StopToken::new();
+        let stop_clone = stop.clone();
+        let handle = thread::spawn(move || {
+            Box::new(source).run(Box::new(|_| {}), stop_clone);
+        });
+
+        assert!(wait_for(Duration::from_secs(2), || {
+            counters.connects.load(Ordering::SeqCst) >= 2 && switch.state() == MicCaptionsState::On
+        }));
+        stop.stop();
+        handle.join().unwrap();
+
+        // Applied on initial connect, re-applied on reconnect, restored on shutdown.
+        assert_eq!(
+            *counters.set_mic_calls.lock().unwrap(),
+            vec![true, true, false]
+        );
+    }
+
+    #[test]
+    fn cap4_failure_sets_failed_keeps_reading_captions_and_retries_once() {
+        let counters = Arc::new(MicBackendCounters::new());
+        let switch = Arc::new(MicCaptionsSwitch::new());
+        switch.set_desired(true);
+
+        let backend = FakeMicBackend {
+            counters: Arc::clone(&counters),
+            initial_mic: Ok(false),
+            set_results: VecDeque::from([
+                Err("toggle missing".to_string()),
+                Err("still missing".to_string()),
+            ]),
+            reads: VecDeque::from([
+                Ok("Captions still work.".to_string()),
+                Ok("Captions still work.".to_string()),
+            ]),
+            default_text: "Captions still work.".to_string(),
+        };
+        let cfg = LiveCaptionsConfig {
+            poll_interval_ms: 10,
+            baseline_settle_timeout: Duration::ZERO,
+            ..LiveCaptionsConfig::default()
+        };
+        let source = LiveCaptionsSource::with_backend(cfg, Arc::new(SystemClock), backend)
+            .with_mic_switch(Arc::clone(&switch))
+            .with_mic_retry_interval(Duration::from_millis(40));
+
+        let emitted_sentences = Arc::new(AtomicUsize::new(0));
+        let emitted_sink = Arc::clone(&emitted_sentences);
+        let stop = StopToken::new();
+        let stop_clone = stop.clone();
+        let handle = thread::spawn(move || {
+            Box::new(source).run(
+                Box::new(move |ev| {
+                    if matches!(ev, CaptionEvent::Sentence(_)) {
+                        emitted_sink.fetch_add(1, Ordering::SeqCst);
+                    }
+                }),
+                stop_clone,
+            );
+        });
+
+        // Wait until first attempt + single retry have both occurred and captions were emitted.
+        assert!(wait_for(Duration::from_secs(2), || {
+            counters.set_mic_calls.lock().unwrap().len() >= 2
+                && emitted_sentences.load(Ordering::SeqCst) >= 1
+        }));
+
+        // Wait a few more retry intervals to verify it does NOT retry more than once.
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(*counters.set_mic_calls.lock().unwrap(), vec![true, true]);
+        assert_eq!(
+            switch.state(),
+            MicCaptionsState::Failed("still missing".to_string())
+        );
+
+        stop.stop();
+        handle.join().unwrap();
+        // Since applied_on is false, shutdown must not attempt restore.
+        assert_eq!(*counters.set_mic_calls.lock().unwrap(), vec![true, true]);
     }
 }

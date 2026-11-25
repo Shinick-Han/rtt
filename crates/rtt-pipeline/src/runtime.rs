@@ -16,6 +16,7 @@ use crate::engine::{
     PipelineAction, PipelineEngine, PipelineInput, TranslateKind, TranslationSwitch,
     DEFAULT_HISTORY_LOAD_LIMIT,
 };
+use crate::speaker::SpeakerAttribution;
 
 const LOOP_TICK_SLICE: Duration = Duration::from_millis(50);
 
@@ -359,6 +360,16 @@ pub fn spawn_pipeline_gated(
     deps: PipelineDeps,
     translation_switch: TranslationSwitch,
 ) -> std::io::Result<PipelineHandle> {
+    spawn_pipeline_with_speaker(deps, translation_switch, None)
+}
+
+/// Spawns the single-threaded pipeline loop with a shared [`TranslationSwitch`] and optional
+/// [`SpeakerAttribution`] dependencies (G-1, G-2, SP-1..SP-9, RT-2, RT-3).
+pub fn spawn_pipeline_with_speaker(
+    deps: PipelineDeps,
+    translation_switch: TranslationSwitch,
+    speaker_attribution: Option<SpeakerAttribution>,
+) -> std::io::Result<PipelineHandle> {
     let (tx, rx) = mpsc::channel::<PipelineInput>();
     let spawner = Arc::new(ThreadSpawner::new());
     let stop = deps.stop.clone();
@@ -380,6 +391,9 @@ pub fn spawn_pipeline_gated(
     )
     .with_history_load_limit(deps.history_load_limit)
     .with_translation_switch(translation_switch);
+    if let Some(attr) = speaker_attribution {
+        engine = engine.with_speaker_attribution(attr);
+    }
 
     let handle = thread::Builder::new()
         .name("rtt-pipeline".to_string())
@@ -448,6 +462,18 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
         spawner: Arc<S>,
         translation_switch: TranslationSwitch,
     ) -> Self {
+        Self::new_with_speaker(deps, spawner, translation_switch, None)
+    }
+
+    /// Creates a synchronous driver wired to a [`TranslationSwitch`] and optional
+    /// [`SpeakerAttribution`] (SP-1..SP-9, RT-3).
+    #[must_use]
+    pub fn new_with_speaker(
+        deps: PipelineDeps,
+        spawner: Arc<S>,
+        translation_switch: TranslationSwitch,
+        speaker_attribution: Option<SpeakerAttribution>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let mut engine = PipelineEngine::new(
             deps.config,
@@ -460,6 +486,9 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
         )
         .with_history_load_limit(deps.history_load_limit)
         .with_translation_switch(translation_switch);
+        if let Some(attr) = speaker_attribution {
+            engine = engine.with_speaker_attribution(attr);
+        }
         engine.start();
 
         Self {

@@ -1,20 +1,45 @@
-//! Shared runtime engine gate controlling live captions and translation (G-3 through G-6).
+//! Shared runtime engine gate controlling live captions, translation, and mic attribution
+//! (G-3 through G-6, RT-1, RT-2).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rtt_core::StopToken;
-use rtt_pipeline::TranslationSwitch;
-use rtt_session_core::{EngineGate, MicCaptionsState, WorkMode};
+use rtt_pipeline::{SpeakerAttribution, TranslationSwitch};
+use rtt_session_core::{
+    ActivityMeter, EngineGate, MicCaptionsState, MicCaptionsSwitch, SpeakerParams, WorkMode,
+};
 
 /// Debounce window applied to consecutive caption-gate transitions (G-6).
 pub const CAPTION_GATE_DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// User-facing Korean error returned when speaker attribution is requested without a working meter.
+pub const METER_UNAVAILABLE_REASON: &str = "화자 구분 계측기를 열 수 없습니다";
 
 #[derive(Debug)]
 struct CaptionsGateState {
     desired: bool,
     last_changed_at: Option<Instant>,
+}
+
+struct SpeakerGateBinding {
+    meter: Arc<dyn ActivityMeter>,
+    params: SpeakerParams,
+}
+
+impl std::fmt::Debug for SpeakerGateBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpeakerGateBinding")
+            .field("params", &self.params)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Default)]
+struct MeterGateState {
+    effect_active: bool,
+    start_failed: bool,
 }
 
 /// Decision returned by [`SharedEngineGate::next_caption_action`].
@@ -32,6 +57,8 @@ pub(crate) enum GateAction {
 ///
 /// Translation state is delegated directly to a [`TranslationSwitch`] held by `rtt-pipeline`.
 /// Caption state wakes the gated caption supervisor with a 200ms trailing debounce (G-6).
+/// Microphone captioning and speaker attribution are coordinated via [`MicCaptionsSwitch`] and
+/// an optional [`ActivityMeter`] (RT-1).
 #[derive(Debug)]
 pub struct SharedEngineGate {
     captions_flag: AtomicBool,
@@ -39,6 +66,9 @@ pub struct SharedEngineGate {
     captions_cv: Condvar,
     translation: TranslationSwitch,
     mic_captions_flag: AtomicBool,
+    mic_switch: Arc<MicCaptionsSwitch>,
+    speaker: Option<SpeakerGateBinding>,
+    meter_state: Mutex<MeterGateState>,
 }
 
 impl SharedEngineGate {
@@ -54,6 +84,9 @@ impl SharedEngineGate {
             captions_cv: Condvar::new(),
             translation: TranslationSwitch::new(translation),
             mic_captions_flag: AtomicBool::new(false),
+            mic_switch: Arc::new(MicCaptionsSwitch::new()),
+            speaker: None,
+            meter_state: Mutex::new(MeterGateState::default()),
         }
     }
 
@@ -63,10 +96,103 @@ impl SharedEngineGate {
         Self::new(mode.captions(), mode.translation())
     }
 
+    /// Attaches an [`ActivityMeter`] and [`SpeakerParams`] for microphone speaker attribution (RT-1).
+    #[must_use]
+    pub fn with_speaker(mut self, meter: Arc<dyn ActivityMeter>, params: SpeakerParams) -> Self {
+        self.speaker = Some(SpeakerGateBinding { meter, params });
+        self
+    }
+
     /// Returns a cloned handle to the underlying [`TranslationSwitch`] for `rtt-pipeline`.
     #[must_use]
     pub fn translation_switch(&self) -> TranslationSwitch {
         self.translation.clone()
+    }
+
+    /// Returns a cloned handle to the shared [`MicCaptionsSwitch`] (RT-1).
+    #[must_use]
+    pub fn mic_switch(&self) -> Arc<MicCaptionsSwitch> {
+        Arc::clone(&self.mic_switch)
+    }
+
+    /// Builds [`SpeakerAttribution`] for `rtt-pipeline` when a meter was attached via
+    /// [`Self::with_speaker`] (RT-2).
+    pub(crate) fn speaker_attribution(&self) -> Option<SpeakerAttribution> {
+        let binding = self.speaker.as_ref()?;
+        Some(SpeakerAttribution {
+            meter: Arc::clone(&binding.meter),
+            params: binding.params,
+            mic_switch: Arc::clone(&self.mic_switch),
+        })
+    }
+
+    /// Reconciles `meter.start()`/`stop()` and `mic_switch.set_desired(...)` against the
+    /// effective condition `captions() && mic_captions()` (RT-1).
+    pub(crate) fn reconcile_mic_effect(&self) {
+        let desired_mic = self.mic_captions();
+        let desired_captions = self.captions();
+        let want_effect = desired_captions && desired_mic;
+
+        let mut guard = self
+            .meter_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if !desired_mic {
+            guard.start_failed = false;
+        }
+
+        if want_effect {
+            let Some(ref binding) = self.speaker else {
+                guard.effect_active = false;
+                self.mic_switch.set_desired(false);
+                return;
+            };
+            if !guard.effect_active {
+                match binding.meter.start() {
+                    Ok(()) => {
+                        guard.effect_active = true;
+                        guard.start_failed = false;
+                        self.mic_switch.set_desired(true);
+                        if matches!(
+                            self.mic_switch.state(),
+                            MicCaptionsState::Off | MicCaptionsState::Failed(_)
+                        ) {
+                            self.mic_switch.set_state(MicCaptionsState::Pending);
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("failed to start activity meter: {err}");
+                        guard.effect_active = false;
+                        guard.start_failed = true;
+                        self.mic_switch.set_desired(false);
+                    }
+                }
+            }
+        } else if guard.effect_active {
+            self.mic_switch.set_desired(false);
+            if let Some(ref binding) = self.speaker {
+                binding.meter.stop();
+            }
+            guard.effect_active = false;
+        } else {
+            self.mic_switch.set_desired(false);
+        }
+    }
+
+    /// Stops microphone captioning and activity metering on runtime shutdown.
+    pub(crate) fn shutdown_mic(&self) {
+        let mut guard = self
+            .meter_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.mic_switch.set_desired(false);
+        if guard.effect_active {
+            if let Some(ref binding) = self.speaker {
+                binding.meter.stop();
+            }
+            guard.effect_active = false;
+        }
     }
 
     /// Wakes any thread waiting on caption gate transitions (used on runtime shutdown).
@@ -145,6 +271,7 @@ impl EngineGate for SharedEngineGate {
                 self.captions_cv.notify_all();
             }
         }
+        self.reconcile_mic_effect();
     }
 
     fn set_translation(&self, on: bool) {
@@ -161,6 +288,7 @@ impl EngineGate for SharedEngineGate {
 
     fn set_mic_captions(&self, on: bool) {
         self.mic_captions_flag.store(on, Ordering::SeqCst);
+        self.reconcile_mic_effect();
     }
 
     fn mic_captions(&self) -> bool {
@@ -168,19 +296,83 @@ impl EngineGate for SharedEngineGate {
     }
 
     fn mic_captions_state(&self) -> MicCaptionsState {
-        if self.mic_captions() {
-            MicCaptionsState::Pending
-        } else {
-            MicCaptionsState::Off
+        // RT-1 priority order:
+        // 1. Request is off -> Off
+        if !self.mic_captions() {
+            return MicCaptionsState::Off;
         }
+        // 2. No meter attached or meter.start() failed -> Failed(METER_UNAVAILABLE_REASON)
+        let start_failed = self
+            .meter_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .start_failed;
+        if self.speaker.is_none() || start_failed {
+            return MicCaptionsState::Failed(METER_UNAVAILABLE_REASON.to_string());
+        }
+        // 3. Captions are off -> Off
+        if !self.captions() {
+            return MicCaptionsState::Off;
+        }
+        // 4. Otherwise -> switch.state()
+        self.mic_switch.state()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    use rtt_core::Timestamp;
+    use rtt_session_core::{Activity, AudioError, AudioErrorKind, CaptureSource};
 
     use super::*;
+
+    struct FakeMeter {
+        fail_start: AtomicBool,
+        starts: AtomicUsize,
+        stops: AtomicUsize,
+        running: AtomicBool,
+    }
+
+    impl FakeMeter {
+        fn new(fail_start: bool) -> Self {
+            Self {
+                fail_start: AtomicBool::new(fail_start),
+                starts: AtomicUsize::new(0),
+                stops: AtomicUsize::new(0),
+                running: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl ActivityMeter for FakeMeter {
+        fn start(&self) -> Result<(), AudioError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            if self.fail_start.load(Ordering::SeqCst) {
+                return Err(AudioError::new(AudioErrorKind::NoDevice, "no mic"));
+            }
+            self.running.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn stop(&self) {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            self.running.store(false, Ordering::SeqCst);
+        }
+
+        fn is_running(&self, _source: CaptureSource) -> bool {
+            self.running.load(Ordering::SeqCst)
+        }
+
+        fn activity(&self, _source: CaptureSource, _from: Timestamp, _to: Timestamp) -> Activity {
+            Activity::default()
+        }
+
+        fn take_failure(&self) -> Option<AudioError> {
+            None
+        }
+    }
 
     #[test]
     fn shared_engine_gate_default_and_engine_gate_trait_methods() {
@@ -202,5 +394,57 @@ mod tests {
         dyn_gate.set_translation(true);
         assert!(dyn_gate.captions());
         assert!(dyn_gate.translation());
+    }
+
+    #[test]
+    fn rt1_mic_captions_state_priority_and_meter_start_stop() {
+        // Without meter: off -> Off; on -> Failed(METER_UNAVAILABLE_REASON) even if captions off.
+        let no_meter = SharedEngineGate::new(false, true);
+        assert_eq!(no_meter.mic_captions_state(), MicCaptionsState::Off);
+        no_meter.set_mic_captions(true);
+        assert_eq!(
+            no_meter.mic_captions_state(),
+            MicCaptionsState::Failed(METER_UNAVAILABLE_REASON.to_string())
+        );
+
+        // With working meter:
+        let meter = Arc::new(FakeMeter::new(false));
+        let gate = SharedEngineGate::new(false, true)
+            .with_speaker(meter.clone(), SpeakerParams::default());
+
+        // Rule 1: request off -> Off.
+        assert_eq!(gate.mic_captions_state(), MicCaptionsState::Off);
+
+        // Rule 3: request on, meter attached, captions off -> Off; meter NOT started yet.
+        gate.set_mic_captions(true);
+        assert_eq!(gate.mic_captions_state(), MicCaptionsState::Off);
+        assert_eq!(meter.starts.load(Ordering::SeqCst), 0);
+        assert!(!gate.mic_switch().desired());
+
+        // Turn captions ON -> meter.start() then switch.set_desired(true) -> Pending -> On.
+        gate.set_captions(true);
+        assert_eq!(meter.starts.load(Ordering::SeqCst), 1);
+        assert!(gate.mic_switch().desired());
+        assert_eq!(gate.mic_captions_state(), MicCaptionsState::Pending);
+
+        gate.mic_switch().set_state(MicCaptionsState::On);
+        assert_eq!(gate.mic_captions_state(), MicCaptionsState::On);
+
+        // Turn captions OFF -> switch.set_desired(false) then meter.stop() -> Rule 3 Off.
+        gate.set_captions(false);
+        assert!(!gate.mic_switch().desired());
+        assert_eq!(meter.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(gate.mic_captions_state(), MicCaptionsState::Off);
+
+        // With failing meter: Rule 2 returns Failed(METER_UNAVAILABLE_REASON).
+        let failing = Arc::new(FakeMeter::new(true));
+        let gate_fail =
+            SharedEngineGate::new(true, true).with_speaker(failing, SpeakerParams::default());
+        gate_fail.set_mic_captions(true);
+        assert!(!gate_fail.mic_switch().desired());
+        assert_eq!(
+            gate_fail.mic_captions_state(),
+            MicCaptionsState::Failed(METER_UNAVAILABLE_REASON.to_string())
+        );
     }
 }

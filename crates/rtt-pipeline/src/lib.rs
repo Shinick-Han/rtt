@@ -9,6 +9,7 @@
 pub mod cost;
 pub mod engine;
 pub mod runtime;
+pub mod speaker;
 
 pub use cost::CostMeter;
 pub use engine::{
@@ -16,6 +17,8 @@ pub use engine::{
     DEFAULT_HISTORY_LOAD_LIMIT, DEFAULT_MAX_RETAINED_SENTENCES, NO_CAPTIONS_MESSAGE,
 };
 pub use runtime::{
-    spawn_pipeline, spawn_pipeline_gated, InlineSpawner, ManualSpawner, PipelineDeps,
-    PipelineDriver, PipelineHandle, ThreadSpawner, WorkerKind, WorkerSpawner,
+    spawn_pipeline, spawn_pipeline_gated, spawn_pipeline_with_speaker, InlineSpawner,
+    ManualSpawner, PipelineDeps, PipelineDriver, PipelineHandle, ThreadSpawner, WorkerKind,
+    WorkerSpawner,
 };
+pub use speaker::SpeakerAttribution;

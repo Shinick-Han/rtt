@@ -6,11 +6,13 @@ use std::sync::Arc;
 
 use rtt_core::{
     CancelToken, CaptionEvent, Clock, Config, ContextPair, EntryState, LlmError, LogEntry, Phase,
-    ReplyOutput, ReplyRequest, ReplyState, SentenceId, SentenceUpdate, Timestamp, TranslateOutput,
-    TranslateRequest, UiCommand, UiSink, UiUpdate,
+    ReplyOutput, ReplyRequest, ReplyState, SentenceId, SentenceUpdate, Speaker, Timestamp,
+    TranslateOutput, TranslateRequest, UiCommand, UiSink, UiUpdate,
 };
+use rtt_session_core::{CaptureSource, MicCaptionsState};
 use rtt_store::{local_date_string, DataStore, UtcOffset};
 
+use crate::speaker::{attribution_window, judge, SpeakerAttribution};
 use crate::CostMeter;
 
 /// Default number of recent history entries pushed to the UI at startup (T4.6).
@@ -165,6 +167,8 @@ pub enum PipelineAction {
 struct SentenceState {
     id: SentenceId,
     at: Timestamp,
+    first_at: Timestamp,
+    last_growth_at: Timestamp,
     latest_text: String,
     phase: Phase,
     latest_seq: u64,
@@ -174,10 +178,12 @@ struct SentenceState {
     last_closed_translated_source: Option<String>,
     last_closed_translated_seq: u64,
     entry_state: EntryState,
+    speaker: Option<Speaker>,
     last_partial_req_at: Option<Timestamp>,
     last_partial_req_text: Option<String>,
     persisted_seq: u64,
     completed_without_translation: bool,
+    min_valid_translate_job_id: u64,
 }
 
 impl SentenceState {
@@ -188,7 +194,7 @@ impl SentenceState {
             source: self.latest_text.clone(),
             translation: self.translation.clone(),
             state: self.entry_state,
-            speaker: None,
+            speaker: self.speaker,
         }
     }
 }
@@ -260,6 +266,9 @@ pub struct PipelineEngine {
     translation_switch: TranslationSwitch,
     min_valid_translate_job_id: u64,
 
+    speaker_attribution: Option<SpeakerAttribution>,
+    meter_failure_notified: bool,
+
     in_flight_reply: Option<InFlightReply>,
 
     last_stats_sent_at: Option<Timestamp>,
@@ -312,6 +321,8 @@ impl PipelineEngine {
             missing_key_notified: false,
             translation_switch: TranslationSwitch::enabled(),
             min_valid_translate_job_id: 0,
+            speaker_attribution: None,
+            meter_failure_notified: false,
             in_flight_reply: None,
             last_stats_sent_at: None,
             last_usage_save_at: now,
@@ -340,6 +351,26 @@ impl PipelineEngine {
     #[must_use]
     pub fn is_translation_enabled(&self) -> bool {
         self.translation_switch.is_enabled()
+    }
+
+    /// Attaches speaker attribution dependencies (`ActivityMeter`, `SpeakerParams`,
+    /// `MicCaptionsSwitch`) per SP-1 and RT-2.
+    #[must_use]
+    pub fn with_speaker_attribution(mut self, attribution: SpeakerAttribution) -> Self {
+        self.speaker_attribution = Some(attribution);
+        self
+    }
+
+    /// Returns whether all SP-1 speaker attribution preconditions currently hold.
+    #[must_use]
+    pub fn is_speaker_attribution_active(&self) -> bool {
+        let Some(ref attr) = self.speaker_attribution else {
+            return false;
+        };
+        attr.mic_switch.desired()
+            && attr.mic_switch.state() == MicCaptionsState::On
+            && attr.meter.is_running(CaptureSource::SystemOutput)
+            && attr.meter.is_running(CaptureSource::Microphone)
     }
 
     /// Runs startup initialization: emits startup notices, loads persisted `usage.json`,
@@ -525,6 +556,15 @@ impl PipelineEngine {
         let translation_off = self.missing_key || !translation_enabled;
 
         let is_new = !self.sentences.contains_key(&id);
+        let prev_snapshot = self.sentences.get(&id).map(|s| {
+            (
+                s.latest_text == update.text,
+                s.phase,
+                s.speaker,
+                s.entry_state,
+                s.translation.is_some(),
+            )
+        });
         if is_new {
             self.sentence_order.push_back(id);
             let initial_state = if translation_off && phase == Phase::Closed {
@@ -537,6 +577,8 @@ impl PipelineEngine {
                 SentenceState {
                     id,
                     at: update.at,
+                    first_at: update.at,
+                    last_growth_at: update.at,
                     latest_text: update.text,
                     phase,
                     latest_seq: seq,
@@ -546,13 +588,18 @@ impl PipelineEngine {
                     last_closed_translated_source: None,
                     last_closed_translated_seq: 0,
                     entry_state: initial_state,
+                    speaker: None,
                     last_partial_req_at: None,
                     last_partial_req_text: None,
                     persisted_seq: 0,
                     completed_without_translation: !translation_enabled && phase == Phase::Closed,
+                    min_valid_translate_job_id: 0,
                 },
             );
         } else if let Some(state) = self.sentences.get_mut(&id) {
+            if state.latest_text != update.text {
+                state.last_growth_at = update.at;
+            }
             state.at = update.at;
             state.latest_text = update.text;
             state.phase = phase;
@@ -581,16 +628,108 @@ impl PipelineEngine {
             }
         }
 
+        // SP-1..SP-5, SP-9: Evaluate speaker attribution on every sentence update when active.
+        self.evaluate_speaker_for_sentence(id);
+
         match phase {
             Phase::Open => self.mark_open(id),
             Phase::Closed => self.mark_closed(id),
         }
 
+        let current_speaker = self.sentences.get(&id).and_then(|s| s.speaker);
+        let skip_for_me = self.should_skip_translation_for_speaker(current_speaker);
+        if skip_for_me {
+            // SP-6: Me with translate_me=false cancels/drops translations and marks Closed as Done(None).
+            let next_valid = self.next_job_id.saturating_add(1);
+            if self
+                .in_flight_closed
+                .as_ref()
+                .is_some_and(|c| c.sentence_id == id)
+            {
+                if let Some(c) = self.in_flight_closed.take() {
+                    c.cancel.cancel();
+                }
+            }
+            if self
+                .in_flight_partial
+                .as_ref()
+                .is_some_and(|p| p.sentence_id == id)
+            {
+                if let Some(p) = self.in_flight_partial.take() {
+                    p.cancel.cancel();
+                }
+            }
+            self.closed_queue.retain(|&queued_id| queued_id != id);
+            if self
+                .pending_closed_retry
+                .as_ref()
+                .is_some_and(|r| r.sentence_id == id)
+            {
+                self.pending_closed_retry = None;
+            }
+            self.update_backlog_guard();
+
+            let mut source_for_history = None;
+            if let Some(state) = self.sentences.get_mut(&id) {
+                if state.min_valid_translate_job_id < next_valid {
+                    state.min_valid_translate_job_id = next_valid;
+                }
+                state.translation = None;
+                state.entry_state = if phase == Phase::Closed {
+                    EntryState::Done
+                } else {
+                    EntryState::Open
+                };
+                state.completed_without_translation = phase == Phase::Closed;
+                let should_emit = is_new
+                    || prev_snapshot.is_none_or(
+                        |(same_text, prev_phase, prev_speaker, prev_state, prev_tr)| {
+                            !same_text
+                                || prev_phase != phase
+                                || prev_speaker != state.speaker
+                                || prev_state != state.entry_state
+                                || prev_tr
+                        },
+                    );
+                if should_emit {
+                    self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+                }
+                source_for_history = Some(state.latest_text.clone());
+            }
+            if phase == Phase::Closed {
+                if let Some(source) = source_for_history {
+                    self.persist_closed_sentence(id, seq, &source, "", "");
+                }
+            }
+            self.maybe_dispatch_closed(actions);
+            self.maybe_dispatch_partial(actions);
+            self.evict_old_sentences();
+            return;
+        }
+
+        let has_speaker_attribution = self.speaker_attribution.is_some();
+        let should_emit_upsert = |state: &SentenceState| -> bool {
+            if !has_speaker_attribution || is_new {
+                return true;
+            }
+            prev_snapshot.is_none_or(
+                |(same_text, prev_phase, prev_speaker, prev_state, prev_tr)| {
+                    !same_text
+                        || prev_phase != state.phase
+                        || prev_speaker != state.speaker
+                        || prev_state != state.entry_state
+                        || prev_tr != state.translation.is_some()
+                },
+            )
+        };
+
         // P11 / G-1: When API key is missing or runtime translation is disabled,
         // record captions without invoking any Translator call.
         if translation_off {
             let source_for_history = self.sentences.get(&id).map(|state| {
-                self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+                if should_emit_upsert(state) {
+                    self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+                }
                 state.latest_text.clone()
             });
             if phase == Phase::Closed {
@@ -616,7 +755,9 @@ impl PipelineEngine {
                 self.update_backlog_guard();
 
                 if let Some(state) = self.sentences.get(&id) {
-                    self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+                    if should_emit_upsert(state) {
+                        self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+                    }
                 }
                 self.maybe_dispatch_closed(actions);
                 self.maybe_dispatch_partial(actions);
@@ -656,7 +797,9 @@ impl PipelineEngine {
                     self.update_backlog_guard();
                     if let Some(state) = self.sentences.get_mut(&id) {
                         state.entry_state = EntryState::Done;
-                        self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+                        if should_emit_upsert(state) {
+                            self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+                        }
                     }
                     self.maybe_dispatch_closed(actions);
                     self.evict_old_sentences();
@@ -700,7 +843,9 @@ impl PipelineEngine {
                 self.update_backlog_guard();
 
                 if let Some(state) = self.sentences.get(&id) {
-                    self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+                    if should_emit_upsert(state) {
+                        self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+                    }
                 }
 
                 self.maybe_dispatch_closed(actions);
@@ -795,7 +940,30 @@ impl PipelineEngine {
             &all[start..]
         };
 
-        selected.iter().map(|s| s.latest_text.clone()).collect()
+        // SP-7: When speaker attribution is inactive, preserve exact byte-for-byte behavior.
+        if !self.is_speaker_attribution_active() {
+            return selected.iter().map(|s| s.latest_text.clone()).collect();
+        }
+
+        // SP-7: Trim trailing Me lines after the last Them/Unknown/None line; fail if none.
+        let Some(last_them_idx) = selected
+            .iter()
+            .rposition(|s| !matches!(s.speaker, Some(Speaker::Me)))
+        else {
+            return Vec::new();
+        };
+
+        selected[..=last_them_idx]
+            .iter()
+            .map(|s| {
+                let prefix = if s.speaker == Some(Speaker::Me) {
+                    "Me: "
+                } else {
+                    "Them: "
+                };
+                format!("{prefix}{}", s.latest_text)
+            })
+            .collect()
     }
 
     fn on_reply_delta(&mut self, job_id: u64, text: String) {
@@ -897,9 +1065,16 @@ impl PipelineEngine {
             }
         }
 
-        // G-2: Drop translation results while translation is disabled or from jobs
-        // predating a disable toggle so late responses never overwrite Done entries.
-        if !self.is_translation_enabled() || job_id < self.min_valid_translate_job_id {
+        // G-2 / SP-6: Drop translation results while translation is disabled, from jobs
+        // predating a disable/Me toggle, or for a sentence currently suppressed as Me.
+        let dropped_for_me = self.sentences.get(&sentence_id).is_some_and(|s| {
+            self.should_skip_translation_for_speaker(s.speaker)
+                || job_id < s.min_valid_translate_job_id
+        });
+        if !self.is_translation_enabled()
+            || job_id < self.min_valid_translate_job_id
+            || dropped_for_me
+        {
             if let Ok(output) = outcome {
                 if let Some((prev_day, prev_usd)) =
                     self.cost_meter.record_usage(&output.usage, now, true)
@@ -909,7 +1084,7 @@ impl PipelineEngine {
                 self.evaluate_budget_guard(now);
             }
             log::debug!(
-                "dropping translation result from disabled switch id={sentence_id} kind={kind:?} job_id={job_id}"
+                "dropping translation result from disabled switch or Me speaker id={sentence_id} kind={kind:?} job_id={job_id}"
             );
             self.update_backlog_guard();
             self.maybe_dispatch_closed(actions);
@@ -1089,6 +1264,24 @@ impl PipelineEngine {
             self.persist_day_cost(&prev_day, prev_usd);
         }
 
+        // RT-3: Poll activity meter for asynchronous failures and notify once.
+        if let Some(ref attr) = self.speaker_attribution {
+            if let Some(err) = attr.meter.take_failure() {
+                log::warn!("activity meter failed: {err}");
+                if !self.meter_failure_notified {
+                    self.meter_failure_notified = true;
+                    let reason = if err.message.trim().is_empty() {
+                        err.to_string()
+                    } else {
+                        err.message
+                    };
+                    self.ui.send(UiUpdate::Notice(format!(
+                        "화자 구분을 멈췄습니다: {reason}"
+                    )));
+                }
+            }
+        }
+
         // Flush throttled reply delta if 100ms has elapsed (R4).
         if let Some(ref mut reply) = self.in_flight_reply {
             if reply.pending_delta.is_some() {
@@ -1237,6 +1430,7 @@ impl PipelineEngine {
         let candidate_id = self.open_sentences.iter().rev().copied().find(|id| {
             self.sentences.get(id).is_some_and(|s| {
                 if s.phase != Phase::Open
+                    || self.should_skip_translation_for_speaker(s.speaker)
                     || s.latest_text.chars().count() < self.config.partial_min_chars
                     || s.last_partial_req_text.as_deref() == Some(s.latest_text.as_str())
                     || !s.last_partial_req_at.is_none_or(|prev| {
@@ -1385,6 +1579,51 @@ impl PipelineEngine {
         }
     }
 
+    fn should_skip_translation_for_speaker(&self, speaker: Option<Speaker>) -> bool {
+        if speaker != Some(Speaker::Me) {
+            return false;
+        }
+        self.speaker_attribution
+            .as_ref()
+            .is_some_and(|attr| !attr.params.translate_me)
+    }
+
+    fn evaluate_speaker_for_sentence(&mut self, id: SentenceId) {
+        if !self.is_speaker_attribution_active() {
+            return;
+        }
+        let Some(ref attr) = self.speaker_attribution else {
+            return;
+        };
+        let Some((first_at, last_growth_at)) = self
+            .sentences
+            .get(&id)
+            .map(|s| (s.first_at, s.last_growth_at))
+        else {
+            return;
+        };
+
+        let (window_ms, sys_voiced_ms, mic_voiced_ms, judged) =
+            match attribution_window(first_at, last_growth_at, &attr.params) {
+                None => (0, 0, 0, Speaker::Unknown),
+                Some((from, to, window_ms)) => {
+                    let s = attr.meter.activity(CaptureSource::SystemOutput, from, to);
+                    let m = attr.meter.activity(CaptureSource::Microphone, from, to);
+                    let res = judge(window_ms, s, m, &attr.params);
+                    (window_ms, s.voiced_ms, m.voiced_ms, res)
+                }
+            };
+
+        // SP-9: Debug log contains only id, window length, voiced durations, and result (never text).
+        log::debug!(
+            "speaker judge id={id} window_ms={window_ms} sys_voiced_ms={sys_voiced_ms} mic_voiced_ms={mic_voiced_ms} result={judged:?}"
+        );
+
+        if let Some(state) = self.sentences.get_mut(&id) {
+            state.speaker = Some(judged);
+        }
+    }
+
     fn enforce_translation_disabled(&mut self) {
         if self.is_translation_enabled() {
             return;
@@ -1485,10 +1724,10 @@ impl PipelineEngine {
         let Some(ref store) = self.store else {
             return;
         };
-        let Some((at, already_persisted)) = self
+        let Some((at, speaker, already_persisted)) = self
             .sentences
             .get(&id)
-            .map(|s| (s.at, s.persisted_seq >= seq))
+            .map(|s| (s.at, s.speaker, s.persisted_seq >= seq))
         else {
             return;
         };
@@ -1496,7 +1735,7 @@ impl PipelineEngine {
             return;
         }
 
-        match store.append_history(id, at, source, translation, model) {
+        match store.append_history_with_speaker(id, at, source, translation, model, speaker) {
             Ok(()) => {
                 if let Some(s) = self.sentences.get_mut(&id) {
                     s.persisted_seq = seq;

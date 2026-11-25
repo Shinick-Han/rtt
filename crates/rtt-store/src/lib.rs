@@ -12,7 +12,7 @@ pub mod usage;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use rtt_core::{SentenceId, Timestamp};
+use rtt_core::{SentenceId, Speaker, Timestamp};
 use thiserror::Error;
 use time::format_description::well_known::Rfc3339;
 use time::{Date, OffsetDateTime};
@@ -185,7 +185,7 @@ impl DataStore {
         save_usage_map(&self.data_dir, data)
     }
 
-    /// Appends one closed sentence record to `history/YYYY-MM-DD.jsonl`.
+    /// Appends one closed sentence record to `history/YYYY-MM-DD.jsonl` without speaker attribution.
     pub fn append_history(
         &self,
         id: SentenceId,
@@ -194,6 +194,19 @@ impl DataStore {
         translation: impl Into<String>,
         model: impl Into<String>,
     ) -> Result<(), StoreError> {
+        self.append_history_with_speaker(id, at, source, translation, model, None)
+    }
+
+    /// Appends one closed sentence record to `history/YYYY-MM-DD.jsonl` with optional speaker (SP-8).
+    pub fn append_history_with_speaker(
+        &self,
+        id: SentenceId,
+        at: Timestamp,
+        source: impl Into<String>,
+        translation: impl Into<String>,
+        model: impl Into<String>,
+        speaker: Option<Speaker>,
+    ) -> Result<(), StoreError> {
         let record = HistoryRecord {
             id: id.0,
             session: Some(self.session_id.clone()),
@@ -201,6 +214,7 @@ impl DataStore {
             source: source.into(),
             translation: translation.into(),
             model: model.into(),
+            speaker,
         };
         append_history(&self.data_dir, &record, at, self.utc_offset)
     }
