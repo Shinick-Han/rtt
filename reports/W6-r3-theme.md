@@ -91,3 +91,18 @@ ALL CHECKS PASSED
 
 - 계약 이탈 및 임시 우회: **없음**. 변경 범위는 `crates/rtt-tui`, 루트 `Cargo.toml`, `Cargo.lock`, `docs/tui-plan.md`, `reports/W6-r3-theme.md`에만 국한했고 다른 crate는 수정하지 않았다.
 - 열린 질문: **없음**.
+
+---
+
+## 6. R3b 추기 — 하단 줄 위 빈 줄 1줄 추가
+
+- **변경 (`crates/rtt-tui/src/render.rs`, `docs/tui-plan.md` 3.1)**:
+  - `MIN_HEIGHT_FOR_FOOTER_SPACER = 8` 상수를 두고, 전체 높이 `>= 8`이면 하단 줄 바로 위에 아무것도 그리지 않는 빈 줄 1줄을 항상 배치한다(순서: 기록 → 답변 → 안내 줄 → 빈 줄 1 → 하단 줄; 스크롤바 thumb도 기록 영역 높이 안에서만 렌더링).
+  - 전체 높이 `< 8`(7 이하)이면 빈 줄 없이 기존 밀착 배치 유지.
+- **테스트**:
+  - 신규 `render::tests::leaves_blank_row_above_footer_at_height_8_plus_and_omits_at_height_7`:
+    - (a) 높이 8·16에서 답변 닫힘(따라가기·스크롤 올림 포함)·답변 열림·안내 줄 있음 3가지 모두 하단 줄 바로 윗줄(`height - 2`) 전 칸 공백 확인
+    - (b) 높이 7에서 기록 마지막 줄 및 안내 줄이 하단 줄 바로 위(`y = 5`)에 붙어 빈 줄 없음 확인
+    - (c) 답변 열림 상태에서 답변 마지막 줄(`전혀 나쁘지 않아.`)과 하단 줄 사이에 정확히 빈 줄 1줄 확인
+  - 기존 높이/행 인덱스 의존 렌더링 테스트(`renders_all_four_entry_states_and_current_bold_emphasis`, `renders_all_three_source_statuses_and_notice`, `renders_all_five_reply_states_and_copied_indicator`, `renders_scrollbar_only_when_scrolled_up_and_reserves_rightmost_column`, `renders_dark_and_light_theme_roles_without_dim_or_background`) 갱신 및 통과.
+- **`scripts\check.ps1` 결과**: `ALL CHECKS PASSED` (**174 passed, 0 failed, 3 ignored**).

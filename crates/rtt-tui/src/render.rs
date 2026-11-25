@@ -18,21 +18,29 @@ const MAX_RAW_ALERT_LINES: usize = 3;
 /// Single-cell thumb glyph used for the vertical history scrollbar (R2-2).
 pub const SCROLLBAR_THUMB_SYMBOL: &str = "│";
 
+/// Minimum total terminal height required to insert the 1-row blank spacer above the footer (R3b).
+pub const MIN_HEIGHT_FOR_FOOTER_SPACER: u16 = 8;
+
 type StyledSpanLine = Vec<(String, Style)>;
 
 /// Renders the full RTT terminal screen into `frame` with 1-cell left and right padding:
 /// 1. History area (`x = 1..W-2` text, `x = W-1` reserved for optional scrollbar thumb)
 /// 2. Reply area (only when structured replies are open; `x = 1..W-2`, preceded by 1 horizontal rule)
 /// 3. Alert/info line (only when present; `x = 1..W-2`, plain text)
-/// 4. Footer line (`x = 1..W-2`; cost on left, key hint right-aligned to `x = W-2`)
+/// 4. Blank spacer row (1 row directly above footer when `height >= 8`)
+/// 5. Footer line (`x = 1..W-2`; cost on left, key hint right-aligned to `x = W-2`)
 pub fn render_tui<R: CurrentSentenceRenderer>(
     frame: &mut Frame<'_>,
     state: &mut TuiState,
     current_renderer: &R,
 ) {
     let area = frame.area();
+    let footer_spacer_h: u16 = u16::from(area.height >= MIN_HEIGHT_FOR_FOOTER_SPACER);
     if area.width <= 2 || area.height == 0 {
-        state.sync_scroll_metrics(0, usize::from(area.height.saturating_sub(1)));
+        state.sync_scroll_metrics(
+            0,
+            usize::from(area.height.saturating_sub(1 + footer_spacer_h)),
+        );
         return;
     }
 
@@ -42,7 +50,7 @@ pub fn render_tui<R: CurrentSentenceRenderer>(
     let inner_w = area.width.saturating_sub(2);
     let scrollbar_x = area.x.saturating_add(area.width.saturating_sub(1));
 
-    // 4. Footer occupies the bottom row inside the horizontal padding (`x = 1..W-2`).
+    // 5. Footer occupies the bottom row inside the horizontal padding (`x = 1..W-2`).
     let footer_h: u16 = 1;
     let footer_y = area.y.saturating_add(area.height.saturating_sub(footer_h));
     let cost_text = state.cost_text();
@@ -58,7 +66,11 @@ pub fn render_tui<R: CurrentSentenceRenderer>(
         buf,
     );
 
-    let mut remaining_h = area.height.saturating_sub(footer_h);
+    // 4. Reserve 1 completely blank spacer row above the footer when total height >= 8 (R3b).
+    let mut remaining_h = area
+        .height
+        .saturating_sub(footer_h)
+        .saturating_sub(footer_spacer_h);
     if remaining_h == 0 {
         state.sync_scroll_metrics(0, 0);
         return;
@@ -687,10 +699,10 @@ mod tests {
         let buf_part = render_to_buffer(&mut st, 80, 10);
         let text_part = buffer_to_text(&buf_part);
         assert!(text_part.contains("번역 중인 문장"));
-        // Left padding at x=0 -> text starts at x=1; ko at row 7, en at row 8.
-        assert!(buf_part[(1, 7)].modifier.contains(Modifier::BOLD));
-        assert!(!buf_part[(1, 7)].modifier.contains(Modifier::DIM));
-        assert!(buf_part[(1, 8)].modifier.contains(Modifier::DIM));
+        // Left padding at x=0 -> text starts at x=1; height 10 has footer@9, spacer@8 -> ko@6, en@7.
+        assert!(buf_part[(1, 6)].modifier.contains(Modifier::BOLD));
+        assert!(!buf_part[(1, 6)].modifier.contains(Modifier::DIM));
+        assert!(buf_part[(1, 7)].modifier.contains(Modifier::DIM));
 
         // 3. Past Done (normal), Past Pending (DIM), Past Failed (DIM), Current Done (BOLD)
         st.apply_update(UiUpdate::HistoryLoaded(vec![
@@ -718,13 +730,13 @@ mod tests {
         assert!(text_done.contains("현재 완료 문장."));
         assert!(text_done.contains("Current finished."));
 
-        // Height 15 -> footer at row 14; 4 entries = 11 lines anchored at row 3..13 (x=1):
-        assert!(!buf_done[(1, 3)].modifier.contains(Modifier::BOLD));
-        assert!(!buf_done[(1, 3)].modifier.contains(Modifier::DIM));
-        assert!(buf_done[(1, 6)].modifier.contains(Modifier::DIM));
-        assert!(buf_done[(1, 9)].modifier.contains(Modifier::DIM));
-        assert!(buf_done[(1, 12)].modifier.contains(Modifier::BOLD));
-        assert!(buf_done[(1, 13)].modifier.contains(Modifier::DIM));
+        // Height 15 -> footer@14, spacer@13; 4 entries = 11 lines anchored at rows 2..12 (x=1):
+        assert!(!buf_done[(1, 2)].modifier.contains(Modifier::BOLD));
+        assert!(!buf_done[(1, 2)].modifier.contains(Modifier::DIM));
+        assert!(buf_done[(1, 5)].modifier.contains(Modifier::DIM));
+        assert!(buf_done[(1, 8)].modifier.contains(Modifier::DIM));
+        assert!(buf_done[(1, 11)].modifier.contains(Modifier::BOLD));
+        assert!(buf_done[(1, 12)].modifier.contains(Modifier::DIM));
 
         // 4. Current Failed entry renders "번역 실패" in DIM (not BOLD).
         st.apply_update(UiUpdate::EntryUpsert(mk_entry(
@@ -734,8 +746,8 @@ mod tests {
             EntryState::Failed,
         )));
         let buf_cur_fail = render_to_buffer(&mut st, 80, 15);
-        assert!(buf_cur_fail[(1, 12)].modifier.contains(Modifier::DIM));
-        assert!(!buf_cur_fail[(1, 12)].modifier.contains(Modifier::BOLD));
+        assert!(buf_cur_fail[(1, 11)].modifier.contains(Modifier::DIM));
+        assert!(!buf_cur_fail[(1, 11)].modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -754,20 +766,20 @@ mod tests {
         let b2 = render_to_buffer(&mut st, 80, 10);
         assert!(buffer_to_text(&b2).contains("라이브 캡션이 끊겼습니다. 다시 연결 중…"));
 
-        // Unavailable (ANSI Red in Plain)
+        // Unavailable (ANSI Red in Plain; height 10 -> footer@9, spacer@8, alert@7)
         st.apply_update(UiUpdate::Source(SourceStatus::Unavailable {
             reason: "없음".to_string(),
         }));
         let b3 = render_to_buffer(&mut st, 80, 10);
         assert!(buffer_to_text(&b3).contains("라이브 캡션을 사용할 수 없습니다: 없음"));
-        assert_eq!(b3[(1, 8)].fg, Color::Red);
+        assert_eq!(b3[(1, 7)].fg, Color::Red);
 
         // Ready clears source banner -> Notice visible
         st.apply_update(UiUpdate::Source(SourceStatus::Ready));
         st.apply_update(UiUpdate::Notice("설정 파일 경고".to_string()));
         let b4 = render_to_buffer(&mut st, 80, 10);
         assert!(buffer_to_text(&b4).contains("설정 파일 경고"));
-        assert_eq!(b4[(1, 8)].fg, Color::Reset);
+        assert_eq!(b4[(1, 7)].fg, Color::Reset);
     }
 
     #[test]
@@ -819,13 +831,13 @@ mod tests {
         let b_raw = render_to_buffer(&mut st, 80, 20);
         assert!(buffer_to_text(&b_raw).contains("아직 충분한 문맥이 없습니다."));
 
-        // 5. Failed (ANSI Red in Plain)
+        // 5. Failed (ANSI Red in Plain; height 20 -> footer@19, spacer@18, alert@17)
         st.apply_update(UiUpdate::Reply(ReplyState::Failed {
             message: "최근 자막이 없습니다.".to_string(),
         }));
         let b_fail = render_to_buffer(&mut st, 80, 20);
         assert!(buffer_to_text(&b_fail).contains("오류: 최근 자막이 없습니다."));
-        assert_eq!(b_fail[(1, 18)].fg, Color::Red);
+        assert_eq!(b_fail[(1, 17)].fg, Color::Red);
     }
 
     #[test]
@@ -1008,7 +1020,7 @@ mod tests {
 
         for width in [40u16, 80u16, 120u16] {
             let height = 12u16;
-            let history_h = height - 1;
+            let history_h = height - 2; // 10 rows above 1-row spacer + 1-row footer
             let right_col = width - 1;
             let mut st = TuiState::new(UtcOffset::UTC);
             st.apply_update(UiUpdate::HistoryLoaded(entries.clone()));
@@ -1023,7 +1035,7 @@ mod tests {
                 assert_eq!(buf_follow[(right_col, y)].symbol(), " ");
             }
 
-            // (b) Scroll to top -> thumb visible near top, DIM, no track/arrows.
+            // (b) Scroll to top -> thumb visible near top, DIM, no track/arrows, none in spacer row.
             let now = Instant::now();
             for _ in 0..10 {
                 let _ = st.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), now);
@@ -1032,6 +1044,7 @@ mod tests {
             assert_eq!(st.scroll_top(), 0);
             let buf_top = render_to_buffer(&mut st, width, height);
             assert_plain_fg_and_no_bg(&buf_top);
+            assert_eq!(buf_top[(right_col, height - 2)].symbol(), " ");
 
             let top_thumb_rows: Vec<u16> = (0..history_h)
                 .filter(|&y| buf_top[(right_col, y)].symbol() == SCROLLBAR_THUMB_SYMBOL)
@@ -1231,10 +1244,11 @@ mod tests {
             );
             let buf_sb = render_to_buffer(&mut st, 80, 10);
             assert_no_dim_and_no_bg(&buf_sb);
-            let thumb_y = (0..9u16)
+            let thumb_y = (0..8u16)
                 .find(|&row| buf_sb[(79, row)].symbol() == SCROLLBAR_THUMB_SYMBOL)
                 .expect("scrollbar thumb visible");
             assert_eq!(buf_sb[(79, thumb_y)].fg, rule_fg);
+            assert_eq!(buf_sb[(79, 8)].symbol(), " ");
         }
     }
 
@@ -1285,5 +1299,90 @@ mod tests {
             // "닫기" ends at col 78 ("기" occupies cols 77..=78).
             assert_eq!(buf80[(77, footer_y)].symbol(), "기");
         }
+    }
+
+    fn assert_row_is_completely_blank(buf: &Buffer, y: u16) {
+        for x in 0..buf.area.width {
+            assert_eq!(
+                buf[(x, y)].symbol(),
+                " ",
+                "expected completely blank spacer row y={y}, found {:?} at x={x}",
+                buf[(x, y)].symbol()
+            );
+        }
+    }
+
+    #[test]
+    fn leaves_blank_row_above_footer_at_height_8_plus_and_omits_at_height_7() {
+        let many: Vec<LogEntry> = (1..=12)
+            .map(|i| {
+                mk_entry(
+                    i,
+                    &format!("Caption line {i:02}."),
+                    Some(&format!("자막 줄 {i:02}.")),
+                    EntryState::Done,
+                )
+            })
+            .collect();
+
+        // (a) Height >= 8 (boundary 8 and normal 16): row directly above footer is all blank
+        // across all 3 modes: replies closed (incl. scrolled up), replies open, and alert present.
+        for height in [8u16, 16u16] {
+            let spacer_y = height - 2;
+
+            // 1. Replies closed (following and scrolled up with scrollbar)
+            let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+            st.apply_update(UiUpdate::HistoryLoaded(many.clone()));
+            let buf_closed = render_to_buffer(&mut st, 80, height);
+            assert_row_is_completely_blank(&buf_closed, spacer_y);
+
+            let _ = st.handle_key(
+                KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+                Instant::now(),
+            );
+            let buf_scrolled = render_to_buffer(&mut st, 80, height);
+            assert_row_is_completely_blank(&buf_scrolled, spacer_y);
+
+            // 2. Replies open + (c) last reply line sits directly above spacer row
+            st.apply_update(UiUpdate::Reply(ReplyState::Done(sample_replies())));
+            let buf_open = render_to_buffer(&mut st, 80, 16);
+            assert_row_is_completely_blank(&buf_open, 14);
+            assert!(
+                find_substr_x(&buf_open, 13, "전혀 나쁘지 않아.").is_some(),
+                "expected last reply line directly above spacer row at y=13:\n{}",
+                buffer_to_text(&buf_open)
+            );
+            assert!(find_substr_x(&buf_open, 15, "오늘 $0.00").is_some());
+
+            // Also verify height 8 boundary with replies open keeps row 6 blank
+            let buf_open_8 = render_to_buffer(&mut st, 80, 8);
+            assert_row_is_completely_blank(&buf_open_8, 6);
+
+            // 3. Alert line present sits directly above spacer row
+            st.apply_update(UiUpdate::Reply(ReplyState::Idle));
+            st.apply_update(UiUpdate::Notice("알림 테스트".to_string()));
+            let buf_alert = render_to_buffer(&mut st, 80, height);
+            assert_row_is_completely_blank(&buf_alert, spacer_y);
+            assert!(find_substr_x(&buf_alert, spacer_y - 1, "알림 테스트").is_some());
+        }
+
+        // (b) Height 7 (< 8): NO blank spacer row above footer.
+        let mut st7 = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+        st7.apply_update(UiUpdate::HistoryLoaded(many));
+        let buf7_hist = render_to_buffer(&mut st7, 80, 7);
+        assert!(
+            find_substr_x(&buf7_hist, 5, "Caption line 12.").is_some(),
+            "expected history last line directly above footer at height 7:\n{}",
+            buffer_to_text(&buf7_hist)
+        );
+        assert!(find_substr_x(&buf7_hist, 6, "오늘 $0.00").is_some());
+
+        st7.apply_update(UiUpdate::Notice("좁은 높이 알림".to_string()));
+        let buf7_alert = render_to_buffer(&mut st7, 80, 7);
+        assert!(
+            find_substr_x(&buf7_alert, 5, "좁은 높이 알림").is_some(),
+            "expected alert directly above footer at height 7:\n{}",
+            buffer_to_text(&buf7_alert)
+        );
     }
 }
