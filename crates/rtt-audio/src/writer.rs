@@ -12,6 +12,11 @@ use crate::level::{AtomicLevel, LevelMeter};
 use crate::ring::AudioRingConsumer;
 use crate::timing::{MonoClock, SilencePadder};
 
+/// Delay before the first periodic `BufWriter` flush after recording starts (R2: within 1s).
+const FIRST_FLUSH_DELAY_NS: u64 = 500_000_000;
+/// Interval between subsequent periodic `BufWriter` flushes during recording (R2: every 5s).
+const PERIODIC_FLUSH_INTERVAL_NS: u64 = 5_000_000_000;
+
 /// Shared recording runtime telemetry polled lock-free by the UI/controller.
 #[derive(Debug, Default)]
 pub struct WriterSharedState {
@@ -19,6 +24,8 @@ pub struct WriterSharedState {
     pub level: AtomicLevel,
     /// Recorded duration in milliseconds (wall-clock aligned).
     pub elapsed_ms: AtomicU64,
+    /// Number of periodic `BufWriter` flushes completed during the recording (R2).
+    pub flush_count: AtomicU64,
     /// Set to `true` once the writer has stopped and finalized the file.
     pub finished: AtomicBool,
     /// Set by caller or fatal capture error to request clean finalization.
@@ -153,6 +160,7 @@ fn run_writer_loop<C: MonoClock>(
     let mut scratch = vec![0i16; 4096 * ch];
     let mut padder = SilencePadder::new(sample_rate, start_ns);
     let mut meter = LevelMeter::new(sample_rate, channels);
+    let mut next_flush_ns = start_ns.saturating_add(FIRST_FLUSH_DELAY_NS);
 
     let mut write_err: Option<InternalError> = None;
 
@@ -196,6 +204,10 @@ fn run_writer_loop<C: MonoClock>(
             shared
                 .elapsed_ms
                 .store(padder.elapsed_ms(), Ordering::Relaxed);
+            if let Err(e) = maybe_periodic_flush(&mut writer, now_ns, &mut next_flush_ns, &shared) {
+                write_err = Some(e);
+                break;
+            }
             continue;
         }
 
@@ -217,6 +229,11 @@ fn run_writer_loop<C: MonoClock>(
             shared
                 .elapsed_ms
                 .store(padder.elapsed_ms(), Ordering::Relaxed);
+        }
+
+        if let Err(e) = maybe_periodic_flush(&mut writer, now_ns, &mut next_flush_ns, &shared) {
+            write_err = Some(e);
+            break;
         }
 
         if !made_progress {
@@ -281,6 +298,22 @@ fn run_writer_loop<C: MonoClock>(
 
     shared.finished.store(true, Ordering::Release);
     result
+}
+
+/// Flushes `BufWriter` to the OS when the next periodic flush deadline is reached and
+/// at least one encoded block/sample is pending, without modifying FLAC `STREAMINFO` (R2).
+fn maybe_periodic_flush(
+    writer: &mut AudioFileWriter,
+    now_ns: u64,
+    next_flush_ns: &mut u64,
+    shared: &WriterSharedState,
+) -> Result<(), InternalError> {
+    if now_ns >= *next_flush_ns && writer.has_unflushed_output() {
+        writer.flush()?;
+        shared.flush_count.fetch_add(1, Ordering::Release);
+        *next_flush_ns = now_ns.saturating_add(PERIODIC_FLUSH_INTERVAL_NS);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -417,6 +450,138 @@ mod tests {
         let err = shared.take_fatal().expect("first take returns error");
         assert_eq!(err.kind, InternalErrorKind::NoDevice);
         assert!(shared.take_fatal().is_none(), "second take must be None");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn r2_periodic_flush_within_1s_then_every_5s_survives_unfinalized_open() {
+        let path = temp_path("r2-periodic-flush.flac");
+        let sample_rate = 48_000u32;
+        let channels = 1u16;
+        let (mut prod, cons) = audio_ring(96_000, channels);
+        let file_writer =
+            AudioFileWriter::create(&path, CodecKind::Flac, sample_rate, channels).expect("create");
+        let clock = FakeClock::new();
+        let shared = Arc::new(WriterSharedState::new());
+
+        let handle = WriterHandle::spawn(
+            cons,
+            file_writer,
+            sample_rate,
+            channels,
+            clock.clone(),
+            Arc::clone(&shared),
+        )
+        .expect("spawn");
+
+        // Helper to push `frames` of non-trivial tone so FLAC frames exceed minimal constant size.
+        let make_tone = |frames: usize, offset: usize| -> Vec<i16> {
+            (0..frames)
+                .map(|i| {
+                    let t = (i + offset) as f64 / f64::from(sample_rate);
+                    ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 12_000.0).round() as i16
+                })
+                .collect()
+        };
+
+        // 1. Before 500ms (first flush delay): push 200ms (9600 frames = 2 full FLAC blocks) at t=200ms.
+        clock.advance_ms(200);
+        prod.push_interleaved(&make_tone(9_600, 0));
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            shared.flush_count.load(Ordering::Acquire),
+            0,
+            "should not flush before first flush delay (500ms)"
+        );
+
+        // 2. Advance to t=600ms (strictly within 1s) and push 400ms more -> first flush must fire!
+        clock.advance_ms(400);
+        prod.push_interleaved(&make_tone(19_200, 9_600));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while shared.flush_count.load(Ordering::Acquire) < 1 && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            shared.flush_count.load(Ordering::Acquire),
+            1,
+            "first flush must happen within 1s of start"
+        );
+
+        // Verify file on disk while still recording (unfinalized!) is > 42B and opens in symphonia
+        // with STREAMINFO untouched (duration_ms == None).
+        let size_after_flush1 = std::fs::metadata(&path).expect("meta1").len();
+        assert!(
+            size_after_flush1 > 42,
+            "file must contain flushed audio frames (>42B), got {size_after_flush1}B"
+        );
+        let (dec1, info1) = crate::player::open_decoder(&path)
+            .expect("unfinalized flushed FLAC must open in symphonia");
+        assert_eq!(
+            info1.duration_ms, None,
+            "R2: STREAMINFO must not be updated during periodic flush"
+        );
+        assert!(
+            dec1.count() >= 4096,
+            "flushed FLAC must yield decoded audio frames"
+        );
+
+        // 3. Advance to t=4600ms (4s after first flush, < 5s interval) -> still only 1 flush.
+        clock.advance_ms(4_000);
+        prod.push_interleaved(&make_tone(9_600, 28_800));
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            shared.flush_count.load(Ordering::Acquire),
+            1,
+            "must not flush again before 5s interval elapses"
+        );
+
+        // 4. Advance to t=5700ms (> 5s after first flush) -> second flush must fire and file grows!
+        clock.advance_ms(1_100);
+        prod.push_interleaved(&make_tone(9_600, 38_400));
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(2);
+        while shared.flush_count.load(Ordering::Acquire) < 2
+            && std::time::Instant::now() < deadline2
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            shared.flush_count.load(Ordering::Acquire),
+            2,
+            "second flush must fire after 5s interval"
+        );
+        let size_after_flush2 = std::fs::metadata(&path).expect("meta2").len();
+        assert!(
+            size_after_flush2 > size_after_flush1,
+            "file size on disk must grow after 5s flush ({size_after_flush1} -> {size_after_flush2})"
+        );
+
+        // 5. Advance another 5s of pure silence (t=10_800ms) -> third flush fires on idle tick too!
+        clock.advance_ms(5_100);
+        let deadline3 = std::time::Instant::now() + Duration::from_secs(2);
+        while shared.flush_count.load(Ordering::Acquire) < 3
+            && std::time::Instant::now() < deadline3
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            shared.flush_count.load(Ordering::Acquire),
+            3,
+            "third flush must fire after another 5s during idle silence"
+        );
+        let size_after_flush3 = std::fs::metadata(&path).expect("meta3").len();
+        assert!(
+            size_after_flush3 > size_after_flush2,
+            "silent frames must also flush to disk ({size_after_flush2} -> {size_after_flush3})"
+        );
+
+        // Finalize cleanly and verify finalized file has exact STREAMINFO duration.
+        let info = handle.stop_and_join().expect("finalize");
+        assert!(info.duration_ms.abs_diff(10_800) <= 50);
+        let (_dec_final, media_final) =
+            crate::player::open_decoder(&path).expect("finalized flac opens");
+        assert!(media_final.duration_ms.is_some());
 
         let _ = std::fs::remove_file(&path);
     }

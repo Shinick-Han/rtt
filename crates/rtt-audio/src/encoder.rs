@@ -1,6 +1,6 @@
 //! Streaming 16-bit FLAC (`flacenc 0.5.1`) and WAV (`hound 3.5.1`) encoders (A-2).
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -58,6 +58,8 @@ pub struct StreamingFlacWriter<W: Write + Seek> {
     channels: usize,
     sample_rate: u32,
     frames_written: u64,
+    encoded_blocks: u64,
+    flushed_blocks: u64,
     finalized: bool,
 }
 
@@ -159,6 +161,8 @@ impl<W: Write + Seek> StreamingFlacWriter<W> {
             channels: ch,
             sample_rate,
             frames_written: 0,
+            encoded_blocks: 0,
+            flushed_blocks: 0,
             finalized: false,
         })
     }
@@ -242,6 +246,20 @@ impl<W: Write + Seek> StreamingFlacWriter<W> {
 
         self.pending.clear();
         self.frames_written = self.frames_written.saturating_add(frames_in_block as u64);
+        self.encoded_blocks = self.encoded_blocks.saturating_add(1);
+        Ok(())
+    }
+
+    /// Returns `true` if at least one newly encoded FLAC frame is buffered since the last flush.
+    #[must_use]
+    pub const fn has_unflushed_blocks(&self) -> bool {
+        self.encoded_blocks > self.flushed_blocks
+    }
+
+    /// Flushes the underlying writer buffer to the OS without modifying `STREAMINFO` (R2).
+    pub fn flush(&mut self) -> Result<(), InternalError> {
+        self.writer.flush().map_err(|e| InternalError::io(&e))?;
+        self.flushed_blocks = self.encoded_blocks;
         Ok(())
     }
 
@@ -322,6 +340,7 @@ pub struct AudioFileWriter {
     sample_rate: u32,
     channels: u16,
     frames_written: u64,
+    flushed_frames: u64,
     inner: FileEncoderInner,
 }
 
@@ -346,7 +365,11 @@ impl AudioFileWriter {
             ));
         }
 
-        let file = File::create(path).map_err(|e| InternalError::io(&e))?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| InternalError::io(&e))?;
         let buffered = BufWriter::with_capacity(64 * 1024, file);
 
         let inner = match codec {
@@ -378,6 +401,7 @@ impl AudioFileWriter {
             sample_rate,
             channels,
             frames_written: 0,
+            flushed_frames: 0,
             inner,
         })
     }
@@ -427,6 +451,29 @@ impl AudioFileWriter {
             }
         }
         self.frames_written = self.frames_written.saturating_add(frame_count);
+        Ok(())
+    }
+
+    /// Returns `true` if encoded audio data is buffered and ready to be flushed to the OS.
+    #[must_use]
+    pub fn has_unflushed_output(&self) -> bool {
+        match &self.inner {
+            FileEncoderInner::Flac(w) => w.has_unflushed_blocks(),
+            FileEncoderInner::Wav(_) => self.frames_written > self.flushed_frames,
+        }
+    }
+
+    /// Flushes buffered audio data to the OS without updating FLAC `STREAMINFO` (R2).
+    pub fn flush(&mut self) -> Result<(), InternalError> {
+        match &mut self.inner {
+            FileEncoderInner::Flac(w) => w.flush()?,
+            FileEncoderInner::Wav(w) => {
+                w.flush().map_err(|e| {
+                    InternalError::new(InternalErrorKind::Io, format!("WAV flush error: {e}"))
+                })?;
+            }
+        }
+        self.flushed_frames = self.frames_written;
         Ok(())
     }
 
@@ -592,5 +639,114 @@ mod tests {
         assert_eq!(info.duration_ms, 0);
         assert_eq!(info.bytes, 42);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn r1_12_audio_file_writer_create_refuses_existing_file() {
+        for codec in [CodecKind::Flac, CodecKind::Wav] {
+            let ext = match codec {
+                CodecKind::Flac => "flac",
+                CodecKind::Wav => "wav",
+            };
+            let path = temp_path(&format!("existing.{ext}"));
+            std::fs::write(&path, b"KEEP-EXISTING").expect("seed file");
+
+            let err = match AudioFileWriter::create(&path, codec, 48_000, 1) {
+                Ok(_) => panic!("existing {ext} must be refused"),
+                Err(e) => e,
+            };
+            assert_eq!(err.kind, InternalErrorKind::Io);
+            assert_eq!(
+                std::fs::read(&path).expect("read back"),
+                b"KEEP-EXISTING",
+                "existing file must not be overwritten"
+            );
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn r1_q1_unfinalized_crash_flac_behavior_in_symphonia() {
+        // (a) Simulate process crash after 12 complete 4096-sample frames (~1.024s at 48kHz)
+        // were flushed to disk without calling finalize().
+        let path_flushed = temp_path("crash-flushed.flac");
+        let sample_rate = 48_000u32;
+        let frames = 4096 * 12;
+        let samples = make_sine_i16(sample_rate, 1, frames, 440.0);
+        {
+            let file = File::create(&path_flushed).expect("create");
+            let mut w = StreamingFlacWriter::new(file, sample_rate, 1).expect("new flac");
+            w.write_interleaved_i16(&samples).expect("write frames");
+            // Drop without finalize() -> header retains placeholder STREAMINFO (total_samples=0).
+        }
+
+        let raw = std::fs::read(&path_flushed).expect("read crashed flac");
+        assert!(raw.len() > 42);
+        // RFC 9639 STREAMINFO starts at byte 8; total_samples is 36 bits spanning bytes 21..26.
+        let total_samples_header: u64 = (u64::from(raw[21] & 0x0F) << 32)
+            | (u64::from(raw[22]) << 24)
+            | (u64::from(raw[23]) << 16)
+            | (u64::from(raw[24]) << 8)
+            | u64::from(raw[25]);
+        assert_eq!(
+            total_samples_header, 0,
+            "unfinalized header total_samples=0"
+        );
+        assert_eq!(&raw[26..42], &[0u8; 16], "unfinalized header md5=0");
+
+        let (mut dec, info) =
+            crate::player::open_decoder(&path_flushed).expect("symphonia opens unfinalized flac");
+        assert_eq!(info.sample_rate, sample_rate);
+        assert_eq!(info.channels, 1);
+        assert_eq!(
+            info.duration_ms, None,
+            "unfinalized total_samples=0 yields duration_ms=None"
+        );
+        let seek_res = dec.try_seek(Duration::from_millis(500));
+        let decoded_after_seek = dec.count();
+        println!(
+            "[R1-Q1(a) flushed-no-finalize] bytes={} header_total_samples=0 open=Ok duration_ms={:?} seek_500ms={:?} remaining_samples={}",
+            raw.len(),
+            info.duration_ms,
+            seek_res,
+            decoded_after_seek
+        );
+
+        // Count full decode without seeking on the same unfinalized file.
+        let (dec_full, _) = crate::player::open_decoder(&path_flushed).expect("re-open");
+        let full_decoded = dec_full.count();
+        assert_eq!(full_decoded, frames, "all flushed frames decode losslessly");
+
+        // (b) Simulate crash mid-frame: truncate last 17 bytes from the unfinalized file.
+        let path_trunc = temp_path("crash-truncated.flac");
+        std::fs::write(&path_trunc, &raw[..raw.len() - 17]).expect("write truncated");
+        let (dec_trunc, info_trunc) =
+            crate::player::open_decoder(&path_trunc).expect("symphonia opens truncated flac");
+        let trunc_decoded = dec_trunc.count();
+        println!(
+            "[R1-Q1(b) truncated-tail] bytes={} open=Ok duration_ms={:?} decoded_samples={} (intact_frames={})",
+            raw.len() - 17,
+            info_trunc.duration_ms,
+            trunc_decoded,
+            trunc_decoded / 4096
+        );
+        assert_eq!(
+            trunc_decoded,
+            4096 * 11,
+            "11 intact frames decode cleanly before truncated 12th frame"
+        );
+
+        // (c) Simulate crash before BufWriter flushes any audio frame (42-byte header only).
+        let path_hdr = temp_path("crash-header-only.flac");
+        std::fs::write(&path_hdr, &raw[..42]).expect("write header only");
+        let hdr_open = crate::player::open_decoder(&path_hdr);
+        println!(
+            "[R1-Q1(c) header-only-42B] open_result={:?}",
+            hdr_open.as_ref().map(|(_, i)| *i)
+        );
+
+        let _ = std::fs::remove_file(&path_flushed);
+        let _ = std::fs::remove_file(&path_trunc);
+        let _ = std::fs::remove_file(&path_hdr);
     }
 }

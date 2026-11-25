@@ -174,11 +174,52 @@ pub fn parse_tui_config_str(raw: &str) -> TuiConfigLoadResult {
 
 /// Atomically writes `config` to `<data_dir>/tui.json`.
 pub fn save_tui_config(data_dir: &Path, config: &TuiConfig) -> Result<(), SessionError> {
+    let value = serde_json::to_value(config)?;
+    write_tui_json_value(data_dir, &value)
+}
+
+/// Updates a single top-level `key` inside `<data_dir>/tui.json` while preserving unknown keys (R1-10).
+///
+/// Returns `Ok(true)` if the file was updated, or `Ok(false)` without overwriting if an existing
+/// `tui.json` is corrupt or not a JSON object.
+pub fn update_tui_config_key(
+    data_dir: &Path,
+    key: &str,
+    value: Value,
+) -> Result<bool, SessionError> {
+    let path = data_dir.join("tui.json");
+    let mut map = match fs::read_to_string(&path) {
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(Value::Object(obj)) => obj,
+            Ok(_) => {
+                log::warn!("tui.json root is not a JSON object; refusing to overwrite");
+                return Ok(false);
+            }
+            Err(_) => {
+                log::warn!("tui.json is corrupt; refusing to overwrite");
+                return Ok(false);
+            }
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => Map::new(),
+        Err(source) => {
+            return Err(SessionError::Io {
+                op: "read(tui.json)",
+                source,
+            });
+        }
+    };
+
+    map.insert(key.to_string(), value);
+    write_tui_json_value(data_dir, &Value::Object(map))?;
+    Ok(true)
+}
+
+fn write_tui_json_value(data_dir: &Path, value: &Value) -> Result<(), SessionError> {
     fs::create_dir_all(data_dir).map_err(|source| SessionError::Io {
         op: "create_dir_all(data_dir)",
         source,
     })?;
-    let serialized = serde_json::to_string_pretty(config)?;
+    let serialized = serde_json::to_string_pretty(value)?;
     let seq = CONFIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = data_dir.join(format!("tui.json.tmp.{}.{seq}", std::process::id()));
     let final_path = data_dir.join("tui.json");
