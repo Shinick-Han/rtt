@@ -226,34 +226,21 @@ impl LiveCaptionsController {
 
     /// Reads whether Windows Live Captions' "Include microphone audio" option is enabled (CAP-1).
     ///
-    /// Full UIA/registry implementation is completed in P1b once the Live Captions menu tree
-    /// dump is captured on the target machine.
+    /// Navigates `SettingsButton` -> `PreferencesButton` -> `MicrophoneMenuFlyoutItem` via UI
+    /// Automation. If this controller hid the window, temporarily reveals it without stealing
+    /// focus (`SW_SHOWNOACTIVATE`) and re-applies hidden state afterwards even on error.
     pub fn include_microphone(&self) -> Result<bool, ControllerError> {
-        if !self.is_alive() {
-            return Err(ControllerError::Win32(
-                "LiveCaptionsDesktopWindow is no longer valid".to_string(),
-            ));
-        }
-        Err(ControllerError::Unavailable(
-            "Live Captions 마이크 옵션 자동화(CAP-1)는 P1b 메뉴 덤프 결과 반영 전입니다"
-                .to_string(),
-        ))
+        crate::mic_menu::win32_include_microphone(self.hwnd, self.hid_window)
     }
 
     /// Sets Windows Live Captions' "Include microphone audio" option (CAP-1).
     ///
-    /// If the window must be shown briefly to interact with its flyout, restores RTT's hidden
-    /// state via [`Self::fix_and_hide`] afterwards. Full implementation is completed in P1b.
-    pub fn set_include_microphone(&mut self, _on: bool) -> Result<(), ControllerError> {
-        if !self.is_alive() {
-            return Err(ControllerError::Win32(
-                "LiveCaptionsDesktopWindow is no longer valid".to_string(),
-            ));
-        }
-        Err(ControllerError::Unavailable(
-            "Live Captions 마이크 옵션 자동화(CAP-1)는 P1b 메뉴 덤프 결과 반영 전입니다"
-                .to_string(),
-        ))
+    /// Reads the current toggle state first, toggles only when it differs from `on`, and verifies
+    /// the updated state before closing opened menus. If this controller hid the window,
+    /// temporarily reveals it without stealing focus (`SW_SHOWNOACTIVATE`) and restores the
+    /// hidden state afterwards even on error.
+    pub fn set_include_microphone(&mut self, on: bool) -> Result<(), ControllerError> {
+        crate::mic_menu::win32_set_include_microphone(self.hwnd, self.hid_window, on)
     }
 
     /// Releases resources cleanly: closes `LiveCaptions.exe` only if launched by this controller,

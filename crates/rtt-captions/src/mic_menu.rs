@@ -1,0 +1,1334 @@
+//! UI Automation menu driver for Live Captions' "Include microphone audio" toggle (CAP-1).
+//!
+//! Navigation path confirmed by P-1 dump on Windows 11 25H2:
+//! `SettingsButton` (Invoke) -> `PreferencesButton` (Expand) -> `MicrophoneMenuFlyoutItem` (Toggle).
+//!
+//! - Matches `AutomationId` first, falling back to Korean and English `Name`s.
+//! - Skips `CaptionsScrollViewer` and caption text subtrees completely (never reads or logs caption text).
+//! - Temporarily reveals a hidden/minimized window without stealing focus (`SW_SHOWNOACTIVATE`,
+//!   never `SetForegroundWindow`), closes opened menus, and restores RTT's hidden state even on error.
+
+use std::mem::size_of;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use log::debug;
+use windows::core::{Interface, BOOL};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, RPC_E_CHANGED_MODE, WPARAM};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
+    ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationTogglePattern,
+    IUIAutomationTreeWalker, ToggleState_Off, ToggleState_On, UIA_ExpandCollapsePatternId,
+    UIA_InvokePatternId, UIA_IsExpandCollapsePatternAvailablePropertyId,
+    UIA_IsInvokePatternAvailablePropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsTogglePatternAvailablePropertyId, UIA_TogglePatternId,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetSystemMetrics, GetWindowLongW, GetWindowPlacement, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetWindowLongW, SetWindowPlacement,
+    ShowWindow, GWL_EXSTYLE, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_KEYDOWN, WM_KEYUP, WS_EX_TOOLWINDOW,
+};
+
+use crate::controller::ControllerError;
+
+const VK_ESCAPE: usize = 0x1B;
+const MAX_TREE_DEPTH: usize = 16;
+const MENU_WAIT_TIMEOUT: Duration = Duration::from_millis(1_500);
+const POST_TOGGLE_WAIT_TIMEOUT: Duration = Duration::from_millis(400);
+const POLL_SLICE: Duration = Duration::from_millis(30);
+const REVEAL_SETTLE_TIMEOUT: Duration = Duration::from_millis(300);
+const REVEAL_POST_DELAY: Duration = Duration::from_millis(100);
+
+const REDACTED_SUBTREE_IDS: &[&str] = &["CaptionsScrollViewer"];
+const REDACTED_NODE_IDS: &[&str] = &["CaptionsTextBlock", "ReadyToCaptionTextBlock"];
+
+const SETTINGS_AID: &str = "SettingsButton";
+const SETTINGS_NAMES: &[&str] = &["설정", "Settings"];
+
+const PREFERENCES_AID: &str = "PreferencesButton";
+const PREFERENCES_NAMES: &[&str] = &["기본 설정", "Preferences"];
+
+const MICROPHONE_AID: &str = "MicrophoneMenuFlyoutItem";
+const MICROPHONE_NAMES: &[&str] = &["마이크 오디오 포함", "Include microphone audio"];
+
+const MICROPHONE_ERROR_TIP_AID: &str = "MicrophoneErrorTip";
+
+/// Temporary reveal strategy when the Live Captions window is hidden/minimized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RevealStrategy {
+    #[allow(dead_code)]
+    Restore,
+    #[default]
+    Offscreen,
+}
+
+/// Default hidden-window reveal strategy selected by P-1 empirical measurement.
+pub(crate) const DEFAULT_REVEAL_STRATEGY: RevealStrategy = RevealStrategy::Offscreen;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToggleVal {
+    Off,
+    On,
+    Indeterminate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpandVal {
+    Collapsed,
+    Expanded,
+    PartiallyExpanded,
+    LeafNode,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MenuNode {
+    automation_id: String,
+    name: String,
+    is_offscreen: bool,
+    has_invoke: bool,
+    expand: Option<ExpandVal>,
+    toggle: Option<ToggleVal>,
+    children: Vec<MenuNode>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MenuSnapshot {
+    main: MenuNode,
+    popups: Vec<MenuNode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MatchTier {
+    ExactAutomationId = 0,
+    ExactName = 1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionKind {
+    Invoke,
+    Expand,
+    Toggle,
+}
+
+#[derive(Debug, Clone)]
+struct Locator {
+    popup_index: Option<usize>,
+    child_indices: Vec<usize>,
+    tier: MatchTier,
+    action: ActionKind,
+}
+
+struct TargetSpec<'a> {
+    aid: &'a str,
+    names: &'a [&'a str],
+    action: ActionKind,
+}
+
+const SETTINGS_SPEC: TargetSpec<'static> = TargetSpec {
+    aid: SETTINGS_AID,
+    names: SETTINGS_NAMES,
+    action: ActionKind::Invoke,
+};
+
+const PREFERENCES_SPEC: TargetSpec<'static> = TargetSpec {
+    aid: PREFERENCES_AID,
+    names: PREFERENCES_NAMES,
+    action: ActionKind::Expand,
+};
+
+const MICROPHONE_SPEC: TargetSpec<'static> = TargetSpec {
+    aid: MICROPHONE_AID,
+    names: MICROPHONE_NAMES,
+    action: ActionKind::Toggle,
+};
+
+trait MenuBackend {
+    fn is_hidden(&self) -> bool;
+    fn reveal(&mut self, strategy: RevealStrategy) -> Result<(), ControllerError>;
+    fn rehide(&mut self, strategy: RevealStrategy);
+    fn snapshot(&mut self) -> Result<MenuSnapshot, ControllerError>;
+    fn activate(&mut self, locator: &Locator) -> Result<(), ControllerError>;
+    fn toggle(&mut self, locator: &Locator) -> Result<(), ControllerError>;
+    fn wait_until(
+        &mut self,
+        timeout: Duration,
+        pred: &mut dyn FnMut(&MenuSnapshot) -> bool,
+    ) -> Result<MenuSnapshot, ControllerError>;
+    fn close_menus(&mut self, depth: usize);
+}
+
+fn is_redacted_subtree(aid: &str) -> bool {
+    REDACTED_SUBTREE_IDS
+        .iter()
+        .any(|&id| id.eq_ignore_ascii_case(aid))
+}
+
+fn is_redacted_node(aid: &str) -> bool {
+    REDACTED_NODE_IDS
+        .iter()
+        .any(|&id| id.eq_ignore_ascii_case(aid))
+}
+
+fn find_target(snapshot: &MenuSnapshot, spec: &TargetSpec<'_>) -> Option<Locator> {
+    let mut best: Option<Locator> = None;
+    for (idx, popup) in snapshot.popups.iter().enumerate() {
+        let mut path = Vec::new();
+        search_rec(popup, Some(idx), spec, &mut path, &mut best);
+    }
+    let mut main_path = Vec::new();
+    search_rec(&snapshot.main, None, spec, &mut main_path, &mut best);
+    best
+}
+
+fn search_rec(
+    node: &MenuNode,
+    popup_index: Option<usize>,
+    spec: &TargetSpec<'_>,
+    path: &mut Vec<usize>,
+    best: &mut Option<Locator>,
+) {
+    if is_redacted_subtree(&node.automation_id) {
+        return;
+    }
+
+    if let Some(tier) = match_node(node, spec) {
+        if supports_action(node, spec.action) {
+            let is_better = best.as_ref().is_none_or(|cur| tier < cur.tier);
+            if is_better {
+                *best = Some(Locator {
+                    popup_index,
+                    child_indices: path.clone(),
+                    tier,
+                    action: spec.action,
+                });
+            }
+        }
+    }
+
+    for (idx, child) in node.children.iter().enumerate() {
+        path.push(idx);
+        search_rec(child, popup_index, spec, path, best);
+        path.pop();
+    }
+}
+
+fn match_node(node: &MenuNode, spec: &TargetSpec<'_>) -> Option<MatchTier> {
+    if is_redacted_node(&node.automation_id) {
+        return None;
+    }
+    if !node.automation_id.is_empty() && node.automation_id == spec.aid {
+        return Some(MatchTier::ExactAutomationId);
+    }
+    let trimmed = node.name.trim();
+    if !trimmed.is_empty() {
+        for &candidate in spec.names {
+            if trimmed == candidate || trimmed.eq_ignore_ascii_case(candidate) {
+                return Some(MatchTier::ExactName);
+            }
+        }
+    }
+    None
+}
+
+fn supports_action(node: &MenuNode, action: ActionKind) -> bool {
+    match action {
+        ActionKind::Invoke => node.has_invoke,
+        ActionKind::Expand => node.expand.is_some_and(|e| e != ExpandVal::LeafNode),
+        ActionKind::Toggle => node.toggle.is_some(),
+    }
+}
+
+fn resolve_node<'a>(snapshot: &'a MenuSnapshot, loc: &Locator) -> Option<&'a MenuNode> {
+    let mut cur = match loc.popup_index {
+        None => &snapshot.main,
+        Some(idx) => snapshot.popups.get(idx)?,
+    };
+    for &idx in &loc.child_indices {
+        cur = cur.children.get(idx)?;
+    }
+    Some(cur)
+}
+
+fn read_toggle(snapshot: &MenuSnapshot, loc: &Locator) -> Result<bool, ControllerError> {
+    let node = resolve_node(snapshot, loc).ok_or_else(|| {
+        ControllerError::Win32("MicrophoneMenuFlyoutItem locator no longer resolves".to_string())
+    })?;
+    match node.toggle {
+        Some(ToggleVal::On) => Ok(true),
+        Some(ToggleVal::Off) => Ok(false),
+        Some(ToggleVal::Indeterminate) => Err(ControllerError::Win32(
+            "MicrophoneMenuFlyoutItem ToggleState is Indeterminate".to_string(),
+        )),
+        None => Err(ControllerError::Win32(
+            "MicrophoneMenuFlyoutItem has no TogglePattern".to_string(),
+        )),
+    }
+}
+
+fn is_mic_error_tip_visible(snapshot: &MenuSnapshot) -> bool {
+    fn check(node: &MenuNode) -> bool {
+        if is_redacted_subtree(&node.automation_id) {
+            return false;
+        }
+        if node.automation_id == MICROPHONE_ERROR_TIP_AID && !node.is_offscreen {
+            return true;
+        }
+        node.children.iter().any(check)
+    }
+
+    check(&snapshot.main) || snapshot.popups.iter().any(check)
+}
+
+fn open_mic_item(
+    backend: &mut dyn MenuBackend,
+    wait_timeout: Duration,
+) -> Result<(MenuSnapshot, Locator, usize), (ControllerError, usize)> {
+    let mut depth = 0usize;
+    let mut snap = backend.snapshot().map_err(|e| (e, depth))?;
+
+    if let Some(loc) = find_target(&snap, &MICROPHONE_SPEC) {
+        return Ok((snap, loc, depth));
+    }
+
+    if find_target(&snap, &PREFERENCES_SPEC).is_none() {
+        let settings_loc = find_target(&snap, &SETTINGS_SPEC).ok_or_else(|| {
+            (
+                ControllerError::Win32("SettingsButton not found in Live Captions".to_string()),
+                depth,
+            )
+        })?;
+        backend.activate(&settings_loc).map_err(|e| (e, depth))?;
+        depth += 1;
+
+        snap = backend
+            .wait_until(wait_timeout, &mut |s| {
+                find_target(s, &PREFERENCES_SPEC).is_some()
+                    || find_target(s, &MICROPHONE_SPEC).is_some()
+            })
+            .map_err(|e| (e, depth))?;
+
+        if let Some(loc) = find_target(&snap, &MICROPHONE_SPEC) {
+            return Ok((snap, loc, depth));
+        }
+    }
+
+    let prefs_loc = find_target(&snap, &PREFERENCES_SPEC).ok_or_else(|| {
+        (
+            ControllerError::Win32(
+                "PreferencesButton not found after invoking SettingsButton".to_string(),
+            ),
+            depth,
+        )
+    })?;
+    backend.activate(&prefs_loc).map_err(|e| (e, depth))?;
+    depth += 1;
+
+    snap = backend
+        .wait_until(wait_timeout, &mut |s| {
+            find_target(s, &MICROPHONE_SPEC).is_some()
+        })
+        .map_err(|e| (e, depth))?;
+
+    let mic_loc = find_target(&snap, &MICROPHONE_SPEC).ok_or_else(|| {
+        (
+            ControllerError::Win32(
+                "MicrophoneMenuFlyoutItem not found after expanding PreferencesButton".to_string(),
+            ),
+            depth,
+        )
+    })?;
+
+    Ok((snap, mic_loc, depth))
+}
+
+fn read_include_microphone_with_backend(
+    backend: &mut dyn MenuBackend,
+    strategy: RevealStrategy,
+    wait_timeout: Duration,
+) -> Result<bool, ControllerError> {
+    let revealed = if backend.is_hidden() {
+        backend.reveal(strategy)?;
+        true
+    } else {
+        false
+    };
+
+    let result = match open_mic_item(backend, wait_timeout) {
+        Ok((snap, loc, depth)) => {
+            let val = read_toggle(&snap, &loc);
+            let tip_visible = is_mic_error_tip_visible(&snap);
+            if depth > 0 {
+                backend.close_menus(depth);
+            }
+            if tip_visible {
+                debug!("Live Captions MicrophoneErrorTip observed visible during mic read");
+            }
+            val
+        }
+        Err((err, depth)) => {
+            if depth > 0 {
+                backend.close_menus(depth);
+            }
+            Err(err)
+        }
+    };
+
+    if revealed {
+        backend.rehide(strategy);
+    }
+    result
+}
+
+fn set_include_microphone_with_backend(
+    backend: &mut dyn MenuBackend,
+    desired: bool,
+    strategy: RevealStrategy,
+    wait_timeout: Duration,
+) -> Result<(), ControllerError> {
+    let revealed = if backend.is_hidden() {
+        backend.reveal(strategy)?;
+        true
+    } else {
+        false
+    };
+
+    let result = set_revealed(backend, desired, wait_timeout);
+
+    if revealed {
+        backend.rehide(strategy);
+    }
+    result
+}
+
+fn set_revealed(
+    backend: &mut dyn MenuBackend,
+    desired: bool,
+    wait_timeout: Duration,
+) -> Result<(), ControllerError> {
+    let (snap, loc, depth) = match open_mic_item(backend, wait_timeout) {
+        Ok(v) => v,
+        Err((err, d)) => {
+            if d > 0 {
+                backend.close_menus(d);
+            }
+            return Err(err);
+        }
+    };
+
+    let before = match read_toggle(&snap, &loc) {
+        Ok(v) => v,
+        Err(err) => {
+            if depth > 0 {
+                backend.close_menus(depth);
+            }
+            return Err(err);
+        }
+    };
+
+    if before == desired {
+        if depth > 0 {
+            backend.close_menus(depth);
+        }
+        return Ok(());
+    }
+
+    if let Err(err) = backend.toggle(&loc) {
+        if depth > 0 {
+            backend.close_menus(depth);
+        }
+        return Err(err);
+    }
+
+    let post_snap = match backend.wait_until(wait_timeout.min(POST_TOGGLE_WAIT_TIMEOUT), &mut |s| {
+        match find_target(s, &MICROPHONE_SPEC) {
+            Some(l) => read_toggle(s, &l).is_ok_and(|v| v == desired),
+            None => true,
+        }
+    }) {
+        Ok(s) => s,
+        Err(err) => {
+            if depth > 0 {
+                backend.close_menus(depth);
+            }
+            return Err(err);
+        }
+    };
+
+    let (after, tip_visible, final_depth) =
+        if let Some(after_loc) = find_target(&post_snap, &MICROPHONE_SPEC) {
+            let val = match read_toggle(&post_snap, &after_loc) {
+                Ok(v) => v,
+                Err(err) => {
+                    if depth > 0 {
+                        backend.close_menus(depth);
+                    }
+                    return Err(err);
+                }
+            };
+            (val, is_mic_error_tip_visible(&post_snap), depth)
+        } else {
+            // Flyout auto-closed on toggle: reopen once to verify the toggled state.
+            match open_mic_item(backend, wait_timeout) {
+                Ok((verify_snap, verify_loc, verify_depth)) => {
+                    let val = match read_toggle(&verify_snap, &verify_loc) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            if verify_depth > 0 {
+                                backend.close_menus(verify_depth);
+                            }
+                            return Err(err);
+                        }
+                    };
+                    (val, is_mic_error_tip_visible(&verify_snap), verify_depth)
+                }
+                Err((err, verify_depth)) => {
+                    if verify_depth > 0 {
+                        backend.close_menus(verify_depth);
+                    }
+                    return Err(err);
+                }
+            }
+        };
+
+    if final_depth > 0 {
+        backend.close_menus(final_depth);
+    }
+
+    if tip_visible {
+        debug!("Live Captions MicrophoneErrorTip observed visible after mic toggle");
+    }
+
+    if after != desired {
+        return Err(ControllerError::Win32(format!(
+            "Live Captions microphone toggle verification mismatch: expected {desired}, got {after}"
+        )));
+    }
+
+    Ok(())
+}
+
+/// Public crate-internal entry point for [`crate::LiveCaptionsController::include_microphone`].
+pub(crate) fn win32_include_microphone(
+    hwnd: HWND,
+    hid_window: bool,
+) -> Result<bool, ControllerError> {
+    let mut backend = Win32MenuBackend::attach(hwnd, hid_window)?;
+    read_include_microphone_with_backend(&mut backend, DEFAULT_REVEAL_STRATEGY, MENU_WAIT_TIMEOUT)
+}
+
+/// Public crate-internal entry point for [`crate::LiveCaptionsController::set_include_microphone`].
+pub(crate) fn win32_set_include_microphone(
+    hwnd: HWND,
+    hid_window: bool,
+    on: bool,
+) -> Result<(), ControllerError> {
+    let mut backend = Win32MenuBackend::attach(hwnd, hid_window)?;
+    set_include_microphone_with_backend(
+        &mut backend,
+        on,
+        DEFAULT_REVEAL_STRATEGY,
+        MENU_WAIT_TIMEOUT,
+    )
+}
+
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init_mta() -> Result<Self, ControllerError> {
+        // SAFETY: Initializes COM MTA on this thread; `S_OK`/`S_FALSE` must pair with
+        // `CoUninitialize`, whereas `RPC_E_CHANGED_MODE` indicates COM is already initialized
+        // in another apartment and must not be uninitialized by us.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(ControllerError::Win32(format!(
+                "CoInitializeEx failed: {hr:?}"
+            )))
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Paired 1:1 with successful `CoInitializeEx` on the same thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+struct SavedReveal {
+    ex_style: i32,
+    placement: Option<WINDOWPLACEMENT>,
+}
+
+struct CapturedNode {
+    element: IUIAutomationElement,
+    children: Vec<CapturedNode>,
+}
+
+struct Win32MenuBackend {
+    _com: ComGuard,
+    automation: IUIAutomation,
+    walker: IUIAutomationTreeWalker,
+    hwnd: HWND,
+    pid: u32,
+    hid_window: bool,
+    saved_reveal: Option<SavedReveal>,
+    last_main: Option<CapturedNode>,
+    last_popups: Vec<CapturedNode>,
+    expanded: Vec<IUIAutomationElement>,
+}
+
+impl Win32MenuBackend {
+    fn attach(hwnd: HWND, hid_window: bool) -> Result<Self, ControllerError> {
+        if !is_hwnd_alive(hwnd) {
+            return Err(ControllerError::Win32(
+                "LiveCaptionsDesktopWindow is no longer valid".to_string(),
+            ));
+        }
+        let pid = window_pid(hwnd);
+        if pid == 0 {
+            return Err(ControllerError::Win32(
+                "failed to query ProcessId of LiveCaptionsDesktopWindow".to_string(),
+            ));
+        }
+        let com = ComGuard::init_mta()?;
+        // SAFETY: COM is active on this thread; `CUIAutomation` is a standard Windows class.
+        let automation: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.map_err(
+                |e| ControllerError::Win32(format!("CoCreateInstance(CUIAutomation): {e}")),
+            )?;
+        // SAFETY: `automation` is a valid `IUIAutomation` COM pointer.
+        let walker = unsafe { automation.RawViewWalker() }
+            .map_err(|e| ControllerError::Win32(format!("RawViewWalker: {e}")))?;
+
+        Ok(Self {
+            _com: com,
+            automation,
+            walker,
+            hwnd,
+            pid,
+            hid_window,
+            saved_reveal: None,
+            last_main: None,
+            last_popups: Vec::new(),
+            expanded: Vec::new(),
+        })
+    }
+
+    fn resolve_live(&self, loc: &Locator) -> Result<IUIAutomationElement, ControllerError> {
+        let mut cur = match loc.popup_index {
+            None => self.last_main.as_ref().ok_or_else(|| {
+                ControllerError::Win32("no Live Captions main tree snapshot available".to_string())
+            })?,
+            Some(idx) => self
+                .last_popups
+                .get(idx)
+                .ok_or_else(|| ControllerError::Win32(format!("popup index {idx} out of range")))?,
+        };
+        for &idx in &loc.child_indices {
+            cur = cur
+                .children
+                .get(idx)
+                .ok_or_else(|| ControllerError::Win32(format!("child index {idx} out of range")))?;
+        }
+        Ok(cur.element.clone())
+    }
+}
+
+impl MenuBackend for Win32MenuBackend {
+    fn is_hidden(&self) -> bool {
+        if !is_hwnd_alive(self.hwnd) {
+            return false;
+        }
+        // SAFETY: `IsIconic` safely inspects minimized state on a live HWND.
+        self.hid_window || unsafe { IsIconic(self.hwnd).as_bool() }
+    }
+
+    fn reveal(&mut self, strategy: RevealStrategy) -> Result<(), ControllerError> {
+        if !is_hwnd_alive(self.hwnd) {
+            return Err(ControllerError::Win32(
+                "LiveCaptionsDesktopWindow is no longer valid".to_string(),
+            ));
+        }
+        // SAFETY: `self.hwnd` was verified alive above.
+        let ex_style = unsafe { GetWindowLongW(self.hwnd, GWL_EXSTYLE) };
+        let placement = get_window_placement(self.hwnd);
+        self.saved_reveal = Some(SavedReveal {
+            ex_style,
+            placement,
+        });
+
+        match strategy {
+            RevealStrategy::Restore => {
+                // SAFETY: Non-activating restore (`SW_SHOWNOACTIVATE`) preserves foreground focus.
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+            RevealStrategy::Offscreen => {
+                if let Some(mut wp) = placement {
+                    let w = (wp.rcNormalPosition.right - wp.rcNormalPosition.left).max(400);
+                    let h = (wp.rcNormalPosition.bottom - wp.rcNormalPosition.top).max(160);
+                    // SAFETY: `GetSystemMetrics` safely queries virtual desktop origin.
+                    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+                    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+                    let off_x = vx.saturating_sub(w).saturating_sub(500);
+                    let off_y = vy.saturating_sub(h).saturating_sub(500);
+                    wp.rcNormalPosition = RECT {
+                        left: off_x,
+                        top: off_y,
+                        right: off_x + w,
+                        bottom: off_y + h,
+                    };
+                    wp.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+                    // SAFETY: Atomic non-activating offscreen placement avoids on-screen flash.
+                    unsafe {
+                        let _ = SetWindowPlacement(self.hwnd, &wp);
+                    }
+                } else {
+                    // SAFETY: Fallback non-activating restore when placement is unavailable.
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                    }
+                }
+            }
+        }
+
+        let deadline = Instant::now() + REVEAL_SETTLE_TIMEOUT;
+        while Instant::now() < deadline {
+            // SAFETY: `IsIconic` safely inspects minimized state.
+            if !unsafe { IsIconic(self.hwnd).as_bool() } {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(REVEAL_POST_DELAY);
+        Ok(())
+    }
+
+    fn rehide(&mut self, strategy: RevealStrategy) {
+        let Some(saved) = self.saved_reveal.take() else {
+            return;
+        };
+        if !is_hwnd_alive(self.hwnd) {
+            return;
+        }
+        let target_ex_style = if self.hid_window {
+            saved.ex_style | WS_EX_TOOLWINDOW.0 as i32
+        } else {
+            saved.ex_style
+        };
+        // SAFETY: Re-applies minimized + tool-window hidden state without stealing focus.
+        unsafe {
+            match strategy {
+                RevealStrategy::Restore => {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
+                }
+                RevealStrategy::Offscreen => {
+                    if let Some(mut wp) = saved.placement {
+                        wp.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+                        let _ = SetWindowPlacement(self.hwnd, &wp);
+                    } else {
+                        let _ = ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
+                    }
+                }
+            }
+            SetWindowLongW(self.hwnd, GWL_EXSTYLE, target_ex_style);
+        }
+    }
+
+    fn snapshot(&mut self) -> Result<MenuSnapshot, ControllerError> {
+        if !is_hwnd_alive(self.hwnd) {
+            return Err(ControllerError::Win32(
+                "LiveCaptionsDesktopWindow is no longer valid".to_string(),
+            ));
+        }
+        // SAFETY: `self.automation` is valid and `self.hwnd` was verified alive.
+        let main_elem = unsafe { self.automation.ElementFromHandle(self.hwnd) }
+            .map_err(|e| ControllerError::Win32(format!("ElementFromHandle(main): {e}")))?;
+        let (main, main_cap) = walk_element(&self.walker, main_elem, 0, false);
+
+        let popup_hwnds = find_same_pid_popups(self.pid, self.hwnd);
+        let mut popups = Vec::new();
+        let mut popup_caps = Vec::new();
+        for phwnd in popup_hwnds {
+            // SAFETY: `self.automation` is valid and `phwnd` was enumerated as visible.
+            if let Ok(elem) = unsafe { self.automation.ElementFromHandle(phwnd) } {
+                let (node, cap) = walk_element(&self.walker, elem, 0, false);
+                popups.push(node);
+                popup_caps.push(cap);
+            }
+        }
+
+        self.last_main = Some(main_cap);
+        self.last_popups = popup_caps;
+        Ok(MenuSnapshot { main, popups })
+    }
+
+    fn activate(&mut self, locator: &Locator) -> Result<(), ControllerError> {
+        let elem = self.resolve_live(locator)?;
+        match locator.action {
+            ActionKind::Invoke => {
+                // SAFETY: Valid COM UIA element advertising InvokePattern.
+                let unk = unsafe { elem.GetCurrentPattern(UIA_InvokePatternId) }.map_err(|e| {
+                    ControllerError::Win32(format!("GetCurrentPattern(Invoke): {e}"))
+                })?;
+                let pat: IUIAutomationInvokePattern = unk.cast().map_err(|e| {
+                    ControllerError::Win32(format!("cast IUIAutomationInvokePattern: {e}"))
+                })?;
+                // SAFETY: Valid `IUIAutomationInvokePattern` COM interface.
+                unsafe { pat.Invoke() }
+                    .map_err(|e| ControllerError::Win32(format!("Invoke(): {e}")))?;
+            }
+            ActionKind::Expand => {
+                // SAFETY: Valid COM UIA element advertising ExpandCollapsePattern.
+                let unk = unsafe { elem.GetCurrentPattern(UIA_ExpandCollapsePatternId) }.map_err(
+                    |e| ControllerError::Win32(format!("GetCurrentPattern(ExpandCollapse): {e}")),
+                )?;
+                let pat: IUIAutomationExpandCollapsePattern = unk.cast().map_err(|e| {
+                    ControllerError::Win32(format!("cast IUIAutomationExpandCollapsePattern: {e}"))
+                })?;
+                // SAFETY: Valid `IUIAutomationExpandCollapsePattern` COM interface.
+                unsafe { pat.Expand() }
+                    .map_err(|e| ControllerError::Win32(format!("Expand(): {e}")))?;
+                self.expanded.push(elem);
+            }
+            ActionKind::Toggle => {
+                return self.toggle(locator);
+            }
+        }
+        Ok(())
+    }
+
+    fn toggle(&mut self, locator: &Locator) -> Result<(), ControllerError> {
+        let elem = self.resolve_live(locator)?;
+        // SAFETY: Valid COM UIA element advertising TogglePattern.
+        let unk = unsafe { elem.GetCurrentPattern(UIA_TogglePatternId) }
+            .map_err(|e| ControllerError::Win32(format!("GetCurrentPattern(Toggle): {e}")))?;
+        let pat: IUIAutomationTogglePattern = unk
+            .cast()
+            .map_err(|e| ControllerError::Win32(format!("cast IUIAutomationTogglePattern: {e}")))?;
+        // SAFETY: Valid `IUIAutomationTogglePattern` COM interface.
+        unsafe { pat.Toggle() }.map_err(|e| ControllerError::Win32(format!("Toggle(): {e}")))
+    }
+
+    fn wait_until(
+        &mut self,
+        timeout: Duration,
+        pred: &mut dyn FnMut(&MenuSnapshot) -> bool,
+    ) -> Result<MenuSnapshot, ControllerError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let snap = self.snapshot()?;
+            if pred(&snap) || Instant::now() >= deadline {
+                return Ok(snap);
+            }
+            thread::sleep(POLL_SLICE);
+        }
+    }
+
+    fn close_menus(&mut self, depth: usize) {
+        for elem in self.expanded.drain(..).rev() {
+            // SAFETY: Best-effort Collapse on previously expanded UIA element.
+            if let Ok(unk) = unsafe { elem.GetCurrentPattern(UIA_ExpandCollapsePatternId) } {
+                if let Ok(pat) = unk.cast::<IUIAutomationExpandCollapsePattern>() {
+                    unsafe {
+                        let _ = pat.Collapse();
+                    }
+                }
+            }
+        }
+
+        let rounds = depth.saturating_add(1);
+        for _ in 0..rounds {
+            let popups = find_same_pid_popups(self.pid, self.hwnd);
+            for phwnd in &popups {
+                send_escape(*phwnd);
+            }
+            send_escape(self.hwnd);
+            thread::sleep(Duration::from_millis(50));
+            if find_same_pid_popups(self.pid, self.hwnd).is_empty() {
+                break;
+            }
+        }
+    }
+}
+
+fn walk_element(
+    walker: &IUIAutomationTreeWalker,
+    elem: IUIAutomationElement,
+    depth: usize,
+    under_redacted: bool,
+) -> (MenuNode, CapturedNode) {
+    // SAFETY: `elem` is a valid COM UIA element pointer.
+    let automation_id = unsafe { elem.CurrentAutomationId() }
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let in_redacted = under_redacted || is_redacted_subtree(&automation_id);
+
+    // Privacy guard: NEVER read caption text Name inside CaptionsScrollViewer or text blocks.
+    let name = if in_redacted || is_redacted_node(&automation_id) {
+        String::new()
+    } else {
+        // SAFETY: `elem` is a valid non-caption UIA element pointer.
+        unsafe { elem.CurrentName() }
+            .map(|b| b.to_string())
+            .unwrap_or_default()
+    };
+
+    let is_offscreen = read_bool_prop(&elem, UIA_IsOffscreenPropertyId).unwrap_or(false);
+    let has_invoke = if in_redacted {
+        false
+    } else {
+        read_bool_prop(&elem, UIA_IsInvokePatternAvailablePropertyId).unwrap_or(false)
+    };
+    let expand = if in_redacted {
+        None
+    } else {
+        read_expand_state(&elem)
+    };
+    let toggle = if in_redacted {
+        None
+    } else {
+        read_toggle_state(&elem)
+    };
+
+    let mut children = Vec::new();
+    let mut cap_children = Vec::new();
+    if !in_redacted && depth < MAX_TREE_DEPTH {
+        // SAFETY: `walker` and `elem` are valid UIA COM objects.
+        let mut child_opt = unsafe { walker.GetFirstChildElement(&elem) }.ok();
+        while let Some(child) = child_opt {
+            // SAFETY: `walker` and `child` are valid UIA COM objects.
+            let next = unsafe { walker.GetNextSiblingElement(&child) }.ok();
+            let (child_node, child_cap) = walk_element(walker, child, depth + 1, false);
+            children.push(child_node);
+            cap_children.push(child_cap);
+            child_opt = next;
+        }
+    }
+
+    let node = MenuNode {
+        automation_id,
+        name,
+        is_offscreen,
+        has_invoke,
+        expand,
+        toggle,
+        children,
+    };
+    let cap = CapturedNode {
+        element: elem,
+        children: cap_children,
+    };
+    (node, cap)
+}
+
+fn read_expand_state(elem: &IUIAutomationElement) -> Option<ExpandVal> {
+    if !read_bool_prop(elem, UIA_IsExpandCollapsePatternAvailablePropertyId).unwrap_or(false) {
+        return None;
+    }
+    // SAFETY: Element advertises ExpandCollapsePattern availability.
+    let unk = unsafe { elem.GetCurrentPattern(UIA_ExpandCollapsePatternId) }.ok()?;
+    let pat: IUIAutomationExpandCollapsePattern = unk.cast().ok()?;
+    // SAFETY: Valid `IUIAutomationExpandCollapsePattern` COM interface.
+    let state = unsafe { pat.CurrentExpandCollapseState() }.ok()?;
+    if state == ExpandCollapseState_Collapsed {
+        Some(ExpandVal::Collapsed)
+    } else if state == ExpandCollapseState_Expanded {
+        Some(ExpandVal::Expanded)
+    } else if state == ExpandCollapseState_PartiallyExpanded {
+        Some(ExpandVal::PartiallyExpanded)
+    } else {
+        Some(ExpandVal::LeafNode)
+    }
+}
+
+fn read_toggle_state(elem: &IUIAutomationElement) -> Option<ToggleVal> {
+    if !read_bool_prop(elem, UIA_IsTogglePatternAvailablePropertyId).unwrap_or(false) {
+        return None;
+    }
+    // SAFETY: Element advertises TogglePattern availability.
+    let unk = unsafe { elem.GetCurrentPattern(UIA_TogglePatternId) }.ok()?;
+    let pat: IUIAutomationTogglePattern = unk.cast().ok()?;
+    // SAFETY: Valid `IUIAutomationTogglePattern` COM interface.
+    let state = unsafe { pat.CurrentToggleState() }.ok()?;
+    if state == ToggleState_On {
+        Some(ToggleVal::On)
+    } else if state == ToggleState_Off {
+        Some(ToggleVal::Off)
+    } else {
+        Some(ToggleVal::Indeterminate)
+    }
+}
+
+fn read_bool_prop(
+    elem: &IUIAutomationElement,
+    prop_id: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
+) -> Option<bool> {
+    // SAFETY: `elem` is a valid COM UIA element pointer.
+    let variant = unsafe { elem.GetCurrentPropertyValue(prop_id) }.ok()?;
+    bool::try_from(&variant).ok()
+}
+
+fn get_window_placement(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
+    let mut wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `wp` is initialized with its exact byte size as required by Win32.
+    unsafe { GetWindowPlacement(hwnd, &mut wp) }
+        .ok()
+        .map(|()| wp)
+}
+
+fn send_escape(hwnd: HWND) {
+    if !is_hwnd_alive(hwnd) {
+        return;
+    }
+    let vk = WPARAM(VK_ESCAPE);
+    // SAFETY: Posting WM_KEYDOWN / WM_KEYUP for VK_ESCAPE to a live HWND owned by LiveCaptions.
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, vk, LPARAM(0));
+        let _ = PostMessageW(Some(hwnd), WM_KEYUP, vk, LPARAM(0));
+    }
+}
+
+fn is_hwnd_alive(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    // SAFETY: `IsWindow` safely validates any HWND without side effects.
+    unsafe { IsWindow(Some(hwnd)).as_bool() }
+}
+
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a valid stack output pointer.
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+struct EnumPopupsCtx {
+    target_pid: u32,
+    main_hwnd: HWND,
+    popups: Vec<HWND>,
+}
+
+fn find_same_pid_popups(pid: u32, main_hwnd: HWND) -> Vec<HWND> {
+    let mut ctx = EnumPopupsCtx {
+        target_pid: pid,
+        main_hwnd,
+        popups: Vec::new(),
+    };
+    let lparam = LPARAM((&mut ctx as *mut EnumPopupsCtx) as isize);
+    // SAFETY: `enum_popups_proc` accesses `ctx` only during synchronous `EnumWindows`.
+    unsafe {
+        let _ = EnumWindows(Some(enum_popups_proc), lparam);
+    }
+    ctx.popups
+}
+
+unsafe extern "system" fn enum_popups_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if lparam.0 == 0 {
+        return BOOL(0);
+    }
+    // SAFETY: `lparam` points to a valid `EnumPopupsCtx` owned by `find_same_pid_popups`.
+    let ctx = unsafe { &mut *(lparam.0 as *mut EnumPopupsCtx) };
+    if hwnd != ctx.main_hwnd
+        && window_pid(hwnd) == ctx.target_pid
+        // SAFETY: `IsWindowVisible` safely inspects visibility of an enumerated HWND.
+        && unsafe { IsWindowVisible(hwnd).as_bool() }
+    {
+        ctx.popups.push(hwnd);
+    }
+    BOOL(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    enum Naming {
+        AutomationIds,
+        KoreanOnly,
+        EnglishOnly,
+    }
+
+    struct FakeMenuBackend {
+        naming: Naming,
+        hidden: bool,
+        stage: usize,
+        mic_on: bool,
+        auto_close_on_toggle: bool,
+        missing_prefs: bool,
+        toggle_calls: usize,
+        trace: Vec<String>,
+    }
+
+    impl FakeMenuBackend {
+        fn new(naming: Naming, hidden: bool, mic_on: bool) -> Self {
+            Self {
+                naming,
+                hidden,
+                stage: 0,
+                mic_on,
+                auto_close_on_toggle: true,
+                missing_prefs: false,
+                toggle_calls: 0,
+                trace: Vec::new(),
+            }
+        }
+
+        fn build(&self) -> MenuSnapshot {
+            let (set_aid, set_name, pref_aid, pref_name, mic_aid, mic_name) = match self.naming {
+                Naming::AutomationIds => (
+                    SETTINGS_AID,
+                    "설정",
+                    PREFERENCES_AID,
+                    "기본 설정",
+                    MICROPHONE_AID,
+                    "마이크 오디오 포함",
+                ),
+                Naming::KoreanOnly => ("", "설정", "", "기본 설정", "", "마이크 오디오 포함"),
+                Naming::EnglishOnly => (
+                    "",
+                    "Settings",
+                    "",
+                    "Preferences",
+                    "",
+                    "Include microphone audio",
+                ),
+            };
+
+            let main = MenuNode {
+                automation_id: String::new(),
+                name: "라이브 캡션".to_string(),
+                children: vec![
+                    MenuNode {
+                        automation_id: "CaptionsScrollViewer".to_string(),
+                        name: "SettingsButton".to_string(),
+                        has_invoke: true,
+                        ..Default::default()
+                    },
+                    MenuNode {
+                        automation_id: set_aid.to_string(),
+                        name: set_name.to_string(),
+                        has_invoke: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+
+            let mut popups = Vec::new();
+            if self.stage >= 1 && !self.missing_prefs {
+                popups.push(MenuNode {
+                    automation_id: "SettingsMenuFlyout".to_string(),
+                    children: vec![MenuNode {
+                        automation_id: pref_aid.to_string(),
+                        name: pref_name.to_string(),
+                        expand: Some(if self.stage >= 2 {
+                            ExpandVal::Expanded
+                        } else {
+                            ExpandVal::Collapsed
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+            }
+            if self.stage >= 2 {
+                popups.push(MenuNode {
+                    automation_id: "SettingsMenuFlyout".to_string(),
+                    children: vec![MenuNode {
+                        automation_id: mic_aid.to_string(),
+                        name: mic_name.to_string(),
+                        toggle: Some(if self.mic_on {
+                            ToggleVal::On
+                        } else {
+                            ToggleVal::Off
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+            }
+
+            MenuSnapshot { main, popups }
+        }
+    }
+
+    impl MenuBackend for FakeMenuBackend {
+        fn is_hidden(&self) -> bool {
+            self.hidden
+        }
+
+        fn reveal(&mut self, strategy: RevealStrategy) -> Result<(), ControllerError> {
+            self.trace.push(format!("reveal:{strategy:?}"));
+            self.hidden = false;
+            Ok(())
+        }
+
+        fn rehide(&mut self, strategy: RevealStrategy) {
+            self.trace.push(format!("rehide:{strategy:?}"));
+            self.hidden = true;
+        }
+
+        fn snapshot(&mut self) -> Result<MenuSnapshot, ControllerError> {
+            Ok(self.build())
+        }
+
+        fn activate(&mut self, locator: &Locator) -> Result<(), ControllerError> {
+            match locator.action {
+                ActionKind::Invoke => {
+                    self.trace.push("invoke".to_string());
+                    if self.stage < 1 {
+                        self.stage = 1;
+                    }
+                }
+                ActionKind::Expand => {
+                    self.trace.push("expand".to_string());
+                    if self.stage < 2 {
+                        self.stage = 2;
+                    }
+                }
+                ActionKind::Toggle => return self.toggle(locator),
+            }
+            Ok(())
+        }
+
+        fn toggle(&mut self, _locator: &Locator) -> Result<(), ControllerError> {
+            self.trace.push("toggle".to_string());
+            self.toggle_calls += 1;
+            self.mic_on = !self.mic_on;
+            if self.auto_close_on_toggle {
+                self.stage = 0;
+            }
+            Ok(())
+        }
+
+        fn wait_until(
+            &mut self,
+            _timeout: Duration,
+            pred: &mut dyn FnMut(&MenuSnapshot) -> bool,
+        ) -> Result<MenuSnapshot, ControllerError> {
+            let snap = self.build();
+            let _ = pred(&snap);
+            Ok(snap)
+        }
+
+        fn close_menus(&mut self, depth: usize) {
+            self.trace.push(format!("close:{depth}"));
+            self.stage = 0;
+        }
+    }
+
+    #[test]
+    fn cap1_reads_and_toggles_via_automation_id_korean_and_english_fallbacks() {
+        for naming in [
+            Naming::AutomationIds,
+            Naming::KoreanOnly,
+            Naming::EnglishOnly,
+        ] {
+            let mut backend = FakeMenuBackend::new(naming, false, false);
+            assert!(!read_include_microphone_with_backend(
+                &mut backend,
+                RevealStrategy::Restore,
+                Duration::from_millis(50)
+            )
+            .expect("read off"));
+            assert_eq!(backend.stage, 0);
+
+            set_include_microphone_with_backend(
+                &mut backend,
+                true,
+                RevealStrategy::Restore,
+                Duration::from_millis(50),
+            )
+            .expect("set on");
+            assert!(backend.mic_on);
+            assert_eq!(backend.toggle_calls, 1);
+            assert_eq!(backend.stage, 0);
+
+            // Already on -> no redundant Toggle().
+            set_include_microphone_with_backend(
+                &mut backend,
+                true,
+                RevealStrategy::Restore,
+                Duration::from_millis(50),
+            )
+            .expect("idempotent set on");
+            assert_eq!(backend.toggle_calls, 1);
+        }
+    }
+
+    #[test]
+    fn cap1_hidden_window_reveals_closes_menus_and_rehides_even_on_error() {
+        for strategy in [RevealStrategy::Restore, RevealStrategy::Offscreen] {
+            let mut ok = FakeMenuBackend::new(Naming::AutomationIds, true, false);
+            ok.auto_close_on_toggle = false;
+            set_include_microphone_with_backend(&mut ok, true, strategy, Duration::from_millis(50))
+                .expect("hidden set on");
+            assert!(ok.hidden);
+            assert_eq!(
+                ok.trace,
+                vec![
+                    format!("reveal:{strategy:?}"),
+                    "invoke".to_string(),
+                    "expand".to_string(),
+                    "toggle".to_string(),
+                    "close:2".to_string(),
+                    format!("rehide:{strategy:?}"),
+                ]
+            );
+
+            let mut err_b = FakeMenuBackend::new(Naming::AutomationIds, true, false);
+            err_b.missing_prefs = true;
+            let err = read_include_microphone_with_backend(
+                &mut err_b,
+                strategy,
+                Duration::from_millis(50),
+            )
+            .expect_err("missing prefs fails");
+            assert!(err.to_string().contains("PreferencesButton"));
+            assert!(err_b.hidden);
+            assert_eq!(
+                err_b.trace,
+                vec![
+                    format!("reveal:{strategy:?}"),
+                    "invoke".to_string(),
+                    "close:1".to_string(),
+                    format!("rehide:{strategy:?}"),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn cap1_default_reveal_strategy_is_offscreen() {
+        assert_eq!(DEFAULT_REVEAL_STRATEGY, RevealStrategy::Offscreen);
+        assert_eq!(RevealStrategy::default(), RevealStrategy::Offscreen);
+    }
+}
