@@ -2,12 +2,17 @@
 #![warn(missing_docs)]
 
 //! Audio capture (WASAPI loopback/microphone) and playback (`rodio` + `symphonia`)
-//! for the RTT terminal application.
+//! implementing the `rtt-session-core` audio traits (`session-plan.md` 4.3).
 
 pub mod convert;
 pub mod encoder;
 pub mod error;
 pub mod level;
+pub mod player;
+pub mod recorder;
 pub mod ring;
 pub mod timing;
 pub mod writer;
+
+pub use player::{is_supported_extension, RodioPlayer, SUPPORTED_EXTENSIONS};
+pub use recorder::WasapiRecorder;

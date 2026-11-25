@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use rtt_session_core::{AudioError, AudioErrorKind};
+
 /// Category of an audio subsystem failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InternalErrorKind {
@@ -52,3 +54,22 @@ impl fmt::Display for InternalError {
 }
 
 impl std::error::Error for InternalError {}
+
+impl From<InternalErrorKind> for AudioErrorKind {
+    fn from(kind: InternalErrorKind) -> Self {
+        match kind {
+            InternalErrorKind::NoDevice => Self::NoDevice,
+            InternalErrorKind::Unsupported => Self::Unsupported,
+            InternalErrorKind::Io => Self::Io,
+            InternalErrorKind::Backend => Self::Backend,
+            InternalErrorKind::Busy => Self::Busy,
+            InternalErrorKind::NotLoaded => Self::NotLoaded,
+        }
+    }
+}
+
+impl From<InternalError> for AudioError {
+    fn from(err: InternalError) -> Self {
+        Self::new(err.kind.into(), err.message)
+    }
+}

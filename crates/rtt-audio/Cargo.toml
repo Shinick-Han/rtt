@@ -12,3 +12,4 @@ hound.workspace = true
 log.workspace = true
 rodio.workspace = true
 rtrb.workspace = true
+rtt-session-core.workspace = true
