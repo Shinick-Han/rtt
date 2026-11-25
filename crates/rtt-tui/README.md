@@ -21,18 +21,18 @@ cargo run -p rtt-tui --release -- --theme auto
 - 표준 출력이 터미널(TTY)이 아닌 경우(파이프·리다이렉션) 화면에 들어가지 않고 한 줄 오류를 출력한 뒤 종료 코드 1로 종료한다.
 - 데이터 폴더(`%LOCALAPPDATA%\RTT` 또는 `RTT_DATA_DIR`), `config.json`, `usage.json`, `history\YYYY-MM-DD.jsonl`, `rtt.log`, `OPENAI_API_KEY` 규칙은 창 버전과 같다.
 
-### 오프라인 시연 예제 (`demo`)
+### 오프라인 시연 예제 (`tui-demo`)
 
 라이브 캡션·네트워크·데이터 폴더 없이 합성 문장으로 화면 동작을 확인한다.
 
 ```powershell
-cargo run -p rtt-tui --example demo
+cargo run -p rtt-tui --example tui-demo
 ```
 
 자동 종료 시간(밀리초)을 주면 지정 시간 후 정상 종료한다:
 
 ```powershell
-cargo run -p rtt-tui --release --example demo -- --exit-after-ms 60000
+cargo run -p rtt-tui --release --example tui-demo -- --exit-after-ms 60000
 ```
 
 ## 키 조작

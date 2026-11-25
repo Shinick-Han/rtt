@@ -1,4 +1,4 @@
-//! Offline synthetic [`SessionBackend`] implementation for `rtt-tui --example demo` and
+//! Offline synthetic [`SessionBackend`] implementation for `rtt-tui --example tui-demo` and
 //! deterministic S3b/M4 UI tests (docs/session-plan.md 5, docs/mic-plan.md MU-1..MU-9).
 //!
 //! Performs zero disk I/O, zero audio device access, and zero network calls.

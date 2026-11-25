@@ -34,17 +34,17 @@
 
 ```powershell
 # 1. 기본 대화형 장면 (상대·나·미확인 혼합 + 내 문장이 최신 + 마이크 전사 상태 줄)
-cargo run -p rtt-tui --example demo -- --theme dark
+cargo run -p rtt-tui --example tui-demo -- --theme dark
 
 # 2. 듀얼 트랙 녹음 상태 줄(● HH:MM:SS 상대 ▃▅▂ 나 ▂▁▁) + 정지 스냅샷(캡처용)
-cargo run -p rtt-tui --example demo -- --theme dark --recording --static
+cargo run -p rtt-tui --example tui-demo -- --theme dark --recording --static
 
 # 3. 밝은 테마 / plain 테마 확인
-cargo run -p rtt-tui --example demo -- --theme light --recording --static
-cargo run -p rtt-tui --example demo -- --theme plain --recording --static
+cargo run -p rtt-tui --example tui-demo -- --theme light --recording --static
+cargo run -p rtt-tui --example tui-demo -- --theme plain --recording --static
 
 # 4. 마이크 끔(기존 비대화형 화면과 동일 확인)
-cargo run -p rtt-tui --example demo -- --theme dark --mic off
+cargo run -p rtt-tui --example tui-demo -- --theme dark --mic off
 ```
 
 - 실행 중 키 확인: `F9`(마이크 모드 순환), `F2`(녹음 토글), `Tab`(세션 화면 → `대화형 시연 세션` `Enter`로 재생 화면 MU-5 확인), 창 폭 40 미만으로 줄여 좁은 창(100% 폭 오른쪽 정렬) 확인.
@@ -75,3 +75,10 @@ cargo run -p rtt-tui --example demo -- --theme dark --mic off
 
 - **미검증**: 실제 Windows Terminal 창에서 `demo` 육안 캡처 확인(오케스트레이터 확인 예정).
 - **미검증**: 실제 `WasapiActivityMeter`·`SessionController::with_mic_recorder`·`LiveCaptionsSource::with_mic_switch` 조립(M5 범위).
+
+## 6. R5 — example 이름 충돌 해결 (`demo` → `tui-demo`)
+
+- `crates/rtt-tui/examples/demo.rs`를 `crates/rtt-tui/examples/tui-demo.rs`로 변경해 `rtt-ui`의 `demo` 예제와의 출력 파일 충돌(`output filename collision` / `LNK1104`)을 제거함(`rtt-ui` 미수정).
+- `docs/tui-plan.md`, `docs/tasks/W6-session.md`, `crates/rtt-tui/README.md`, `crates/rtt-tui/src/fake_backend.rs`, 본 보고서 2절의 실행 명령을 `--example tui-demo`로 갱신함.
+- 검증: `scripts\check.ps1` 통과 (**305 passed / 0 failed / 6 ignored**), 전체 출력에 `"output filename collision"` **0건** 확인.
+
