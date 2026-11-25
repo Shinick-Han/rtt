@@ -1,15 +1,17 @@
 //! Headless engine assembly connecting `rtt-store`, `rtt-llm`, `rtt-pipeline`,
 //! and a [`CaptionSource`] (T0.7–T0.10).
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rtt_core::{
-    CaptionEvent, CaptionSink, CaptionSource, Clock, Config, ReplySuggester, StopToken,
-    SystemClock, Timestamp, Translator, UiCommand, UiCommandSink, UiSink,
+    CaptionEvent, CaptionSink, CaptionSource, Clock, Config, Phase, ReplySuggester, SentenceId,
+    SentenceUpdate, StopToken, SystemClock, Timestamp, Translator, UiCommand, UiCommandSink,
+    UiSink,
 };
 use rtt_llm::{KeySource, OpenAiClient};
 use rtt_pipeline::{spawn_pipeline, spawn_pipeline_gated, PipelineDeps, PipelineHandle};
@@ -99,16 +101,23 @@ pub type CaptionSourceFactory = Box<dyn Fn() -> Box<dyn CaptionSource> + Send>;
 struct ActiveCaptionSource {
     stop: StopToken,
     gate_stopped: Arc<AtomicBool>,
+    open_sentences: Arc<Mutex<BTreeMap<SentenceId, SentenceUpdate>>>,
     thread: GuardedThread,
 }
 
 impl ActiveCaptionSource {
-    fn stop_and_join(self) -> ThreadExit {
+    fn stop_and_join(self) -> (ThreadExit, Vec<SentenceUpdate>) {
         // G-5: Mark intentional gate stop BEFORE signalling StopToken so any trailing
         // Lost/Unavailable status emitted during source teardown is suppressed.
         self.gate_stopped.store(true, Ordering::Release);
         self.stop.stop();
-        self.thread.join()
+        let exit = self.thread.join();
+        let remaining_open = self
+            .open_sentences
+            .lock()
+            .map(|mut map| std::mem::take(&mut *map).into_values().collect())
+            .unwrap_or_default();
+        (exit, remaining_open)
     }
 }
 
@@ -300,6 +309,7 @@ fn run_caption_gate_loop(
     debounce: Duration,
 ) {
     let mut active: Option<ActiveCaptionSource> = None;
+    let max_emitted_id = Arc::new(AtomicU64::new(0));
 
     loop {
         if global_stop.is_stopped() {
@@ -310,17 +320,23 @@ fn run_caption_gate_loop(
             GateAction::Shutdown => break,
             GateAction::Start => {
                 if active.is_none() && !global_stop.is_stopped() {
+                    let run_id_offset = max_emitted_id.load(Ordering::Acquire);
                     active = start_gated_caption_source(
                         make_source.as_ref(),
                         &shared_caption_sink,
                         &ui_sink,
                         &global_stop,
+                        run_id_offset,
+                        Arc::clone(&max_emitted_id),
                     );
                 }
             }
             GateAction::Stop => {
                 if let Some(running) = active.take() {
-                    let exit = running.stop_and_join();
+                    let (exit, remaining_open) = running.stop_and_join();
+                    if !global_stop.is_stopped() {
+                        close_remaining_open_sentences(&shared_caption_sink, remaining_open);
+                    }
                     log::info!(
                         target: "rtt_app::captions",
                         "gated caption source stopped (exit={:?})",
@@ -332,7 +348,7 @@ fn run_caption_gate_loop(
     }
 
     if let Some(running) = active.take() {
-        let exit = running.stop_and_join();
+        let (exit, _remaining_open) = running.stop_and_join();
         log::info!(
             target: "rtt_app::captions",
             "gated caption source joined on shutdown (exit={:?})",
@@ -341,19 +357,41 @@ fn run_caption_gate_loop(
     }
 }
 
+fn close_remaining_open_sentences(
+    shared_caption_sink: &Arc<Mutex<CaptionSink>>,
+    remaining_open: Vec<SentenceUpdate>,
+) {
+    if remaining_open.is_empty() {
+        return;
+    }
+    if let Ok(sink) = shared_caption_sink.lock() {
+        for mut update in remaining_open {
+            if update.text.trim().is_empty() {
+                continue;
+            }
+            update.phase = Phase::Closed;
+            sink(CaptionEvent::Sentence(update));
+        }
+    }
+}
+
 fn start_gated_caption_source(
     make_source: &(dyn Fn() -> Box<dyn CaptionSource> + Send),
     shared_caption_sink: &Arc<Mutex<CaptionSink>>,
     ui_sink: &Arc<dyn UiSink>,
     global_stop: &StopToken,
+    run_id_offset: u64,
+    max_emitted_id: Arc<AtomicU64>,
 ) -> Option<ActiveCaptionSource> {
     let source = make_source();
     let source_stop = StopToken::new();
     let gate_stopped = Arc::new(AtomicBool::new(false));
+    let open_sentences = Arc::new(Mutex::new(BTreeMap::<SentenceId, SentenceUpdate>::new()));
 
     let sink_target = Arc::clone(shared_caption_sink);
     let sink_gate_stopped = Arc::clone(&gate_stopped);
     let sink_global_stop = global_stop.clone();
+    let sink_open_sentences = Arc::clone(&open_sentences);
 
     let filtered_sink: CaptionSink = Box::new(move |event: CaptionEvent| {
         // G-5: Intentional gate stop or shutdown is not a source failure; suppress
@@ -361,9 +399,31 @@ fn start_gated_caption_source(
         if sink_gate_stopped.load(Ordering::Acquire) || sink_global_stop.is_stopped() {
             return;
         }
-        if let CaptionEvent::Status(ref status) = event {
-            log::info!(target: "rtt_app::captions", "SourceStatus::{status:?}");
-        }
+        let event = match event {
+            CaptionEvent::Status(ref status) => {
+                log::info!(target: "rtt_app::captions", "SourceStatus::{status:?}");
+                event
+            }
+            CaptionEvent::Sentence(mut update) => {
+                // R1-2: Remap per-run sentence IDs by adding the highest ID emitted by prior
+                // runs so IDs never collide inside the pipeline or UI during one app session.
+                let remapped_raw = run_id_offset.saturating_add(update.id.0);
+                update.id = SentenceId(remapped_raw);
+                max_emitted_id.fetch_max(remapped_raw, Ordering::AcqRel);
+
+                if let Ok(mut open) = sink_open_sentences.lock() {
+                    match update.phase {
+                        Phase::Open => {
+                            open.insert(update.id, update.clone());
+                        }
+                        Phase::Closed => {
+                            open.remove(&update.id);
+                        }
+                    }
+                }
+                CaptionEvent::Sentence(update)
+            }
+        };
         if let Ok(sink) = sink_target.lock() {
             sink(event);
         }
@@ -376,6 +436,7 @@ fn start_gated_caption_source(
         Ok(thread) => Some(ActiveCaptionSource {
             stop: source_stop,
             gate_stopped,
+            open_sentences,
             thread,
         }),
         Err(err) => {

@@ -223,7 +223,8 @@ fn g3_g4_g5_toggle_captions_recreates_source_stops_within_500ms_and_suppresses_e
             instance_id: id,
             started: Arc::clone(&started_ref),
             exited: Arc::clone(&exited_ref),
-            emit_sentence: Some((id as u64, format!("Sentence from run {id}."))),
+            // Real caption sources restart raw IDs at 1 on each run; R1-2 offsets run 2 to SentenceId(2).
+            emit_sentence: Some((1, format!("Sentence from run {id}."))),
             emit_error_on_stop: true,
             exit_delay: Duration::ZERO,
             order_log: None,
