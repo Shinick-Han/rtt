@@ -12,10 +12,10 @@ pub mod runtime;
 
 pub use cost::CostMeter;
 pub use engine::{
-    PipelineAction, PipelineEngine, PipelineInput, TranslateKind, DEFAULT_HISTORY_LOAD_LIMIT,
-    DEFAULT_MAX_RETAINED_SENTENCES, NO_CAPTIONS_MESSAGE,
+    PipelineAction, PipelineEngine, PipelineInput, TranslateKind, TranslationSwitch,
+    DEFAULT_HISTORY_LOAD_LIMIT, DEFAULT_MAX_RETAINED_SENTENCES, NO_CAPTIONS_MESSAGE,
 };
 pub use runtime::{
-    spawn_pipeline, spawn_pipeline_with_translation_switch, InlineSpawner, ManualSpawner,
-    PipelineDeps, PipelineDriver, PipelineHandle, ThreadSpawner, WorkerKind, WorkerSpawner,
+    spawn_pipeline, spawn_pipeline_gated, InlineSpawner, ManualSpawner, PipelineDeps,
+    PipelineDriver, PipelineHandle, ThreadSpawner, WorkerKind, WorkerSpawner,
 };

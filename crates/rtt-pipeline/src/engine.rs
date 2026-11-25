@@ -45,6 +45,47 @@ pub enum TranslateKind {
     Partial,
 }
 
+/// Shared runtime switch controlling whether [`PipelineEngine`] schedules translations (G-1, G-2).
+///
+/// Defaults to enabled (`true`). Cloning shares the same underlying atomic flag across threads.
+#[derive(Debug, Clone)]
+pub struct TranslationSwitch {
+    enabled: Arc<AtomicBool>,
+}
+
+impl TranslationSwitch {
+    /// Creates a new translation switch with the given initial state.
+    #[must_use]
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled: Arc::new(AtomicBool::new(enabled)),
+        }
+    }
+
+    /// Creates a switch initialized to enabled (`true`).
+    #[must_use]
+    pub fn enabled() -> Self {
+        Self::new(true)
+    }
+
+    /// Sets whether translation is enabled.
+    pub fn set(&self, on: bool) {
+        self.enabled.store(on, Ordering::Release);
+    }
+
+    /// Returns whether translation is currently enabled.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+}
+
+impl Default for TranslationSwitch {
+    fn default() -> Self {
+        Self::enabled()
+    }
+}
+
 /// Unified input enum consumed by the single-threaded [`PipelineEngine`] (T4.2).
 #[derive(Debug, Clone)]
 pub enum PipelineInput {
@@ -215,7 +256,7 @@ pub struct PipelineEngine {
     missing_key: bool,
     missing_key_notified: bool,
 
-    translation_enabled: Arc<AtomicBool>,
+    translation_switch: TranslationSwitch,
     min_valid_translate_job_id: u64,
 
     in_flight_reply: Option<InFlightReply>,
@@ -268,7 +309,7 @@ impl PipelineEngine {
             budget_recheck_at: None,
             missing_key: !has_api_key,
             missing_key_notified: false,
-            translation_enabled: Arc::new(AtomicBool::new(true)),
+            translation_switch: TranslationSwitch::enabled(),
             min_valid_translate_job_id: 0,
             in_flight_reply: None,
             last_stats_sent_at: None,
@@ -289,15 +330,15 @@ impl PipelineEngine {
     ///
     /// Defaults to enabled (`true`) when not configured.
     #[must_use]
-    pub fn with_translation_enabled(mut self, enabled: Arc<AtomicBool>) -> Self {
-        self.translation_enabled = enabled;
+    pub fn with_translation_switch(mut self, switch: TranslationSwitch) -> Self {
+        self.translation_switch = switch;
         self
     }
 
     /// Returns whether runtime translation is currently enabled via the shared switch.
     #[must_use]
     pub fn is_translation_enabled(&self) -> bool {
-        self.translation_enabled.load(Ordering::Acquire)
+        self.translation_switch.is_enabled()
     }
 
     /// Runs startup initialization: emits startup notices, loads persisted `usage.json`,

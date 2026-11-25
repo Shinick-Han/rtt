@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,8 +10,8 @@ use rtt_core::{
     SourceStatus, StopToken, Timestamp, TranslateOutput, UiCommand, UiUpdate, Usage,
 };
 use rtt_pipeline::{
-    spawn_pipeline_with_translation_switch, InlineSpawner, ManualSpawner, PipelineDeps,
-    PipelineDriver, PipelineInput, TranslateKind, WorkerKind,
+    spawn_pipeline_gated, InlineSpawner, ManualSpawner, PipelineDeps, PipelineDriver,
+    PipelineInput, TranslateKind, TranslationSwitch, WorkerKind,
 };
 use rtt_store::{load_recent_history, parse_rfc3339_timestamp, DataStore, UtcOffset};
 use rtt_testkit::{FakeReplySuggester, FakeTranslator, ManualClock, RecordingUiSink};
@@ -98,7 +98,7 @@ fn g1_switch_off_skips_partial_and_closed_translation_emits_done_none_and_saves_
     let reply = Arc::new(FakeReplySuggester::new());
     let ui = Arc::new(RecordingUiSink::new());
     let store = DataStore::with_offset(dir.path(), "sess-g1-off", kst());
-    let switch = Arc::new(AtomicBool::new(false));
+    let switch = TranslationSwitch::new(false);
 
     let cfg = Config {
         partial_translation: true,
@@ -115,8 +115,7 @@ fn g1_switch_off_skips_partial_and_closed_translation_emits_done_none_and_saves_
         Arc::clone(&ui),
         Some(store),
     );
-    let mut driver =
-        PipelineDriver::new_with_translation_switch(deps, Arc::new(InlineSpawner), switch);
+    let mut driver = PipelineDriver::new_gated(deps, Arc::new(InlineSpawner), switch);
 
     assert!(!driver.engine().is_translation_enabled());
     assert!(!driver.engine().is_partial_translation_active());
@@ -182,7 +181,7 @@ fn g1_switch_off_still_allows_request_reply() {
     let translator = Arc::new(FakeTranslator::new());
     let reply = Arc::new(FakeReplySuggester::new());
     let ui = Arc::new(RecordingUiSink::new());
-    let switch = Arc::new(AtomicBool::new(false));
+    let switch = TranslationSwitch::new(false);
 
     let deps = make_deps(
         Config::default(),
@@ -192,8 +191,7 @@ fn g1_switch_off_still_allows_request_reply() {
         Arc::clone(&ui),
         None,
     );
-    let mut driver =
-        PipelineDriver::new_with_translation_switch(deps, Arc::new(InlineSpawner), switch);
+    let mut driver = PipelineDriver::new_gated(deps, Arc::new(InlineSpawner), switch);
 
     driver.send_caption(sentence_ev(
         0,
@@ -229,7 +227,7 @@ fn g2_runtime_disable_cancels_in_flight_and_drops_late_translation_without_overw
     let ui = Arc::new(RecordingUiSink::new());
     let spawner = Arc::new(ManualSpawner::new());
     let store = DataStore::with_offset(dir.path(), "sess-g2-inflight", kst());
-    let switch = Arc::new(AtomicBool::new(true));
+    let switch = TranslationSwitch::enabled();
 
     let deps = make_deps(
         Config::default(),
@@ -239,11 +237,7 @@ fn g2_runtime_disable_cancels_in_flight_and_drops_late_translation_without_overw
         Arc::clone(&ui),
         Some(store),
     );
-    let mut driver = PipelineDriver::new_with_translation_switch(
-        deps,
-        Arc::clone(&spawner),
-        Arc::clone(&switch),
-    );
+    let mut driver = PipelineDriver::new_gated(deps, Arc::clone(&spawner), switch.clone());
 
     // #1 closed -> in_flight_closed (job 1), #2 closed -> queued, #3 open -> in_flight_partial (job 2).
     driver.send_caption(sentence_ev(100, base, 1, "First sentence.", Phase::Closed));
@@ -259,7 +253,7 @@ fn g2_runtime_disable_cancels_in_flight_and_drops_late_translation_without_overw
     assert_eq!(driver.engine().queued_closed_count(), 1);
 
     // Turn translation OFF mid-flight and tick.
-    switch.store(false, Ordering::Release);
+    switch.set(false);
     driver.tick();
 
     // #1 and #2 must be finalized as Done with translation=None and persisted to history.
@@ -304,7 +298,7 @@ fn g2_runtime_disable_cancels_in_flight_and_drops_late_translation_without_overw
 
     // Even if switch is turned BACK ON before another late result for pre-disable job 1 arrives,
     // it must still be rejected by the disabled epoch watermark!
-    switch.store(true, Ordering::Release);
+    switch.set(true);
     driver.send(PipelineInput::TranslateResult {
         job_id: 1,
         sentence_id: SentenceId(1),
@@ -340,7 +334,7 @@ fn g2_runtime_disable_before_tick_drops_already_completed_worker_result() {
     translator.push_ok("이미 끝난 번역");
     let ui = Arc::new(RecordingUiSink::new());
     let spawner = Arc::new(ManualSpawner::new());
-    let switch = Arc::new(AtomicBool::new(true));
+    let switch = TranslationSwitch::enabled();
 
     let deps = make_deps(
         Config::default(),
@@ -350,17 +344,13 @@ fn g2_runtime_disable_before_tick_drops_already_completed_worker_result() {
         Arc::clone(&ui),
         None,
     );
-    let mut driver = PipelineDriver::new_with_translation_switch(
-        deps,
-        Arc::clone(&spawner),
-        Arc::clone(&switch),
-    );
+    let mut driver = PipelineDriver::new_gated(deps, Arc::clone(&spawner), switch.clone());
 
     driver.send_caption(sentence_ev(0, base, 1, "Closing sentence.", Phase::Closed));
     assert_eq!(spawner.pending_count(), 1);
 
     // Flip switch OFF without ticking first, then let the worker finish and return Ok.
-    switch.store(false, Ordering::Release);
+    switch.set(false);
     assert!(spawner.run_next_of(WorkerKind::TranslateClosed));
     driver.drain_inbox();
 
@@ -381,7 +371,7 @@ fn g2_runtime_reenable_translates_only_sentences_closed_after_reenable() {
     translator.push_ok("둘째 문장 번역.");
     translator.push_ok("셋째 문장 번역.");
     let ui = Arc::new(RecordingUiSink::new());
-    let switch = Arc::new(AtomicBool::new(false));
+    let switch = TranslationSwitch::new(false);
 
     let cfg = Config {
         partial_translation: false,
@@ -395,11 +385,7 @@ fn g2_runtime_reenable_translates_only_sentences_closed_after_reenable() {
         Arc::clone(&ui),
         None,
     );
-    let mut driver = PipelineDriver::new_with_translation_switch(
-        deps,
-        Arc::new(InlineSpawner),
-        Arc::clone(&switch),
-    );
+    let mut driver = PipelineDriver::new_gated(deps, Arc::new(InlineSpawner), switch.clone());
 
     // Closed while OFF -> Done, translation=None, 0 calls.
     driver.send_caption(sentence_ev(100, base, 1, "First while off.", Phase::Closed));
@@ -408,7 +394,7 @@ fn g2_runtime_reenable_translates_only_sentences_closed_after_reenable() {
     assert_eq!(translator.call_count(), 0);
 
     // Turn translation back ON -> #1 is NOT retroactively translated; #2 and #3 translate on close.
-    switch.store(true, Ordering::Release);
+    switch.set(true);
     driver.tick();
     assert_eq!(translator.call_count(), 0);
 
@@ -453,13 +439,13 @@ fn g2_runtime_reenable_translates_only_sentences_closed_after_reenable() {
 }
 
 #[test]
-fn g1_g2_spawn_pipeline_with_translation_switch_toggles_live_and_joins_promptly() {
+fn g1_g2_spawn_pipeline_gated_toggles_live_and_joins_promptly() {
     let base = Timestamp::from_millis(1_795_600_000_000);
     let clock = ManualClock::new(base);
     let translator = Arc::new(FakeTranslator::new());
     translator.push_ok("켜진 뒤 번역.");
     let ui = Arc::new(RecordingUiSink::new());
-    let switch = Arc::new(AtomicBool::new(false));
+    let switch = TranslationSwitch::new(false);
 
     let cfg = Config {
         partial_translation: false,
@@ -473,8 +459,7 @@ fn g1_g2_spawn_pipeline_with_translation_switch_toggles_live_and_joins_promptly(
         Arc::clone(&ui),
         None,
     );
-    let handle =
-        spawn_pipeline_with_translation_switch(deps, Arc::clone(&switch)).expect("spawn pipeline");
+    let handle = spawn_pipeline_gated(deps, switch.clone()).expect("spawn pipeline");
 
     handle.send_caption(sentence_ev(0, base, 1, "Live off sentence.", Phase::Closed));
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -490,7 +475,7 @@ fn g1_g2_spawn_pipeline_with_translation_switch_toggles_live_and_joins_promptly(
     assert_eq!(translator.call_count(), 0);
     assert_eq!(final_entries_by_id(&ui)[&SentenceId(1)].translation, None);
 
-    switch.store(true, Ordering::Release);
+    switch.set(true);
     handle.send_caption(sentence_ev(
         100,
         base,

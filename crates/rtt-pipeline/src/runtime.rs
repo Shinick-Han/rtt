@@ -1,7 +1,6 @@
 //! Runtime loop, thread spawners, synchronous test driver, and public handle for `rtt-app`.
 
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -14,7 +13,8 @@ use rtt_core::{
 use rtt_store::{local_utc_offset, DataStore, UtcOffset};
 
 use crate::engine::{
-    PipelineAction, PipelineEngine, PipelineInput, TranslateKind, DEFAULT_HISTORY_LOAD_LIMIT,
+    PipelineAction, PipelineEngine, PipelineInput, TranslateKind, TranslationSwitch,
+    DEFAULT_HISTORY_LOAD_LIMIT,
 };
 
 const LOOP_TICK_SLICE: Duration = Duration::from_millis(50);
@@ -346,18 +346,18 @@ impl PipelineHandle {
 /// The pipeline loop checks `deps.stop` every 50ms and shuts down cleanly within 500ms (C-RT-2),
 /// flushing `usage.json` before exiting.
 pub fn spawn_pipeline(deps: PipelineDeps) -> std::io::Result<PipelineHandle> {
-    spawn_pipeline_with_translation_switch(deps, Arc::new(AtomicBool::new(true)))
+    spawn_pipeline_gated(deps, TranslationSwitch::enabled())
 }
 
-/// Spawns the single-threaded pipeline loop with a shared runtime translation switch (G-1, G-2).
+/// Spawns the single-threaded pipeline loop with a shared runtime [`TranslationSwitch`] (G-1, G-2).
 ///
-/// When `translation_enabled` is `false`, partial and closed translation requests are skipped,
+/// When `translation_switch` is disabled, partial and closed translation requests are skipped,
 /// in-flight translation jobs are cancelled/dropped, closed sentences emit `EntryState::Done`
 /// with `translation: None` and are still saved to history, and reply suggestions continue to
 /// work normally.
-pub fn spawn_pipeline_with_translation_switch(
+pub fn spawn_pipeline_gated(
     deps: PipelineDeps,
-    translation_enabled: Arc<AtomicBool>,
+    translation_switch: TranslationSwitch,
 ) -> std::io::Result<PipelineHandle> {
     let (tx, rx) = mpsc::channel::<PipelineInput>();
     let spawner = Arc::new(ThreadSpawner::new());
@@ -379,7 +379,7 @@ pub fn spawn_pipeline_with_translation_switch(
         deps.startup_notices,
     )
     .with_history_load_limit(deps.history_load_limit)
-    .with_translation_enabled(translation_enabled);
+    .with_translation_switch(translation_switch);
 
     let handle = thread::Builder::new()
         .name("rtt-pipeline".to_string())
@@ -438,15 +438,15 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
     /// Creates a synchronous driver and runs startup initialization (`HistoryLoaded`, etc.).
     #[must_use]
     pub fn new(deps: PipelineDeps, spawner: Arc<S>) -> Self {
-        Self::new_with_translation_switch(deps, spawner, Arc::new(AtomicBool::new(true)))
+        Self::new_gated(deps, spawner, TranslationSwitch::enabled())
     }
 
-    /// Creates a synchronous driver wired to a shared runtime translation switch (G-1, G-2).
+    /// Creates a synchronous driver wired to a shared runtime [`TranslationSwitch`] (G-1, G-2).
     #[must_use]
-    pub fn new_with_translation_switch(
+    pub fn new_gated(
         deps: PipelineDeps,
         spawner: Arc<S>,
-        translation_enabled: Arc<AtomicBool>,
+        translation_switch: TranslationSwitch,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let mut engine = PipelineEngine::new(
@@ -459,7 +459,7 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
             deps.startup_notices,
         )
         .with_history_load_limit(deps.history_load_limit)
-        .with_translation_enabled(translation_enabled);
+        .with_translation_switch(translation_switch);
         engine.start();
 
         Self {
