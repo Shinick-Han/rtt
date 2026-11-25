@@ -53,6 +53,7 @@
 | CAP-1 경로·로케일·토글 | `rtt-captions` 내부 드라이버: AutomationId, 한국어/영어 대체, 다를 때만 Toggle | `crates/rtt-captions/src/mic_menu.rs` | `cap1_reads_and_toggles_via_automation_id_korean_and_english_fallbacks` | 통과 |
 | CAP-1 숨김·오류 복구 | `rtt-captions` 내부 드라이버: `Restore`·`Offscreen` 정상/오류 시 메뉴 닫기 → 재숨김 순서 검증 | `crates/rtt-captions/src/mic_menu.rs` | `cap1_hidden_window_reveals_closes_menus_and_rehides_even_on_error` | 통과 |
 | CAP-1 기본 전략 | CAP-1 기본 `RevealStrategy`가 `Offscreen`임을 검증(`Restore` 경로 유지) | `crates/rtt-captions/src/mic_menu.rs` | `cap1_default_reveal_strategy_is_offscreen` | 통과 |
+| 재숨김 최소화 위치 고정 | 두 전략(`Restore`/`Offscreen`) 모두 `WPF_SETMINPOSITION` + `ptMinPosition=(-32000,-32000)` + `SW_SHOWMINNOACTIVE` + `rcNormalPosition` 보존 | `crates/rtt-captions/src/mic_menu.rs`, `probes/lc-mic/src/uia.rs` | `cap1_rehide_pins_minimized_position_offscreen`, `rehide_pins_minimized_position_offscreen` | 통과 |
 | 기존 자막/레지스트리 | `CaptionsScrollViewer` 가리기, `dump --invoke`, `reg get/set/restore` | `probes/lc-mic/src/{tree,reg}.rs` | 기존 12개 테스트 | 통과 |
 
 ---
@@ -110,11 +111,24 @@ foreach ($target in @("on", "off", "on", "off", "on")) {
   - `restore`: 메뉴 조작 구간(약 190~900ms) 동안 원래 화면 위치(`96,18,3744,138`)에 최소화 해제 상태로 약 0.7초 노출.
   - `offscreen`: 같은 구간 동안 화면 밖 좌표(`-4398,-990`)에 위치하여 화면 안 위치에 나타나지 않음 → CAP-1 기본 전략으로 `Offscreen` 채택.
 
+### 4.1 CAP-1 실기기 확인 및 재숨김 최소화 위치 수정 (`1f7fafc` 이후)
+
+- **오케스트레이터 실측 (`rtt-tui --mode transcribe --mic transcribe`, `lc-mic get` 검증)**:
+  - 시작 시 `on`, F9 순환(끔/녹음/전사) 시 `off`/`off`/`on`, 종료 시 `off` 정상.
+  - CAP-1 조작 5회 모두 창은 화면 밖(`-1650,-1050`)에서만 최소화가 풀렸고 화면 안에는 나타나지 않음.
+  - **발견된 문제**: `rehide`가 `WS_EX_TOOLWINDOW` 유지 상태에서 `flags=0`으로 `SW_SHOWMINNOACTIVE`를 호출하자 Windows가 최소화 제목 막대를 `(-32000,-32000)` 대신 화면 왼쪽 아래 `(0,2049)-(237,2088)`(`WS_EX_TOPMOST`)에 남김.
+  - **PowerShell P/Invoke 실측 (각 1회)**:
+    - RTT 숨김 직후 `GetWindowPlacement`: `flags=0`, `showCmd=2`, `ptMinPosition=(-32000,-32000)`
+    - `flags=0` 그대로 `SW_SHOWMINNOACTIVE` → `(0,2049)-(237,2088)`, 최소화
+    - `flags |= WPF_SETMINPOSITION`, `ptMinPosition=(-32000,-32000)`, `SW_SHOWMINNOACTIVE` → `(-32000,-32000)`, `ex=0x80188`, 최소화
+- **수정 내용**:
+  - `crates/rtt-captions/src/mic_menu.rs` (`build_rehide_placement`, `Win32MenuBackend::rehide`)와 `probes/lc-mic/src/uia.rs` (`build_rehide_placement`, `Win32ProbeBackend::rehide_after_menu`)에서 두 전략(`Restore`/`Offscreen`) 모두 `WS_EX_TOOLWINDOW`를 떼지 않은 채 `SetWindowPlacement`로 `flags |= WPF_SETMINPOSITION`, `ptMinPosition=(-32000,-32000)`, `showCmd=SW_SHOWMINNOACTIVE`, 원래 `rcNormalPosition`을 적용하도록 수정(placement 조회 실패 시 기존 `ShowWindow(SW_SHOWMINNOACTIVE)` 대체 유지).
+
 ---
 
 ## 5. 품질 게이트 및 안전 확인
 
-- **`probes/lc-mic`**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (15/15), `cargo build --release` 모두 통과.
+- **`probes/lc-mic`**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (16/16), `cargo build --release` 모두 통과.
 - **워크스페이스 `pwsh -NoProfile -File scripts\check.ps1`**: `ALL CHECKS PASSED`.
 - **정적 감사**:
   - 비-테스트 코드 `unwrap`/`expect`/`panic!`/`todo!`/`unimplemented!`: **0건**.
@@ -126,5 +140,5 @@ foreach ($target in @("on", "off", "on", "off", "on")) {
 
 ## 6. 미검증 항목
 
-1. **`rtt-tui` 내부에서의 `LiveCaptionsController::include_microphone` / `set_include_microphone` (CAP-1 `Offscreen` 기본값) 실기기 실행**: **미검증** (main 병합 후 오케스트레이터 실기기 확인 예정).
+1. **재숨김 `WPF_SETMINPOSITION` 수정 후 `rtt-tui` 실기기 확인**: **미검증** (main 병합 후 오케스트레이터 실기기 확인 예정).
 2. **`MicrophoneErrorTip` 실기기 오류 표시 시 동작**: **미검증**.

@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, BOOL, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, RPC_E_CHANGED_MODE, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE, WPARAM};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MoveWindow, PostMessageW,
     SetWindowLongW, SetWindowPlacement, ShowWindow, GWL_EXSTYLE, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_KEYDOWN,
-    WM_KEYUP, WS_EX_TOOLWINDOW,
+    WM_KEYUP, WPF_SETMINPOSITION, WS_EX_TOOLWINDOW,
 };
 
 use crate::mic::{HideStrategy, MicControlBackend};
@@ -490,20 +490,14 @@ impl MicControlBackend for Win32ProbeBackend {
         if !is_hwnd_alive(self.hwnd) {
             return;
         }
-        // SAFETY: Re-applies the pre-reveal minimized + WS_EX_TOOLWINDOW state without focus steal.
+        // SAFETY: Re-applies the pre-reveal minimized + WS_EX_TOOLWINDOW state without focus steal
+        // or clearing WS_EX_TOOLWINDOW, pinning minimized coordinates to (-32000, -32000).
         unsafe {
-            match strategy {
-                HideStrategy::Restore => {
-                    let _ = ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
-                }
-                HideStrategy::Offscreen => {
-                    if let Some(mut wp) = saved.placement {
-                        wp.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
-                        let _ = SetWindowPlacement(self.hwnd, &wp);
-                    } else {
-                        let _ = ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
-                    }
-                }
+            if let Some(saved_wp) = saved.placement {
+                let wp = build_rehide_placement(saved_wp, strategy);
+                let _ = SetWindowPlacement(self.hwnd, &wp);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
             }
             SetWindowLongW(self.hwnd, GWL_EXSTYLE, saved.ex_style);
         }
@@ -550,6 +544,20 @@ impl MicControlBackend for Win32ProbeBackend {
     fn close_menus(&mut self, depth: usize) {
         self.close_menus_inner(depth);
     }
+}
+
+const HIDDEN_MIN_POSITION: POINT = POINT {
+    x: -32_000,
+    y: -32_000,
+};
+
+fn build_rehide_placement(saved: WINDOWPLACEMENT, _strategy: HideStrategy) -> WINDOWPLACEMENT {
+    let mut wp = saved;
+    wp.length = size_of::<WINDOWPLACEMENT>() as u32;
+    wp.flags |= WPF_SETMINPOSITION;
+    wp.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+    wp.ptMinPosition = HIDDEN_MIN_POSITION;
+    wp
 }
 
 fn get_window_placement(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
@@ -780,4 +788,40 @@ unsafe extern "system" fn enum_popups_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         ctx.popups.push(hwnd);
     }
     BOOL(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rehide_pins_minimized_position_offscreen() {
+        let orig_rect = RECT {
+            left: 96,
+            top: 18,
+            right: 3744,
+            bottom: 138,
+        };
+        let saved = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            flags: Default::default(),
+            showCmd: 2,
+            ptMinPosition: POINT { x: 0, y: 2049 },
+            ptMaxPosition: POINT { x: -1, y: -1 },
+            rcNormalPosition: orig_rect,
+        };
+
+        for strategy in [HideStrategy::Restore, HideStrategy::Offscreen] {
+            let wp = build_rehide_placement(saved, strategy);
+            assert_eq!(wp.length, size_of::<WINDOWPLACEMENT>() as u32);
+            assert_ne!(wp.flags.0 & WPF_SETMINPOSITION.0, 0);
+            assert_eq!(wp.showCmd, SW_SHOWMINNOACTIVE.0 as u32);
+            assert_eq!(wp.ptMinPosition.x, -32_000);
+            assert_eq!(wp.ptMinPosition.y, -32_000);
+            assert_eq!(wp.rcNormalPosition.left, orig_rect.left);
+            assert_eq!(wp.rcNormalPosition.top, orig_rect.top);
+            assert_eq!(wp.rcNormalPosition.right, orig_rect.right);
+            assert_eq!(wp.rcNormalPosition.bottom, orig_rect.bottom);
+        }
+    }
 }
