@@ -22,8 +22,9 @@ pub use controller::{current_line_index, SessionController, SessionControllerCon
 pub use media_probe::{probe_audio_file, ProbedAudio};
 pub use storage::{
     external_paths_equal, format_session_id_base, format_transcript_txt, is_valid_session_id,
-    normalize_external_path, part_filename, sort_transcript_lines, upsert_transcript_line,
-    PartRecord, ScanResult, SessionManifest, SessionStore, TranscriptLoadResult, MANIFEST_VERSION,
+    mic_part_filename, normalize_external_path, part_filename, sort_transcript_lines,
+    upsert_transcript_line, MicTrackRecord, PartRecord, ScanResult, SessionManifest, SessionStore,
+    TranscriptLoadResult, MANIFEST_VERSION,
 };
 pub use time::UtcOffset;
 

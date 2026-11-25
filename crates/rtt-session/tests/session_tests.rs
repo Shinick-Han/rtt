@@ -321,6 +321,7 @@ fn s5_transcript_txt_format_cumulative_time_and_part_boundary() {
                 duration_ms: 65_000, // 00:01:05
                 started_at: Timestamp::from_millis(BASE_TS_MS),
                 complete: true,
+                mic: None,
             },
             PartRecord {
                 index: 2,
@@ -332,6 +333,7 @@ fn s5_transcript_txt_format_cumulative_time_and_part_boundary() {
                 duration_ms: 30_000,
                 started_at: Timestamp::from_millis(BASE_TS_MS + 65_000),
                 complete: true,
+                mic: None,
             },
         ],
     };
@@ -495,6 +497,7 @@ fn s8_startup_recovery_probes_wav_and_flac_and_skips_corrupt_with_single_notice(
         duration_ms: 0,
         started_at: Timestamp::from_millis(BASE_TS_MS),
         complete: false,
+        mic: None,
     });
     store.save_manifest(&m_flac).unwrap();
 
@@ -521,6 +524,7 @@ fn s8_startup_recovery_probes_wav_and_flac_and_skips_corrupt_with_single_notice(
         duration_ms: 0,
         started_at: Timestamp::from_millis(BASE_TS_MS + 1_000),
         complete: false,
+        mic: None,
     });
     store.save_manifest(&m_wav).unwrap();
 
@@ -1086,6 +1090,7 @@ fn c8_current_line_tracking_across_boundaries_and_empty() {
             duration_ms: 20_000,
             started_at: Timestamp::from_millis(0),
             complete: true,
+            mic: None,
         }],
     };
 

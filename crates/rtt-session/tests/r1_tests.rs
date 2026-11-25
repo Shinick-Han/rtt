@@ -571,6 +571,7 @@ fn r1_7_unknown_duration_flac_part_followed_by_part_2_keeps_monotonic_position_a
         duration_ms: 0,
         started_at: Timestamp::from_millis(BASE_TS_MS),
         complete: true,
+        mic: None,
     });
     manifest.parts.push(PartRecord {
         index: 2,
@@ -582,6 +583,7 @@ fn r1_7_unknown_duration_flac_part_followed_by_part_2_keeps_monotonic_position_a
         duration_ms: 0,
         started_at: Timestamp::from_millis(BASE_TS_MS + 10_000),
         complete: true,
+        mic: None,
     });
     store.save_manifest(&manifest).unwrap();
 

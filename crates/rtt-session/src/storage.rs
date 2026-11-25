@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rtt_core::Timestamp;
 use rtt_session_core::{
-    AudioCodec, AudioPos, PartOrigin, SessionId, SessionSummary, TranscriptLine,
+    AudioCodec, AudioPos, PartOrigin, SessionId, SessionSummary, Speaker, TranscriptLine,
 };
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, UtcOffset};
@@ -138,7 +138,26 @@ pub(crate) fn effective_part_durations_from_lines(
         .collect()
 }
 
-/// One audio part entry inside `session.json` (S-3).
+/// Microphone track recorded alongside a part (optional in `session.json`, mic-plan 3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MicTrackRecord {
+    /// File name inside the session directory, e.g. `part-001.mic.flac`.
+    pub file: String,
+    /// Codec written to the microphone track file.
+    pub codec: AudioCodec,
+    /// Sample rate in Hz (`0` until finalized or probed).
+    pub sample_rate: u32,
+    /// Channel count (`1`).
+    pub channels: u16,
+    /// Track duration in milliseconds (`0` until finalized or probed).
+    pub duration_ms: u64,
+    /// Microphone start minus system start (ms), measured around the two `start` calls.
+    pub offset_ms: i64,
+    /// `false` while recording is in progress or crashed before stop; `true` once finalized.
+    pub complete: bool,
+}
+
+/// One audio part entry inside `session.json` (S-3, mic-plan 3.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartRecord {
     /// 1-based part index.
@@ -160,6 +179,9 @@ pub struct PartRecord {
     pub started_at: Timestamp,
     /// `false` while recording is in progress or crashed before stop; `true` once finalized.
     pub complete: bool,
+    /// Optional microphone track recorded alongside this part (`None` omits `"mic"` in JSON).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic: Option<MicTrackRecord>,
 }
 
 /// Result of loading `<session_dir>/transcript.jsonl`.
@@ -280,6 +302,18 @@ impl SessionStore {
             }
             PartOrigin::External { path } => Some(path.clone()),
         }
+    }
+
+    /// Resolves the on-disk microphone track path for `mic` inside session `id` (R1-9, MS-8).
+    ///
+    /// Returns `None` if `id` is invalid or `mic.file` attempts path traversal.
+    #[must_use]
+    pub fn checked_mic_path(&self, id: &SessionId, mic: &MicTrackRecord) -> Option<PathBuf> {
+        let dir = self.validated_session_dir(id).ok()?;
+        if !is_safe_recorded_filename(&mic.file) {
+            return None;
+        }
+        Some(dir.join(&mic.file))
     }
 
     /// Resolves the on-disk audio file path for `part` inside session `id`.
@@ -587,6 +621,7 @@ impl SessionStore {
             duration_ms: 0,
             started_at: now,
             complete: true,
+            mic: None,
         });
         manifest.updated_at = now;
         self.save_manifest(&manifest)?;
@@ -720,6 +755,27 @@ impl SessionStore {
                                 part.complete = true;
                                 changed = true;
                                 recovered_parts += 1;
+                            }
+                        }
+                    }
+                    // MS-13: recover incomplete microphone tracks with the same rules.
+                    if let Some(mic) = &mut part.mic {
+                        if !mic.complete {
+                            if let Some(mic_path) = self.checked_mic_path(&folder_id, mic) {
+                                if mic_path.is_file() {
+                                    if let Some(probed) = probe_audio_file(&mic_path) {
+                                        mic.duration_ms = probed.duration_ms;
+                                        if mic.sample_rate == 0 {
+                                            mic.sample_rate = probed.sample_rate;
+                                        }
+                                        if mic.channels == 0 {
+                                            mic.channels = probed.channels;
+                                        }
+                                        mic.complete = true;
+                                        changed = true;
+                                        recovered_parts += 1;
+                                    }
+                                }
                             }
                         }
                     }
@@ -859,6 +915,16 @@ pub fn part_filename(index: u32, codec: AudioCodec) -> String {
     format!("part-{index:03}.{ext}")
 }
 
+/// Builds the microphone track filename for `index` and `codec` (e.g. `part-001.mic.flac`, 3.3).
+#[must_use]
+pub fn mic_part_filename(index: u32, codec: AudioCodec) -> String {
+    let ext = match codec {
+        AudioCodec::Flac => "flac",
+        AudioCodec::Wav => "wav",
+    };
+    format!("part-{index:03}.mic.{ext}")
+}
+
 /// Sorts transcript lines in canonical `(part, offset_ms, sentence)` order (S-4).
 pub fn sort_transcript_lines(lines: &mut [TranscriptLine]) {
     lines.sort_by_key(|l| (l.pos.part, l.pos.offset_ms, l.sentence));
@@ -906,7 +972,17 @@ pub fn format_transcript_txt(manifest: &SessionManifest, lines: &[TranscriptLine
         let hours = total_secs / 3_600;
         let mins = (total_secs % 3_600) / 60;
         let secs = total_secs % 60;
-        let _ = writeln!(out, "[{hours:02}:{mins:02}:{secs:02}] {}", line.source);
+        let speaker_prefix = match line.speaker {
+            Some(Speaker::Them) => "상대: ",
+            Some(Speaker::Me) => "나: ",
+            Some(Speaker::Unknown) => "미확인: ",
+            None => "",
+        };
+        let _ = writeln!(
+            out,
+            "[{hours:02}:{mins:02}:{secs:02}] {speaker_prefix}{}",
+            line.source
+        );
         if let Some(tr) = line.translation.as_deref().filter(|s| !s.is_empty()) {
             let _ = writeln!(out, "{tr}");
         }
