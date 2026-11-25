@@ -172,7 +172,7 @@ fn replay_source_and_fake_translator_through_assembled_runtime_render_expected_t
         "expected second source on screen:\n{screen}"
     );
     assert!(
-        screen.contains("1-3 복사 · r 다시 · Esc 닫기"),
+        screen.contains("1-3 복사 · Enter 다시 · Esc 닫기"),
         "expected open reply key hints on screen:\n{screen}"
     );
 

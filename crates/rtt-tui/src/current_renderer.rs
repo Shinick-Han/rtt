@@ -40,8 +40,9 @@ pub trait CurrentSentenceRenderer {
     );
 }
 
-/// Default current-sentence renderer: bold Korean translation (or dim when pending/failed)
-/// above dim English source text (docs/tui-plan.md 3.2 & 3.4).
+/// Default current-sentence renderer: bold Korean translation for both completed and live partial
+/// entries (`Done` and `Pending`), dim only for `"번역 실패"` (`Failed`), above dim English
+/// source text (docs/tui-plan.md 3.2 & 3.4).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BoldCurrentRenderer;
 
@@ -56,10 +57,10 @@ impl BoldCurrentRenderer {
         let show_korean = !input.korean.is_empty();
         if show_korean {
             let ko_style = match input.state {
-                RowStateKind::Done => Style::default().add_modifier(Modifier::BOLD),
-                RowStateKind::Pending | RowStateKind::Failed => {
-                    Style::default().add_modifier(Modifier::DIM)
+                RowStateKind::Done | RowStateKind::Pending => {
+                    Style::default().add_modifier(Modifier::BOLD)
                 }
+                RowStateKind::Failed => Style::default().add_modifier(Modifier::DIM),
             };
             for line in wrap_text(input.korean, width) {
                 out.push((line, ko_style));
@@ -108,7 +109,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bold_renderer_omits_empty_pending_korean_and_bolds_done_korean() {
+    fn bold_renderer_bolds_done_and_partial_korean_and_dims_failed_and_english() {
         let renderer = BoldCurrentRenderer;
 
         let pending_empty = CurrentSentenceInput {
@@ -119,6 +120,20 @@ mod tests {
         };
         assert_eq!(renderer.measure_height(pending_empty), 1);
 
+        let pending_partial = CurrentSentenceInput {
+            korean: "안녕",
+            english: "Hello",
+            state: RowStateKind::Pending,
+            width: 40,
+        };
+        assert_eq!(renderer.measure_height(pending_partial), 2);
+        let area = Rect::new(0, 0, 40, 2);
+        let mut buf_partial = Buffer::empty(area);
+        renderer.render(pending_partial, area, 0, &mut buf_partial);
+        assert!(buf_partial[(0, 0)].modifier.contains(Modifier::BOLD));
+        assert!(!buf_partial[(0, 0)].modifier.contains(Modifier::DIM));
+        assert!(buf_partial[(0, 1)].modifier.contains(Modifier::DIM));
+
         let done = CurrentSentenceInput {
             korean: "안녕 세상.",
             english: "Hello world.",
@@ -126,12 +141,21 @@ mod tests {
             width: 40,
         };
         assert_eq!(renderer.measure_height(done), 2);
+        let mut buf_done = Buffer::empty(area);
+        renderer.render(done, area, 0, &mut buf_done);
+        assert!(buf_done[(0, 0)].modifier.contains(Modifier::BOLD));
+        assert!(buf_done[(0, 1)].modifier.contains(Modifier::DIM));
 
-        let area = Rect::new(0, 0, 40, 2);
-        let mut buf = Buffer::empty(area);
-        renderer.render(done, area, 0, &mut buf);
-
-        assert!(buf[(0, 0)].modifier.contains(Modifier::BOLD));
-        assert!(buf[(0, 1)].modifier.contains(Modifier::DIM));
+        let failed = CurrentSentenceInput {
+            korean: "번역 실패",
+            english: "Hello world.",
+            state: RowStateKind::Failed,
+            width: 40,
+        };
+        let mut buf_failed = Buffer::empty(area);
+        renderer.render(failed, area, 0, &mut buf_failed);
+        assert!(buf_failed[(0, 0)].modifier.contains(Modifier::DIM));
+        assert!(!buf_failed[(0, 0)].modifier.contains(Modifier::BOLD));
+        assert!(buf_failed[(0, 1)].modifier.contains(Modifier::DIM));
     }
 }

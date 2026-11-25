@@ -405,7 +405,7 @@ impl TuiState {
             KeyCode::Char('q' | 'Q' | 'ㅂ') if no_ctrl_alt => {
                 (false, TuiAction::Command(UiCommand::Quit))
             }
-            KeyCode::Char('r' | 'R' | 'ㄱ') if no_ctrl_alt => {
+            KeyCode::Enter | KeyCode::Char(' ' | 'r' | 'R' | 'ㄱ') if no_ctrl_alt => {
                 if let Some(cmd) = self.trigger_reply_request() {
                     (false, TuiAction::Command(cmd))
                 } else {
@@ -620,26 +620,42 @@ mod tests {
         rel.kind = KeyEventKind::Release;
         assert_eq!(st.handle_key(rel, now), (false, TuiAction::None));
 
-        // r / R / ㄱ -> RequestReply
-        for ch in ['r', 'R', 'ㄱ'] {
+        // Enter / Space / r / R / ㄱ -> RequestReply
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Char(' '),
+            KeyCode::Char('r'),
+            KeyCode::Char('R'),
+            KeyCode::Char('ㄱ'),
+        ] {
             assert_eq!(
-                st.handle_key(press(KeyCode::Char(ch)), now),
+                st.handle_key(press(code), now),
                 (false, TuiAction::Command(UiCommand::RequestReply))
             );
         }
 
-        // Generating ignores r / Esc
+        // Ctrl/Alt + Enter or Space are ignored
+        assert_eq!(
+            st.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL), now),
+            (false, TuiAction::None)
+        );
+        assert_eq!(
+            st.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT), now),
+            (false, TuiAction::None)
+        );
+
+        // Generating ignores Enter / Space / r / Esc
         st.apply_update(UiUpdate::Reply(ReplyState::Generating {
             text: String::new(),
         }));
-        assert_eq!(
-            st.handle_key(press(KeyCode::Char('r')), now),
-            (false, TuiAction::None)
-        );
-        assert_eq!(
-            st.handle_key(press(KeyCode::Esc), now),
-            (false, TuiAction::None)
-        );
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Char(' '),
+            KeyCode::Char('r'),
+            KeyCode::Esc,
+        ] {
+            assert_eq!(st.handle_key(press(code), now), (false, TuiAction::None));
+        }
 
         // Structured replies: 1-3 copy + 1s timer expiry + Esc dismiss
         st.apply_update(UiUpdate::Reply(ReplyState::Done(sample_reply_output())));

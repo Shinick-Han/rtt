@@ -184,12 +184,12 @@ fn render_footer(
         &["추천 중… · q 종료", "추천 중…"]
     } else if reply_open {
         &[
-            "1-3 복사 · r 다시 · Esc 닫기",
-            "1-3 복사 · Esc 닫기",
+            "1-3 복사 · Enter 다시 · Esc 닫기",
+            "1-3 복사 · Enter · Esc",
             "1-3 · Esc",
         ]
     } else {
-        &["r 답변 · q 종료", "r · q"]
+        &["Enter 답변 · q 종료", "Enter · q"]
     };
 
     // Require at least 1 cell gap after the cost string; shrink or drop hint before touching cost.
@@ -420,7 +420,7 @@ mod tests {
         assert_no_background_colors_and_only_allowed_fg(&buf);
         let text = buffer_to_text(&buf);
         assert!(text.contains("오늘 $0.00"));
-        assert!(text.contains("r 답변 · q 종료"));
+        assert!(text.contains("Enter 답변 · q 종료"));
     }
 
     #[test]
@@ -438,7 +438,7 @@ mod tests {
         assert!(text_open.contains("Open sentence without translation"));
         assert!(!text_open.contains("번역 실패"));
 
-        // 2. Translating + partial translation (dim Korean)
+        // 2. Translating + partial translation as current entry -> BOLD Korean, DIM English (R1-3)
         st.apply_update(UiUpdate::EntryUpsert(mk_entry(
             1,
             "Open sentence translating",
@@ -449,14 +449,22 @@ mod tests {
         let text_part = buffer_to_text(&buf_part);
         assert!(text_part.contains("번역 중인 문장"));
         // Korean line is at row 7 (height 10: footer at 9, en at 8, ko at 7)
-        assert!(buf_part[(0, 7)].modifier.contains(Modifier::DIM));
+        assert!(buf_part[(0, 7)].modifier.contains(Modifier::BOLD));
+        assert!(!buf_part[(0, 7)].modifier.contains(Modifier::DIM));
+        assert!(buf_part[(0, 8)].modifier.contains(Modifier::DIM));
 
-        // 3. Failed past row + 4. Done current row (bold Korean, dim English)
+        // 3. Past Done (normal), Past Pending (DIM), Past Failed (DIM), Current Done (BOLD)
         st.apply_update(UiUpdate::HistoryLoaded(vec![
             mk_entry(1, "Past done.", Some("지난 완료."), EntryState::Done),
-            mk_entry(2, "Failed source.", None, EntryState::Failed),
             mk_entry(
-                3,
+                2,
+                "Past partial.",
+                Some("지난 중간 번역."),
+                EntryState::Translating,
+            ),
+            mk_entry(3, "Failed source.", None, EntryState::Failed),
+            mk_entry(
+                4,
                 "Current finished.",
                 Some("현재 완료 문장."),
                 EntryState::Done,
@@ -466,15 +474,31 @@ mod tests {
         assert_no_background_colors_and_only_allowed_fg(&buf_done);
         let text_done = buffer_to_text(&buf_done);
         assert!(text_done.contains("지난 완료."));
+        assert!(text_done.contains("지난 중간 번역."));
         assert!(text_done.contains("번역 실패"));
         assert!(text_done.contains("현재 완료 문장."));
         assert!(text_done.contains("Current finished."));
 
-        // Current entry sits right above footer (row 14): ko at row 12 (BOLD), en at row 13 (DIM).
+        // Height 15 -> footer at row 14; 4 entries = 11 lines anchored at row 3..13:
+        // row 3: 지난 완료. (normal), row 6: 지난 중간 번역. (DIM), row 9: 번역 실패 (DIM),
+        // row 12: 현재 완료 문장. (BOLD), row 13: Current finished. (DIM).
+        assert!(!buf_done[(0, 3)].modifier.contains(Modifier::BOLD));
+        assert!(!buf_done[(0, 3)].modifier.contains(Modifier::DIM));
+        assert!(buf_done[(0, 6)].modifier.contains(Modifier::DIM));
+        assert!(buf_done[(0, 9)].modifier.contains(Modifier::DIM));
         assert!(buf_done[(0, 12)].modifier.contains(Modifier::BOLD));
         assert!(buf_done[(0, 13)].modifier.contains(Modifier::DIM));
-        // Past Done entry Korean should NOT be bold (row 6).
-        assert!(!buf_done[(0, 6)].modifier.contains(Modifier::BOLD));
+
+        // 4. Current Failed entry renders "번역 실패" in DIM (not BOLD).
+        st.apply_update(UiUpdate::EntryUpsert(mk_entry(
+            5,
+            "Current failed source.",
+            None,
+            EntryState::Failed,
+        )));
+        let buf_cur_fail = render_to_buffer(&mut st, 80, 15);
+        assert!(buf_cur_fail[(0, 12)].modifier.contains(Modifier::DIM));
+        assert!(!buf_cur_fail[(0, 12)].modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -521,7 +545,7 @@ mod tests {
         // 1. Idle
         st.apply_update(UiUpdate::Reply(ReplyState::Idle));
         let b_idle = render_to_buffer(&mut st, 80, 20);
-        assert!(buffer_to_text(&b_idle).contains("r 답변 · q 종료"));
+        assert!(buffer_to_text(&b_idle).contains("Enter 답변 · q 종료"));
 
         // 2. Generating
         st.apply_update(UiUpdate::Reply(ReplyState::Generating {
@@ -538,7 +562,7 @@ mod tests {
         assert!(t_struct.contains("────"));
         assert!(t_struct.contains("1 Doing great, thanks!"));
         assert!(t_struct.contains("잘 지내, 고마워!"));
-        assert!(t_struct.contains("1-3 복사 · r 다시 · Esc 닫기"));
+        assert!(t_struct.contains("1-3 복사 · Enter 다시 · Esc 닫기"));
 
         let now = Instant::now();
         let _ = st.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), now);
@@ -599,9 +623,20 @@ mod tests {
             }
         }
 
-        // Narrow footer below 24 cols still preserves cost while shrinking hint.
+        // Narrow footer widths shrink key hints first using the same IME-safe keys, preserving cost.
+        let w40_open = render_to_buffer(&mut st, 40, 10);
+        let w40_text = buffer_to_text(&w40_open);
+        assert!(w40_text.contains("오늘 $0.05"));
+        assert!(w40_text.contains("1-3 복사 · Enter · Esc"));
+
         let narrow = render_to_buffer(&mut st, 18, 10);
         assert!(buffer_to_text(&narrow).contains("오늘 $0.05"));
+
+        st.apply_update(UiUpdate::Reply(ReplyState::Idle));
+        let w24_idle = render_to_buffer(&mut st, 24, 10);
+        let w24_text = buffer_to_text(&w24_idle);
+        assert!(w24_text.contains("오늘 $0.05"));
+        assert!(w24_text.contains("Enter · q"));
     }
 
     #[test]
