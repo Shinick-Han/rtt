@@ -685,7 +685,15 @@ impl TuiState {
                 is_raw: true,
             });
         }
-        let status = format_status_line(&self.last_stats, self.hotkey_failed);
+        // R4-2: Hide PARTIAL_OFF_TEXT when translation is disabled by mode (Transcribe/RecordOnly),
+        // while keeping hotkey registration failure and notices visible.
+        let status = if self.display_mode == DisplayMode::Translate {
+            format_status_line(&self.last_stats, self.hotkey_failed)
+        } else {
+            let mut masked_stats = self.last_stats.clone();
+            masked_stats.partial_translation_on = true;
+            format_status_line(&masked_stats, self.hotkey_failed)
+        };
         if !status.is_empty() {
             return Some(AlertLine {
                 text: status,
@@ -2236,5 +2244,54 @@ mod tests {
         );
         assert_eq!(st.player_transcript().len(), 2);
         assert_eq!(st.player_transcript()[1].source, "Second updated");
+    }
+
+    #[test]
+    fn r4_2_hides_partial_off_only_in_non_translate_modes_while_keeping_hotkey_and_notice() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        st.apply_update(UiUpdate::Stats(StatsSnapshot {
+            partial_translation_on: false,
+            ..StatsSnapshot::default()
+        }));
+
+        // Translate mode keeps PARTIAL_OFF_TEXT unchanged.
+        st.set_display_mode(DisplayMode::Translate);
+        assert_eq!(
+            st.active_alert().map(|a| a.text),
+            Some("중간 번역 꺼짐".to_string())
+        );
+
+        // Transcribe and RecordOnly hide PARTIAL_OFF_TEXT when hotkey is healthy.
+        for mode in [DisplayMode::Transcribe, DisplayMode::RecordOnly] {
+            st.set_display_mode(mode);
+            assert_eq!(
+                st.active_alert(),
+                None,
+                "mode {mode:?} must hide partial off"
+            );
+        }
+
+        // When hotkey registration failed, non-translate modes show ONLY "단축키 등록 실패".
+        st.mark_hotkey_failed();
+        st.set_display_mode(DisplayMode::Translate);
+        assert_eq!(
+            st.active_alert().map(|a| a.text),
+            Some("단축키 등록 실패 · 중간 번역 꺼짐".to_string())
+        );
+        for mode in [DisplayMode::Transcribe, DisplayMode::RecordOnly] {
+            st.set_display_mode(mode);
+            assert_eq!(
+                st.active_alert().map(|a| a.text),
+                Some("단축키 등록 실패".to_string())
+            );
+        }
+
+        // Notice remains visible in non-translate modes as well.
+        st.apply_update(UiUpdate::Notice("테스트 안내".to_string()));
+        st.set_display_mode(DisplayMode::Transcribe);
+        assert_eq!(
+            st.active_alert().map(|a| a.text),
+            Some("테스트 안내".to_string())
+        );
     }
 }

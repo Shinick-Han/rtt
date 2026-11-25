@@ -68,7 +68,13 @@ impl BoldCurrentRenderer {
             }
         }
 
-        let en_style = input.theme.muted();
+        // R4-1: In transcribe mode (Done without translation), promote the source text to the
+        // primary bold role that the translation line would have received.
+        let en_style = if !show_korean && input.state == RowStateKind::Done {
+            input.theme.primary_bold()
+        } else {
+            input.theme.muted()
+        };
         for line in wrap_text(input.english, width) {
             out.push((line, en_style));
         }
@@ -176,5 +182,52 @@ mod tests {
         assert!(buf_dark[(0, 0)].modifier.contains(Modifier::BOLD));
         assert_eq!(buf_dark[(0, 1)].fg, Color::Rgb(0x8c, 0x8c, 0x8c));
         assert!(!buf_dark[(0, 1)].modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn r4_1_current_done_without_translation_uses_primary_bold_while_pending_and_failed_stay_muted()
+    {
+        let renderer = BoldCurrentRenderer;
+        let area = Rect::new(0, 0, 40, 2);
+
+        // Transcribe mode: Done without translation promotes English source to primary + BOLD.
+        let done_no_ko = CurrentSentenceInput {
+            korean: "",
+            english: "Transcribed final line.",
+            state: RowStateKind::Done,
+            width: 40,
+            theme: Theme::Dark,
+        };
+        assert_eq!(renderer.measure_height(done_no_ko), 1);
+        let mut buf_done = Buffer::empty(area);
+        renderer.render(done_no_ko, area, 0, &mut buf_done);
+        assert_eq!(buf_done[(0, 0)].fg, Color::Rgb(0xff, 0xff, 0xff));
+        assert!(buf_done[(0, 0)].modifier.contains(Modifier::BOLD));
+
+        // Open/Translating without translation stays muted.
+        let pending_no_ko = CurrentSentenceInput {
+            korean: "",
+            english: "Still speaking...",
+            state: RowStateKind::Pending,
+            width: 40,
+            theme: Theme::Dark,
+        };
+        let mut buf_pending = Buffer::empty(area);
+        renderer.render(pending_no_ko, area, 0, &mut buf_pending);
+        assert_eq!(buf_pending[(0, 0)].fg, Color::Rgb(0x8c, 0x8c, 0x8c));
+        assert!(!buf_pending[(0, 0)].modifier.contains(Modifier::BOLD));
+
+        // Failed stays muted for both "번역 실패" and English source.
+        let failed = CurrentSentenceInput {
+            korean: "번역 실패",
+            english: "Failed line.",
+            state: RowStateKind::Failed,
+            width: 40,
+            theme: Theme::Dark,
+        };
+        let mut buf_failed = Buffer::empty(area);
+        renderer.render(failed, area, 0, &mut buf_failed);
+        assert_eq!(buf_failed[(0, 0)].fg, Color::Rgb(0x8c, 0x8c, 0x8c));
+        assert_eq!(buf_failed[(0, 1)].fg, Color::Rgb(0x8c, 0x8c, 0x8c));
     }
 }

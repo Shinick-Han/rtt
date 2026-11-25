@@ -86,8 +86,9 @@ fn render_framed<R: CurrentSentenceRenderer>(
         buf.set_stringn(right_x, y, "│", 1, rule);
     }
 
-    // 3. Bottom border with right-aligned key hints (U-1).
+    // 3. Bottom border with right-aligned key hints (U-1, R4-4).
     let active_tab = state.active_tab();
+    let mode = state.display_mode();
     let reply_open = state.is_reply_open();
     let reply_generating = state.is_reply_generating();
     let rename_active = state.rename_buffer().is_some();
@@ -95,6 +96,7 @@ fn render_framed<R: CurrentSentenceRenderer>(
     render_bottom_border_hints(
         Rect::new(left_x, bottom_border_y, area.width, 1),
         active_tab,
+        mode,
         reply_open,
         reply_generating,
         rename_active,
@@ -106,7 +108,6 @@ fn render_framed<R: CurrentSentenceRenderer>(
 
     // 4. Outer status bar below the frame (U-3, 1-cell outer left/right padding).
     let cost_text = state.cost_text();
-    let mode = state.display_mode();
     let recording = state.recording_badge().cloned();
     render_status_bar(
         Rect::new(
@@ -183,11 +184,13 @@ fn render_frameless_live<R: CurrentSentenceRenderer>(
     let footer_h: u16 = 1;
     let footer_y = area.y.saturating_add(area.height.saturating_sub(footer_h));
     let cost_text = state.cost_text();
+    let mode = state.display_mode();
     let reply_open = state.is_reply_open();
     let reply_generating = state.is_reply_generating();
     render_frameless_footer(
         Rect::new(inner_x, footer_y, inner_w, footer_h),
         &cost_text,
+        mode,
         reply_open,
         reply_generating,
         theme,
@@ -246,6 +249,10 @@ fn render_live_content<R: CurrentSentenceRenderer>(
             buf,
         );
         remaining_h = remaining_h.saturating_sub(alert_h);
+        // R4-3: Reserve 1 blank spacer row above alert lines in both framed and narrow layouts.
+        if remaining_h > 0 {
+            remaining_h = remaining_h.saturating_sub(1);
+        }
     }
 
     if remaining_h == 0 {
@@ -343,6 +350,7 @@ fn render_top_border_tabs(
 fn render_bottom_border_hints(
     area: Rect,
     active_tab: ActiveTab,
+    display_mode: DisplayMode,
     reply_open: bool,
     reply_generating: bool,
     rename_active: bool,
@@ -446,6 +454,15 @@ fn render_bottom_border_hints(
                 ("Esc", true),
             ],
             &[("1-3", true), (" · ", false), ("Esc", true)],
+        ],
+        ActiveTab::Live if display_mode == DisplayMode::RecordOnly => &[
+            &[
+                ("F2", true),
+                (" 녹음 · ", false),
+                ("Tab", true),
+                (" 화면", false),
+            ],
+            &[("F2", true), (" · ", false), ("Tab", true)],
         ],
         ActiveTab::Live => &[
             &[
@@ -624,6 +641,10 @@ fn render_sessions_content(text_area: Rect, sb_area: Rect, state: &mut TuiState,
         let bar_y = cur_y.saturating_add(rem_h.saturating_sub(1));
         render_span_line_clipped(text_area.x, bar_y, width, &bar_spans, buf);
         rem_h = rem_h.saturating_sub(1);
+        // R4-3: Reserve 1 blank spacer row above alert/status bar when room remains.
+        if rem_h > 0 {
+            rem_h = rem_h.saturating_sub(1);
+        }
     }
 
     if rem_h == 0 {
@@ -1269,9 +1290,11 @@ fn hint_segments_to_spans(segments: &[(&str, bool)], theme: Theme) -> StyledSpan
 }
 
 /// R3b footer used only in frameless narrow mode (`width < 40` or `height < 10`).
+#[allow(clippy::too_many_arguments)]
 fn render_frameless_footer(
     area: Rect,
     cost_text: &str,
+    display_mode: DisplayMode,
     reply_open: bool,
     reply_generating: bool,
     theme: Theme,
@@ -1361,6 +1384,16 @@ fn render_frameless_footer(
             ],
             &[("1-3", true), (" · ", false), ("Esc", true)],
         ]
+    } else if display_mode == DisplayMode::RecordOnly {
+        &[
+            &[
+                ("F2", true),
+                (" 녹음 · ", false),
+                ("q", true),
+                (" 종료", false),
+            ],
+            &[("q", true), (" 종료", false)],
+        ]
     } else {
         &[
             &[
@@ -1397,7 +1430,8 @@ fn build_past_entry_lines(row: &FormattedRow, width: usize, theme: Theme) -> Vec
     let body = theme.body();
     let muted = theme.muted();
 
-    if !row.translation.is_empty() {
+    let has_translation = !row.translation.is_empty();
+    if has_translation {
         let ko_style = match row.state_kind {
             RowStateKind::Done => body,
             RowStateKind::Pending | RowStateKind::Failed => muted,
@@ -1407,8 +1441,14 @@ fn build_past_entry_lines(row: &FormattedRow, width: usize, theme: Theme) -> Vec
         }
     }
 
+    // R4-1: In transcribe mode (Done without translation), promote source text to `body`.
+    let en_style = if !has_translation && row.state_kind == RowStateKind::Done {
+        body
+    } else {
+        muted
+    };
     for line in wrap_text(&row.source, width) {
-        lines.push((line, muted));
+        lines.push((line, en_style));
     }
 
     lines
@@ -2570,6 +2610,143 @@ mod tests {
             for (w, h) in sizes {
                 let _ = render_to_buffer(&mut st, w, h);
             }
+        }
+    }
+
+    #[test]
+    fn r4_1_transcribe_done_without_translation_promotes_current_and_past_source_roles() {
+        for (theme, primary_fg, body_fg, muted_fg) in [
+            (
+                Theme::Dark,
+                Color::Rgb(0xff, 0xff, 0xff),
+                Color::Rgb(0xc8, 0xc8, 0xc8),
+                Color::Rgb(0x8c, 0x8c, 0x8c),
+            ),
+            (
+                Theme::Light,
+                Color::Rgb(0x00, 0x00, 0x00),
+                Color::Rgb(0x3c, 0x3c, 0x3c),
+                Color::Rgb(0x70, 0x70, 0x70),
+            ),
+        ] {
+            let mut st = TuiState::with_theme(UtcOffset::UTC, theme);
+            st.set_display_mode(DisplayMode::Transcribe);
+            st.apply_update(UiUpdate::HistoryLoaded(vec![
+                mk_entry(1, "Past translated.", Some("지난 번역."), EntryState::Done),
+                mk_entry(2, "Past failed.", None, EntryState::Failed),
+                mk_entry(3, "Past transcribe done.", None, EntryState::Done),
+                mk_entry(4, "Current transcribe done.", None, EntryState::Done),
+            ]));
+
+            let buf = render_to_buffer(&mut st, 80, 18);
+            let find_row = |needle: &str| -> (u16, u16) {
+                (0..buf.area.height)
+                    .find_map(|y| find_substr_x(&buf, y, needle).map(|x| (x, y)))
+                    .unwrap_or_else(|| panic!("missing {needle:?}:\n{}", buffer_to_text(&buf)))
+            };
+
+            // Past translated item: Korean = body, English = muted (unchanged).
+            let (x, y) = find_row("지난 번역.");
+            assert_eq!(buf[(x, y)].fg, body_fg);
+            let (x, y) = find_row("Past translated.");
+            assert_eq!(buf[(x, y)].fg, muted_fg);
+
+            // Past failed item: stays muted.
+            let (x, y) = find_row("Past failed.");
+            assert_eq!(buf[(x, y)].fg, muted_fg);
+
+            // Past Done without translation: source promoted to body (not bold).
+            let (x, y) = find_row("Past transcribe done.");
+            assert_eq!(buf[(x, y)].fg, body_fg);
+            assert!(!buf[(x, y)].modifier.contains(Modifier::BOLD));
+
+            // Current Done without translation: source promoted to primary + BOLD.
+            let (x, y) = find_row("Current transcribe done.");
+            assert_eq!(buf[(x, y)].fg, primary_fg);
+            assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
+        }
+    }
+
+    #[test]
+    fn r4_3_reserves_blank_row_above_alert_in_framed_and_narrow_layouts_only_when_present() {
+        let entries = vec![
+            mk_entry(1, "First line.", Some("첫째 줄."), EntryState::Done),
+            mk_entry(2, "Last line.", Some("마지막 줄."), EntryState::Done),
+        ];
+
+        // 1. Framed layout (80x14): alert sits at y=11, blank spacer at y=10, last line at y=9.
+        let mut framed = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+        framed.apply_update(UiUpdate::HistoryLoaded(entries.clone()));
+        framed.apply_update(UiUpdate::Notice("알림 문구".to_string()));
+        let buf_framed = render_to_buffer(&mut framed, 80, 14);
+        assert!(find_substr_x(&buf_framed, 11, "알림 문구").is_some());
+        // Interior of row 10 (`x = 1..79`) must be completely blank (between vertical borders │).
+        for x in 1..79u16 {
+            assert_eq!(
+                buf_framed[(x, 10)].symbol(),
+                " ",
+                "expected blank spacer above alert at framed y=10, x={x}:\n{}",
+                buffer_to_text(&buf_framed)
+            );
+        }
+        assert!(find_substr_x(&buf_framed, 9, "Last line.").is_some());
+
+        // Without alert in framed layout: last line sits directly on bottom interior row y=11.
+        framed.apply_update(UiUpdate::Notice(String::new()));
+        let buf_no_alert = render_to_buffer(&mut framed, 80, 14);
+        assert!(find_substr_x(&buf_no_alert, 11, "Last line.").is_some());
+
+        // 2. Narrow frameless layout (38x9): footer at y=8, R3b spacer at y=7, alert at y=6,
+        //    R4-3 blank spacer at y=5, last line at y=4.
+        let mut narrow = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+        narrow.apply_update(UiUpdate::HistoryLoaded(entries));
+        narrow.apply_update(UiUpdate::Notice("좁은 알림".to_string()));
+        let buf_narrow = render_to_buffer(&mut narrow, 38, 9);
+        assert!(find_substr_x(&buf_narrow, 6, "좁은 알림").is_some());
+        assert_row_is_completely_blank(&buf_narrow, 5);
+        assert!(find_substr_x(&buf_narrow, 4, "Last line.").is_some());
+    }
+
+    #[test]
+    fn r4_4_record_only_mode_omits_enter_reply_hint_while_transcribe_and_translate_keep_it() {
+        let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+
+        // RecordOnly framed: bottom border shows "F2 녹음 · Tab 화면" and NO "Enter 답변".
+        st.set_display_mode(DisplayMode::RecordOnly);
+        let buf_rec = render_to_buffer(&mut st, 80, 12);
+        let bottom_rec = buffer_to_text(&buf_rec)
+            .lines()
+            .nth(10)
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            bottom_rec.contains("F2 녹음 · Tab 화면"),
+            "got: {bottom_rec}"
+        );
+        assert!(!bottom_rec.contains("Enter 답변"), "got: {bottom_rec}");
+
+        // RecordOnly narrow frameless: omits "Enter 답변".
+        let buf_rec_narrow = render_to_buffer(&mut st, 38, 9);
+        let footer_rec = buffer_to_text(&buf_rec_narrow)
+            .lines()
+            .last()
+            .unwrap_or("")
+            .to_string();
+        assert!(!footer_rec.contains("Enter 답변"), "got: {footer_rec}");
+
+        // Transcribe & Translate framed: keep "Enter 답변 · F2 녹음 · Tab 화면".
+        for mode in [DisplayMode::Transcribe, DisplayMode::Translate] {
+            st.set_display_mode(mode);
+            let buf = render_to_buffer(&mut st, 80, 12);
+            let bottom = buffer_to_text(&buf)
+                .lines()
+                .nth(10)
+                .unwrap_or("")
+                .to_string();
+            assert!(
+                bottom.contains("Enter 답변 · F2 녹음 · Tab 화면"),
+                "mode {mode:?} got: {bottom}"
+            );
         }
     }
 }
