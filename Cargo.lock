@@ -4381,6 +4381,7 @@ dependencies = [
  "log",
  "regex",
  "rtt-core",
+ "rtt-session-core",
  "rtt-testkit",
  "serde",
  "serde_json",
@@ -4416,6 +4417,7 @@ version = "0.1.0"
 dependencies = [
  "log",
  "rtt-core",
+ "rtt-session-core",
  "rtt-store",
  "rtt-testkit",
 ]

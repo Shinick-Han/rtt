@@ -14,7 +14,7 @@ use rtt_core::{
     UiSink,
 };
 use rtt_llm::{KeySource, OpenAiClient};
-use rtt_pipeline::{spawn_pipeline, spawn_pipeline_gated, PipelineDeps, PipelineHandle};
+use rtt_pipeline::{spawn_pipeline, spawn_pipeline_with_speaker, PipelineDeps, PipelineHandle};
 use rtt_store::{load_config, DataStore, UtcOffset};
 
 use crate::gate::{GateAction, SharedEngineGate, CAPTION_GATE_DEBOUNCE};
@@ -219,7 +219,12 @@ impl AssembledRuntime {
         .with_utc_offset(cfg.utc_offset);
         deps.clock = cfg.clock;
 
-        let pipeline = spawn_pipeline_gated(deps, gate.translation_switch())?;
+        gate.reconcile_mic_effect();
+        let pipeline = spawn_pipeline_with_speaker(
+            deps,
+            gate.translation_switch(),
+            gate.speaker_attribution(),
+        )?;
         let shared_caption_sink = Arc::new(Mutex::new(pipeline.caption_sink()));
         let pipeline_cmd_sink = pipeline.ui_command_sink();
 
@@ -287,6 +292,7 @@ impl AssembledRuntime {
         log::info!(target: "rtt_app::assembly", "shutting down assembled runtime");
         self.stop.stop();
         if let Some(ref gate) = self.gate {
+            gate.shutdown_mic();
             gate.wake();
         }
         let captions = self.captions_thread.join();

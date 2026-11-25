@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use rtt_core::{EntryState, LogEntry, SentenceId, Timestamp};
+use rtt_core::{EntryState, LogEntry, SentenceId, Speaker, Timestamp};
 use serde::{Deserialize, Serialize};
 use time::{Date, Month, UtcOffset};
 
@@ -33,6 +33,9 @@ pub struct HistoryRecord {
     pub translation: String,
     /// Model name used to produce `translation`.
     pub model: String,
+    /// Optional speaker attribution (`None` when speaker attribution was off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<Speaker>,
 }
 
 /// Result of loading recent caption history from disk.
@@ -171,7 +174,7 @@ pub fn load_recent_history(data_dir: &Path, limit: usize) -> HistoryLoadResult {
                 source: row.source,
                 translation,
                 state: EntryState::Done,
-                speaker: None,
+                speaker: row.speaker,
             }
         })
         .collect();
@@ -241,6 +244,7 @@ struct ParsedHistoryRow {
     at: Timestamp,
     source: String,
     translation: String,
+    speaker: Option<Speaker>,
 }
 
 fn read_daily_file(
@@ -272,6 +276,7 @@ fn read_daily_file(
             at,
             source: record.source,
             translation: record.translation,
+            speaker: record.speaker,
         };
         if let Some(&idx) = index_by_key.get(&key) {
             rows[idx] = row;

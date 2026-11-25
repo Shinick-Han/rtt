@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "mic-drill-analyze"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "P-2 / RT-4 offline analyzer and SpeakerParams grid search for RTT mic-drill recordings"
+
+[dependencies]
+rtt-captions = { path = "../../crates/rtt-captions" }
+rtt-core = { path = "../../crates/rtt-core" }
+rtt-pipeline = { path = "../../crates/rtt-pipeline" }
+rtt-session-core = { path = "../../crates/rtt-session-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
