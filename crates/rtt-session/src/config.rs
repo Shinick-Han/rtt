@@ -1,11 +1,11 @@
-//! Resilient configuration loader and writer for `<data_dir>/tui.json` (S-1, S-9).
+//! Resilient configuration loader and writer for `<data_dir>/tui.json` (S-1, S-9, MS-12).
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rtt_session_core::{CaptureSource, WorkMode};
+use rtt_session_core::{CaptureSource, MicMode, SpeakerParams, WorkMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -16,8 +16,8 @@ static CONFIG_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Default caption latency offset subtracted from recording/playback timeline (ms).
 pub const DEFAULT_CAPTION_LATENCY_MS: u64 = 1_500;
 
-/// Persisted TUI session preferences loaded from `<data_dir>/tui.json` (S-9).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Persisted TUI session preferences loaded from `<data_dir>/tui.json` (S-9, MS-12).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TuiConfig {
     /// Custom sessions root directory; if `None`, resolved via [`default_sessions_dir`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -34,6 +34,12 @@ pub struct TuiConfig {
     /// Initial operating mode when not overridden by CLI flags.
     #[serde(default)]
     pub default_mode: WorkMode,
+    /// Initial microphone mode when not overridden by `--mic` (MS-12).
+    #[serde(default)]
+    pub default_mic: MicMode,
+    /// Voice-activity metering and speaker attribution parameters (MS-12).
+    #[serde(default)]
+    pub speaker: SpeakerParams,
     /// Most recently opened external file directory for the file browser.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_open_dir: Option<PathBuf>,
@@ -55,6 +61,8 @@ impl Default for TuiConfig {
             record_channels: 1,
             caption_latency_ms: DEFAULT_CAPTION_LATENCY_MS,
             default_mode: WorkMode::Translate,
+            default_mic: MicMode::Off,
+            speaker: SpeakerParams::default(),
             last_open_dir: None,
         }
     }
@@ -72,7 +80,7 @@ impl TuiConfig {
 }
 
 /// Result of loading `<data_dir>/tui.json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TuiConfigLoadResult {
     /// Parsed configuration with defaults applied for missing or invalid fields.
     pub config: TuiConfig,
@@ -100,7 +108,7 @@ pub fn resolve_default_sessions_dir(data_dir: &Path) -> PathBuf {
     default_sessions_dir(profile.as_deref(), data_dir)
 }
 
-/// Loads `<data_dir>/tui.json` with resilient per-field fallback (S-9).
+/// Loads `<data_dir>/tui.json` with resilient per-field fallback (S-9, MS-12).
 ///
 /// Missing files silently return [`TuiConfig::default`] with no notices.
 #[must_use]
@@ -164,6 +172,8 @@ pub fn parse_tui_config_str(raw: &str) -> TuiConfigLoadResult {
         &mut notices,
     );
     parse_work_mode(obj, "default_mode", &mut cfg.default_mode, &mut notices);
+    parse_mic_mode(obj, "default_mic", &mut cfg.default_mic, &mut notices);
+    parse_speaker_params(obj, &mut cfg.speaker, &mut notices);
     parse_optional_path(obj, "last_open_dir", &mut cfg.last_open_dir, &mut notices);
 
     TuiConfigLoadResult {
@@ -339,4 +349,95 @@ fn parse_work_mode(
         }
     }
     push_invalid_field_notice(notices, key);
+}
+
+fn parse_mic_mode(
+    obj: &Map<String, Value>,
+    key: &str,
+    target: &mut MicMode,
+    notices: &mut Vec<String>,
+) {
+    let Some(val) = obj.get(key) else {
+        return;
+    };
+    if let Some(s) = val.as_str() {
+        if let Some(mode) = MicMode::parse(s) {
+            *target = mode;
+            return;
+        }
+    }
+    push_invalid_field_notice(notices, key);
+}
+
+fn parse_speaker_params(
+    obj: &Map<String, Value>,
+    target: &mut SpeakerParams,
+    notices: &mut Vec<String>,
+) {
+    let Some(val) = obj.get("speaker") else {
+        return;
+    };
+    let Some(map) = val.as_object() else {
+        push_invalid_field_notice(notices, "speaker");
+        return;
+    };
+
+    let defaults = SpeakerParams::default();
+
+    if let Some(v) = map.get("floor_margin_db") {
+        if let Some(n) = v.as_f64().filter(|n| n.is_finite() && *n >= 0.0) {
+            target.floor_margin_db = n as f32;
+        } else {
+            push_invalid_field_notice(notices, "speaker.floor_margin_db");
+        }
+    }
+    if let Some(v) = map.get("abs_floor_db") {
+        if let Some(n) = v.as_f64().filter(|n| n.is_finite() && *n <= 0.0) {
+            target.abs_floor_db = n as f32;
+        } else {
+            push_invalid_field_notice(notices, "speaker.abs_floor_db");
+        }
+    }
+    if let Some(v) = map.get("lag_min_ms") {
+        if let Some(n) = v.as_u64() {
+            target.lag_min_ms = n;
+        } else {
+            push_invalid_field_notice(notices, "speaker.lag_min_ms");
+        }
+    }
+    if let Some(v) = map.get("lag_max_ms") {
+        if let Some(n) = v.as_u64() {
+            target.lag_max_ms = n;
+        } else {
+            push_invalid_field_notice(notices, "speaker.lag_max_ms");
+        }
+    }
+    if let Some(v) = map.get("min_voiced_ms") {
+        if let Some(n) = v.as_u64() {
+            target.min_voiced_ms = n;
+        } else {
+            push_invalid_field_notice(notices, "speaker.min_voiced_ms");
+        }
+    }
+    if let Some(v) = map.get("dominance") {
+        if let Some(n) = v.as_f64().filter(|n| n.is_finite() && *n > 0.0) {
+            target.dominance = n as f32;
+        } else {
+            push_invalid_field_notice(notices, "speaker.dominance");
+        }
+    }
+    if let Some(v) = map.get("translate_me") {
+        if let Some(b) = v.as_bool() {
+            target.translate_me = b;
+        } else {
+            push_invalid_field_notice(notices, "speaker.translate_me");
+        }
+    }
+
+    // MS-12: lag_max_ms must be strictly greater than lag_min_ms.
+    if target.lag_max_ms <= target.lag_min_ms {
+        target.lag_min_ms = defaults.lag_min_ms;
+        target.lag_max_ms = defaults.lag_max_ms;
+        push_invalid_field_notice(notices, "speaker.lag_max_ms");
+    }
 }

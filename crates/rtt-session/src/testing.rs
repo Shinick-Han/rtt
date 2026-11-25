@@ -271,7 +271,9 @@ struct FakePlayerInner {
     playing: bool,
     finished: bool,
     loaded_paths: Vec<PathBuf>,
+    loaded_tracks_calls: Vec<Vec<TrackSpec>>,
     next_load_error: Option<AudioError>,
+    next_load_tracks_error: Option<AudioError>,
     next_seek_error: Option<AudioError>,
     pending_failure: Option<AudioError>,
 }
@@ -302,7 +304,9 @@ impl FakePlayer {
                 playing: false,
                 finished: false,
                 loaded_paths: Vec::new(),
+                loaded_tracks_calls: Vec::new(),
                 next_load_error: None,
+                next_load_tracks_error: None,
                 next_seek_error: None,
                 pending_failure: None,
             })),
@@ -364,6 +368,11 @@ impl FakePlayer {
         self.lock().next_load_error = Some(err);
     }
 
+    /// Forces the next `load_tracks` call to return `err`.
+    pub fn fail_next_load_tracks(&self, err: AudioError) {
+        self.lock().next_load_tracks_error = Some(err);
+    }
+
     /// Forces the next `seek_to` call to return `err`.
     pub fn fail_next_seek(&self, err: AudioError) {
         self.lock().next_seek_error = Some(err);
@@ -376,13 +385,19 @@ impl FakePlayer {
         g.pending_failure = Some(err);
     }
 
-    /// Returns all paths passed to successful `load` calls.
+    /// Returns all paths passed to successful `load` (or primary track of `load_tracks`) calls.
     #[must_use]
     pub fn loaded_paths(&self) -> Vec<PathBuf> {
         self.lock().loaded_paths.clone()
     }
 
-    /// Returns the currently loaded path, if any.
+    /// Returns all track slices passed to successful `load_tracks` calls.
+    #[must_use]
+    pub fn loaded_tracks_calls(&self) -> Vec<Vec<TrackSpec>> {
+        self.lock().loaded_tracks_calls.clone()
+    }
+
+    /// Returns the currently loaded primary path, if any.
     #[must_use]
     pub fn current_path(&self) -> Option<PathBuf> {
         self.lock().loaded_path.clone()
@@ -393,21 +408,14 @@ impl FakePlayer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-}
 
-impl Player for FakePlayer {
-    fn load(&mut self, path: &Path) -> Result<MediaInfo, AudioError> {
-        let mut g = self.lock();
-        if let Some(err) = g.next_load_error.take() {
-            return Err(err);
-        }
+    fn load_primary_locked(g: &mut FakePlayerInner, path: &Path) -> Result<MediaInfo, AudioError> {
         if !path.is_file() {
             return Err(AudioError::new(
                 AudioErrorKind::Io,
                 "media file does not exist",
             ));
         }
-
         let probed = probe_audio_file(path);
         let duration_ms = if let Some(&override_dur) = g.file_durations.get(path) {
             override_dur
@@ -432,16 +440,59 @@ impl Player for FakePlayer {
             channels,
         })
     }
+}
+
+impl Player for FakePlayer {
+    fn load(&mut self, path: &Path) -> Result<MediaInfo, AudioError> {
+        let mut g = self.lock();
+        if let Some(err) = g.next_load_error.take() {
+            g.loaded_path = None;
+            g.duration_ms = None;
+            g.position_ms = 0;
+            g.playing = false;
+            g.finished = false;
+            return Err(err);
+        }
+        Self::load_primary_locked(&mut g, path)
+    }
 
     fn load_tracks(&mut self, tracks: &[TrackSpec]) -> Result<MediaInfo, AudioError> {
-        if let [single] = tracks {
-            return self.load(&single.path);
+        let mut g = self.lock();
+        if let Some(err) = g.next_load_tracks_error.take() {
+            g.loaded_path = None;
+            g.duration_ms = None;
+            g.position_ms = 0;
+            g.playing = false;
+            g.finished = false;
+            return Err(err);
         }
-        self.unload();
-        Err(AudioError::new(
-            AudioErrorKind::Unsupported,
-            "multi-track playback not implemented in M0",
-        ))
+        let Some(primary) = tracks.first() else {
+            g.loaded_path = None;
+            g.duration_ms = None;
+            g.position_ms = 0;
+            g.playing = false;
+            g.finished = false;
+            return Err(AudioError::new(
+                AudioErrorKind::NotLoaded,
+                "no tracks provided",
+            ));
+        };
+        for track in tracks {
+            if !track.path.is_file() {
+                g.loaded_path = None;
+                g.duration_ms = None;
+                g.position_ms = 0;
+                g.playing = false;
+                g.finished = false;
+                return Err(AudioError::new(
+                    AudioErrorKind::Io,
+                    "track file does not exist",
+                ));
+            }
+        }
+        let info = Self::load_primary_locked(&mut g, &primary.path)?;
+        g.loaded_tracks_calls.push(tracks.to_vec());
+        Ok(info)
     }
 
     fn play(&mut self) {
@@ -510,7 +561,9 @@ pub struct FakeEngineGate {
     captions: Arc<AtomicBool>,
     translation: Arc<AtomicBool>,
     mic_captions: Arc<AtomicBool>,
+    mic_state: Arc<Mutex<MicCaptionsState>>,
     history: Arc<Mutex<Vec<(bool, bool)>>>,
+    mic_history: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Default for FakeEngineGate {
@@ -527,14 +580,34 @@ impl FakeEngineGate {
             captions: Arc::new(AtomicBool::new(true)),
             translation: Arc::new(AtomicBool::new(true)),
             mic_captions: Arc::new(AtomicBool::new(false)),
+            mic_state: Arc::new(Mutex::new(MicCaptionsState::Off)),
             history: Arc::new(Mutex::new(Vec::new())),
+            mic_history: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Sets the simulated applied [`MicCaptionsState`] returned by [`EngineGate::mic_captions_state`].
+    pub fn set_mic_captions_state(&self, state: MicCaptionsState) {
+        let mut guard = self
+            .mic_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = state;
     }
 
     /// Returns recorded `(captions, translation)` pairs after each setter call.
     #[must_use]
     pub fn history(&self) -> Vec<(bool, bool)> {
         self.history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns recorded `mic_captions` values written via [`EngineGate::set_mic_captions`].
+    #[must_use]
+    pub fn mic_captions_history(&self) -> Vec<bool> {
+        self.mic_history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -569,7 +642,20 @@ impl EngineGate for FakeEngineGate {
     }
 
     fn set_mic_captions(&self, on: bool) {
-        self.mic_captions.store(on, Ordering::SeqCst);
+        let prev = self.mic_captions.swap(on, Ordering::SeqCst);
+        self.mic_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(on);
+        let mut st = self
+            .mic_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !on {
+            *st = MicCaptionsState::Off;
+        } else if !prev && *st == MicCaptionsState::Off {
+            *st = MicCaptionsState::Pending;
+        }
     }
 
     fn mic_captions(&self) -> bool {
@@ -577,11 +663,10 @@ impl EngineGate for FakeEngineGate {
     }
 
     fn mic_captions_state(&self) -> MicCaptionsState {
-        if self.mic_captions() {
-            MicCaptionsState::Pending
-        } else {
-            MicCaptionsState::Off
-        }
+        self.mic_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
