@@ -21,6 +21,7 @@
 - `synthetic_02_abbreviations_and_rolling`: startup pre-existing text suppression (S7), abbreviations (`U.S.`, `U.S.A.`, `e.g.`, `Dr.`), decimal numbers (`3.14`), rolling window eviction, and frozen-sentence S3 suppression.
 - `synthetic_03_long_400chars_and_edge_cases`: startup idle guidance placeholder (G-UIA S7), punctuation spacing cleanup, >400-char force-close and continuation (S5), and long-line `replace_newlines`.
 - `synthetic_04_burst_triggers`: regression fixture preserving the real-broadcast burst re-registration shapes (tail merge with trailing open sentence, low-similarity tail rewrite `"Not not." -> "Not even."`, dropped speculative tail fragments, clipped leading fragment `"It's."`, frozen mid-window split, and genuinely repeated `"Yeah."`).
+- `synthetic_05_close_settle`: regression fixture for trailing-sentence 400 ms close settle (continuation during settle without reopen, immediate close when a following sentence starts, close after 400 ms with unchanged snapshots, and immediate 0 ms close for non-trailing sentences).
 
 ## Recording Real Captures (User-Coordinated)
 

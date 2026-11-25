@@ -159,6 +159,7 @@ fn all_synthetic_fixtures_match_expected_and_invariants_a1_1() {
             vec!["Ready to caption in English (United States)"],
         ),
         ("synthetic_04_burst_triggers", vec![]),
+        ("synthetic_05_close_settle", vec![]),
     ];
 
     let dir = fixtures_dir();

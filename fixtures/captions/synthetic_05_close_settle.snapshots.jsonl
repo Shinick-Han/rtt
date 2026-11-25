@@ -1,0 +1,13 @@
+{"t_ms":0,"text":""}
+{"t_ms":100,"text":"First pause"}
+{"t_ms":150,"text":"First pause."}
+{"t_ms":350,"text":"First pause."}
+{"t_ms":400,"text":"First pause continues smoothly"}
+{"t_ms":500,"text":"First pause continues smoothly."}
+{"t_ms":550,"text":"First pause continues smoothly. Second sentence starts"}
+{"t_ms":650,"text":"First pause continues smoothly. Second sentence starts now."}
+{"t_ms":850,"text":"First pause continues smoothly. Second sentence starts now."}
+{"t_ms":1050,"text":"First pause continues smoothly. Second sentence starts now."}
+{"t_ms":1200,"text":"First pause continues smoothly. Second sentence starts now. Third immediate. Fourth trailing."}
+{"t_ms":1400,"text":"First pause continues smoothly. Second sentence starts now. Third immediate. Fourth trailing."}
+{"t_ms":1600,"text":"First pause continues smoothly. Second sentence starts now. Third immediate. Fourth trailing."}

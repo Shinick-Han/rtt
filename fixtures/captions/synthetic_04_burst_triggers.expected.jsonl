@@ -16,10 +16,13 @@
 {"t_ms":100,"event":{"Sentence":{"id":14,"text":"Fourteenth phrase began","phase":"Open","at":1700000000100}}}
 {"t_ms":200,"event":{"Sentence":{"id":14,"text":"Fourteenth phrase began soon","phase":"Open","at":1700000000200}}}
 {"t_ms":300,"event":{"Sentence":{"id":14,"text":"Fourteenth phrase began soon.","phase":"Closed","at":1700000000300}}}
-{"t_ms":300,"event":{"Sentence":{"id":15,"text":"Not not.","phase":"Closed","at":1700000000300}}}
-{"t_ms":400,"event":{"Sentence":{"id":15,"text":"Not even.","phase":"Closed","at":1700000000400}}}
+{"t_ms":300,"event":{"Sentence":{"id":15,"text":"Not not.","phase":"Open","at":1700000000300}}}
+{"t_ms":400,"event":{"Sentence":{"id":15,"text":"Not even.","phase":"Open","at":1700000000400}}}
+{"t_ms":500,"event":{"Sentence":{"id":15,"text":"Not even.","phase":"Closed","at":1700000000500}}}
 {"t_ms":500,"event":{"Sentence":{"id":16,"text":"Oh, that's.","phase":"Closed","at":1700000000500}}}
-{"t_ms":500,"event":{"Sentence":{"id":17,"text":"Those are the.","phase":"Closed","at":1700000000500}}}
-{"t_ms":700,"event":{"Sentence":{"id":18,"text":"Yeah.","phase":"Closed","at":1700000000700}}}
-{"t_ms":800,"event":{"Sentence":{"id":19,"text":"Final note arrived.","phase":"Closed","at":1700000000800}}}
-{"t_ms":900,"event":{"Sentence":{"id":20,"text":"Yeah.","phase":"Closed","at":1700000000900}}}
+{"t_ms":500,"event":{"Sentence":{"id":17,"text":"Those are the.","phase":"Open","at":1700000000500}}}
+{"t_ms":700,"event":{"Sentence":{"id":18,"text":"Yeah.","phase":"Open","at":1700000000700}}}
+{"t_ms":800,"event":{"Sentence":{"id":18,"text":"Yeah.","phase":"Closed","at":1700000000800}}}
+{"t_ms":800,"event":{"Sentence":{"id":19,"text":"Final note arrived.","phase":"Open","at":1700000000800}}}
+{"t_ms":900,"event":{"Sentence":{"id":19,"text":"Final note arrived.","phase":"Closed","at":1700000000900}}}
+{"t_ms":900,"event":{"Sentence":{"id":20,"text":"Yeah.","phase":"Open","at":1700000000900}}}

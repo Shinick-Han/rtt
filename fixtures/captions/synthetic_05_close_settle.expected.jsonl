@@ -1,0 +1,13 @@
+{"t_ms":0,"event":{"Status":"Starting"}}
+{"t_ms":0,"event":{"Status":"Ready"}}
+{"t_ms":100,"event":{"Sentence":{"id":1,"text":"First pause","phase":"Open","at":1700000000100}}}
+{"t_ms":150,"event":{"Sentence":{"id":1,"text":"First pause.","phase":"Open","at":1700000000150}}}
+{"t_ms":400,"event":{"Sentence":{"id":1,"text":"First pause continues smoothly","phase":"Open","at":1700000000400}}}
+{"t_ms":500,"event":{"Sentence":{"id":1,"text":"First pause continues smoothly.","phase":"Open","at":1700000000500}}}
+{"t_ms":550,"event":{"Sentence":{"id":1,"text":"First pause continues smoothly.","phase":"Closed","at":1700000000550}}}
+{"t_ms":550,"event":{"Sentence":{"id":2,"text":"Second sentence starts","phase":"Open","at":1700000000550}}}
+{"t_ms":650,"event":{"Sentence":{"id":2,"text":"Second sentence starts now.","phase":"Open","at":1700000000650}}}
+{"t_ms":1050,"event":{"Sentence":{"id":2,"text":"Second sentence starts now.","phase":"Closed","at":1700000001050}}}
+{"t_ms":1200,"event":{"Sentence":{"id":3,"text":"Third immediate.","phase":"Closed","at":1700000001200}}}
+{"t_ms":1200,"event":{"Sentence":{"id":4,"text":"Fourth trailing.","phase":"Open","at":1700000001200}}}
+{"t_ms":1600,"event":{"Sentence":{"id":4,"text":"Fourth trailing.","phase":"Closed","at":1700000001600}}}
