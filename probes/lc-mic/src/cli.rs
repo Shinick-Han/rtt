@@ -1,4 +1,17 @@
-//! Command-line argument parsing for `lc-mic` (P1a: `dump`).
+//! Command-line argument parsing for `lc-mic`.
+
+use crate::reg::MAX_AUDIO_CAPTURE_MODE;
+
+/// Registry sub-action under `lc-mic reg`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegAction {
+    /// Read `HKCU\Software\Microsoft\LiveCaptions\UI\AudioCaptureMode`.
+    Get,
+    /// Write `AudioCaptureMode` (`0..=3`), saving the original state for `restore`.
+    Set(u32),
+    /// Restore `AudioCaptureMode` to its saved pre-probe state.
+    Restore,
+}
 
 /// Parsed `lc-mic` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +26,13 @@ pub enum Command {
         /// Maximum wait in milliseconds for popup appearance after each `--invoke`.
         wait_ms: u64,
     },
+    /// Read, write, or restore `AudioCaptureMode` in HKCU Registry.
+    Reg {
+        /// Registry sub-action.
+        action: RegAction,
+        /// Accepted on all commands for parity with P-1 rules (unused by pure registry I/O).
+        hide: bool,
+    },
 }
 
 /// Default popup settle wait after invoking/expanding a UIA element.
@@ -22,10 +42,13 @@ pub const DEFAULT_WAIT_MS: u64 = 1_000;
 pub const USAGE: &str = "\
 Usage:
   lc-mic dump [--invoke <AutomationId|Name>]... [--hide] [--wait-ms <ms>]
+  lc-mic reg get [--hide]
+  lc-mic reg set <0-3> [--hide]
+  lc-mic reg restore [--hide]
 
 Notes:
   - Attaches to an already-running LiveCaptionsDesktopWindow (does not launch or close LiveCaptions.exe).
-  - Caption text blocks (CaptionsTextBlock, ReadyToCaptionTextBlock) are always redacted.
+  - CaptionsScrollViewer (and its entire subtree), CaptionsTextBlock, and ReadyToCaptionTextBlock are always redacted.
   - Opened menus are closed via Esc and window visibility/style is restored on exit.";
 
 /// Parses CLI arguments (`argv[0]` skipped).
@@ -81,6 +104,43 @@ where
                 wait_ms,
             })
         }
+        "reg" => {
+            let Some(action_raw) = iter.next() else {
+                return Err(format!(
+                    "missing reg subcommand (get|set|restore)\n\n{USAGE}"
+                ));
+            };
+            let mut hide = false;
+            let action = match action_raw.as_ref() {
+                "get" => RegAction::Get,
+                "restore" => RegAction::Restore,
+                "set" => {
+                    let val_raw = iter
+                        .next()
+                        .ok_or_else(|| "reg set requires a value in 0..=3".to_string())?;
+                    let val = val_raw
+                        .as_ref()
+                        .parse::<u32>()
+                        .map_err(|e| format!("invalid reg set value: {e}"))?;
+                    if val > MAX_AUDIO_CAPTURE_MODE {
+                        return Err(format!(
+                            "reg set value must be in 0..={MAX_AUDIO_CAPTURE_MODE}, got {val}"
+                        ));
+                    }
+                    RegAction::Set(val)
+                }
+                "-h" | "--help" => return Err(USAGE.to_string()),
+                other => return Err(format!("unknown reg subcommand: {other}\n\n{USAGE}")),
+            };
+            for extra in iter {
+                match extra.as_ref() {
+                    "--hide" => hide = true,
+                    "-h" | "--help" => return Err(USAGE.to_string()),
+                    other => return Err(format!("unknown argument for reg: {other}\n\n{USAGE}")),
+                }
+            }
+            Ok(Command::Reg { action, hide })
+        }
         other => Err(format!("unknown subcommand: {other}\n\n{USAGE}")),
     }
 }
@@ -121,6 +181,33 @@ mod tests {
                 wait_ms: 1500,
             }
         );
+    }
+
+    #[test]
+    fn parse_reg_commands_and_hide_flag() {
+        assert_eq!(
+            parse_args(["lc-mic", "reg", "get"]).expect("reg get"),
+            Command::Reg {
+                action: RegAction::Get,
+                hide: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["lc-mic", "reg", "set", "3", "--hide"]).expect("reg set"),
+            Command::Reg {
+                action: RegAction::Set(3),
+                hide: true,
+            }
+        );
+        assert_eq!(
+            parse_args(["lc-mic", "reg", "restore"]).expect("reg restore"),
+            Command::Reg {
+                action: RegAction::Restore,
+                hide: false,
+            }
+        );
+        assert!(parse_args(["lc-mic", "reg", "set", "4"]).is_err());
+        assert!(parse_args(["lc-mic", "reg"]).is_err());
     }
 
     #[test]

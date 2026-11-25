@@ -9,6 +9,10 @@ use std::fmt::Write as _;
 /// AutomationId values whose `Name` contains user caption text and must NEVER be printed.
 pub const REDACTED_AUTOMATION_IDS: &[&str] = &["CaptionsTextBlock", "ReadyToCaptionTextBlock"];
 
+/// AutomationId values whose own `Name` AND entire descendant subtree contain user caption text
+/// and must NEVER be printed (observed in P1a: `CaptionsScrollViewer` exposes caption text in `Name`).
+pub const REDACTED_SUBTREE_AUTOMATION_IDS: &[&str] = &["CaptionsScrollViewer"];
+
 /// UIA ToggleState summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToggleKind {
@@ -215,14 +219,31 @@ pub fn is_caption_text_automation_id(automation_id: &str) -> bool {
         .any(|&id| id.eq_ignore_ascii_case(automation_id))
 }
 
-/// Redacts caption text in-place for caption text block elements (privacy guard).
+/// Returns `true` if `automation_id` roots a subtree whose own `Name` and all descendant `Name`s
+/// may contain private user captions and must be redacted.
+#[must_use]
+pub fn is_redacted_subtree_automation_id(automation_id: &str) -> bool {
+    REDACTED_SUBTREE_AUTOMATION_IDS
+        .iter()
+        .any(|&id| id.eq_ignore_ascii_case(automation_id))
+}
+
+/// Redacts caption text in-place for caption text elements and redacted subtrees (privacy guard).
 pub fn redact_node_tree(node: &mut UiNode) {
-    if is_caption_text_automation_id(&node.automation_id) {
+    redact_node_tree_inner(node, false);
+}
+
+fn redact_node_tree_inner(node: &mut UiNode, under_redacted_subtree: bool) {
+    let starts_redacted_subtree = is_redacted_subtree_automation_id(&node.automation_id);
+    let in_redacted = under_redacted_subtree || starts_redacted_subtree;
+    if (in_redacted || is_caption_text_automation_id(&node.automation_id))
+        && !node.name.starts_with("[REDACTED")
+    {
         let len = node.name.len();
         node.name = format!("[REDACTED len={len}]");
     }
     for child in &mut node.children {
-        redact_node_tree(child);
+        redact_node_tree_inner(child, in_redacted);
     }
 }
 
@@ -239,17 +260,18 @@ pub fn redact_snapshot(snapshot: &mut WindowTreeSnapshot) {
 #[must_use]
 pub fn format_tree(root: &UiNode) -> String {
     let mut out = String::new();
-    format_node_rec(root, 0, &mut out);
+    format_node_rec(root, 0, false, &mut out);
     out
 }
 
-fn format_node_rec(node: &UiNode, depth: usize, out: &mut String) {
+fn format_node_rec(node: &UiNode, depth: usize, under_redacted_subtree: bool, out: &mut String) {
     for _ in 0..depth {
         out.push_str("  ");
     }
-    let display_name = if is_caption_text_automation_id(&node.automation_id)
-        && !node.name.starts_with("[REDACTED")
-    {
+    let in_redacted =
+        under_redacted_subtree || is_redacted_subtree_automation_id(&node.automation_id);
+    let must_redact = in_redacted || is_caption_text_automation_id(&node.automation_id);
+    let display_name = if must_redact && !node.name.starts_with("[REDACTED") {
         format!("[REDACTED len={}]", node.name.len())
     } else {
         sanitize_single_line(&node.name)
@@ -269,7 +291,7 @@ fn format_node_rec(node: &UiNode, depth: usize, out: &mut String) {
         node.patterns.format_summary()
     );
     for child in &node.children {
-        format_node_rec(child, depth + 1, out);
+        format_node_rec(child, depth + 1, in_redacted, out);
     }
 }
 
@@ -353,6 +375,11 @@ fn search_rec(
     path: &mut Vec<usize>,
     best: &mut Option<NodeLocator>,
 ) {
+    // Never search or match inside the captions scroll viewer subtree.
+    if is_redacted_subtree_automation_id(&node.automation_id) {
+        return;
+    }
+
     if let Some(tier) = match_node(node, query) {
         if let Some(activation) = choose_activation(&node.patterns) {
             let is_better = best.as_ref().is_none_or(|current| tier < current.tier);
@@ -806,5 +833,79 @@ mod tests {
         let diff = find_new_subtrees(&before, &after);
         assert_eq!(diff.len(), 1);
         assert_eq!(diff[0].automation_id, "InWindowMenu");
+    }
+
+    #[test]
+    fn dump_redacts_captions_scroll_viewer_and_entire_subtree() {
+        struct ScrollViewerBackend;
+        impl ProbeBackend for ScrollViewerBackend {
+            fn snapshot(&mut self) -> Result<WindowTreeSnapshot, String> {
+                Ok(WindowTreeSnapshot {
+                    main_window: make_node(
+                        50032,
+                        "",
+                        "라이브 캡션",
+                        "LiveCaptionsDesktopWindow",
+                        NodePatterns::default(),
+                        vec![
+                            make_node(
+                                50033,
+                                "CaptionsScrollViewer",
+                                "SECRET SCROLL VIEWER TEXT",
+                                "ScrollViewer",
+                                NodePatterns::default(),
+                                vec![
+                                    make_node(
+                                        50020,
+                                        "CaptionsTextBlock",
+                                        "SECRET CAPTION LINE",
+                                        "TextBlock",
+                                        NodePatterns::default(),
+                                        vec![],
+                                    ),
+                                    make_node(
+                                        50020,
+                                        "",
+                                        "SECRET UNNAMED CHILD CAPTION",
+                                        "TextBlock",
+                                        NodePatterns::default(),
+                                        vec![],
+                                    ),
+                                ],
+                            ),
+                            make_node(
+                                50000,
+                                "SettingsButton",
+                                "설정",
+                                "Button",
+                                NodePatterns {
+                                    invoke: true,
+                                    ..Default::default()
+                                },
+                                vec![],
+                            ),
+                        ],
+                    ),
+                    popups: vec![],
+                })
+            }
+
+            fn activate(&mut self, _locator: &NodeLocator) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn close_menus(&mut self, _depth: usize) {}
+        }
+
+        let mut backend = ScrollViewerBackend;
+        let out = run_dump_with_backend(&mut backend, &[]).expect("dump succeeds");
+        assert!(!out.contains("SECRET SCROLL VIEWER TEXT"));
+        assert!(!out.contains("SECRET CAPTION LINE"));
+        assert!(!out.contains("SECRET UNNAMED CHILD CAPTION"));
+        assert!(out.contains("CaptionsScrollViewer"));
+        assert!(out.contains("[REDACTED len=25]"));
+        assert!(out.contains("[REDACTED len=19]"));
+        assert!(out.contains("[REDACTED len=28]"));
+        assert!(out.contains("설정"));
     }
 }

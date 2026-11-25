@@ -32,8 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::tree::{
-    control_type_label, count_snapshot_nodes, is_caption_text_automation_id, ActivationKind,
-    ExpandKind, NodeLocator, NodePatterns, ProbeBackend, ToggleKind, UiNode, WindowTreeSnapshot,
+    control_type_label, count_snapshot_nodes, is_caption_text_automation_id,
+    is_redacted_subtree_automation_id, ActivationKind, ExpandKind, NodeLocator, NodePatterns,
+    ProbeBackend, ToggleKind, UiNode, WindowTreeSnapshot,
 };
 
 const MAX_TREE_DEPTH: usize = 16;
@@ -240,7 +241,7 @@ impl Win32ProbeBackend {
         // SAFETY: `self.automation` is valid and `self.hwnd` is alive.
         let main_elem = unsafe { self.automation.ElementFromHandle(self.hwnd) }
             .map_err(|e| format!("ElementFromHandle(main) failed: {e}"))?;
-        let (main_node, main_captured) = walk_element(&self.walker, main_elem, 0);
+        let (main_node, main_captured) = walk_element(&self.walker, main_elem, 0, false);
 
         let popup_hwnds = find_same_pid_popups(self.pid, self.hwnd);
         let mut popups = Vec::new();
@@ -248,7 +249,7 @@ impl Win32ProbeBackend {
         for phwnd in popup_hwnds {
             // SAFETY: `self.automation` is valid and `phwnd` was enumerated as visible.
             if let Ok(elem) = unsafe { self.automation.ElementFromHandle(phwnd) } {
-                let (node, captured) = walk_element(&self.walker, elem, 0);
+                let (node, captured) = walk_element(&self.walker, elem, 0, false);
                 popups.push(node);
                 popup_captured.push((phwnd, captured));
             }
@@ -380,15 +381,17 @@ fn walk_element(
     walker: &IUIAutomationTreeWalker,
     elem: IUIAutomationElement,
     depth: usize,
+    under_redacted_subtree: bool,
 ) -> (UiNode, CapturedNode) {
     // SAFETY: `elem` is a valid COM UIA element pointer.
     let automation_id = unsafe { elem.CurrentAutomationId() }
         .map(|b| b.to_string())
         .unwrap_or_default();
+    let in_redacted = under_redacted_subtree || is_redacted_subtree_automation_id(&automation_id);
     let raw_name = unsafe { elem.CurrentName() }
         .map(|b| b.to_string())
         .unwrap_or_default();
-    let name = if is_caption_text_automation_id(&automation_id) {
+    let name = if in_redacted || is_caption_text_automation_id(&automation_id) {
         format!("[REDACTED len={}]", raw_name.len())
     } else {
         raw_name
@@ -409,7 +412,7 @@ fn walk_element(
         while let Some(child) = child_opt {
             // SAFETY: `walker` and `child` are valid UIA COM objects.
             let next = unsafe { walker.GetNextSiblingElement(&child) }.ok();
-            let (child_ui, child_cap) = walk_element(walker, child, depth + 1);
+            let (child_ui, child_cap) = walk_element(walker, child, depth + 1, in_redacted);
             ui_children.push(child_ui);
             cap_children.push(child_cap);
             child_opt = next;
