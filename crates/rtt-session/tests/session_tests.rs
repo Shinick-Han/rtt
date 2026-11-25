@@ -126,6 +126,7 @@ fn entry_upsert(
         source: source.to_string(),
         translation: translation.map(ToOwned::to_owned),
         state,
+        speaker: None,
     })
 }
 
@@ -243,6 +244,7 @@ fn s4_transcript_jsonl_append_dedup_last_wins_and_sort_order() {
             at: Timestamp::from_millis(BASE_TS_MS + 5_000),
             source: "Second draft".to_string(),
             translation: Some("두번째 초안".to_string()),
+            speaker: None,
         },
         TranscriptLine {
             sentence: 1,
@@ -254,6 +256,7 @@ fn s4_transcript_jsonl_append_dedup_last_wins_and_sort_order() {
             at: Timestamp::from_millis(BASE_TS_MS + 1_000),
             source: "First".to_string(),
             translation: Some("첫번째".to_string()),
+            speaker: None,
         },
         TranscriptLine {
             sentence: 2,
@@ -265,6 +268,7 @@ fn s4_transcript_jsonl_append_dedup_last_wins_and_sort_order() {
             at: Timestamp::from_millis(BASE_TS_MS + 8_000),
             source: "Second final".to_string(),
             translation: Some("두번째 최종".to_string()),
+            speaker: None,
         },
         TranscriptLine {
             sentence: 3,
@@ -276,6 +280,7 @@ fn s4_transcript_jsonl_append_dedup_last_wins_and_sort_order() {
             at: Timestamp::from_millis(BASE_TS_MS + 10_000),
             source: "Part two".to_string(),
             translation: None,
+            speaker: None,
         },
     ];
     for line in &lines {
@@ -342,6 +347,7 @@ fn s5_transcript_txt_format_cumulative_time_and_part_boundary() {
             at: Timestamp::from_millis(BASE_TS_MS),
             source: "Good morning.".to_string(),
             translation: Some("좋은 아침입니다.".to_string()),
+            speaker: None,
         },
         TranscriptLine {
             sentence: 2,
@@ -353,6 +359,7 @@ fn s5_transcript_txt_format_cumulative_time_and_part_boundary() {
             at: Timestamp::from_millis(BASE_TS_MS),
             source: "No translation line.".to_string(),
             translation: None,
+            speaker: None,
         },
         TranscriptLine {
             sentence: 3,
@@ -364,6 +371,7 @@ fn s5_transcript_txt_format_cumulative_time_and_part_boundary() {
             at: Timestamp::from_millis(BASE_TS_MS),
             source: "Back in part two.".to_string(),
             translation: Some("파트 2로 돌아왔습니다.".to_string()),
+            speaker: None,
         },
     ];
 
@@ -527,6 +535,7 @@ fn s8_startup_recovery_probes_wav_and_flac_and_skips_corrupt_with_single_notice(
         at: Timestamp::from_millis(BASE_TS_MS),
         source: "Valid".to_string(),
         translation: None,
+        speaker: None,
     };
     store
         .append_transcript_line(&m_wav.id, &valid_line)
@@ -1093,6 +1102,7 @@ fn c8_current_line_tracking_across_boundaries_and_empty() {
             at: Timestamp::from_millis(0),
             source: "a".to_string(),
             translation: None,
+            speaker: None,
         },
         TranscriptLine {
             sentence: 2,
@@ -1104,6 +1114,7 @@ fn c8_current_line_tracking_across_boundaries_and_empty() {
             at: Timestamp::from_millis(0),
             source: "b".to_string(),
             translation: None,
+            speaker: None,
         },
         TranscriptLine {
             sentence: 3,
@@ -1115,6 +1126,7 @@ fn c8_current_line_tracking_across_boundaries_and_empty() {
             at: Timestamp::from_millis(0),
             source: "c".to_string(),
             translation: None,
+            speaker: None,
         },
     ];
 
@@ -1432,6 +1444,7 @@ fn scenario_08_corrupt_manifest_and_jsonl_still_lists_valid_sessions() {
                 at: Timestamp::from_millis(BASE_TS_MS),
                 source: "OK".to_string(),
                 translation: None,
+                speaker: None,
             },
         )
         .unwrap();

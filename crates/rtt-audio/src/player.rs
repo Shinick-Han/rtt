@@ -137,6 +137,20 @@ impl Player for RodioPlayer {
         Ok(info)
     }
 
+    fn load_tracks(
+        &mut self,
+        tracks: &[rtt_session_core::TrackSpec],
+    ) -> Result<MediaInfo, AudioError> {
+        if let [single] = tracks {
+            return self.load(&single.path);
+        }
+        self.unload();
+        Err(AudioError::new(
+            AudioErrorKind::Unsupported,
+            "multi-track playback requires AU-3",
+        ))
+    }
+
     fn play(&mut self) {
         self.poll_stream_failure();
         if let Some(track) = &mut self.loaded {

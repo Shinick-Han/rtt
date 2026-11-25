@@ -200,6 +200,7 @@ mod tests {
                             source: update.text,
                             translation,
                             state: EntryState::Done,
+                            speaker: None,
                         }));
                     }
                 }
@@ -350,6 +351,7 @@ mod tests {
                         source: update.text,
                         translation,
                         state: EntryState::Open,
+                        speaker: None,
                     }));
                 }
             }
