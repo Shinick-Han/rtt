@@ -2,15 +2,19 @@
 #![warn(missing_docs)]
 
 //! Shared contract types and traits for RTT recording, playback, session storage,
-//! and engine gating (`session-plan` section 3).
+//! microphone capture/attribution, and engine gating (`session-plan` section 3, `mic-plan` section 3.2).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+pub use rtt_core::Speaker;
+
 /// Monotonically incremented contract version for `rtt-session-core`.
-pub const SESSION_CONTRACT_VERSION: u32 = 1;
+pub const SESSION_CONTRACT_VERSION: u32 = 2;
 
 // ---- Mode
 
@@ -69,6 +73,204 @@ impl WorkMode {
             "translate" => Some(Self::Translate),
             _ => None,
         }
+    }
+}
+
+/// Microphone handling selected with F9.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MicMode {
+    /// Microphone is neither recorded nor captioned.
+    #[default]
+    Off,
+    /// Microphone is recorded as a separate track but not captioned.
+    Record,
+    /// Microphone is recorded and captioned; caption lines get a speaker.
+    Transcribe,
+}
+
+impl MicMode {
+    /// Returns `true` for `Record | Transcribe`.
+    #[must_use]
+    pub const fn records(self) -> bool {
+        matches!(self, Self::Record | Self::Transcribe)
+    }
+
+    /// Returns `true` for `Transcribe`.
+    #[must_use]
+    pub const fn captions(self) -> bool {
+        matches!(self, Self::Transcribe)
+    }
+
+    /// Cycles through microphone modes: `Off -> Record -> Transcribe -> Off`.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Record,
+            Self::Record => Self::Transcribe,
+            Self::Transcribe => Self::Off,
+        }
+    }
+
+    /// Returns `"off" | "record" | "transcribe"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Record => "record",
+            Self::Transcribe => "transcribe",
+        }
+    }
+
+    /// Inverse of [`MicMode::as_str`].
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "off" => Some(Self::Off),
+            "record" => Some(Self::Record),
+            "transcribe" => Some(Self::Transcribe),
+            _ => None,
+        }
+    }
+}
+
+// ---- Speaker attribution & activity metering
+
+/// Tuning for voice-activity metering (`rtt-audio`) and speaker attribution (`rtt-pipeline`).
+/// Defaults are provisional until P-3 fixes them.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpeakerParams {
+    /// A frame is voiced when its RMS is at least this many dB above the source's noise floor.
+    pub floor_margin_db: f32,
+    /// ...and at least this loud, in dBFS.
+    pub abs_floor_db: f32,
+    /// Caption text appears at least this long after the speech (ms).
+    pub lag_min_ms: u64,
+    /// ...and at most this long (ms). Must be greater than `lag_min_ms`.
+    pub lag_max_ms: u64,
+    /// Minimum voiced time for a side to win (ms).
+    pub min_voiced_ms: u64,
+    /// The winner needs at least this multiple of the other side's voiced time.
+    pub dominance: f32,
+    /// Translate lines attributed to `Me`.
+    pub translate_me: bool,
+}
+
+impl Default for SpeakerParams {
+    fn default() -> Self {
+        Self {
+            floor_margin_db: 12.0,
+            abs_floor_db: -50.0,
+            lag_min_ms: 300,
+            lag_max_ms: 1_800,
+            min_voiced_ms: 300,
+            dominance: 2.0,
+            translate_me: false,
+        }
+    }
+}
+
+/// Voice activity of one capture source over a time window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Activity {
+    /// Milliseconds of the window judged as voiced.
+    pub voiced_ms: u64,
+    /// Milliseconds of the window covered while metering was running.
+    pub covered_ms: u64,
+}
+
+/// Continuous voice-activity metering of system output and microphone, independent of recording.
+pub trait ActivityMeter: Send + Sync {
+    /// Starts metering both sources (idempotent). Errors only if neither source opens;
+    /// a source that failed reports `is_running(source) == false`.
+    fn start(&self) -> Result<(), AudioError>;
+
+    /// Stops metering and releases both devices (idempotent).
+    fn stop(&self);
+
+    /// Whether `source` is being metered right now.
+    fn is_running(&self, source: CaptureSource) -> bool;
+
+    /// Activity of `source` in the half-open window `[from, to)`. Never blocks for long.
+    fn activity(
+        &self,
+        source: CaptureSource,
+        from: rtt_core::Timestamp,
+        to: rtt_core::Timestamp,
+    ) -> Activity;
+
+    /// Asynchronous failure (for example, device removed), reported once.
+    fn take_failure(&self) -> Option<AudioError>;
+}
+
+/// One track of a multi-track playback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackSpec {
+    /// Audio file path.
+    pub path: PathBuf,
+    /// Start of this track relative to the primary track's start, in ms (negative = earlier).
+    pub offset_ms: i64,
+}
+
+/// Applied state of the Live Captions microphone option.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MicCaptionsState {
+    /// Not requested.
+    #[default]
+    Off,
+    /// Requested but not applied yet (Live Captions not ready, or applying).
+    Pending,
+    /// Applied: Live Captions includes microphone audio.
+    On,
+    /// Could not be applied. User-facing Korean reason.
+    Failed(String),
+}
+
+/// Request and applied state of the Live Captions microphone option, shared by the engine
+/// gate (writes the request), the caption source (applies it, writes the state) and the
+/// pipeline (reads both). Never panics, including on a poisoned lock.
+#[derive(Debug, Default)]
+pub struct MicCaptionsSwitch {
+    desired: AtomicBool,
+    state: Mutex<MicCaptionsState>,
+}
+
+impl MicCaptionsSwitch {
+    /// Creates a new [`MicCaptionsSwitch`] with `desired = false` and `state = Off`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the requested microphone captioning value, written by the gate.
+    pub fn set_desired(&self, on: bool) {
+        self.desired.store(on, Ordering::SeqCst);
+    }
+
+    /// Returns whether microphone captioning is currently requested.
+    #[must_use]
+    pub fn desired(&self) -> bool {
+        self.desired.load(Ordering::SeqCst)
+    }
+
+    /// Sets the applied state of the Live Captions microphone option, written by the caption source.
+    pub fn set_state(&self, state: MicCaptionsState) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = state;
+    }
+
+    /// Returns the most recently reported applied state.
+    #[must_use]
+    pub fn state(&self) -> MicCaptionsState {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clone()
     }
 }
 
@@ -238,6 +440,11 @@ pub trait Player: Send {
     /// Opens an audio file in paused state, unloading any previously loaded file.
     fn load(&mut self, path: &Path) -> Result<MediaInfo, AudioError>;
 
+    /// Loads `tracks` to play together, paused. `tracks[0]` is primary: `MediaInfo`, position,
+    /// seek targets and end detection follow it. A track is silent outside its own span.
+    /// Fails (leaving nothing loaded) if any track fails to open.
+    fn load_tracks(&mut self, tracks: &[TrackSpec]) -> Result<MediaInfo, AudioError>;
+
     /// Starts or resumes playback of the loaded file.
     fn play(&mut self);
 
@@ -265,7 +472,7 @@ pub trait Player: Send {
 
 // ---- Engine gate
 
-/// Thread-safe control gate for toggling live captions and LLM translation at runtime.
+/// Thread-safe control gate for toggling live captions, LLM translation, and mic captioning at runtime.
 pub trait EngineGate: Send + Sync {
     /// Enables or disables live caption capture.
     fn set_captions(&self, on: bool);
@@ -278,6 +485,15 @@ pub trait EngineGate: Send + Sync {
 
     /// Returns whether LLM translation is currently enabled.
     fn translation(&self) -> bool;
+
+    /// Requests microphone captioning and speaker attribution on or off.
+    fn set_mic_captions(&self, on: bool);
+
+    /// Whether microphone captioning is requested.
+    fn mic_captions(&self) -> bool;
+
+    /// Applied state of the Live Captions microphone option.
+    fn mic_captions_state(&self) -> MicCaptionsState;
 }
 
 // ---- Session
@@ -344,6 +560,9 @@ pub struct TranscriptLine {
     pub source: String,
     /// Translated text, if translation was enabled and succeeded.
     pub translation: Option<String>,
+    /// Speaker copied from `LogEntry.speaker`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<Speaker>,
 }
 
 /// User commands processed by a [`SessionBackend`].
@@ -353,6 +572,10 @@ pub enum SessionCommand {
     SetMode(WorkMode),
     /// Cycles to the next operating mode.
     CycleMode,
+    /// Sets the microphone mode.
+    SetMic(MicMode),
+    /// Cycles to the next microphone mode.
+    CycleMic,
     /// Starts or stops recording.
     ToggleRecording,
     /// Starts a new session (continuing recording immediately if currently recording).
@@ -404,6 +627,8 @@ pub enum RecordingStatus {
         elapsed_ms: u64,
         /// Recent audio input level.
         level: Level,
+        /// Microphone level while the microphone track is being recorded.
+        mic_level: Option<Level>,
     },
 }
 
@@ -439,6 +664,13 @@ pub enum PlayerStatus {
 pub enum SessionUpdate {
     /// Current operating mode changed.
     Mode(WorkMode),
+    /// Microphone mode and the applied Live Captions microphone state.
+    Mic {
+        /// Selected mode.
+        mode: MicMode,
+        /// Applied state (`Off` unless microphone captioning is requested).
+        captions: MicCaptionsState,
+    },
     /// Recording status changed.
     Recording(RecordingStatus),
     /// Full session list sorted newest-first.
@@ -469,7 +701,7 @@ pub trait SessionBackend {
     /// Returns `true` only while recording or while the player is open and playing.
     fn wants_tick(&self) -> bool;
 
-    /// Returns an initial snapshot of `Mode`, `Recording`, `List`, and `Player`.
+    /// Returns an initial snapshot of `Mode`, `Mic`, `Recording`, `List`, and `Player`.
     fn snapshot(&self) -> Vec<SessionUpdate>;
 
     /// Gracefully stops any active recording or playback and flushes outputs.
@@ -478,6 +710,9 @@ pub trait SessionBackend {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::thread;
+
     use super::*;
 
     #[test]
@@ -514,6 +749,139 @@ mod tests {
 
         assert!(WorkMode::Translate.captions());
         assert!(WorkMode::Translate.translation());
+    }
+
+    #[test]
+    fn mic_mode_cycle_parse_as_str_and_capability_table() {
+        assert_eq!(MicMode::default(), MicMode::Off);
+        assert_eq!(MicMode::Off.next(), MicMode::Record);
+        assert_eq!(MicMode::Record.next(), MicMode::Transcribe);
+        assert_eq!(MicMode::Transcribe.next(), MicMode::Off);
+
+        let rows = [
+            (MicMode::Off, "off", false, false),
+            (MicMode::Record, "record", true, false),
+            (MicMode::Transcribe, "transcribe", true, true),
+        ];
+        for (mode, text, records, captions) in rows {
+            assert_eq!(mode.as_str(), text);
+            assert_eq!(MicMode::parse(text), Some(mode));
+            assert_eq!(mode.records(), records);
+            assert_eq!(mode.captions(), captions);
+            let serialized = serde_json::to_string(&mode).unwrap();
+            assert_eq!(serialized, format!("\"{text}\""));
+            assert_eq!(serde_json::from_str::<MicMode>(&serialized).unwrap(), mode);
+        }
+        assert_eq!(MicMode::parse(""), None);
+        assert_eq!(MicMode::parse("Off"), None);
+    }
+
+    #[test]
+    fn speaker_and_transcript_line_serialization() {
+        for (speaker, expected) in [
+            (Speaker::Them, "\"them\""),
+            (Speaker::Me, "\"me\""),
+            (Speaker::Unknown, "\"unknown\""),
+        ] {
+            assert_eq!(serde_json::to_string(&speaker).unwrap(), expected);
+            assert_eq!(serde_json::from_str::<Speaker>(expected).unwrap(), speaker);
+        }
+
+        let line_none = TranscriptLine {
+            sentence: 1,
+            pos: AudioPos {
+                part: 1,
+                offset_ms: 500,
+            },
+            end_ms: Some(1_000),
+            at: rtt_core::Timestamp::from_millis(42),
+            source: "hi".to_string(),
+            translation: None,
+            speaker: None,
+        };
+        let json_none = serde_json::to_string(&line_none).unwrap();
+        assert!(!json_none.contains("speaker"));
+        assert_eq!(
+            serde_json::from_str::<TranscriptLine>(&json_none).unwrap(),
+            line_none
+        );
+
+        let line_them = TranscriptLine {
+            speaker: Some(Speaker::Them),
+            ..line_none
+        };
+        let json_them = serde_json::to_string(&line_them).unwrap();
+        assert!(json_them.contains("\"speaker\":\"them\""));
+        assert_eq!(
+            serde_json::from_str::<TranscriptLine>(&json_them).unwrap(),
+            line_them
+        );
+    }
+
+    #[test]
+    fn speaker_params_defaults_and_partial_deserialization() {
+        let d = SpeakerParams::default();
+        assert_eq!(d.floor_margin_db, 12.0);
+        assert_eq!(d.abs_floor_db, -50.0);
+        assert_eq!(d.lag_min_ms, 300);
+        assert_eq!(d.lag_max_ms, 1_800);
+        assert_eq!(d.min_voiced_ms, 300);
+        assert_eq!(d.dominance, 2.0);
+        assert!(!d.translate_me);
+
+        let partial: SpeakerParams =
+            serde_json::from_str(r#"{"lag_max_ms": 2200, "translate_me": true}"#).unwrap();
+        assert_eq!(partial.floor_margin_db, 12.0);
+        assert_eq!(partial.abs_floor_db, -50.0);
+        assert_eq!(partial.lag_min_ms, 300);
+        assert_eq!(partial.lag_max_ms, 2_200);
+        assert_eq!(partial.min_voiced_ms, 300);
+        assert_eq!(partial.dominance, 2.0);
+        assert!(partial.translate_me);
+
+        let empty: SpeakerParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, d);
+    }
+
+    #[test]
+    fn mic_captions_switch_roundtrip_and_multithreaded_access() {
+        let sw = Arc::new(MicCaptionsSwitch::new());
+        assert!(!sw.desired());
+        assert_eq!(sw.state(), MicCaptionsState::Off);
+
+        sw.set_desired(true);
+        assert!(sw.desired());
+        sw.set_state(MicCaptionsState::Pending);
+        assert_eq!(sw.state(), MicCaptionsState::Pending);
+        sw.set_state(MicCaptionsState::On);
+        assert_eq!(sw.state(), MicCaptionsState::On);
+        sw.set_state(MicCaptionsState::Failed("권한 없음".to_string()));
+        assert_eq!(
+            sw.state(),
+            MicCaptionsState::Failed("권한 없음".to_string())
+        );
+
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let sw_clone = Arc::clone(&sw);
+            handles.push(thread::spawn(move || {
+                for step in 0..200 {
+                    sw_clone.set_desired((step + i) % 2 == 0);
+                    let _ = sw_clone.desired();
+                    let next_state = match (step + i) % 4 {
+                        0 => MicCaptionsState::Off,
+                        1 => MicCaptionsState::Pending,
+                        2 => MicCaptionsState::On,
+                        _ => MicCaptionsState::Failed("err".to_string()),
+                    };
+                    sw_clone.set_state(next_state);
+                    let _ = sw_clone.state();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 
     #[test]
@@ -584,8 +952,10 @@ mod tests {
 
     #[test]
     fn defaults_match_contract() {
-        assert_eq!(SESSION_CONTRACT_VERSION, 1);
+        assert_eq!(SESSION_CONTRACT_VERSION, 2);
         assert_eq!(WorkMode::default(), WorkMode::Translate);
+        assert_eq!(MicMode::default(), MicMode::Off);
+        assert_eq!(MicCaptionsState::default(), MicCaptionsState::Off);
         assert_eq!(CaptureSource::default(), CaptureSource::SystemOutput);
         assert_eq!(
             Level::default(),
@@ -602,7 +972,8 @@ mod tests {
     fn traits_are_object_safe() {
         fn _assert_recorder(_: Box<dyn Recorder>) {}
         fn _assert_player(_: Box<dyn Player>) {}
-        fn _assert_gate(_: std::sync::Arc<dyn EngineGate>) {}
+        fn _assert_gate(_: Arc<dyn EngineGate>) {}
         fn _assert_backend(_: &mut dyn SessionBackend) {}
+        fn _assert_activity_meter(_: Arc<dyn ActivityMeter>) {}
     }
 }

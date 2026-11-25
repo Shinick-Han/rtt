@@ -148,6 +148,7 @@ impl ActiveRecording {
             part: self.part_index,
             elapsed_ms,
             level,
+            mic_level: None,
         }
     }
 }
@@ -808,6 +809,7 @@ impl SessionController {
                 at: entry.at,
                 source: entry.source,
                 translation,
+                speaker: None,
             };
             self.commit_transcript_line(&session_id, line, updates);
         }
@@ -1198,6 +1200,7 @@ impl SessionBackend for SessionController {
         match cmd {
             SessionCommand::SetMode(mode) => return self.set_mode(mode),
             SessionCommand::CycleMode => return self.set_mode(self.mode.next()),
+            SessionCommand::SetMic(_) | SessionCommand::CycleMic => return Vec::new(),
             SessionCommand::ToggleRecording => {
                 if self.recording.is_some() {
                     self.stop_recording(&mut updates);
@@ -1496,6 +1499,7 @@ impl SessionBackend for SessionController {
                     at: entry.at,
                     source: entry.source.clone(),
                     translation,
+                    speaker: None,
                 };
                 self.commit_transcript_line(&session_id, line, &mut updates);
             }
