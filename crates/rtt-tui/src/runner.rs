@@ -1,17 +1,26 @@
-//! Main-thread event loop, non-blocking [`TuiSink`], global hotkey wiring, and full runtime
-//! assembly for `rtt-tui` (docs/tui-plan.md 3.5–3.7).
+//! Main-thread event loop, non-blocking [`TuiSink`], single-threaded [`SessionBackend`]
+//! integration (session-plan.md 2.2), global hotkey wiring, and runtime assembly for `rtt-tui`.
 
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event};
-use rtt_core::{CaptionSource, Config, StopToken, UiCommand, UiCommandSink, UiSink, UiUpdate};
+use rtt_audio::{RodioPlayer, WasapiRecorder};
+use rtt_core::{
+    CaptionSource, Config, StopToken, SystemClock, UiCommand, UiCommandSink, UiSink, UiUpdate,
+};
 use rtt_llm::KeySource;
 use rtt_runtime::assembly::{prepare_assembly, AssembledRuntime};
+use rtt_runtime::SharedEngineGate;
+use rtt_session::{load_tui_config, SessionController, SessionControllerConfig};
+use rtt_session_core::{
+    EngineGate, Player, PlayerStatus, Recorder, RecordingStatus, SessionBackend, SessionCommand,
+    SessionUpdate, WorkMode,
+};
 use rtt_uicommon::clipboard::copy_text_to_clipboard;
 use rtt_uicommon::format::current_local_offset;
 use rtt_uicommon::hotkey::HotkeyHandle;
@@ -25,6 +34,47 @@ use crate::theme::Theme;
 /// Maximum poll wait while idle: keeps `UiUpdate` reflection well under 100ms while keeping
 /// idle CPU well below 1% of one core.
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Maximum tick interval for polling [`SessionBackend::tick`] while recording or playing
+/// (4 Hz = 250ms, docs/session-plan.md 2.2).
+pub const SESSION_TICK_INTERVAL: Duration = Duration::from_millis(250);
+
+/// No-op [`SessionBackend`] used when running without an attached session controller.
+///
+/// Always reports `wants_tick() == false` so idle redraws remain strictly 0.
+#[derive(Debug, Default)]
+pub struct NoopSessionBackend;
+
+impl SessionBackend for NoopSessionBackend {
+    fn handle(&mut self, _cmd: SessionCommand) -> Vec<SessionUpdate> {
+        Vec::new()
+    }
+
+    fn on_ui_update(&mut self, _update: &UiUpdate) -> Vec<SessionUpdate> {
+        Vec::new()
+    }
+
+    fn tick(&mut self) -> Vec<SessionUpdate> {
+        Vec::new()
+    }
+
+    fn wants_tick(&self) -> bool {
+        false
+    }
+
+    fn snapshot(&self) -> Vec<SessionUpdate> {
+        vec![
+            SessionUpdate::Mode(WorkMode::Translate),
+            SessionUpdate::Recording(RecordingStatus::Idle),
+            SessionUpdate::List(Vec::new()),
+            SessionUpdate::Player(PlayerStatus::Closed),
+        ]
+    }
+
+    fn shutdown(&mut self) -> Vec<SessionUpdate> {
+        Vec::new()
+    }
+}
 
 /// Non-blocking, thread-safe [`UiSink`] implementation feeding [`UiUpdate`]s into the TUI loop.
 #[derive(Clone)]
@@ -73,6 +123,12 @@ pub struct TuiOptions {
     pub stop_token: Option<StopToken>,
     /// Resolved color theme palette.
     pub theme: Theme,
+    /// Optional sessions folder path shown at the top of the Sessions tab (U-7).
+    pub sessions_dir_display: String,
+    /// Optional starting directory for the F7 file explorer (loaded from `tui.json`, U-9).
+    pub last_open_dir: Option<PathBuf>,
+    /// Initial [`SessionUpdate`]s produced before loop entry (e.g. `play <file>` startup open).
+    pub initial_session_updates: Vec<SessionUpdate>,
 }
 
 impl Default for TuiOptions {
@@ -82,7 +138,91 @@ impl Default for TuiOptions {
             enable_hotkey: true,
             stop_token: None,
             theme: Theme::Plain,
+            sessions_dir_display: String::new(),
+            last_open_dir: None,
+            initial_session_updates: Vec::new(),
         }
+    }
+}
+
+/// High-level launch options resolved from CLI arguments for [`run_tui_app`] (U-10).
+#[derive(Debug, Clone, Default)]
+pub struct TuiLaunchConfig {
+    /// Resolved color theme palette.
+    pub theme: Theme,
+    /// Optional operating mode override (`--mode`); falls back to `tui.json`'s `default_mode`.
+    pub mode_override: Option<WorkMode>,
+    /// Optional audio file path to open immediately in the player (`play <file>`).
+    pub play_file: Option<PathBuf>,
+}
+
+/// Assembled pre-loop TUI session components produced by [`prepare_tui_session`].
+///
+/// Separating controller + gate creation from [`AssembledRuntime::start_gated`] ensures that
+/// `play <file>` updates [`SharedEngineGate`] **before** the gated caption supervisor starts
+/// (so pre-transcribed files never transiently spawn Live Captions, C-1 / U-10).
+pub struct PreparedTuiSession {
+    /// Single-threaded session controller implementing [`SessionBackend`].
+    pub controller: SessionController,
+    /// Shared runtime engine gate synced to initial mode and startup `play <file>` state.
+    pub gate: Arc<SharedEngineGate>,
+    /// Display string of the resolved `sessions_dir` for the Sessions screen (U-7).
+    pub sessions_dir_display: String,
+    /// Persisted `last_open_dir` from `tui.json` for the file explorer (U-9).
+    pub last_open_dir: Option<PathBuf>,
+    /// Any `tui.json` load notices to forward into `AssemblyConfig::startup_notices`.
+    pub config_notices: Vec<String>,
+    /// Session updates emitted by startup `play <file>` (applied after `snapshot()`).
+    pub initial_session_updates: Vec<SessionUpdate>,
+}
+
+/// Loads `tui.json`, resolves the initial [`WorkMode`] (`mode_override` or `default_mode`),
+/// builds the [`SharedEngineGate`] and [`SessionController`], and executes startup `OpenFile`
+/// when `play_file` is supplied (U-10, C-1).
+#[must_use]
+pub fn prepare_tui_session(
+    data_dir: &Path,
+    mode_override: Option<WorkMode>,
+    play_file: Option<PathBuf>,
+    recorder: Box<dyn Recorder>,
+    player: Box<dyn Player>,
+    clock: Arc<dyn rtt_core::Clock>,
+) -> PreparedTuiSession {
+    let loaded_tui = load_tui_config(data_dir);
+    let initial_mode = mode_override.unwrap_or(loaded_tui.config.default_mode);
+    let user_profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let local_offset = current_local_offset();
+
+    let mut ctrl_cfg = SessionControllerConfig::from_tui_config(
+        &loaded_tui.config,
+        user_profile.as_deref(),
+        data_dir.to_path_buf(),
+        local_offset,
+    );
+    ctrl_cfg.initial_mode = initial_mode;
+    let sessions_dir_display = ctrl_cfg.sessions_dir.to_string_lossy().into_owned();
+
+    let gate = Arc::new(SharedEngineGate::from_mode(initial_mode));
+    let mut controller = SessionController::new(
+        ctrl_cfg,
+        recorder,
+        player,
+        Arc::clone(&gate) as Arc<dyn EngineGate>,
+        clock,
+    );
+
+    let initial_session_updates = match play_file {
+        Some(path) => controller.handle(SessionCommand::OpenFile(path)),
+        None => Vec::new(),
+    };
+
+    PreparedTuiSession {
+        controller,
+        gate,
+        sessions_dir_display,
+        last_open_dir: loaded_tui.config.last_open_dir,
+        config_notices: loaded_tui.notices,
+        initial_session_updates,
     }
 }
 
@@ -114,18 +254,101 @@ enum HotkeyEvent {
     Failed,
 }
 
-/// Runs the interactive terminal event loop on the calling (main) thread until the user quits
-/// (`q` / `Q` / `ㅂ` / `Ctrl+C`) or `options.stop_token` is triggered.
-///
-/// Guarantees terminal restoration on normal exit, error return, and panic unwind, and joins
-/// the global hotkey thread before returning.
+/// Deterministic scheduler enforcing the 2.2 redraw/tick contract:
+/// - Calls `backend.tick()` **only** when `backend.wants_tick()` is `true`.
+/// - Caps polling rate to at most 4 Hz ([`SESSION_TICK_INTERVAL`]).
+/// - Produces 0 ticks and 0 redraws whenever `backend.wants_tick()` is `false`.
+#[derive(Debug, Default)]
+pub struct SessionTickScheduler {
+    next_tick: Option<Instant>,
+}
+
+impl SessionTickScheduler {
+    /// Creates an idle tick scheduler.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { next_tick: None }
+    }
+
+    /// Returns the next scheduled session tick deadline, if `backend.wants_tick()` is active.
+    #[must_use]
+    pub const fn next_deadline(&self) -> Option<Instant> {
+        self.next_tick
+    }
+
+    /// Evaluates whether `backend.tick()` is due at `now`, applies returned updates to `state`,
+    /// and returns `true` if `state` changed and needs a redraw.
+    pub fn poll(
+        &mut self,
+        backend: &mut dyn SessionBackend,
+        state: &mut TuiState,
+        now: Instant,
+    ) -> bool {
+        if !backend.wants_tick() {
+            self.next_tick = None;
+            return false;
+        }
+
+        match self.next_tick {
+            None => {
+                self.next_tick = Some(now + SESSION_TICK_INTERVAL);
+                false
+            }
+            Some(deadline) if now >= deadline => {
+                let updates = backend.tick();
+                let changed = if updates.is_empty() {
+                    false
+                } else {
+                    state.apply_session_updates(updates)
+                };
+                self.next_tick = if backend.wants_tick() {
+                    Some(now + SESSION_TICK_INTERVAL)
+                } else {
+                    None
+                };
+                changed
+            }
+            Some(_) => false,
+        }
+    }
+}
+
+/// Runs the interactive terminal event loop with a default [`NoopSessionBackend`].
 pub fn run_tui_loop(
     options: TuiOptions,
     updates_rx: Receiver<UiUpdate>,
     on_command: UiCommandSink,
 ) -> Result<(), TuiError> {
+    run_tui_loop_with_backend(
+        options,
+        updates_rx,
+        on_command,
+        Box::new(NoopSessionBackend),
+    )
+}
+
+/// Runs the interactive terminal event loop on the calling (main) thread owning `backend`
+/// exclusively (single-threaded, lock-free per docs/session-plan.md 2.2) until the user quits
+/// (`q` / `Q` / `ㅂ` / `Ctrl+C`) or `options.stop_token` is triggered.
+///
+/// Shutdown order: `backend.shutdown()` runs before `on_command(UiCommand::Quit)` and terminal
+/// restoration so active recordings are finalized cleanly.
+pub fn run_tui_loop_with_backend(
+    options: TuiOptions,
+    updates_rx: Receiver<UiUpdate>,
+    on_command: UiCommandSink,
+    mut backend: Box<dyn SessionBackend>,
+) -> Result<(), TuiError> {
     let mut live = LiveTerminal::enter()?;
     let mut state = TuiState::with_theme(current_local_offset(), options.theme);
+    if !options.sessions_dir_display.is_empty() {
+        state.set_sessions_dir_display(options.sessions_dir_display);
+    }
+    if options.last_open_dir.is_some() {
+        state.set_last_open_dir(options.last_open_dir);
+    }
+    let _ = state.apply_session_updates(backend.snapshot());
+    let _ = state.apply_session_updates(options.initial_session_updates);
     let renderer = BoldCurrentRenderer;
 
     let (hk_tx, hk_rx) = mpsc::channel::<HotkeyEvent>();
@@ -151,6 +374,7 @@ pub fn run_tui_loop(
         None
     };
 
+    let mut tick_scheduler = SessionTickScheduler::new();
     let mut dirty = true;
     let mut should_quit = false;
     let mut loop_err: Option<io::Error> = None;
@@ -164,9 +388,11 @@ pub fn run_tui_loop(
             break;
         }
 
-        // 1. Drain all pending UiUpdates.
+        // 1. Drain all pending UiUpdates and tap them into SessionBackend (2.2).
         while let Ok(update) = updates_rx.try_recv() {
+            let session_updates = backend.on_ui_update(&update);
             state.apply_update(update);
+            let _ = state.apply_session_updates(session_updates);
             dirty = true;
         }
 
@@ -187,13 +413,16 @@ pub fn run_tui_loop(
             }
         }
 
-        // 3. Check 1-second "복사됨" expiration timer.
+        // 3. Advance local UI timers and (only when wants_tick()) SessionBackend at <= 4 Hz.
         let now = Instant::now();
         if state.tick(now) {
             dirty = true;
         }
+        if tick_scheduler.poll(backend.as_mut(), &mut state, now) {
+            dirty = true;
+        }
 
-        // 4. Redraw ONLY when state, size, or timer changed (docs/tui-plan.md 3.6).
+        // 4. Redraw ONLY when state, size, or active timer changed (docs/session-plan.md 2.2).
         if dirty {
             if let Err(err) = live
                 .terminal_mut()
@@ -205,8 +434,14 @@ pub fn run_tui_loop(
             dirty = false;
         }
 
-        // 5. Wait for keyboard/resize events up to IDLE_POLL_INTERVAL (or earlier timer expiry).
-        let wait = match state.next_timer_deadline() {
+        // 5. Wait for keyboard/resize events up to IDLE_POLL_INTERVAL (or earlier deadline).
+        let earliest = match (state.next_timer_deadline(), tick_scheduler.next_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let wait = match earliest {
             Some(deadline) => deadline
                 .saturating_duration_since(Instant::now())
                 .min(IDLE_POLL_INTERVAL),
@@ -233,6 +468,12 @@ pub fn run_tui_loop(
                                         should_quit = true;
                                     }
                                     on_command(cmd);
+                                }
+                                TuiAction::Session(cmd) => {
+                                    let updates = backend.handle(cmd);
+                                    if state.apply_session_updates(updates) {
+                                        dirty = true;
+                                    }
                                 }
                             }
                         }
@@ -273,6 +514,9 @@ pub fn run_tui_loop(
         handle.stop_and_join();
     }
 
+    // Finalize session (stop recording, unload player, flush transcript) before engine shutdown.
+    let _ = backend.shutdown();
+
     // Ensure Quit is always emitted on exit (including external stop token or error).
     on_command(UiCommand::Quit);
 
@@ -284,25 +528,47 @@ pub fn run_tui_loop(
     Ok(())
 }
 
-/// Runs the complete RTT terminal application on the main thread using the shared
-/// `rtt-runtime` assembly (`prepare_assembly` + `AssembledRuntime::start`).
+/// Runs the complete RTT terminal application on the main thread using `rtt-session`,
+/// `rtt-audio`, and gated `rtt-runtime` assembly (`prepare_assembly` + `AssembledRuntime::start_gated`,
+/// docs/session-plan.md S4 / U-10).
 ///
-/// Startup and shutdown order matches `rtt-app`:
-/// - Startup: pipeline first, captions second.
-/// - Shutdown: stop requested, captions joined first, pipeline joined second.
+/// Startup order:
+/// 1. Load `config.json` and `tui.json`, build `SharedEngineGate` + `SessionController` (with
+///    `WasapiRecorder` and `RodioPlayer`), and apply startup `play <file>` if requested.
+/// 2. Start `AssembledRuntime::start_gated` (pipeline + gated captions supervisor).
+///
+/// Shutdown order (docs/tasks/W6-session.md S4):
+/// 1. `SessionController::shutdown()` (finalizes active recording, unloads player, writes `transcript.txt`).
+/// 2. `UiCommand::Quit` + `AssembledRuntime::shutdown()` (stops captions supervisor, joins pipeline, flushes `usage.json`).
 pub fn run_tui_app(
     data_dir: &Path,
     key_source: KeySource,
-    theme: Theme,
-    make_caption_source: impl FnOnce(&Config) -> Box<dyn CaptionSource>,
+    launch: TuiLaunchConfig,
+    make_caption_source: impl Fn(&Config) -> Box<dyn CaptionSource> + Send + 'static,
 ) -> Result<(), TuiError> {
-    let assembly_cfg = prepare_assembly(data_dir, key_source);
-    let caption_source = make_caption_source(&assembly_cfg.config);
+    let mut assembly_cfg = prepare_assembly(data_dir, key_source);
+    let prepared = prepare_tui_session(
+        data_dir,
+        launch.mode_override,
+        launch.play_file,
+        Box::new(WasapiRecorder::new()),
+        Box::new(RodioPlayer::new()),
+        Arc::new(SystemClock),
+    );
+    assembly_cfg.startup_notices.extend(prepared.config_notices);
+
+    let caption_cfg = assembly_cfg.config.clone();
+    let source_factory: Box<dyn Fn() -> Box<dyn CaptionSource> + Send> =
+        Box::new(move || make_caption_source(&caption_cfg));
+
     let tui_options = TuiOptions {
         hotkey: assembly_cfg.config.hotkey.clone(),
         enable_hotkey: true,
         stop_token: None,
-        theme,
+        theme: launch.theme,
+        sessions_dir_display: prepared.sessions_dir_display,
+        last_open_dir: prepared.last_open_dir,
+        initial_session_updates: prepared.initial_session_updates,
     };
 
     let cmd_slot: Arc<Mutex<Option<UiCommandSink>>> = Arc::new(Mutex::new(None));
@@ -318,13 +584,24 @@ pub fn run_tui_app(
     let (tui_sink, updates_rx) = TuiSink::channel();
     let shared_ui_sink: Arc<dyn UiSink> = Arc::new(tui_sink);
 
-    let (runtime, command_sink) =
-        AssembledRuntime::start(assembly_cfg, caption_source, shared_ui_sink)?;
+    let (runtime, command_sink) = AssembledRuntime::start_gated(
+        assembly_cfg,
+        source_factory,
+        shared_ui_sink,
+        Arc::clone(&prepared.gate),
+    )?;
     if let Ok(mut guard) = cmd_slot.lock() {
         *guard = Some(command_sink);
     }
 
-    let tui_result = run_tui_loop(tui_options, updates_rx, on_command);
+    // `run_tui_loop_with_backend` calls `backend.shutdown()` BEFORE `on_command(UiCommand::Quit)`
+    // and BEFORE we reach `runtime.shutdown()` below.
+    let tui_result = run_tui_loop_with_backend(
+        tui_options,
+        updates_rx,
+        on_command,
+        Box::new(prepared.controller),
+    );
 
     if let Ok(mut guard) = cmd_slot.lock() {
         guard.take();
@@ -332,4 +609,52 @@ pub fn run_tui_app(
     let _report = runtime.shutdown();
 
     tui_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake_backend::FakeSessionBackend;
+    use time::UtcOffset;
+
+    #[test]
+    fn redraw_rule_produces_zero_ticks_when_idle_and_caps_at_4hz_when_active() {
+        let mut backend = FakeSessionBackend::new_demo();
+        let mut state = TuiState::new(UtcOffset::UTC);
+        let _ = state.apply_session_updates(backend.snapshot());
+        let mut scheduler = SessionTickScheduler::new();
+
+        let t0 = Instant::now();
+        // Idle -> wants_tick is false -> 0 ticks / 0 redraws across arbitrary elapsed time.
+        assert!(!backend.wants_tick());
+        for step in 0..20 {
+            let now = t0 + Duration::from_millis(step * 100);
+            assert!(
+                !scheduler.poll(&mut backend, &mut state, now),
+                "idle scheduler must never trigger redraw"
+            );
+            assert!(scheduler.next_deadline().is_none());
+        }
+
+        // Start recording -> wants_tick is true -> ticks at most every 250ms (4 Hz).
+        let _ = state.apply_session_updates(backend.handle(SessionCommand::ToggleRecording));
+        assert!(backend.wants_tick());
+
+        // First poll arms the deadline without double-ticking.
+        assert!(!scheduler.poll(&mut backend, &mut state, t0));
+        assert_eq!(scheduler.next_deadline(), Some(t0 + SESSION_TICK_INTERVAL));
+
+        // Before 250ms: no tick, no redraw.
+        assert!(!scheduler.poll(&mut backend, &mut state, t0 + Duration::from_millis(249)));
+
+        // At 250ms: exactly 1 tick -> redraw = true.
+        assert!(scheduler.poll(&mut backend, &mut state, t0 + Duration::from_millis(250)));
+        assert!(state.recording_badge().is_some());
+
+        // Stop recording -> returns to 0 ticks immediately.
+        let _ = state.apply_session_updates(backend.handle(SessionCommand::ToggleRecording));
+        assert!(!backend.wants_tick());
+        assert!(!scheduler.poll(&mut backend, &mut state, t0 + Duration::from_secs(5)));
+        assert!(scheduler.next_deadline().is_none());
+    }
 }

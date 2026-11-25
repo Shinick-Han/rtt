@@ -1,19 +1,26 @@
-//! Pure TUI state machine handling `UiUpdate`, keyboard events, follow/scroll, and timers
-//! (docs/tui-plan.md 3.1, 3.3, 3.5).
+//! Pure TUI state machine handling `UiUpdate`, `SessionUpdate`, keyboard events, follow/scroll,
+//! explorer modal, inline rename, delete confirmation, and timers
+//! (docs/tui-plan.md 3.1, 3.3, 3.5; docs/session-plan.md U-1..U-9).
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use rtt_core::{ReplyState, SentenceId, StatsSnapshot, UiCommand, UiUpdate};
+use rtt_core::{ReplyState, SentenceId, StatsSnapshot, Timestamp, UiCommand, UiUpdate};
+use rtt_session_core::{
+    PlayerStatus, RecordingStatus, SessionCommand, SessionId, SessionSummary, SessionUpdate,
+    TranscriptLine, WorkMode,
+};
 use rtt_uicommon::format::{
     format_cost_line, format_entry, format_reply_state, format_source_banner, format_status_line,
     FormattedReply, FormattedRow,
 };
 use rtt_uicommon::history::{HistoryIndex, UpsertAction};
 use throbber_widgets_tui::ThrobberState;
-use time::UtcOffset;
+use time::{OffsetDateTime, UtcOffset};
 
+use crate::explorer::{AudioFileExplorer, ExplorerAction, DEFAULT_SUPPORTED_EXTENSIONS};
 use crate::theme::Theme;
 
 /// Duration for which `"복사됨"` remains visible after copying a reply (docs/tui-plan.md 3.5).
@@ -22,15 +29,155 @@ pub const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(1);
 /// Animation tick interval for the reply-generating spinner (R2-1).
 pub const SPINNER_TICK_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Timeout window for confirming a two-step session trash (`Delete` twice, U-6).
+pub const TRASH_CONFIRM_DURATION: Duration = Duration::from_secs(3);
+
 /// Display label shown at the end of a copied reply line.
 pub const COPIED_LABEL: &str = "복사됨";
+
+/// Seek step for plain `←` / `→` in the Player screen (5 seconds, U-6).
+pub const PLAYER_SEEK_STEP_MS: i64 = 5_000;
+
+/// Seek step for `Shift+←` / `Shift+→` in the Player screen (30 seconds, U-6).
+pub const PLAYER_SEEK_BIG_STEP_MS: i64 = 30_000;
+
+/// Top-level tab shown in the top border of the framed TUI (session-plan.md U-1, U-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActiveTab {
+    /// Real-time caption, translation, and reply screen.
+    #[default]
+    Live,
+    /// Saved sessions list screen.
+    Sessions,
+    /// Audio/transcript player screen (visible only while a player session is open).
+    Player,
+}
+
+impl ActiveTab {
+    /// Korean tab label rendered inside the top frame border.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Live => "실시간",
+            Self::Sessions => "세션",
+            Self::Player => "재생",
+        }
+    }
+}
+
+/// Displayed work mode label shown on the right of the outer status bar (session-plan.md U-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DisplayMode {
+    /// Captions + translation (`"번역"`).
+    #[default]
+    Translate,
+    /// Captions only (`"전사"`).
+    Transcribe,
+    /// Audio recording only (`"녹음만"`).
+    RecordOnly,
+}
+
+impl DisplayMode {
+    /// Korean mode label shown on the status bar.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Translate => "번역",
+            Self::Transcribe => "전사",
+            Self::RecordOnly => "녹음만",
+        }
+    }
+}
+
+impl From<WorkMode> for DisplayMode {
+    fn from(mode: WorkMode) -> Self {
+        match mode {
+            WorkMode::Translate => Self::Translate,
+            WorkMode::Transcribe => Self::Transcribe,
+            WorkMode::RecordOnly => Self::RecordOnly,
+        }
+    }
+}
+
+/// Active recording indicator displayed on the left of the outer status bar (session-plan.md U-3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordingBadge {
+    /// Session display name (e.g. `"회의-1125"`).
+    pub name: String,
+    /// Elapsed recording time in milliseconds (`HH:MM:SS`).
+    pub elapsed_ms: u64,
+    /// Three normalized audio level samples in `0.0..=1.0`, rendered as 3 block bars.
+    pub level_bars: [f32; 3],
+}
+
+const LEVEL_BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// Formats elapsed milliseconds as `HH:MM:SS` for the status bar recording clock.
+#[must_use]
+pub fn format_elapsed_hms(elapsed_ms: u64) -> String {
+    let total_secs = elapsed_ms / 1_000;
+    let hours = total_secs / 3_600;
+    let minutes = (total_secs % 3_600) / 60;
+    let seconds = total_secs % 60;
+    format!("{hours:02}:{minutes:02}:{seconds:02}")
+}
+
+/// Formats a duration in milliseconds as `MM:SS` under one hour, or `HH:MM:SS` at or above one hour
+/// (docs/session-plan.md U-7, U-8).
+#[must_use]
+pub fn format_duration_compact(duration_ms: u64) -> String {
+    let total_secs = duration_ms / 1_000;
+    let hours = total_secs / 3_600;
+    let minutes = (total_secs % 3_600) / 60;
+    let seconds = total_secs % 60;
+    if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+/// Formats a UTC [`Timestamp`] into local `MM-DD HH:MM` for the Sessions list (U-7).
+#[must_use]
+pub fn format_session_datetime(ts: Timestamp, offset: UtcOffset) -> String {
+    let nanos = i128::from(ts.as_millis()) * 1_000_000;
+    match OffsetDateTime::from_unix_timestamp_nanos(nanos) {
+        Ok(dt) => {
+            let local = dt.to_offset(offset);
+            format!(
+                "{:02}-{:02} {:02}:{:02}",
+                u8::from(local.month()),
+                local.day(),
+                local.hour(),
+                local.minute()
+            )
+        }
+        Err(_) => "--/-- --:--".to_string(),
+    }
+}
+
+/// Renders 3 linear level values (`0.0..=1.0`) as a 3-cell Unicode block meter (`▁`..`█`).
+#[must_use]
+pub fn format_level_meter(bars: [f32; 3]) -> String {
+    let mut out = String::with_capacity(9);
+    for val in bars {
+        let clamped = if val.is_finite() {
+            val.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let idx = ((clamped * 7.0).round() as usize).min(LEVEL_BLOCKS.len() - 1);
+        out.push(LEVEL_BLOCKS[idx]);
+    }
+    out
+}
 
 /// Resolved alert/info line shown directly above the bottom bar (priority matches `rtt-ui`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlertLine {
     /// Text content to render.
     pub text: String,
-    /// `true` when this alert represents an error (rendered in ANSI red).
+    /// `true` when this alert represents an error (rendered in ANSI red / `danger`).
     pub is_error: bool,
     /// `true` when this alert contains unparsed raw reply text (allowed to wrap up to 3 lines).
     pub is_raw: bool,
@@ -45,6 +192,20 @@ pub enum TuiAction {
     Command(UiCommand),
     /// Copy the selected reply's English text to the system clipboard.
     CopyToClipboard(String),
+    /// Dispatch a [`SessionCommand`] to the single-threaded [`rtt_session_core::SessionBackend`].
+    Session(SessionCommand),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RenameInput {
+    id: SessionId,
+    buffer: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingTrash {
+    id: SessionId,
+    expires_at: Instant,
 }
 
 /// In-memory view state for the RTT terminal UI.
@@ -52,6 +213,12 @@ pub enum TuiAction {
 pub struct TuiState {
     local_offset: UtcOffset,
     theme: Theme,
+    active_tab: ActiveTab,
+    player_open: bool,
+    display_mode: DisplayMode,
+    recording_badge: Option<RecordingBadge>,
+    recording_session_id: Option<SessionId>,
+    level_history: [f32; 3],
     history_index: HistoryIndex,
     rows: Vec<FormattedRow>,
 
@@ -78,6 +245,26 @@ pub struct TuiState {
     last_viewport_height: usize,
     last_total_lines: usize,
     pending_evicted_rows: usize,
+
+    // ---- S3b session, explorer, and player state (driven by SessionUpdate)
+    sessions_dir_display: String,
+    last_open_dir: Option<PathBuf>,
+    supported_extensions: Vec<String>,
+    sessions: Vec<SessionSummary>,
+    session_selected: usize,
+    session_scroll_top: usize,
+    session_viewport_height: usize,
+    rename_input: Option<RenameInput>,
+    pending_trash: Option<PendingTrash>,
+    explorer: Option<AudioFileExplorer>,
+
+    player_status: PlayerStatus,
+    player_transcript: Vec<TranscriptLine>,
+    player_follow: bool,
+    player_selected: usize,
+    player_scroll_top: usize,
+
+    session_alert: Option<AlertLine>,
 }
 
 impl TuiState {
@@ -93,6 +280,12 @@ impl TuiState {
         Self {
             local_offset,
             theme,
+            active_tab: ActiveTab::Live,
+            player_open: false,
+            display_mode: DisplayMode::Translate,
+            recording_badge: None,
+            recording_session_id: None,
+            level_history: [0.0; 3],
             history_index: HistoryIndex::new(),
             rows: Vec::new(),
             source_banner: String::new(),
@@ -118,7 +311,32 @@ impl TuiState {
             last_viewport_height: 0,
             last_total_lines: 0,
             pending_evicted_rows: 0,
+            sessions_dir_display: String::new(),
+            last_open_dir: None,
+            supported_extensions: DEFAULT_SUPPORTED_EXTENSIONS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            sessions: Vec::new(),
+            session_selected: 0,
+            session_scroll_top: 0,
+            session_viewport_height: 0,
+            rename_input: None,
+            pending_trash: None,
+            explorer: None,
+            player_status: PlayerStatus::Closed,
+            player_transcript: Vec::new(),
+            player_follow: true,
+            player_selected: 0,
+            player_scroll_top: 0,
+            session_alert: None,
         }
+    }
+
+    /// Returns the local UTC offset used for formatting session and caption timestamps.
+    #[must_use]
+    pub fn local_offset(&self) -> UtcOffset {
+        self.local_offset
     }
 
     /// Returns the active resolved [`Theme`].
@@ -130,6 +348,189 @@ impl TuiState {
     /// Updates the active resolved [`Theme`].
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
+    }
+
+    /// Returns the display path shown on line 0 of the Sessions screen (U-7).
+    #[must_use]
+    pub fn sessions_dir_display(&self) -> &str {
+        &self.sessions_dir_display
+    }
+
+    /// Sets the display path shown on line 0 of the Sessions screen (U-7).
+    pub fn set_sessions_dir_display(&mut self, path: impl Into<String>) {
+        self.sessions_dir_display = path.into();
+    }
+
+    /// Returns the starting directory used when opening the audio file explorer (U-9).
+    #[must_use]
+    pub fn last_open_dir(&self) -> Option<&Path> {
+        self.last_open_dir.as_deref()
+    }
+
+    /// Sets the starting directory used when opening the audio file explorer (U-9).
+    pub fn set_last_open_dir(&mut self, dir: Option<PathBuf>) {
+        self.last_open_dir = dir;
+    }
+
+    /// Overrides the allowed audio file extensions shown by the explorer (S4 wires `rtt_audio`).
+    pub fn set_supported_extensions(&mut self, extensions: &[&str]) {
+        self.supported_extensions = extensions.iter().map(|s| (*s).to_string()).collect();
+    }
+
+    /// Returns the currently selected screen tab.
+    #[must_use]
+    pub fn active_tab(&self) -> ActiveTab {
+        self.active_tab
+    }
+
+    /// Sets the active screen tab (ignores `ActiveTab::Player` if the player is closed).
+    pub fn set_active_tab(&mut self, tab: ActiveTab) {
+        if tab == ActiveTab::Player && !self.player_open {
+            return;
+        }
+        self.active_tab = tab;
+    }
+
+    /// Returns whether the audio player tab is open and visible in the top border (U-2).
+    #[must_use]
+    pub fn is_player_open(&self) -> bool {
+        self.player_open
+    }
+
+    /// Sets whether the audio player is open. Closing while on the Player tab switches to Sessions.
+    pub fn set_player_open(&mut self, open: bool) {
+        self.player_open = open;
+        if !open && self.active_tab == ActiveTab::Player {
+            self.active_tab = ActiveTab::Sessions;
+        }
+    }
+
+    /// Returns the ordered list of currently visible tabs (omitting `Player` when closed, U-2).
+    #[must_use]
+    pub fn visible_tabs(&self) -> &'static [ActiveTab] {
+        if self.player_open {
+            &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Player]
+        } else {
+            &[ActiveTab::Live, ActiveTab::Sessions]
+        }
+    }
+
+    /// Cycles to the next (`forward = true`) or previous (`forward = false`) visible tab.
+    pub fn cycle_tab(&mut self, forward: bool) -> bool {
+        let tabs = self.visible_tabs();
+        let cur = tabs.iter().position(|&t| t == self.active_tab).unwrap_or(0);
+        let next = if forward {
+            (cur + 1) % tabs.len()
+        } else {
+            (cur + tabs.len() - 1) % tabs.len()
+        };
+        let target = tabs[next];
+        if target != self.active_tab {
+            self.active_tab = target;
+            self.pending_trash = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the current work mode label for the status bar.
+    #[must_use]
+    pub fn display_mode(&self) -> DisplayMode {
+        self.display_mode
+    }
+
+    /// Sets the displayed work mode label for the status bar.
+    pub fn set_display_mode(&mut self, mode: DisplayMode) {
+        self.display_mode = mode;
+    }
+
+    /// Returns the active recording badge for the status bar, or `None` when idle.
+    #[must_use]
+    pub fn recording_badge(&self) -> Option<&RecordingBadge> {
+        self.recording_badge.as_ref()
+    }
+
+    /// Sets or clears the active recording badge shown on the status bar.
+    pub fn set_recording_badge(&mut self, badge: Option<RecordingBadge>) {
+        self.recording_badge = badge;
+    }
+
+    /// Returns the [`SessionId`] currently being recorded, if any.
+    #[must_use]
+    pub fn recording_session_id(&self) -> Option<&SessionId> {
+        self.recording_session_id.as_ref()
+    }
+
+    /// Returns the current session summaries (newest first, driven by `SessionUpdate::List`).
+    #[must_use]
+    pub fn sessions(&self) -> &[SessionSummary] {
+        &self.sessions
+    }
+
+    /// Returns the highlighted row index in the Sessions list.
+    #[must_use]
+    pub fn session_selected(&self) -> usize {
+        self.session_selected
+    }
+
+    /// Returns the current inline rename input buffer if rename mode (`F6`) is active.
+    #[must_use]
+    pub fn rename_buffer(&self) -> Option<&str> {
+        self.rename_input.as_ref().map(|r| r.buffer.as_str())
+    }
+
+    /// Returns the session ID awaiting a second `Delete` confirmation, if any.
+    #[must_use]
+    pub fn pending_trash_id(&self) -> Option<&SessionId> {
+        self.pending_trash.as_ref().map(|p| &p.id)
+    }
+
+    /// Returns `true` when the file explorer overlay (`F7`) is open.
+    #[must_use]
+    pub fn is_explorer_open(&self) -> bool {
+        self.explorer.is_some()
+    }
+
+    /// Returns an immutable reference to the active file explorer overlay, if open.
+    #[must_use]
+    pub fn explorer(&self) -> Option<&AudioFileExplorer> {
+        self.explorer.as_ref()
+    }
+
+    /// Returns a mutable reference to the active file explorer overlay, if open.
+    pub fn explorer_mut(&mut self) -> Option<&mut AudioFileExplorer> {
+        self.explorer.as_mut()
+    }
+
+    /// Returns the current [`PlayerStatus`] pushed by `SessionUpdate::Player`.
+    #[must_use]
+    pub fn player_status(&self) -> &PlayerStatus {
+        &self.player_status
+    }
+
+    /// Returns the transcript lines loaded for the open player session.
+    #[must_use]
+    pub fn player_transcript(&self) -> &[TranscriptLine] {
+        &self.player_transcript
+    }
+
+    /// Returns whether the player transcript view is currently following `current_line`.
+    #[must_use]
+    pub fn is_player_following(&self) -> bool {
+        self.player_follow
+    }
+
+    /// Returns the currently selected transcript line index in the Player screen.
+    #[must_use]
+    pub fn player_selected(&self) -> usize {
+        self.player_selected
+    }
+
+    /// Returns the latest notice/error emitted by [`SessionBackend`], if any.
+    #[must_use]
+    pub fn session_alert(&self) -> Option<&AlertLine> {
+        self.session_alert.as_ref()
     }
 
     /// Returns the formatted history rows in chronological order (oldest first).
@@ -180,16 +581,25 @@ impl TuiState {
         self.copied_until
     }
 
-    /// Returns the earliest active timer deadline (either copy feedback expiry or the reply
-    /// generating spinner tick), or `None` when no timer is active.
+    /// Returns the earliest active timer deadline (copy feedback expiry, reply spinner tick,
+    /// or 3-second trash confirmation expiry), or `None` when no timer is active.
     #[must_use]
     pub fn next_timer_deadline(&self) -> Option<Instant> {
-        match (self.copied_until, self.next_spinner_tick) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        let mut earliest: Option<Instant> = None;
+        for candidate in [
+            self.copied_until,
+            self.next_spinner_tick,
+            self.pending_trash.as_ref().map(|p| p.expires_at),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(candidate),
+                None => candidate,
+            });
         }
+        earliest
     }
 
     /// Returns a reference to the reply spinner state.
@@ -220,8 +630,10 @@ impl TuiState {
         self.hotkey_failed = true;
     }
 
-    /// Resolves the highest-priority alert/status line above the footer, matching `rtt-ui`:
-    /// 1. Source error -> 2. Reply error -> 3. Source warning -> 4. Notice -> 5. Raw reply -> 6. Status fallback.
+    /// Resolves the highest-priority alert/status line above the footer on the Live screen,
+    /// matching `rtt-ui` priority plus session notices/errors when present:
+    /// 1. Source error -> 2. Reply error -> 3. Session error -> 4. Source warning -> 5. Notice
+    ///    -> 6. Session notice -> 7. Raw reply -> 8. Status fallback.
     #[must_use]
     pub fn active_alert(&self) -> Option<AlertLine> {
         if !self.source_banner.is_empty() && self.source_banner_error {
@@ -238,6 +650,11 @@ impl TuiState {
                 is_raw: false,
             });
         }
+        if let Some(ref alert) = self.session_alert {
+            if alert.is_error && !alert.text.is_empty() {
+                return Some(alert.clone());
+            }
+        }
         if !self.source_banner.is_empty() && !self.source_banner_error {
             return Some(AlertLine {
                 text: self.source_banner.clone(),
@@ -252,6 +669,11 @@ impl TuiState {
                 is_raw: false,
             });
         }
+        if let Some(ref alert) = self.session_alert {
+            if !alert.text.is_empty() {
+                return Some(alert.clone());
+            }
+        }
         if !self.reply_open
             && !self.reply_generating
             && self.reply_plain_is_raw
@@ -263,7 +685,15 @@ impl TuiState {
                 is_raw: true,
             });
         }
-        let status = format_status_line(&self.last_stats, self.hotkey_failed);
+        // R4-2: Hide PARTIAL_OFF_TEXT when translation is disabled by mode (Transcribe/RecordOnly),
+        // while keeping hotkey registration failure and notices visible.
+        let status = if self.display_mode == DisplayMode::Translate {
+            format_status_line(&self.last_stats, self.hotkey_failed)
+        } else {
+            let mut masked_stats = self.last_stats.clone();
+            masked_stats.partial_translation_on = true;
+            format_status_line(&masked_stats, self.hotkey_failed)
+        };
         if !status.is_empty() {
             return Some(AlertLine {
                 text: status,
@@ -272,6 +702,192 @@ impl TuiState {
             });
         }
         None
+    }
+
+    /// Applies a single [`SessionUpdate`] from [`rtt_session_core::SessionBackend`], returning
+    /// `true` if any visible UI state changed.
+    pub fn apply_session_update(&mut self, update: SessionUpdate) -> bool {
+        match update {
+            SessionUpdate::Mode(mode) => {
+                let next = DisplayMode::from(mode);
+                let changed = self.display_mode != next;
+                self.display_mode = next;
+                changed
+            }
+            SessionUpdate::Recording(status) => match status {
+                RecordingStatus::Idle => {
+                    let changed =
+                        self.recording_badge.is_some() || self.recording_session_id.is_some();
+                    self.recording_badge = None;
+                    self.recording_session_id = None;
+                    self.level_history = [0.0; 3];
+                    changed
+                }
+                RecordingStatus::Active {
+                    session,
+                    name,
+                    part: _,
+                    elapsed_ms,
+                    level,
+                } => {
+                    let sample = if level.rms.is_finite() && level.rms > 0.0 {
+                        level.rms.clamp(0.0, 1.0)
+                    } else if level.peak.is_finite() {
+                        level.peak.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    self.level_history = [self.level_history[1], self.level_history[2], sample];
+                    let next_badge = RecordingBadge {
+                        name,
+                        elapsed_ms,
+                        level_bars: self.level_history,
+                    };
+                    let changed = self.recording_badge.as_ref() != Some(&next_badge)
+                        || self.recording_session_id.as_ref() != Some(&session);
+                    self.recording_session_id = Some(session);
+                    self.recording_badge = Some(next_badge);
+                    changed
+                }
+            },
+            SessionUpdate::List(list) => {
+                let changed = self.sessions != list;
+                self.sessions = list;
+                if self.sessions.is_empty() {
+                    self.session_selected = 0;
+                    self.session_scroll_top = 0;
+                } else if self.session_selected >= self.sessions.len() {
+                    self.session_selected = self.sessions.len() - 1;
+                }
+                if let Some(ref pending) = self.pending_trash {
+                    if !self.sessions.iter().any(|s| s.id == pending.id) {
+                        self.pending_trash = None;
+                    }
+                }
+                changed
+            }
+            SessionUpdate::Player(status) => {
+                let was_open = matches!(self.player_status, PlayerStatus::Open { .. });
+                let changed = self.player_status != status;
+                match &status {
+                    PlayerStatus::Closed => {
+                        self.player_open = false;
+                        self.player_transcript.clear();
+                        self.player_selected = 0;
+                        self.player_scroll_top = 0;
+                        self.player_follow = true;
+                        if self.active_tab == ActiveTab::Player {
+                            self.active_tab = ActiveTab::Sessions;
+                        }
+                    }
+                    PlayerStatus::Open { current_line, .. } => {
+                        self.player_open = true;
+                        if !was_open {
+                            self.active_tab = ActiveTab::Player;
+                            self.player_follow = true;
+                            self.player_scroll_top = 0;
+                            self.explorer = None;
+                            self.rename_input = None;
+                            self.pending_trash = None;
+                        }
+                        if self.player_follow {
+                            if let Some(idx) = current_line {
+                                self.player_selected = *idx;
+                            }
+                        }
+                    }
+                }
+                self.player_status = status;
+                changed || !was_open
+            }
+            SessionUpdate::Transcript(lines) => {
+                let changed = self.player_transcript != lines;
+                self.player_transcript = lines;
+                if self.player_transcript.is_empty() {
+                    self.player_selected = 0;
+                    self.player_scroll_top = 0;
+                } else if self.player_follow {
+                    if let PlayerStatus::Open {
+                        current_line: Some(idx),
+                        ..
+                    } = &self.player_status
+                    {
+                        self.player_selected = (*idx).min(self.player_transcript.len() - 1);
+                    } else {
+                        self.player_selected =
+                            self.player_selected.min(self.player_transcript.len() - 1);
+                    }
+                } else {
+                    self.player_selected =
+                        self.player_selected.min(self.player_transcript.len() - 1);
+                }
+                changed
+            }
+            SessionUpdate::TranscriptUpsert(line) => {
+                if let Some(existing) = self
+                    .player_transcript
+                    .iter_mut()
+                    .find(|t| t.sentence == line.sentence)
+                {
+                    if *existing == line {
+                        return false;
+                    }
+                    *existing = line;
+                } else {
+                    self.player_transcript.push(line);
+                }
+                self.player_transcript
+                    .sort_by_key(|t| (t.pos.part, t.pos.offset_ms, t.sentence));
+                if self.player_selected >= self.player_transcript.len()
+                    && !self.player_transcript.is_empty()
+                {
+                    self.player_selected = self.player_transcript.len() - 1;
+                }
+                true
+            }
+            SessionUpdate::Notice(text) => {
+                let next = if text.is_empty() {
+                    None
+                } else {
+                    Some(AlertLine {
+                        text,
+                        is_error: false,
+                        is_raw: false,
+                    })
+                };
+                let changed = self.session_alert != next;
+                self.session_alert = next;
+                changed
+            }
+            SessionUpdate::Error(text) => {
+                let next = if text.is_empty() {
+                    None
+                } else {
+                    Some(AlertLine {
+                        text,
+                        is_error: true,
+                        is_raw: false,
+                    })
+                };
+                let changed = self.session_alert != next;
+                self.session_alert = next;
+                changed
+            }
+        }
+    }
+
+    /// Applies a batch of [`SessionUpdate`]s and returns `true` if any update changed UI state.
+    pub fn apply_session_updates<I>(&mut self, updates: I) -> bool
+    where
+        I: IntoIterator<Item = SessionUpdate>,
+    {
+        let mut changed = false;
+        for update in updates {
+            if self.apply_session_update(update) {
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Applies one [`UiUpdate`] following the same semantics as `rtt-ui`'s `apply_updates`.
@@ -383,8 +999,8 @@ impl TuiState {
         }
     }
 
-    /// Updates scroll geometry metrics computed by the renderer and returns the effective
-    /// `scroll_top` offset to draw.
+    /// Updates scroll geometry metrics computed by the renderer for the Live screen and returns
+    /// the effective `scroll_top` offset to draw.
     pub(crate) fn sync_scroll_metrics(
         &mut self,
         total_lines: usize,
@@ -395,7 +1011,6 @@ impl TuiState {
         let max_scroll = total_lines.saturating_sub(viewport_height);
 
         if self.pending_evicted_rows > 0 {
-            // Rough adjustment when entries were evicted from the front while scrolled up.
             let approx_evicted_lines = self.pending_evicted_rows.saturating_mul(3);
             self.scroll_top = self.scroll_top.saturating_sub(approx_evicted_lines);
             self.pending_evicted_rows = 0;
@@ -407,10 +1022,56 @@ impl TuiState {
         self.scroll_top
     }
 
+    /// Updates Sessions list scroll geometry so `session_selected` stays inside the viewport.
+    pub(crate) fn sync_session_list_scroll(&mut self, viewport_height: usize) -> usize {
+        self.session_viewport_height = viewport_height;
+        let total = self.sessions.len();
+        if viewport_height == 0 || total == 0 {
+            self.session_scroll_top = 0;
+            return 0;
+        }
+        let max_scroll = total.saturating_sub(viewport_height);
+        if self.session_selected < self.session_scroll_top {
+            self.session_scroll_top = self.session_selected;
+        } else if self.session_selected >= self.session_scroll_top.saturating_add(viewport_height) {
+            self.session_scroll_top = self
+                .session_selected
+                .saturating_add(1)
+                .saturating_sub(viewport_height);
+        }
+        self.session_scroll_top = self.session_scroll_top.min(max_scroll);
+        self.session_scroll_top
+    }
+
+    /// Updates Player transcript scroll geometry so the focused line range stays inside the viewport.
+    pub(crate) fn sync_player_scroll(
+        &mut self,
+        total_lines: usize,
+        viewport_height: usize,
+        focus_range: Option<(usize, usize)>,
+    ) -> usize {
+        if viewport_height == 0 || total_lines == 0 {
+            self.player_scroll_top = 0;
+            return 0;
+        }
+        let max_scroll = total_lines.saturating_sub(viewport_height);
+        if let Some((start, end)) = focus_range {
+            if start < self.player_scroll_top {
+                self.player_scroll_top = start;
+            } else if end > self.player_scroll_top.saturating_add(viewport_height) {
+                self.player_scroll_top = end.saturating_sub(viewport_height);
+            }
+        }
+        self.player_scroll_top = self.player_scroll_top.min(max_scroll);
+        self.player_scroll_top
+    }
+
     /// Advances active timers:
     /// - Expires the 1-second `"복사됨"` feedback indicator when `copied_until` is reached.
     /// - Advances the reply spinner every [`SPINNER_TICK_INTERVAL`] **only** while reply
     ///   generation is in progress (`reply_generating == true`).
+    /// - Expires the 3-second two-step session trash confirmation when `pending_trash.expires_at`
+    ///   is reached (U-6).
     ///
     /// Returns `true` if state changed and a redraw is required.
     pub fn tick(&mut self, now: Instant) -> bool {
@@ -419,6 +1080,12 @@ impl TuiState {
             if now >= deadline {
                 self.copied_index = None;
                 self.copied_until = None;
+                changed = true;
+            }
+        }
+        if let Some(ref pending) = self.pending_trash {
+            if now >= pending.expires_at {
+                self.pending_trash = None;
                 changed = true;
             }
         }
@@ -447,17 +1114,23 @@ impl TuiState {
         }
     }
 
-    /// Handles a keyboard event according to docs/tui-plan.md 3.5.
+    /// Handles a keyboard event according to docs/tui-plan.md 3.5 and docs/session-plan.md U-6.
     ///
     /// Returns `(changed, action)` where `changed` indicates whether the screen needs redrawing.
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> (bool, TuiAction) {
-        let is_scroll_key = matches!(
+        let is_repeat_ok = matches!(
             key.code,
-            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+            KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Backspace
         );
 
         // On Windows, crossterm delivers KeyEventKind::Release as well as Press.
-        if is_scroll_key {
+        if is_repeat_ok {
             if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                 return (false, TuiAction::None);
             }
@@ -465,21 +1138,135 @@ impl TuiState {
             return (false, TuiAction::None);
         }
 
-        // Ctrl+C -> Quit
+        // Ctrl+C -> Quit (always global, even in rename/explorer).
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c' | 'C'))
         {
             return (false, TuiAction::Command(UiCommand::Quit));
         }
 
+        // Inline rename input captures all keys until Enter / Esc (U-6).
+        if self.rename_input.is_some() {
+            return self.handle_rename_key(key);
+        }
+
+        // File explorer overlay captures all keys until file selected or Esc (U-9).
+        if self.explorer.is_some() {
+            return self.handle_explorer_key(key);
+        }
+
         let no_ctrl_alt = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
 
+        // Global keys (U-6): Tab / Shift+Tab, F2, F3, F4, q/Q/ㅂ.
         match key.code {
-            KeyCode::Char('q' | 'Q' | 'ㅂ') if no_ctrl_alt => {
-                (false, TuiAction::Command(UiCommand::Quit))
+            KeyCode::BackTab if no_ctrl_alt => {
+                return (self.cycle_tab(false), TuiAction::None);
             }
+            KeyCode::Tab if no_ctrl_alt => {
+                let forward = !key.modifiers.contains(KeyModifiers::SHIFT);
+                return (self.cycle_tab(forward), TuiAction::None);
+            }
+            KeyCode::F(2) if no_ctrl_alt => {
+                self.session_alert = None;
+                self.pending_trash = None;
+                return (false, TuiAction::Session(SessionCommand::ToggleRecording));
+            }
+            KeyCode::F(3) if no_ctrl_alt => {
+                self.session_alert = None;
+                return (false, TuiAction::Session(SessionCommand::CycleMode));
+            }
+            KeyCode::F(4) if no_ctrl_alt => {
+                self.session_alert = None;
+                self.pending_trash = None;
+                return (false, TuiAction::Session(SessionCommand::NewSession));
+            }
+            KeyCode::Char('q' | 'Q' | 'ㅂ') if no_ctrl_alt => {
+                return (false, TuiAction::Command(UiCommand::Quit));
+            }
+            _ => {}
+        }
+
+        match self.active_tab {
+            ActiveTab::Live => self.handle_live_key(key, no_ctrl_alt, now),
+            ActiveTab::Sessions => self.handle_sessions_key(key, no_ctrl_alt, now),
+            ActiveTab::Player => self.handle_player_key(key, no_ctrl_alt),
+        }
+    }
+
+    fn handle_rename_key(&mut self, key: KeyEvent) -> (bool, TuiAction) {
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => {
+                self.rename_input = None;
+                (true, TuiAction::None)
+            }
+            KeyCode::Enter => {
+                if let Some(rename) = self.rename_input.take() {
+                    let trimmed = rename.buffer.trim().to_string();
+                    if !trimmed.is_empty() {
+                        self.session_alert = None;
+                        return (
+                            true,
+                            TuiAction::Session(SessionCommand::Rename {
+                                id: rename.id,
+                                name: trimmed,
+                            }),
+                        );
+                    }
+                }
+                (true, TuiAction::None)
+            }
+            KeyCode::Backspace => {
+                if let Some(ref mut rename) = self.rename_input {
+                    let popped = rename.buffer.pop().is_some();
+                    return (popped, TuiAction::None);
+                }
+                (false, TuiAction::None)
+            }
+            KeyCode::Char(ch) if no_ctrl_alt && !ch.is_control() => {
+                if let Some(ref mut rename) = self.rename_input {
+                    rename.buffer.push(ch);
+                    return (true, TuiAction::None);
+                }
+                (false, TuiAction::None)
+            }
+            _ => (false, TuiAction::None),
+        }
+    }
+
+    fn handle_explorer_key(&mut self, key: KeyEvent) -> (bool, TuiAction) {
+        let Some(ref mut exp) = self.explorer else {
+            return (false, TuiAction::None);
+        };
+        let (changed, action) = exp.handle_key(key);
+        match action {
+            ExplorerAction::None => (changed, TuiAction::None),
+            ExplorerAction::Closed => {
+                self.explorer = None;
+                (true, TuiAction::None)
+            }
+            ExplorerAction::Selected(path) => {
+                if let Some(parent) = path.parent() {
+                    self.last_open_dir = Some(parent.to_path_buf());
+                }
+                self.explorer = None;
+                self.session_alert = None;
+                (true, TuiAction::Session(SessionCommand::OpenFile(path)))
+            }
+        }
+    }
+
+    fn handle_live_key(
+        &mut self,
+        key: KeyEvent,
+        no_ctrl_alt: bool,
+        now: Instant,
+    ) -> (bool, TuiAction) {
+        match key.code {
             KeyCode::Enter | KeyCode::Char(' ' | 'r' | 'R' | 'ㄱ') if no_ctrl_alt => {
                 if let Some(cmd) = self.trigger_reply_request() {
                     (false, TuiAction::Command(cmd))
@@ -529,6 +1316,244 @@ impl TuiState {
             }
             _ => (false, TuiAction::None),
         }
+    }
+
+    fn handle_sessions_key(
+        &mut self,
+        key: KeyEvent,
+        no_ctrl_alt: bool,
+        now: Instant,
+    ) -> (bool, TuiAction) {
+        if !no_ctrl_alt {
+            return (false, TuiAction::None);
+        }
+
+        match key.code {
+            KeyCode::F(7) => {
+                self.pending_trash = None;
+                self.session_alert = None;
+                let ext_refs: Vec<&str> = self
+                    .supported_extensions
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                self.explorer = Some(AudioFileExplorer::open(
+                    self.last_open_dir.as_deref(),
+                    &ext_refs,
+                ));
+                (true, TuiAction::None)
+            }
+            KeyCode::Esc => {
+                if self.pending_trash.take().is_some() {
+                    (true, TuiAction::None)
+                } else {
+                    (false, TuiAction::None)
+                }
+            }
+            KeyCode::Up => (self.move_session_selection(-1), TuiAction::None),
+            KeyCode::Down => (self.move_session_selection(1), TuiAction::None),
+            KeyCode::PageUp => {
+                let page = self.session_viewport_height.saturating_sub(1).max(1) as isize;
+                (self.move_session_selection(-page), TuiAction::None)
+            }
+            KeyCode::PageDown => {
+                let page = self.session_viewport_height.saturating_sub(1).max(1) as isize;
+                (self.move_session_selection(page), TuiAction::None)
+            }
+            KeyCode::Home => (self.select_session_index(0), TuiAction::None),
+            KeyCode::End => {
+                let last = self.sessions.len().saturating_sub(1);
+                (self.select_session_index(last), TuiAction::None)
+            }
+            KeyCode::Enter => {
+                let Some(session) = self.sessions.get(self.session_selected) else {
+                    return (false, TuiAction::None);
+                };
+                self.pending_trash = None;
+                self.session_alert = None;
+                (
+                    false,
+                    TuiAction::Session(SessionCommand::OpenSession(session.id.clone())),
+                )
+            }
+            KeyCode::F(5) => {
+                let Some(session) = self.sessions.get(self.session_selected) else {
+                    return (false, TuiAction::None);
+                };
+                self.pending_trash = None;
+                self.session_alert = None;
+                (
+                    false,
+                    TuiAction::Session(SessionCommand::ContinueSession(session.id.clone())),
+                )
+            }
+            KeyCode::F(6) => {
+                let Some(session) = self.sessions.get(self.session_selected) else {
+                    return (false, TuiAction::None);
+                };
+                self.pending_trash = None;
+                self.rename_input = Some(RenameInput {
+                    id: session.id.clone(),
+                    buffer: session.name.clone(),
+                });
+                (true, TuiAction::None)
+            }
+            KeyCode::Delete => {
+                let Some(session) = self.sessions.get(self.session_selected) else {
+                    return (false, TuiAction::None);
+                };
+                let target_id = session.id.clone();
+                let confirmed = self
+                    .pending_trash
+                    .as_ref()
+                    .is_some_and(|p| p.id == target_id && now < p.expires_at);
+                if confirmed {
+                    self.pending_trash = None;
+                    self.session_alert = None;
+                    (true, TuiAction::Session(SessionCommand::Trash(target_id)))
+                } else {
+                    self.pending_trash = Some(PendingTrash {
+                        id: target_id,
+                        expires_at: now + TRASH_CONFIRM_DURATION,
+                    });
+                    (true, TuiAction::None)
+                }
+            }
+            _ => (false, TuiAction::None),
+        }
+    }
+
+    fn handle_player_key(&mut self, key: KeyEvent, no_ctrl_alt: bool) -> (bool, TuiAction) {
+        if !no_ctrl_alt {
+            return (false, TuiAction::None);
+        }
+
+        match key.code {
+            KeyCode::Char(' ') => {
+                self.session_alert = None;
+                (false, TuiAction::Session(SessionCommand::PlayPause))
+            }
+            KeyCode::Left => {
+                let delta = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    -PLAYER_SEEK_BIG_STEP_MS
+                } else {
+                    -PLAYER_SEEK_STEP_MS
+                };
+                (false, TuiAction::Session(SessionCommand::SeekBy(delta)))
+            }
+            KeyCode::Right => {
+                let delta = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    PLAYER_SEEK_BIG_STEP_MS
+                } else {
+                    PLAYER_SEEK_STEP_MS
+                };
+                (false, TuiAction::Session(SessionCommand::SeekBy(delta)))
+            }
+            KeyCode::Up => {
+                if self.player_transcript.is_empty() {
+                    return (false, TuiAction::None);
+                }
+                let prev_follow = self.player_follow;
+                let prev_sel = self.player_selected;
+                if self.player_follow {
+                    if let PlayerStatus::Open {
+                        current_line: Some(cur),
+                        ..
+                    } = &self.player_status
+                    {
+                        self.player_selected = (*cur).min(self.player_transcript.len() - 1);
+                    }
+                    self.player_follow = false;
+                }
+                self.player_selected = self.player_selected.saturating_sub(1);
+                (
+                    self.player_follow != prev_follow || self.player_selected != prev_sel,
+                    TuiAction::None,
+                )
+            }
+            KeyCode::Down => {
+                if self.player_transcript.is_empty() {
+                    return (false, TuiAction::None);
+                }
+                let prev_follow = self.player_follow;
+                let prev_sel = self.player_selected;
+                let last = self.player_transcript.len() - 1;
+                if self.player_follow {
+                    if let PlayerStatus::Open {
+                        current_line: Some(cur),
+                        ..
+                    } = &self.player_status
+                    {
+                        self.player_selected = (*cur).min(last);
+                    }
+                    self.player_follow = false;
+                }
+                self.player_selected = self.player_selected.saturating_add(1).min(last);
+                (
+                    self.player_follow != prev_follow || self.player_selected != prev_sel,
+                    TuiAction::None,
+                )
+            }
+            KeyCode::Enter => {
+                if self.player_selected < self.player_transcript.len() {
+                    (
+                        false,
+                        TuiAction::Session(SessionCommand::SeekToLine(self.player_selected)),
+                    )
+                } else {
+                    (false, TuiAction::None)
+                }
+            }
+            KeyCode::End => {
+                let prev_follow = self.player_follow;
+                let prev_sel = self.player_selected;
+                self.player_follow = true;
+                if let PlayerStatus::Open {
+                    current_line: Some(cur),
+                    ..
+                } = &self.player_status
+                {
+                    if !self.player_transcript.is_empty() {
+                        self.player_selected = (*cur).min(self.player_transcript.len() - 1);
+                    }
+                }
+                (
+                    self.player_follow != prev_follow || self.player_selected != prev_sel,
+                    TuiAction::None,
+                )
+            }
+            KeyCode::Esc => {
+                self.session_alert = None;
+                (false, TuiAction::Session(SessionCommand::ClosePlayer))
+            }
+            _ => (false, TuiAction::None),
+        }
+    }
+
+    fn move_session_selection(&mut self, delta: isize) -> bool {
+        if self.sessions.is_empty() {
+            return false;
+        }
+        let max_idx = self.sessions.len() - 1;
+        let next = if delta >= 0 {
+            self.session_selected
+                .saturating_add(delta as usize)
+                .min(max_idx)
+        } else {
+            self.session_selected.saturating_sub(delta.unsigned_abs())
+        };
+        self.select_session_index(next)
+    }
+
+    fn select_session_index(&mut self, target: usize) -> bool {
+        if self.sessions.is_empty() {
+            return false;
+        }
+        let clamped = target.min(self.sessions.len() - 1);
+        let cleared_trash = self.pending_trash.take().is_some();
+        let moved = clamped != self.session_selected;
+        self.session_selected = clamped;
+        moved || cleared_trash
     }
 
     fn scroll_up(&mut self, delta: usize) -> bool {
@@ -899,5 +1924,374 @@ mod tests {
             assert_eq!(st.next_timer_deadline(), None);
             assert!(!st.tick(Instant::now() + Duration::from_secs(10)));
         }
+    }
+
+    #[test]
+    fn tab_and_shift_tab_cycle_visible_tabs_and_hide_player_when_closed() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        let now = Instant::now();
+
+        assert_eq!(st.active_tab(), ActiveTab::Live);
+        assert_eq!(st.visible_tabs(), &[ActiveTab::Live, ActiveTab::Sessions]);
+
+        // Tab cycles Live -> Sessions -> Live when player is closed
+        assert_eq!(
+            st.handle_key(press(KeyCode::Tab), now),
+            (true, TuiAction::None)
+        );
+        assert_eq!(st.active_tab(), ActiveTab::Sessions);
+        // Live-only keys (Enter/r) do not trigger replies while on Sessions tab
+        assert_eq!(
+            st.handle_key(press(KeyCode::Enter), now),
+            (false, TuiAction::None)
+        );
+        // Global quit still works on Sessions tab
+        assert_eq!(
+            st.handle_key(press(KeyCode::Char('q')), now),
+            (false, TuiAction::Command(UiCommand::Quit))
+        );
+        assert_eq!(
+            st.handle_key(press(KeyCode::Tab), now),
+            (true, TuiAction::None)
+        );
+        assert_eq!(st.active_tab(), ActiveTab::Live);
+
+        // Open player -> 3 tabs visible; Shift+Tab (BackTab) moves backward Live -> Player -> Sessions
+        st.set_player_open(true);
+        assert_eq!(
+            st.visible_tabs(),
+            &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Player]
+        );
+        assert_eq!(
+            st.handle_key(press(KeyCode::BackTab), now),
+            (true, TuiAction::None)
+        );
+        assert_eq!(st.active_tab(), ActiveTab::Player);
+        assert_eq!(
+            st.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT), now),
+            (true, TuiAction::None)
+        );
+        assert_eq!(st.active_tab(), ActiveTab::Sessions);
+
+        // Closing player while on Player tab falls back to Sessions
+        st.set_active_tab(ActiveTab::Player);
+        st.set_player_open(false);
+        assert_eq!(st.active_tab(), ActiveTab::Sessions);
+    }
+
+    #[test]
+    fn formats_recording_hms_and_single_cell_level_meter() {
+        assert_eq!(format_elapsed_hms(0), "00:00:00");
+        assert_eq!(format_elapsed_hms(754_000), "00:12:34");
+        assert_eq!(format_elapsed_hms(3_661_500), "01:01:01");
+
+        let meter = format_level_meter([0.0, 0.5, 1.0]);
+        assert_eq!(meter.chars().count(), 3);
+        assert_eq!(meter, "▁▅█");
+        for ch in LEVEL_BLOCKS {
+            let s = ch.to_string();
+            assert_eq!(crate::wrap::display_width(&s), 1);
+        }
+    }
+
+    #[test]
+    fn u6_global_and_sessions_keys_emit_commands_rename_and_two_step_trash() {
+        use crate::fake_backend::FakeSessionBackend;
+        use rtt_session_core::SessionBackend;
+
+        let backend = FakeSessionBackend::new_demo();
+        let mut st = TuiState::new(UtcOffset::UTC);
+        assert!(st.apply_session_updates(backend.snapshot()));
+        assert_eq!(st.sessions().len(), 3);
+
+        let t0 = Instant::now();
+
+        // Global F2 / F3 / F4 emit SessionCommands regardless of active tab
+        assert_eq!(
+            st.handle_key(press(KeyCode::F(2)), t0),
+            (false, TuiAction::Session(SessionCommand::ToggleRecording))
+        );
+        assert_eq!(
+            st.handle_key(press(KeyCode::F(3)), t0),
+            (false, TuiAction::Session(SessionCommand::CycleMode))
+        );
+        assert_eq!(
+            st.handle_key(press(KeyCode::F(4)), t0),
+            (false, TuiAction::Session(SessionCommand::NewSession))
+        );
+
+        // Switch to Sessions tab and test navigation: Down / End / Home / Up
+        let _ = st.handle_key(press(KeyCode::Tab), t0);
+        assert_eq!(st.active_tab(), ActiveTab::Sessions);
+        assert_eq!(st.session_selected(), 0);
+        assert_eq!(
+            st.handle_key(press(KeyCode::Down), t0),
+            (true, TuiAction::None)
+        );
+        assert_eq!(st.session_selected(), 1);
+        assert_eq!(
+            st.handle_key(press(KeyCode::End), t0),
+            (true, TuiAction::None)
+        );
+        assert_eq!(st.session_selected(), 2);
+        assert_eq!(
+            st.handle_key(press(KeyCode::Home), t0),
+            (true, TuiAction::None)
+        );
+        assert_eq!(st.session_selected(), 0);
+
+        // F5 -> ContinueSession on selected session
+        let first_id = st.sessions()[0].id.clone();
+        assert_eq!(
+            st.handle_key(press(KeyCode::F(5)), t0),
+            (
+                false,
+                TuiAction::Session(SessionCommand::ContinueSession(first_id.clone()))
+            )
+        );
+
+        // F6 -> Inline rename: typing 'q' does NOT quit; Backspace edits; Enter emits Rename
+        assert_eq!(
+            st.handle_key(press(KeyCode::F(6)), t0),
+            (true, TuiAction::None)
+        );
+        assert_eq!(st.rename_buffer(), Some("주간 제품 회의"));
+        // Clear existing text with Backspace then type new name containing 'q'
+        for _ in 0..8 {
+            let _ = st.handle_key(press(KeyCode::Backspace), t0);
+        }
+        assert_eq!(st.rename_buffer(), Some(""));
+        for ch in ['q', 'A', '회', '의'] {
+            assert_eq!(
+                st.handle_key(press(KeyCode::Char(ch)), t0),
+                (true, TuiAction::None)
+            );
+        }
+        assert_eq!(st.rename_buffer(), Some("qA회의"));
+        assert_eq!(
+            st.handle_key(press(KeyCode::Enter), t0),
+            (
+                true,
+                TuiAction::Session(SessionCommand::Rename {
+                    id: first_id.clone(),
+                    name: "qA회의".to_string(),
+                })
+            )
+        );
+        assert_eq!(st.rename_buffer(), None);
+
+        // F6 + Esc cancels rename without emitting command
+        let _ = st.handle_key(press(KeyCode::F(6)), t0);
+        assert!(st.rename_buffer().is_some());
+        assert_eq!(
+            st.handle_key(press(KeyCode::Esc), t0),
+            (true, TuiAction::None)
+        );
+        assert_eq!(st.rename_buffer(), None);
+
+        // Delete two-step confirmation: 1st Delete arms pending_trash, 3s tick expires it
+        assert_eq!(
+            st.handle_key(press(KeyCode::Delete), t0),
+            (true, TuiAction::None)
+        );
+        assert_eq!(st.pending_trash_id(), Some(&first_id));
+        assert!(st.next_timer_deadline().is_some());
+        assert!(!st.tick(t0 + Duration::from_secs(2)));
+        assert!(st.tick(t0 + TRASH_CONFIRM_DURATION));
+        assert_eq!(st.pending_trash_id(), None);
+
+        // Delete twice within 3s on same row -> emits Trash(id)
+        let _ = st.handle_key(press(KeyCode::Delete), t0);
+        assert_eq!(
+            st.handle_key(press(KeyCode::Delete), t0 + Duration::from_millis(500)),
+            (
+                true,
+                TuiAction::Session(SessionCommand::Trash(first_id.clone()))
+            )
+        );
+        assert_eq!(st.pending_trash_id(), None);
+
+        // Enter on selected session -> emits OpenSession(id)
+        assert_eq!(
+            st.handle_key(press(KeyCode::Enter), t0),
+            (
+                false,
+                TuiAction::Session(SessionCommand::OpenSession(first_id))
+            )
+        );
+    }
+
+    #[test]
+    fn u6_player_keys_and_session_updates_drive_tab_follow_seek_and_close() {
+        use crate::fake_backend::FakeSessionBackend;
+        use rtt_session_core::SessionBackend;
+
+        let mut backend = FakeSessionBackend::new_demo();
+        let mut st = TuiState::new(UtcOffset::UTC);
+        let _ = st.apply_session_updates(backend.snapshot());
+        let t0 = Instant::now();
+
+        // Opening session via SessionUpdate::Player switches to Player tab automatically
+        let open_id = st.sessions()[0].id.clone();
+        let updates = backend.handle(SessionCommand::OpenSession(open_id));
+        assert!(st.apply_session_updates(updates));
+        assert!(st.is_player_open());
+        assert_eq!(st.active_tab(), ActiveTab::Player);
+        assert!(st.is_player_following());
+        assert_eq!(st.player_transcript().len(), 5);
+
+        // Space -> PlayPause
+        assert_eq!(
+            st.handle_key(press(KeyCode::Char(' ')), t0),
+            (false, TuiAction::Session(SessionCommand::PlayPause))
+        );
+        // Left/Right -> ±5s; Shift+Left/Right -> ±30s
+        assert_eq!(
+            st.handle_key(press(KeyCode::Left), t0),
+            (false, TuiAction::Session(SessionCommand::SeekBy(-5_000)))
+        );
+        assert_eq!(
+            st.handle_key(press(KeyCode::Right), t0),
+            (false, TuiAction::Session(SessionCommand::SeekBy(5_000)))
+        );
+        assert_eq!(
+            st.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT), t0),
+            (false, TuiAction::Session(SessionCommand::SeekBy(-30_000)))
+        );
+        assert_eq!(
+            st.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT), t0),
+            (false, TuiAction::Session(SessionCommand::SeekBy(30_000)))
+        );
+
+        // Down/Up -> disables follow and moves selected sentence; Enter -> SeekToLine
+        assert_eq!(
+            st.handle_key(press(KeyCode::Down), t0),
+            (true, TuiAction::None)
+        );
+        assert!(!st.is_player_following());
+        assert_eq!(st.player_selected(), 1);
+        assert_eq!(
+            st.handle_key(press(KeyCode::Down), t0),
+            (true, TuiAction::None)
+        );
+        assert_eq!(st.player_selected(), 2);
+        assert_eq!(
+            st.handle_key(press(KeyCode::Enter), t0),
+            (false, TuiAction::Session(SessionCommand::SeekToLine(2)))
+        );
+
+        // End -> re-enables follow
+        assert_eq!(
+            st.handle_key(press(KeyCode::End), t0),
+            (true, TuiAction::None)
+        );
+        assert!(st.is_player_following());
+
+        // Esc -> ClosePlayer -> applying Player(Closed) hides Player tab & returns to Sessions
+        assert_eq!(
+            st.handle_key(press(KeyCode::Esc), t0),
+            (false, TuiAction::Session(SessionCommand::ClosePlayer))
+        );
+        let close_updates = backend.handle(SessionCommand::ClosePlayer);
+        assert!(st.apply_session_updates(close_updates));
+        assert!(!st.is_player_open());
+        assert_eq!(st.active_tab(), ActiveTab::Sessions);
+        assert!(st.player_transcript().is_empty());
+    }
+
+    #[test]
+    fn session_update_transcript_upsert_replaces_and_sorts_by_position() {
+        use rtt_session_core::AudioPos;
+
+        let mut st = TuiState::new(UtcOffset::UTC);
+        let mk_line = |sentence: u64, offset_ms: u64, src: &str, ko: Option<&str>| TranscriptLine {
+            sentence,
+            pos: AudioPos { part: 1, offset_ms },
+            end_ms: Some(offset_ms + 1_000),
+            at: Timestamp::from_millis(1_795_521_600_000),
+            source: src.to_string(),
+            translation: ko.map(str::to_string),
+        };
+
+        assert!(
+            st.apply_session_update(SessionUpdate::TranscriptUpsert(mk_line(
+                2,
+                10_000,
+                "Second",
+                Some("둘째")
+            )))
+        );
+        assert!(
+            st.apply_session_update(SessionUpdate::TranscriptUpsert(mk_line(
+                1,
+                2_000,
+                "First",
+                Some("첫째")
+            )))
+        );
+        // Should be sorted by offset_ms
+        assert_eq!(st.player_transcript()[0].sentence, 1);
+        assert_eq!(st.player_transcript()[1].sentence, 2);
+
+        // Replacing same sentence id updates in place
+        assert!(
+            st.apply_session_update(SessionUpdate::TranscriptUpsert(mk_line(
+                2,
+                10_000,
+                "Second updated",
+                Some("둘째 수정")
+            )))
+        );
+        assert_eq!(st.player_transcript().len(), 2);
+        assert_eq!(st.player_transcript()[1].source, "Second updated");
+    }
+
+    #[test]
+    fn r4_2_hides_partial_off_only_in_non_translate_modes_while_keeping_hotkey_and_notice() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        st.apply_update(UiUpdate::Stats(StatsSnapshot {
+            partial_translation_on: false,
+            ..StatsSnapshot::default()
+        }));
+
+        // Translate mode keeps PARTIAL_OFF_TEXT unchanged.
+        st.set_display_mode(DisplayMode::Translate);
+        assert_eq!(
+            st.active_alert().map(|a| a.text),
+            Some("중간 번역 꺼짐".to_string())
+        );
+
+        // Transcribe and RecordOnly hide PARTIAL_OFF_TEXT when hotkey is healthy.
+        for mode in [DisplayMode::Transcribe, DisplayMode::RecordOnly] {
+            st.set_display_mode(mode);
+            assert_eq!(
+                st.active_alert(),
+                None,
+                "mode {mode:?} must hide partial off"
+            );
+        }
+
+        // When hotkey registration failed, non-translate modes show ONLY "단축키 등록 실패".
+        st.mark_hotkey_failed();
+        st.set_display_mode(DisplayMode::Translate);
+        assert_eq!(
+            st.active_alert().map(|a| a.text),
+            Some("단축키 등록 실패 · 중간 번역 꺼짐".to_string())
+        );
+        for mode in [DisplayMode::Transcribe, DisplayMode::RecordOnly] {
+            st.set_display_mode(mode);
+            assert_eq!(
+                st.active_alert().map(|a| a.text),
+                Some("단축키 등록 실패".to_string())
+            );
+        }
+
+        // Notice remains visible in non-translate modes as well.
+        st.apply_update(UiUpdate::Notice("테스트 안내".to_string()));
+        st.set_display_mode(DisplayMode::Transcribe);
+        assert_eq!(
+            st.active_alert().map(|a| a.text),
+            Some("테스트 안내".to_string())
+        );
     }
 }

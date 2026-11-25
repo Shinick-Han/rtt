@@ -16,7 +16,8 @@ use rtt_core::{
     StatsSnapshot, StopToken, Timestamp, UiCommand, UiSink, UiUpdate, Usage,
 };
 use rtt_tui::{
-    is_stdout_terminal, parse_theme_from_args, resolve_theme, run_tui_loop, TuiOptions, TuiSink,
+    is_stdout_terminal, parse_theme_from_args, resolve_theme, run_tui_loop_with_backend,
+    FakeSessionBackend, TuiOptions, TuiSink,
 };
 
 struct ScriptStep {
@@ -287,9 +288,12 @@ fn main() -> ExitCode {
         enable_hotkey: false,
         stop_token: Some(stop.clone()),
         theme: resolution.theme,
+        sessions_dir_display: "C:\\Users\\demo\\Documents\\RTT (시연)".to_string(),
+        last_open_dir: None,
+        initial_session_updates: Vec::new(),
     };
 
-    let result = run_tui_loop(
+    let result = run_tui_loop_with_backend(
         options,
         updates_rx,
         Box::new(move |cmd| {
@@ -298,6 +302,7 @@ fn main() -> ExitCode {
             }
             let _ = cmd_tx.send(cmd);
         }),
+        Box::new(FakeSessionBackend::new_demo()),
     );
 
     stop.stop();

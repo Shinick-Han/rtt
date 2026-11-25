@@ -129,6 +129,24 @@ impl Theme {
             Self::Plain => Style::default().fg(Color::Red),
         }
     }
+
+    /// Role `recording`: active recording indicator (`●`), identical to [`Self::danger`] (U-5).
+    #[must_use]
+    pub fn recording(self) -> Style {
+        self.danger()
+    }
+
+    /// Role `selected`: highlight background for the selected row in lists (U-5).
+    ///
+    /// This is the **only** role allowed to set a background color (or `REVERSED` in `plain`).
+    #[must_use]
+    pub fn selected(self) -> Style {
+        match self {
+            Self::Dark => Style::default().bg(Color::Rgb(0x37, 0x37, 0x3d)),
+            Self::Light => Style::default().bg(Color::Rgb(0xe4, 0xe4, 0xe4)),
+            Self::Plain => Style::default().add_modifier(Modifier::REVERSED),
+        }
+    }
 }
 
 /// Outcome of resolving a [`ThemeChoice`] at startup, including provenance for info logging.
@@ -366,6 +384,11 @@ mod tests {
             Theme::Dark.danger(),
             Style::default().fg(Color::Rgb(0xf1, 0x4c, 0x4c))
         );
+        assert_eq!(Theme::Dark.recording(), Theme::Dark.danger());
+        assert_eq!(
+            Theme::Dark.selected(),
+            Style::default().bg(Color::Rgb(0x37, 0x37, 0x3d))
+        );
 
         // Light palette exact RGB values
         assert_eq!(
@@ -394,8 +417,13 @@ mod tests {
             Theme::Light.danger(),
             Style::default().fg(Color::Rgb(0xc6, 0x28, 0x28))
         );
+        assert_eq!(Theme::Light.recording(), Theme::Light.danger());
+        assert_eq!(
+            Theme::Light.selected(),
+            Style::default().bg(Color::Rgb(0xe4, 0xe4, 0xe4))
+        );
 
-        // Neither Dark nor Light ever uses DIM or any background color
+        // Neither Dark nor Light ever uses DIM; only `selected` sets a background color.
         for theme in [Theme::Dark, Theme::Light] {
             for style in [
                 theme.primary_bold(),
@@ -404,13 +432,15 @@ mod tests {
                 theme.muted(),
                 theme.rule(),
                 theme.danger(),
+                theme.recording(),
             ] {
                 assert!(!style.add_modifier.contains(Modifier::DIM));
                 assert_eq!(style.bg, None);
             }
+            assert!(!theme.selected().add_modifier.contains(Modifier::DIM));
         }
 
-        // Plain palette uses default fg + BOLD/DIM + ANSI red only, no bg
+        // Plain palette uses default fg + BOLD/DIM + ANSI red only, no bg; selected uses REVERSED.
         assert_eq!(
             Theme::Plain.primary_bold(),
             Style::default().add_modifier(Modifier::BOLD)
@@ -426,5 +456,10 @@ mod tests {
             Style::default().add_modifier(Modifier::DIM)
         );
         assert_eq!(Theme::Plain.danger(), Style::default().fg(Color::Red));
+        assert_eq!(Theme::Plain.recording(), Theme::Plain.danger());
+        assert_eq!(
+            Theme::Plain.selected(),
+            Style::default().add_modifier(Modifier::REVERSED)
+        );
     }
 }
