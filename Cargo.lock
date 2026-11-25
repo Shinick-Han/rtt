@@ -4370,6 +4370,7 @@ dependencies = [
  "log",
  "rodio",
  "rtrb",
+ "rtt-core",
  "rtt-session-core",
 ]
 

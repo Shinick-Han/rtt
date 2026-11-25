@@ -128,6 +128,12 @@ impl AudioRingConsumer {
         popped.len()
     }
 
+    /// Returns the number of complete PCM frames currently queued in the ring buffer.
+    #[must_use]
+    pub fn available_frames(&self) -> usize {
+        self.consumer.slots() / self.channels
+    }
+
     /// Takes pending dropped frames since the last call and logs a warning once (A-4).
     pub fn take_dropped_frames(&self) -> u64 {
         let dropped = self

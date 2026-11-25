@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "mic-drill"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "P-2 scripted dialogue drill recorder for RTT speaker attribution (mic-plan 4.1/4.2 AU-4)"
+
+[dependencies]
+crossterm = "0.29.0"
+rtt-audio = { path = "../../crates/rtt-audio" }
+rtt-captions = { path = "../../crates/rtt-captions" }
+rtt-core = { path = "../../crates/rtt-core" }
+rtt-session-core = { path = "../../crates/rtt-session-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3.55", features = ["formatting", "local-offset"] }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
