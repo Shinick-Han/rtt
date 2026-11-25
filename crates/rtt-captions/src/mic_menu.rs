@@ -737,12 +737,15 @@ impl MenuBackend for Win32MenuBackend {
             saved.ex_style
         };
         // SAFETY: Re-applies minimized + tool-window hidden state without stealing focus or ever
-        // removing WS_EX_TOOLWINDOW. Setting WPF_SETMINPOSITION with (-32000, -32000) prevents
-        // Windows from parking a minimized WS_EX_TOOLWINDOW titlebar stub above the taskbar.
+        // removing WS_EX_TOOLWINDOW. Applies two-step placement (minimize in place while still
+        // off-screen, then restore saved rcNormalPosition while already minimized) so Windows
+        // never moves the restored window onto the visible desktop before minimizing it.
         unsafe {
             if let Some(saved_wp) = saved.placement {
-                let wp = build_rehide_placement(saved_wp, strategy);
-                let _ = SetWindowPlacement(self.hwnd, &wp);
+                let current_wp = get_window_placement(self.hwnd);
+                for wp in rehide_steps(current_wp, saved_wp, strategy) {
+                    let _ = SetWindowPlacement(self.hwnd, &wp);
+                }
             } else {
                 let _ = ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
             }
@@ -999,6 +1002,23 @@ fn build_rehide_placement(saved: WINDOWPLACEMENT, _strategy: RevealStrategy) -> 
     wp.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
     wp.ptMinPosition = HIDDEN_MIN_POSITION;
     wp
+}
+
+/// Computes the 1- or 2-step `SetWindowPlacement` sequence to re-hide a temporarily revealed
+/// window without flashing it at its saved on-screen `rcNormalPosition`:
+/// 1. If `current` is available, minimize in place using `current`'s `rcNormalPosition`.
+/// 2. Apply `saved`'s `rcNormalPosition` while already minimized (`SW_SHOWMINNOACTIVE`).
+fn rehide_steps(
+    current: Option<WINDOWPLACEMENT>,
+    saved: WINDOWPLACEMENT,
+    strategy: RevealStrategy,
+) -> Vec<WINDOWPLACEMENT> {
+    let mut steps = Vec::with_capacity(2);
+    if let Some(cur) = current {
+        steps.push(build_rehide_placement(cur, strategy));
+    }
+    steps.push(build_rehide_placement(saved, strategy));
+    steps
 }
 
 fn get_window_placement(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
@@ -1376,6 +1396,81 @@ mod tests {
             assert_eq!(wp.rcNormalPosition.top, orig_rect.top);
             assert_eq!(wp.rcNormalPosition.right, orig_rect.right);
             assert_eq!(wp.rcNormalPosition.bottom, orig_rect.bottom);
+        }
+    }
+
+    #[test]
+    fn cap1_rehide_minimizes_in_place_before_restoring_normal_rect() {
+        let cur_rect = RECT {
+            left: -1650,
+            top: -1050,
+            right: -750,
+            bottom: -750,
+        };
+        let saved_rect = RECT {
+            left: 1200,
+            top: 900,
+            right: 2100,
+            bottom: 1200,
+        };
+        let current = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            flags: Default::default(),
+            showCmd: SW_SHOWNOACTIVATE.0 as u32,
+            ptMinPosition: POINT {
+                x: -32_000,
+                y: -32_000,
+            },
+            ptMaxPosition: POINT { x: -1, y: -1 },
+            rcNormalPosition: cur_rect,
+        };
+        let saved = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            flags: Default::default(),
+            showCmd: 2,
+            ptMinPosition: POINT {
+                x: -32_000,
+                y: -32_000,
+            },
+            ptMaxPosition: POINT { x: -1, y: -1 },
+            rcNormalPosition: saved_rect,
+        };
+
+        for strategy in [RevealStrategy::Restore, RevealStrategy::Offscreen] {
+            let two = rehide_steps(Some(current), saved, strategy);
+            assert_eq!(two.len(), 2);
+            for wp in &two {
+                assert_ne!(wp.flags.0 & WPF_SETMINPOSITION.0, 0);
+                assert_eq!(wp.ptMinPosition.x, -32_000);
+                assert_eq!(wp.ptMinPosition.y, -32_000);
+                assert_eq!(wp.showCmd, SW_SHOWMINNOACTIVE.0 as u32);
+            }
+            assert_eq!(two[0].rcNormalPosition.left, cur_rect.left);
+            assert_eq!(two[0].rcNormalPosition.top, cur_rect.top);
+            assert_eq!(two[0].rcNormalPosition.right, cur_rect.right);
+            assert_eq!(two[0].rcNormalPosition.bottom, cur_rect.bottom);
+            assert_eq!(two[1].rcNormalPosition.left, saved_rect.left);
+            assert_eq!(two[1].rcNormalPosition.top, saved_rect.top);
+            assert_eq!(two[1].rcNormalPosition.right, saved_rect.right);
+            assert_eq!(two[1].rcNormalPosition.bottom, saved_rect.bottom);
+
+            let one = rehide_steps(None, saved, strategy);
+            assert_eq!(one.len(), 1);
+            let expected = build_rehide_placement(saved, strategy);
+            assert_eq!(one[0].flags, expected.flags);
+            assert_eq!(one[0].showCmd, expected.showCmd);
+            assert_eq!(one[0].ptMinPosition.x, expected.ptMinPosition.x);
+            assert_eq!(one[0].ptMinPosition.y, expected.ptMinPosition.y);
+            assert_eq!(one[0].rcNormalPosition.left, expected.rcNormalPosition.left);
+            assert_eq!(one[0].rcNormalPosition.top, expected.rcNormalPosition.top);
+            assert_eq!(
+                one[0].rcNormalPosition.right,
+                expected.rcNormalPosition.right
+            );
+            assert_eq!(
+                one[0].rcNormalPosition.bottom,
+                expected.rcNormalPosition.bottom
+            );
         }
     }
 }

@@ -54,6 +54,7 @@
 | CAP-1 숨김·오류 복구 | `rtt-captions` 내부 드라이버: `Restore`·`Offscreen` 정상/오류 시 메뉴 닫기 → 재숨김 순서 검증 | `crates/rtt-captions/src/mic_menu.rs` | `cap1_hidden_window_reveals_closes_menus_and_rehides_even_on_error` | 통과 |
 | CAP-1 기본 전략 | CAP-1 기본 `RevealStrategy`가 `Offscreen`임을 검증(`Restore` 경로 유지) | `crates/rtt-captions/src/mic_menu.rs` | `cap1_default_reveal_strategy_is_offscreen` | 통과 |
 | 재숨김 최소화 위치 고정 | 두 전략(`Restore`/`Offscreen`) 모두 `WPF_SETMINPOSITION` + `ptMinPosition=(-32000,-32000)` + `SW_SHOWMINNOACTIVE` + `rcNormalPosition` 보존 | `crates/rtt-captions/src/mic_menu.rs`, `probes/lc-mic/src/uia.rs` | `cap1_rehide_pins_minimized_position_offscreen`, `rehide_pins_minimized_position_offscreen` | 통과 |
+| 재숨김 2단계 순서 | `current` 있으면 1단계(현재 위치 제자리 최소화) → 2단계(`saved` normal rect 복원), 없으면 1단계(`saved`) | `crates/rtt-captions/src/mic_menu.rs`, `probes/lc-mic/src/uia.rs` | `cap1_rehide_minimizes_in_place_before_restoring_normal_rect`, `rehide_minimizes_in_place_before_restoring_normal_rect` | 통과 |
 | 기존 자막/레지스트리 | `CaptionsScrollViewer` 가리기, `dump --invoke`, `reg get/set/restore` | `probes/lc-mic/src/{tree,reg}.rs` | 기존 12개 테스트 | 통과 |
 
 ---
@@ -121,14 +122,22 @@ foreach ($target in @("on", "off", "on", "off", "on")) {
     - RTT 숨김 직후 `GetWindowPlacement`: `flags=0`, `showCmd=2`, `ptMinPosition=(-32000,-32000)`
     - `flags=0` 그대로 `SW_SHOWMINNOACTIVE` → `(0,2049)-(237,2088)`, 최소화
     - `flags |= WPF_SETMINPOSITION`, `ptMinPosition=(-32000,-32000)`, `SW_SHOWMINNOACTIVE` → `(-32000,-32000)`, `ex=0x80188`, 최소화
-- **수정 내용**:
+- **수정 내용 (1차)**:
   - `crates/rtt-captions/src/mic_menu.rs` (`build_rehide_placement`, `Win32MenuBackend::rehide`)와 `probes/lc-mic/src/uia.rs` (`build_rehide_placement`, `Win32ProbeBackend::rehide_after_menu`)에서 두 전략(`Restore`/`Offscreen`) 모두 `WS_EX_TOOLWINDOW`를 떼지 않은 채 `SetWindowPlacement`로 `flags |= WPF_SETMINPOSITION`, `ptMinPosition=(-32000,-32000)`, `showCmd=SW_SHOWMINNOACTIVE`, 원래 `rcNormalPosition`을 적용하도록 수정(placement 조회 실패 시 기존 `ShowWindow(SW_SHOWMINNOACTIVE)` 대체 유지).
+- **2차 오케스트레이터 실측 (`c7b2991` 병합본)**:
+  - 재숨김 최종 위치는 `(-32000,-32000)`으로 정상화되어 왼쪽 아래 제목 표시줄 조각은 해소되었고, CAP-1 상태(시작 on, F9 끔 off, 녹음 off, 전사 on, 종료 후 LiveCaptions 종료)도 정상.
+  - **남은 문제**: `rehide` 4회 중 3회(시작 시 켜기, F9 전사로 켜기, 종료 시 끄기)에서 창 상태 추적기(15ms 간격)가 재숨김 직전 `1200,900,2100,1200 icon=False vis=True`를 `16~31ms` 동안 기록.
+  - **원인 (`WM_WINDOWPOSCHANGED` 시험 창 재현)**:
+    - 기존 1회 호출(`SetWindowPlacement(saved)`): `1200,900 900x300 iconic=False | -32000,-32000 237x39 iconic=True` (복원 상태인 창을 `rcNormalPosition`으로 먼저 옮긴 뒤 최소화).
+    - 2단계 분할 호출: `-32000,-32000 237x39 iconic=True` (최종 `normal=1200,900,2100,1200`, `min=-32000,-32000`).
+- **수정 내용 (2차)**:
+  - `crates/rtt-captions/src/mic_menu.rs`와 `probes/lc-mic/src/uia.rs`에 순수 함수 `rehide_steps(current, saved, strategy)`를 도입: 현재 드러낸 상태의 `current = get_window_placement(hwnd)`가 있으면 1단계로 `build_rehide_placement(current, strategy)`를 적용해 화면 밖 제자리에서 먼저 최소화한 뒤, 2단계로 `build_rehide_placement(saved, strategy)`를 적용해 최소화된 상태에서 원래 `rcNormalPosition`만 복원(`current`를 못 읽으면 2단계만 수행, `saved.placement`가 `None`이면 기존 `ShowWindow(SW_SHOWMINNOACTIVE)` 유지).
 
 ---
 
 ## 5. 품질 게이트 및 안전 확인
 
-- **`probes/lc-mic`**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (16/16), `cargo build --release` 모두 통과.
+- **`probes/lc-mic`**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (17/17), `cargo build --release` 모두 통과.
 - **워크스페이스 `pwsh -NoProfile -File scripts\check.ps1`**: `ALL CHECKS PASSED`.
 - **정적 감사**:
   - 비-테스트 코드 `unwrap`/`expect`/`panic!`/`todo!`/`unimplemented!`: **0건**.
@@ -140,5 +149,5 @@ foreach ($target in @("on", "off", "on", "off", "on")) {
 
 ## 6. 미검증 항목
 
-1. **재숨김 `WPF_SETMINPOSITION` 수정 후 `rtt-tui` 실기기 확인**: **미검증** (main 병합 후 오케스트레이터 실기기 확인 예정).
+1. **2단계 `rehide` 수정 후 `rtt-tui` 실기기 확인**: **미검증** (main 병합 후 오케스트레이터 실기기 확인 예정).
 2. **`MicrophoneErrorTip` 실기기 오류 표시 시 동작**: **미검증**.
