@@ -33,12 +33,13 @@
 | MU-7 `initial_mic` · `SpeakerParams` · 동일 `Clock` · 이중 녹음기 | `--mic` 미지정 시 `tui.json` `default_mic` 적용 및 `SpeakerParams`·동일 `Arc<dyn Clock>`(`Arc::ptr_eq`)이 계측기 팩토리에 전달됨; `--mic record`가 `default_mic`를 덮어쓰고 녹음 시작 시 주/마이크 녹음기 모두 `start` 1회 + `session.json` `"mic"` 저장 + 계측기 `start` 0회 | `mu7_initial_mic_uses_cli_override_over_tui_json_and_record_mode_starts_dual_recorders` |
 | MU-7 `Transcribe` 조립 · 화자 판정 · SP-6 · 대화형 화면 · 종료 정리 | `--mic transcribe`에서 계측기 `start`, `mic_switch.desired() == true`, `AssembledRuntime::start_gated`를 거쳐 `Speaker::Them`(번역 호출 1회) / `Speaker::Me`(번역 생략 0회, 오른쪽 정렬)가 `TuiState`·화면에 반영되고, 종료 시 계측기 `stop` 및 `desired == false` 정리 | `mu7_transcribe_mode_starts_meter_attributes_speakers_and_renders_dialogue` |
 | MU-7 CAP-1 실패 비우회 | CAP-1이 `Unavailable`로 `MicCaptionsState::Failed`를 설정할 때 우회·숨김 없이 `TuiState`와 상태 줄에 `마이크 전사 실패` 표시 | `mu7_cap1_unavailable_surfaces_mic_captions_failed_without_hiding` |
+| MU-3 보완 (dBFS 레벨 척도) | `normalize_level`이 주·마이크 레벨 공통으로 dBFS(`clamp((20·log10(x)+60)/60, 0, 1)`) 척도를 사용해 무음/`-70`/`-60`/`-42`/`-33`/`-26`/`-6`/`0` dBFS를 정확히 `▁`/`▁`/`▁`/`▃`/`▄`/`▅`/`▇`/`█`로 매핑하고 `fake_backend`가 `-50~-20 dBFS` 선형 값을 생성 | `state::tests::level_meter_uses_dbfs_scale` |
 | 기존 통합 테스트 회귀 없음 | 마이크 끔 상태에서 S2·S4·U-10 기존 통합 테스트 6건 무수정 통과 | `replay_source_and_fake_translator_through_assembled_runtime_render_expected_tui_screen`, `non_tty_stdout_exits_with_code_one_without_entering_tui`, `invalid_theme_flag_exits_with_code_one_and_error_line`, `u10_invalid_mode_and_missing_play_file_exit_with_code_one`, `s4_record_only_mode_never_starts_captions_and_makes_zero_translation_calls`, `s4_transcribe_mode_play_file_and_shutdown_order_session_before_engine` |
 
 ## 3. 검증 결과
 
 - `scripts\check.ps1` 통과 (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`):
-  - 전체 **350 passed / 0 failed / 9 ignored** (기존 346 + M5 통합 테스트 4)
+  - 전체 **351 passed / 0 failed / 9 ignored** (M5 초기 350 + MU-3 dBFS 테스트 1)
   - `output filename collision` 경고: **0건**
 - 비-테스트 안전성 감사 (`crates/rtt-tui/src/*.rs`, `crates/rtt-tui/examples/*.rs`의 `#[cfg(test)]` 이전 구간):
   - `unwrap` / `expect` / `panic!` / `unsafe`: **0건** (`#![forbid(unsafe_code)]`)
