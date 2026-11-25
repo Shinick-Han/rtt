@@ -28,8 +28,10 @@ rtt-testkit = { path = "crates/rtt-testkit" }
 rtt-captions = { path = "crates/rtt-captions" }
 rtt-llm = { path = "crates/rtt-llm" }
 rtt-ui = { path = "crates/rtt-ui" }
+rtt-uicommon = { path = "crates/rtt-uicommon" }
 rtt-store = { path = "crates/rtt-store" }
 rtt-pipeline = { path = "crates/rtt-pipeline" }
+rtt-runtime = { path = "crates/rtt-runtime" }
 rtt-app = { path = "crates/rtt-app" }
 
 [profile.release]

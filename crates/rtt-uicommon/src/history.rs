@@ -46,6 +46,13 @@ impl HistoryIndex {
         self.ids.len()
     }
 
+    /// Returns `true` when no entries are tracked.
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
     /// Resets the index from a `HistoryLoaded` batch (oldest first), trimming excess oldest items
     /// so the resulting length never exceeds [`MAX_HISTORY_ENTRIES`].
     ///

@@ -6,13 +6,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rtt_app::assembly::{AssembledRuntime, AssemblyConfig};
-use rtt_app::panic_guard::ThreadExit;
 use rtt_core::{
     CaptionEvent, CaptionSink, CaptionSource, EntryState, Phase, ReplyState, SentenceId,
     SentenceUpdate, SourceStatus, StopToken, Timestamp, UiCommand, UiUpdate,
 };
 use rtt_llm::{KeySource, OpenAiClient};
+use rtt_runtime::assembly::{AssembledRuntime, AssemblyConfig};
+use rtt_runtime::panic_guard::ThreadExit;
 use rtt_store::{load_config, load_usage, UtcOffset, HISTORY_ID_BASE};
 use rtt_testkit::{
     FakeReplySuggester, FakeTranslator, ManualClock, RecordingUiSink, ReplayMode, ReplayRecord,

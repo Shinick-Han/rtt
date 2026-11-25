@@ -3368,12 +3368,8 @@ dependencies = [
  "rtt-captions",
  "rtt-core",
  "rtt-llm",
- "rtt-pipeline",
- "rtt-store",
- "rtt-testkit",
+ "rtt-runtime",
  "rtt-ui",
- "time",
- "windows",
 ]
 
 [[package]]
@@ -3423,6 +3419,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtt-runtime"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "rtt-core",
+ "rtt-llm",
+ "rtt-pipeline",
+ "rtt-store",
+ "rtt-testkit",
+ "time",
+ "windows",
+]
+
+[[package]]
 name = "rtt-store"
 version = "0.1.0"
 dependencies = [
@@ -3452,11 +3462,22 @@ dependencies = [
  "log",
  "rtt-core",
  "rtt-testkit",
+ "rtt-uicommon",
  "serde",
  "serde_json",
  "slint",
  "slint-build",
  "thiserror 2.0.21",
+ "time",
+ "windows",
+]
+
+[[package]]
+name = "rtt-uicommon"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "rtt-core",
  "time",
  "windows",
 ]

@@ -1,70 +1,11 @@
 #![warn(missing_docs)]
 
-//! RTT desktop application assembly, single-instance guard, rotating file logging,
-//! thread panic supervision, and startup wiring (T0.7–T0.10).
+//! RTT desktop application entrypoint and Slint wiring, re-exporting headless
+//! runtime modules from [`rtt_runtime`].
 
 pub mod assembly;
-pub mod logging;
-pub mod panic_guard;
-pub mod runtime;
-pub mod single_instance;
-pub mod startup;
 
-use std::path::PathBuf;
-
-/// Environment variable overriding the default RTT data directory (`%LOCALAPPDATA%\RTT`).
-///
-/// Intended for isolated testing and manual verification without touching the user's live data.
-pub const DATA_DIR_ENV: &str = "RTT_DATA_DIR";
-
-/// Resolves the runtime data directory:
-/// 1. `RTT_DATA_DIR` environment variable if set and non-empty.
-/// 2. `%LOCALAPPDATA%\RTT` via [`rtt_store::default_data_dir`].
-/// 3. `<temp_dir>\RTT` as a last-resort fallback.
-#[must_use]
-pub fn resolve_data_dir() -> PathBuf {
-    let env_override = std::env::var(DATA_DIR_ENV).ok();
-    resolve_data_dir_from(env_override.as_deref(), rtt_store::default_data_dir())
-}
-
-/// Pure helper backing [`resolve_data_dir`] for deterministic testing.
-#[must_use]
-pub fn resolve_data_dir_from(
-    env_override: Option<&str>,
-    store_default: Option<PathBuf>,
-) -> PathBuf {
-    if let Some(raw) = env_override {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    store_default.unwrap_or_else(|| std::env::temp_dir().join("RTT"))
-}
-
-/// Alias for [`resolve_data_dir`] kept for callers expecting the default data path.
-#[must_use]
-pub fn default_data_dir() -> PathBuf {
-    resolve_data_dir()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolve_data_dir_prefers_non_empty_override_then_store_default() {
-        let custom = resolve_data_dir_from(
-            Some("  C:\\temp\\rtt-custom  "),
-            Some(PathBuf::from("C:\\ignored")),
-        );
-        assert_eq!(custom, PathBuf::from("C:\\temp\\rtt-custom"));
-
-        let from_default =
-            resolve_data_dir_from(Some("   "), Some(PathBuf::from("C:\\Users\\x\\RTT")));
-        assert_eq!(from_default, PathBuf::from("C:\\Users\\x\\RTT"));
-
-        let fallback = resolve_data_dir_from(None, None);
-        assert_eq!(fallback, std::env::temp_dir().join("RTT"));
-    }
-}
+pub use rtt_runtime::{
+    default_data_dir, logging, panic_guard, resolve_data_dir, resolve_data_dir_from, runtime,
+    single_instance, startup, DATA_DIR_ENV,
+};

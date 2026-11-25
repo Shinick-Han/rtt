@@ -1,17 +1,10 @@
-//! Win32 native chrome helpers (Win11 DWM titlebar colors, titlebar icon hiding, clipboard).
-
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
+//! Win32 native chrome helpers (Win11 DWM titlebar colors, titlebar icon hiding).
 
 use windows::core::BOOL;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-};
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Controls::{
     SetWindowThemeAttribute, WTA_NONCLIENT, WTA_OPTIONS, WTNCA_NODRAWICON, WTNCA_NOSYSMENU,
@@ -20,12 +13,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
 };
-
-const CF_UNICODETEXT: u32 = 13;
-
-fn to_wide_null(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(Some(0)).collect()
-}
 
 const fn rgb_to_colorref(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
@@ -158,46 +145,6 @@ pub fn hide_titlebar_icon() {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
-    }
-}
-
-/// Copies UTF-8 text to the Windows clipboard as `CF_UNICODETEXT`.
-///
-/// Returns `true` if the clipboard was updated successfully.
-pub fn copy_text_to_clipboard(text: &str) -> bool {
-    let wide = to_wide_null(text);
-    let byte_len = wide.len().saturating_mul(std::mem::size_of::<u16>());
-
-    // SAFETY: Standard Win32 clipboard sequence (`OpenClipboard` -> `EmptyClipboard` ->
-    // `GlobalAlloc`/`GlobalLock`/`GlobalUnlock` -> `SetClipboardData` -> `CloseClipboard`).
-    // Ownership of `hmem` transfers to Windows only when `SetClipboardData` succeeds; on failure
-    // we free `hmem` ourselves before closing the clipboard.
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return false;
-        }
-        let _ = EmptyClipboard();
-        let copied = match GlobalAlloc(GMEM_MOVEABLE, byte_len) {
-            Ok(hmem) => {
-                let ptr = GlobalLock(hmem);
-                if ptr.is_null() {
-                    let _ = GlobalFree(Some(hmem));
-                    false
-                } else {
-                    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
-                    let _ = GlobalUnlock(hmem);
-                    if SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))).is_ok() {
-                        true
-                    } else {
-                        let _ = GlobalFree(Some(HGLOBAL(hmem.0)));
-                        false
-                    }
-                }
-            }
-            Err(_) => false,
-        };
-        let _ = CloseClipboard();
-        copied
     }
 }
 

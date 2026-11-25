@@ -13,9 +13,6 @@
 
 mod bridge;
 mod chrome;
-mod format;
-mod history;
-mod hotkey;
 mod window_state;
 
 use std::cell::{Cell, RefCell};
@@ -27,6 +24,13 @@ use std::time::Duration;
 use rtt_core::{
     Config, LogEntry, ReplyState, StatsSnapshot, StopToken, UiCommand, UiCommandSink, UiUpdate,
 };
+use rtt_uicommon::clipboard::copy_text_to_clipboard;
+use rtt_uicommon::format::{
+    current_local_offset, format_cost_line, format_entry, format_reply_button, format_reply_state,
+    format_source_banner, format_status_line, FormattedReply,
+};
+use rtt_uicommon::history::{HistoryIndex, UpsertAction};
+use rtt_uicommon::hotkey::HotkeyHandle;
 use slint::{
     CloseRequestResponse, ComponentHandle, LogicalSize, Model, PhysicalPosition, SharedString,
     Timer, VecModel, WindowPosition, WindowSize,
@@ -35,13 +39,7 @@ use thiserror::Error;
 use time::UtcOffset;
 
 use crate::bridge::UiBridge;
-use crate::chrome::{apply_dwm_titlebar, copy_text_to_clipboard, hide_titlebar_icon};
-use crate::format::{
-    current_local_offset, format_cost_line, format_entry, format_reply_button, format_reply_state,
-    format_source_banner, format_status_line, FormattedReply,
-};
-use crate::history::{HistoryIndex, UpsertAction};
-use crate::hotkey::HotkeyHandle;
+use crate::chrome::{apply_dwm_titlebar, hide_titlebar_icon};
 use crate::window_state::{
     default_window_state_path, enumerate_monitor_work_areas, load_window_state, save_window_state,
     WindowState,
