@@ -259,3 +259,88 @@ fn bench_a8_release_encoder_cpu_and_1h_size() {
     drop(flac_speech);
     drop(flac_silence);
 }
+
+#[test]
+#[ignore = "AU-1 real-device simultaneous SystemOutput + Microphone recording check (<= 10s)"]
+fn au1_dual_system_and_mic_recording_under_10s() {
+    use cpal::traits::{DeviceTrait, HostTrait};
+
+    let host = cpal::default_host();
+    let out_dev = host
+        .default_output_device()
+        .expect("default output device required for AU-1");
+    let out_cfg = out_dev
+        .default_output_config()
+        .expect("default output config");
+    let in_dev = host
+        .default_input_device()
+        .expect("default input device required for AU-1");
+    let in_cfg = in_dev.default_input_config().expect("default input config");
+
+    // Report only format parameters (never device names or private contents).
+    println!(
+        "[AU-1][Formats] system_output: rate={}Hz ch={} fmt={:?} | microphone: rate={}Hz ch={} fmt={:?}",
+        out_cfg.sample_rate(),
+        out_cfg.channels(),
+        out_cfg.sample_format(),
+        in_cfg.sample_rate(),
+        in_cfg.channels(),
+        in_cfg.sample_format()
+    );
+
+    let sys_guard = temp_file("au1-sys.flac");
+    let mic_guard = temp_file("au1-mic.flac");
+
+    let mut sys_rec = WasapiRecorder::new();
+    let mut mic_rec = WasapiRecorder::new();
+    let sys_cfg = RecorderConfig {
+        source: CaptureSource::SystemOutput,
+        channels: 1,
+        codec: AudioCodec::Flac,
+    };
+    let mic_cfg = RecorderConfig {
+        source: CaptureSource::Microphone,
+        channels: 1,
+        codec: AudioCodec::Flac,
+    };
+
+    let t0 = Instant::now();
+    sys_rec.start(&sys_guard.0, &sys_cfg).expect("start sys");
+    let offset_ms = t0.elapsed().as_millis();
+    mic_rec.start(&mic_guard.0, &mic_cfg).expect("start mic");
+
+    assert!(sys_rec.is_recording());
+    assert!(mic_rec.is_recording());
+
+    // Record simultaneously for 5 seconds (strictly <= 10s). Do NOT listen to or analyze contents.
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(250));
+        assert!(sys_rec.take_failure().is_none(), "sys capture failed");
+        assert!(mic_rec.take_failure().is_none(), "mic capture failed");
+    }
+
+    let sys_info = sys_rec.stop().expect("stop sys");
+    let mic_info = mic_rec.stop().expect("stop mic");
+    let wall_ms = t0.elapsed().as_millis() as u64;
+
+    // Immediately drop guards to delete recorded files without reading or analyzing contents.
+    drop(sys_guard);
+    drop(mic_guard);
+
+    let sys_diff = sys_info.duration_ms.abs_diff(wall_ms);
+    let mic_diff = mic_info.duration_ms.abs_diff(wall_ms);
+    println!(
+        "[AU-1][Dual 5s] start_offset={}ms wall={}ms | sys={}ms(diff={}ms, rate={}Hz) | mic={}ms(diff={}ms, rate={}Hz)",
+        offset_ms,
+        wall_ms,
+        sys_info.duration_ms,
+        sys_diff,
+        sys_info.sample_rate,
+        mic_info.duration_ms,
+        mic_diff,
+        mic_info.sample_rate
+    );
+
+    assert!(sys_diff <= 200, "sys drift {sys_diff}ms > 200ms");
+    assert!(mic_diff <= 200, "mic drift {mic_diff}ms > 200ms");
+}

@@ -184,8 +184,9 @@ fn run_writer_loop<C: MonoClock>(
         let popped = consumer.pop_interleaved(&mut scratch);
         if popped > 0 {
             let frames = (popped / ch) as u64;
+            let total_queued_frames = frames.saturating_add(consumer.available_frames() as u64);
             let now_ns = clock.now_ns();
-            let pre_pad = padder.silence_before_packet(now_ns, frames);
+            let pre_pad = padder.silence_before_packet(now_ns, total_queued_frames);
             if pre_pad > 0 {
                 if let Err(e) = writer.write_silence_frames(pre_pad) {
                     write_err = Some(e);
@@ -584,5 +585,84 @@ mod tests {
         assert!(media_final.duration_ms.is_some());
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn au1_dual_writers_match_wall_clock_with_fake_clock() {
+        let sys_path = temp_path("au1-dual-sys.flac");
+        let mic_path = temp_path("au1-dual-mic.flac");
+
+        // Different hardware sample rates (44.1 kHz loopback + 48 kHz microphone) sharing one clock.
+        let sys_sr = 44_100u32;
+        let mic_sr = 48_000u32;
+        let (mut sys_prod, sys_cons) = audio_ring(44_100 * 2, 1);
+        let (mut mic_prod, mic_cons) = audio_ring(48_000 * 2, 1);
+
+        let sys_writer =
+            AudioFileWriter::create(&sys_path, CodecKind::Flac, sys_sr, 1).expect("sys flac");
+        let mic_writer =
+            AudioFileWriter::create(&mic_path, CodecKind::Flac, mic_sr, 1).expect("mic flac");
+
+        let clock = FakeClock::new();
+        let sys_shared = Arc::new(WriterSharedState::new());
+        let mic_shared = Arc::new(WriterSharedState::new());
+
+        let sys_handle = WriterHandle::spawn(
+            sys_cons,
+            sys_writer,
+            sys_sr,
+            1,
+            clock.clone(),
+            Arc::clone(&sys_shared),
+        )
+        .expect("spawn sys");
+        let mic_handle = WriterHandle::spawn(
+            mic_cons,
+            mic_writer,
+            mic_sr,
+            1,
+            clock.clone(),
+            Arc::clone(&mic_shared),
+        )
+        .expect("spawn mic");
+
+        // Simulate 3 seconds: mic delivers steady 20ms packets; system loopback is silent for 2s
+        // then delivers 1s of audio.
+        let mic_pkt = vec![2000i16; 960]; // 20ms @ 48kHz
+        let sys_pkt = vec![4000i16; 882]; // 20ms @ 44.1kHz
+        for step in 1..=150u64 {
+            clock.advance_ms(20);
+            mic_prod.push_interleaved(&mic_pkt);
+            if step > 100 {
+                sys_prod.push_interleaved(&sys_pkt);
+            }
+            if step % 10 == 0 {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        thread::sleep(Duration::from_millis(30));
+
+        let sys_info = sys_handle.stop_and_join().expect("stop sys");
+        let mic_info = mic_handle.stop_and_join().expect("stop mic");
+
+        assert!(
+            sys_info.duration_ms.abs_diff(3_000) <= 200,
+            "sys duration={}ms vs 3000ms",
+            sys_info.duration_ms
+        );
+        assert!(
+            mic_info.duration_ms.abs_diff(3_000) <= 200,
+            "mic duration={}ms vs 3000ms",
+            mic_info.duration_ms
+        );
+        assert!(
+            sys_info.duration_ms.abs_diff(mic_info.duration_ms) <= 50,
+            "dual track drift {}ms vs {}ms",
+            sys_info.duration_ms,
+            mic_info.duration_ms
+        );
+
+        let _ = std::fs::remove_file(&sys_path);
+        let _ = std::fs::remove_file(&mic_path);
     }
 }

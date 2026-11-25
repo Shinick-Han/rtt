@@ -4,6 +4,7 @@
 //! Audio capture (WASAPI loopback/microphone) and playback (`rodio` + `symphonia`)
 //! implementing the `rtt-session-core` audio traits (`session-plan.md` 4.3).
 
+pub mod activity;
 pub mod convert;
 pub mod encoder;
 pub mod error;
