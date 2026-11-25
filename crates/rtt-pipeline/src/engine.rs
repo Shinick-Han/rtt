@@ -1,6 +1,7 @@
 //! Single-threaded pipeline state machine implementing T4.2-T4.6, P1-P11, and R1-R5.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rtt_core::{
@@ -135,6 +136,7 @@ struct SentenceState {
     last_partial_req_at: Option<Timestamp>,
     last_partial_req_text: Option<String>,
     persisted_seq: u64,
+    completed_without_translation: bool,
 }
 
 impl SentenceState {
@@ -213,6 +215,9 @@ pub struct PipelineEngine {
     missing_key: bool,
     missing_key_notified: bool,
 
+    translation_enabled: Arc<AtomicBool>,
+    min_valid_translate_job_id: u64,
+
     in_flight_reply: Option<InFlightReply>,
 
     last_stats_sent_at: Option<Timestamp>,
@@ -263,6 +268,8 @@ impl PipelineEngine {
             budget_recheck_at: None,
             missing_key: !has_api_key,
             missing_key_notified: false,
+            translation_enabled: Arc::new(AtomicBool::new(true)),
+            min_valid_translate_job_id: 0,
             in_flight_reply: None,
             last_stats_sent_at: None,
             last_usage_save_at: now,
@@ -276,6 +283,21 @@ impl PipelineEngine {
     pub fn with_history_load_limit(mut self, limit: usize) -> Self {
         self.history_load_limit = limit;
         self
+    }
+
+    /// Attaches a shared runtime switch that enables or disables translation (G-1, G-2).
+    ///
+    /// Defaults to enabled (`true`) when not configured.
+    #[must_use]
+    pub fn with_translation_enabled(mut self, enabled: Arc<AtomicBool>) -> Self {
+        self.translation_enabled = enabled;
+        self
+    }
+
+    /// Returns whether runtime translation is currently enabled via the shared switch.
+    #[must_use]
+    pub fn is_translation_enabled(&self) -> bool {
+        self.translation_enabled.load(Ordering::Acquire)
     }
 
     /// Runs startup initialization: emits startup notices, loads persisted `usage.json`,
@@ -338,6 +360,7 @@ impl PipelineEngine {
         if !self.started {
             self.start();
         }
+        self.enforce_translation_disabled();
 
         let mut actions = Vec::new();
         match input {
@@ -395,13 +418,14 @@ impl PipelineEngine {
         }
     }
 
-    /// Returns whether partial translation is currently active (respecting config, P9, P10, P11).
+    /// Returns whether partial translation is currently active (respecting config, P9, P10, P11, G-1).
     #[must_use]
     pub fn is_partial_translation_active(&self) -> bool {
         self.config.partial_translation
             && !self.partial_paused_by_backlog
             && !self.partial_paused_by_budget
             && !self.missing_key
+            && self.is_translation_enabled()
     }
 
     /// Returns the number of closed sentences currently waiting in the FIFO queue.
@@ -455,10 +479,13 @@ impl PipelineEngine {
         let text_len = update.text.chars().count();
         log::debug!("sentence update id={id} phase={phase:?} len={text_len} seq={seq}");
 
+        let translation_enabled = self.is_translation_enabled();
+        let translation_off = self.missing_key || !translation_enabled;
+
         let is_new = !self.sentences.contains_key(&id);
         if is_new {
             self.sentence_order.push_back(id);
-            let initial_state = if self.missing_key && phase == Phase::Closed {
+            let initial_state = if translation_off && phase == Phase::Closed {
                 EntryState::Done
             } else {
                 EntryState::Open
@@ -480,6 +507,7 @@ impl PipelineEngine {
                     last_partial_req_at: None,
                     last_partial_req_text: None,
                     persisted_seq: 0,
+                    completed_without_translation: !translation_enabled && phase == Phase::Closed,
                 },
             );
         } else if let Some(state) = self.sentences.get_mut(&id) {
@@ -493,8 +521,21 @@ impl PipelineEngine {
                 } else {
                     EntryState::Open
                 };
-            } else if phase == Phase::Open && state.translation.is_none() {
-                state.entry_state = EntryState::Open;
+                state.completed_without_translation = false;
+            } else if !translation_enabled {
+                if phase == Phase::Closed {
+                    state.translation = None;
+                    state.entry_state = EntryState::Done;
+                    state.completed_without_translation = true;
+                } else {
+                    state.entry_state = EntryState::Open;
+                    state.completed_without_translation = false;
+                }
+            } else {
+                state.completed_without_translation = false;
+                if phase == Phase::Open && state.translation.is_none() {
+                    state.entry_state = EntryState::Open;
+                }
             }
         }
 
@@ -503,8 +544,9 @@ impl PipelineEngine {
             Phase::Closed => self.mark_closed(id),
         }
 
-        // P11: When API key is missing, record captions without invoking any LLM.
-        if self.missing_key {
+        // P11 / G-1: When API key is missing or runtime translation is disabled,
+        // record captions without invoking any Translator call.
+        if translation_off {
             let source_for_history = self.sentences.get(&id).map(|state| {
                 self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
                 state.latest_text.clone()
@@ -813,6 +855,27 @@ impl PipelineEngine {
             }
         }
 
+        // G-2: Drop translation results while translation is disabled or from jobs
+        // predating a disable toggle so late responses never overwrite Done entries.
+        if !self.is_translation_enabled() || job_id < self.min_valid_translate_job_id {
+            if let Ok(output) = outcome {
+                if let Some((prev_day, prev_usd)) =
+                    self.cost_meter.record_usage(&output.usage, now, true)
+                {
+                    self.persist_day_cost(&prev_day, prev_usd);
+                }
+                self.evaluate_budget_guard(now);
+            }
+            log::debug!(
+                "dropping translation result from disabled switch id={sentence_id} kind={kind:?} job_id={job_id}"
+            );
+            self.update_backlog_guard();
+            self.maybe_dispatch_closed(actions);
+            self.maybe_dispatch_partial(actions);
+            self.evict_old_sentences();
+            return;
+        }
+
         match outcome {
             Ok(output) => {
                 if let Some((prev_day, prev_usd)) =
@@ -1034,7 +1097,7 @@ impl PipelineEngine {
     }
 
     fn maybe_dispatch_closed(&mut self, actions: &mut Vec<PipelineAction>) {
-        if self.missing_key || self.in_flight_closed.is_some() {
+        if self.missing_key || !self.is_translation_enabled() || self.in_flight_closed.is_some() {
             return;
         }
 
@@ -1280,6 +1343,64 @@ impl PipelineEngine {
         }
     }
 
+    fn enforce_translation_disabled(&mut self) {
+        if self.is_translation_enabled() {
+            return;
+        }
+
+        let next_valid = self.next_job_id.saturating_add(1);
+        if self.min_valid_translate_job_id < next_valid {
+            self.min_valid_translate_job_id = next_valid;
+        }
+
+        let mut to_finalize: Vec<SentenceId> = Vec::new();
+
+        if let Some(closed) = self.in_flight_closed.take() {
+            closed.cancel.cancel();
+            to_finalize.push(closed.sentence_id);
+        }
+
+        if let Some(partial) = self.in_flight_partial.take() {
+            partial.cancel.cancel();
+            if let Some(state) = self.sentences.get_mut(&partial.sentence_id) {
+                if state.phase == Phase::Open && state.entry_state == EntryState::Translating {
+                    state.entry_state = EntryState::Open;
+                    self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+                }
+            }
+        }
+
+        if let Some(retry) = self.pending_closed_retry.take() {
+            to_finalize.push(retry.sentence_id);
+        }
+
+        while let Some(id) = self.closed_queue.pop_front() {
+            to_finalize.push(id);
+        }
+
+        for id in to_finalize {
+            if let Some((seq, source, entry)) = self.sentences.get_mut(&id).and_then(|s| {
+                if s.phase == Phase::Closed
+                    && !Self::is_closed_translation_up_to_date(s)
+                    && !s.completed_without_translation
+                {
+                    s.translation = None;
+                    s.entry_state = EntryState::Done;
+                    s.completed_without_translation = true;
+                    Some((s.latest_seq, s.latest_text.clone(), s.to_log_entry()))
+                } else {
+                    None
+                }
+            }) {
+                self.ui.send(UiUpdate::EntryUpsert(entry));
+                self.persist_closed_sentence(id, seq, &source, "", "");
+            }
+        }
+
+        self.update_backlog_guard();
+        self.evict_old_sentences();
+    }
+
     fn activate_missing_key_mode(&mut self) {
         self.missing_key = true;
         self.notify_missing_key_once();
@@ -1369,7 +1490,9 @@ impl PipelineEngine {
         let finished = if self.missing_key {
             state.entry_state == EntryState::Done || state.entry_state == EntryState::Failed
         } else {
-            Self::is_closed_translation_up_to_date(state) || state.entry_state == EntryState::Failed
+            Self::is_closed_translation_up_to_date(state)
+                || state.completed_without_translation
+                || state.entry_state == EntryState::Failed
         };
         if !finished {
             return false;

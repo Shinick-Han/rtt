@@ -16,6 +16,6 @@ pub use engine::{
     DEFAULT_MAX_RETAINED_SENTENCES, NO_CAPTIONS_MESSAGE,
 };
 pub use runtime::{
-    spawn_pipeline, InlineSpawner, ManualSpawner, PipelineDeps, PipelineDriver, PipelineHandle,
-    ThreadSpawner, WorkerKind, WorkerSpawner,
+    spawn_pipeline, spawn_pipeline_with_translation_switch, InlineSpawner, ManualSpawner,
+    PipelineDeps, PipelineDriver, PipelineHandle, ThreadSpawner, WorkerKind, WorkerSpawner,
 };
