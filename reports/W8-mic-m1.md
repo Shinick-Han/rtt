@@ -19,7 +19,7 @@ M1a 커밋(`03ed140`, `6dc122c`)에 이어 M0(`f4ea97d`)을 병합(`ce91b23`)한
   - `rtt_session_core::ActivityMeter` 구현 (`Send + Sync`), 생성자 `WasapiActivityMeter::new(params: SpeakerParams, clock: Arc<dyn Clock>)`.
   - 시스템 출력(`SystemOutput` WASAPI 루프백)과 마이크(`Microphone` 기본 입력)를 녹음기와 독립된 공유 모드 스트림으로 열고, 각 스트림 콜백은 할당·잠금·파일 I/O 없이 1초 모노 `rtrb` 링버퍼로만 전달(A-4).
   - 단일 계측 스레드(`rtt-audio-meter`)가 두 링버퍼를 소비하며 `SourceMeterCore`(20ms RMS dBFS, `-90dB` 클램프, 10초 10th 백분위 잡음 바닥, voiced 판정, 120초/6,000프레임 고정 링, 벽시계 무음 채움)를 갱신.
-  - `activity()`는 `RwLock` 읽기 잠금 + `partition_point` 이진 탐색으로 반개구간 `[from, to)`를 집계.
+  - `activity()`는 `Mutex<ActivityTimeline>` 잠금 + `partition_point` 이진 탐색으로 반개구간 `[from, to)`를 집계.
   - 한 소스의 스트림 오류가 발생하면 해당 소스만 중단하고 다른 소스는 계속 계측하며, `take_failure()`로 1회 보고.
   - `probes/mic-drill`의 20ms 프레임 기록을 위해 선택적 `with_frame_observer(FrameObserver)` 및 `device_format(CaptureSource)` 메서드 제공.
 - **AU-3 `RodioPlayer::load_tracks` (`crates/rtt-audio/src/player.rs`)**:
