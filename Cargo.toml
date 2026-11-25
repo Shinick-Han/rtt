@@ -38,6 +38,7 @@ rtt-pipeline = { path = "crates/rtt-pipeline" }
 rtt-runtime = { path = "crates/rtt-runtime" }
 rtt-app = { path = "crates/rtt-app" }
 rtt-tui = { path = "crates/rtt-tui" }
+rtt-session-core = { path = "crates/rtt-session-core" }
 
 [profile.release]
 lto = true
