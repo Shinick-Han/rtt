@@ -89,6 +89,13 @@ impl Recorder for WasapiRecorder {
                 format!("unsupported recorder channel count: {}", cfg.channels),
             ));
         }
+        // R1-12: refuse existing destination file without overwriting.
+        if out_path.exists() {
+            return Err(AudioError::new(
+                AudioErrorKind::Io,
+                "output file already exists",
+            ));
+        }
 
         let host = cpal::default_host();
         let (device, supported_config) = match cfg.source {
@@ -413,10 +420,98 @@ mod tests {
             codec: AudioCodec::Flac,
         };
         let path = std::env::temp_dir().join("rtt-audio-invalid-ch.flac");
+        let _ = std::fs::remove_file(&path);
         let err = rec
             .start(&path, &cfg)
             .expect_err("3 channels must be rejected");
         assert_eq!(err.kind, AudioErrorKind::Unsupported);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn r1_12_recorder_start_refuses_existing_file_without_overwriting() {
+        let mut rec = WasapiRecorder::new();
+        for codec in [AudioCodec::Flac, AudioCodec::Wav] {
+            let ext = match codec {
+                AudioCodec::Flac => "flac",
+                AudioCodec::Wav => "wav",
+            };
+            let path = std::env::temp_dir().join(format!(
+                "rtt-r1-12-existing-{}-{ext}.{ext}",
+                std::process::id()
+            ));
+            std::fs::write(&path, b"DO-NOT-OVERWRITE").expect("seed existing file");
+
+            let cfg = RecorderConfig {
+                source: CaptureSource::SystemOutput,
+                channels: 1,
+                codec,
+            };
+            let err = rec
+                .start(&path, &cfg)
+                .expect_err("existing out_path must be rejected");
+            assert_eq!(err.kind, AudioErrorKind::Io);
+            assert!(!rec.is_recording());
+            assert_eq!(
+                std::fs::read(&path).expect("read existing file"),
+                b"DO-NOT-OVERWRITE"
+            );
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn r1_q4_recorder_restarts_after_async_failure_without_stop() {
+        let path1 =
+            std::env::temp_dir().join(format!("rtt-r1-q4-part1-{}.flac", std::process::id()));
+        let path2 =
+            std::env::temp_dir().join(format!("rtt-r1-q4-part2-{}.flac", std::process::id()));
+        let _ = std::fs::remove_file(&path1);
+        let _ = std::fs::remove_file(&path2);
+
+        let mut rec = WasapiRecorder::new();
+        let cfg = RecorderConfig {
+            source: CaptureSource::SystemOutput,
+            channels: 1,
+            codec: AudioCodec::Flac,
+        };
+
+        match rec.start(&path1, &cfg) {
+            Err(e) if e.kind == AudioErrorKind::NoDevice => return,
+            Err(e) => panic!("unexpected start error: {e}"),
+            Ok(()) => {}
+        }
+        assert!(rec.is_recording());
+        std::thread::sleep(std::time::Duration::from_millis(150));
+
+        // Simulate asynchronous capture device death (as cpal error callback does).
+        if let Some(active) = &rec.active {
+            active.shared.signal_fatal(InternalError::new(
+                InternalErrorKind::NoDevice,
+                "simulated capture device disconnect",
+            ));
+        }
+        assert!(!rec.is_recording());
+
+        // Case A: call start() directly WITHOUT calling stop() or take_failure().
+        rec.start(&path2, &cfg)
+            .expect("Q4: start() must succeed after async capture failure without stop()");
+        assert!(rec.is_recording());
+        assert!(
+            rec.take_failure().is_none(),
+            "stale failure cleared once new recording starts"
+        );
+
+        // Verify part1 was cleanly finalized before part2 started.
+        let (_dec, info1) =
+            crate::player::open_decoder(&path1).expect("part1 must be finalized and decodable");
+        assert!(info1.duration_ms.unwrap_or(0) >= 80);
+
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let part2 = rec.stop().expect("stop part2");
+        assert!(part2.duration_ms >= 80);
+
+        let _ = std::fs::remove_file(&path1);
+        let _ = std::fs::remove_file(&path2);
     }
 }
