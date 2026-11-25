@@ -58,6 +58,8 @@ pub struct StreamingFlacWriter<W: Write + Seek> {
     channels: usize,
     sample_rate: u32,
     frames_written: u64,
+    encoded_blocks: u64,
+    flushed_blocks: u64,
     finalized: bool,
 }
 
@@ -159,6 +161,8 @@ impl<W: Write + Seek> StreamingFlacWriter<W> {
             channels: ch,
             sample_rate,
             frames_written: 0,
+            encoded_blocks: 0,
+            flushed_blocks: 0,
             finalized: false,
         })
     }
@@ -242,6 +246,20 @@ impl<W: Write + Seek> StreamingFlacWriter<W> {
 
         self.pending.clear();
         self.frames_written = self.frames_written.saturating_add(frames_in_block as u64);
+        self.encoded_blocks = self.encoded_blocks.saturating_add(1);
+        Ok(())
+    }
+
+    /// Returns `true` if at least one newly encoded FLAC frame is buffered since the last flush.
+    #[must_use]
+    pub const fn has_unflushed_blocks(&self) -> bool {
+        self.encoded_blocks > self.flushed_blocks
+    }
+
+    /// Flushes the underlying writer buffer to the OS without modifying `STREAMINFO` (R2).
+    pub fn flush(&mut self) -> Result<(), InternalError> {
+        self.writer.flush().map_err(|e| InternalError::io(&e))?;
+        self.flushed_blocks = self.encoded_blocks;
         Ok(())
     }
 
@@ -322,6 +340,7 @@ pub struct AudioFileWriter {
     sample_rate: u32,
     channels: u16,
     frames_written: u64,
+    flushed_frames: u64,
     inner: FileEncoderInner,
 }
 
@@ -382,6 +401,7 @@ impl AudioFileWriter {
             sample_rate,
             channels,
             frames_written: 0,
+            flushed_frames: 0,
             inner,
         })
     }
@@ -431,6 +451,29 @@ impl AudioFileWriter {
             }
         }
         self.frames_written = self.frames_written.saturating_add(frame_count);
+        Ok(())
+    }
+
+    /// Returns `true` if encoded audio data is buffered and ready to be flushed to the OS.
+    #[must_use]
+    pub fn has_unflushed_output(&self) -> bool {
+        match &self.inner {
+            FileEncoderInner::Flac(w) => w.has_unflushed_blocks(),
+            FileEncoderInner::Wav(_) => self.frames_written > self.flushed_frames,
+        }
+    }
+
+    /// Flushes buffered audio data to the OS without updating FLAC `STREAMINFO` (R2).
+    pub fn flush(&mut self) -> Result<(), InternalError> {
+        match &mut self.inner {
+            FileEncoderInner::Flac(w) => w.flush()?,
+            FileEncoderInner::Wav(w) => {
+                w.flush().map_err(|e| {
+                    InternalError::new(InternalErrorKind::Io, format!("WAV flush error: {e}"))
+                })?;
+            }
+        }
+        self.flushed_frames = self.frames_written;
         Ok(())
     }
 
