@@ -28,8 +28,9 @@ pub use render::{
     SCROLLBAR_THUMB_SYMBOL,
 };
 pub use runner::{
-    prepare_tui_session, run_tui_app, run_tui_loop, run_tui_loop_with_backend, NoopSessionBackend,
-    PreparedTuiSession, SessionTickScheduler, TuiError, TuiLaunchConfig, TuiOptions, TuiSink,
+    prepare_tui_session, prepare_tui_session_with_deps, run_tui_app, run_tui_loop,
+    run_tui_loop_with_backend, ActivityMeterFactory, NoopSessionBackend, PreparedTuiSession,
+    SessionTickScheduler, TuiError, TuiLaunchConfig, TuiOptions, TuiSessionDeps, TuiSink,
     SESSION_TICK_INTERVAL,
 };
 pub use state::{

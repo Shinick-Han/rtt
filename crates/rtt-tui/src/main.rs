@@ -69,9 +69,18 @@ fn main() -> ExitCode {
         play_file: cli.play_file,
     };
 
-    match run_tui_app(&data_dir, KeySource::System, launch, |config| {
-        Box::new(LiveCaptionsSource::from_config(config))
-    }) {
+    match run_tui_app(
+        &data_dir,
+        KeySource::System,
+        launch,
+        |config, clock, mic_switch| {
+            Box::new(
+                LiveCaptionsSource::from_config(config)
+                    .with_clock(clock)
+                    .with_mic_switch(mic_switch),
+            )
+        },
+    ) {
         Ok(()) => {
             log::info!(target: "rtt_tui", "rtt-tui exited cleanly");
             ExitCode::SUCCESS
