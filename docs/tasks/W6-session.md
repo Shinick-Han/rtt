@@ -23,7 +23,7 @@
 
 ## S3b — 세션·재생 화면 (오케스트레이터가 "S0가 main에 들어갔다"고 알린 뒤 `git merge main`)
 - U-6~U-9: `rtt_session_core::SessionBackend`만 보고 만든다. 화면 상태는 `SessionUpdate`를 적용해서만 바뀐다.
-- demo(`cargo run -p rtt-tui --example demo`)에 가짜 SessionBackend를 붙여 세션 목록·재생·녹음 표시가 실제 소리·파일 없이 돌아가게 한다.
+- demo(`cargo run -p rtt-tui --example tui-demo`)에 가짜 SessionBackend를 붙여 세션 목록·재생·녹음 표시가 실제 소리·파일 없이 돌아가게 한다.
 - 탐색기(U-9)는 search-first로 확인한 뒤 붙인다. 지원 확장자는 일단 상수로 받고 S4에서 `rtt_audio::SUPPORTED_EXTENSIONS`로 바꾼다.
 - 다시 그리기 규칙(계획서 2.2): 대기 상태에서 주기적 다시 그리기 0회. `wants_tick()`이 true일 때만 tick(최대 4Hz).
 - `reports/W6-s3b-screens.md` 커밋 후 `completed` 보고.

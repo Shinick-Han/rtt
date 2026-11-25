@@ -6,7 +6,8 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
 use ratatui::Frame;
-use rtt_session_core::PlayerStatus;
+use rtt_core::Speaker;
+use rtt_session_core::{MicCaptionsState, MicMode, PlayerStatus};
 use rtt_uicommon::format::{FormattedRow, RowStateKind};
 use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 
@@ -16,7 +17,10 @@ use crate::state::{
     ActiveTab, AlertLine, DisplayMode, RecordingBadge, TuiState, COPIED_LABEL,
 };
 use crate::theme::Theme;
-use crate::wrap::{display_width, middle_truncate_path, truncate_to_width, wrap_text};
+use crate::wrap::{
+    dialogue_item_width, display_width, middle_truncate_path, truncate_to_width,
+    wrap_right_aligned, wrap_text,
+};
 
 const MAX_RAW_ALERT_LINES: usize = 3;
 
@@ -106,8 +110,10 @@ fn render_framed<R: CurrentSentenceRenderer>(
         buf,
     );
 
-    // 4. Outer status bar below the frame (U-3, 1-cell outer left/right padding).
+    // 4. Outer status bar below the frame (U-3, MU-2, MU-3, 1-cell outer left/right padding).
     let cost_text = state.cost_text();
+    let mic_mode = state.mic_mode();
+    let mic_captions = state.mic_captions_state().clone();
     let recording = state.recording_badge().cloned();
     render_status_bar(
         Rect::new(
@@ -118,6 +124,8 @@ fn render_framed<R: CurrentSentenceRenderer>(
         ),
         recording.as_ref(),
         mode,
+        mic_mode,
+        &mic_captions,
         &cost_text,
         theme,
         buf,
@@ -459,12 +467,30 @@ fn render_bottom_border_hints(
             &[
                 ("F2", true),
                 (" 녹음 · ", false),
+                ("F9", true),
+                (" 마이크 · ", false),
+                ("Tab", true),
+                (" 화면", false),
+            ],
+            &[
+                ("F2", true),
+                (" 녹음 · ", false),
                 ("Tab", true),
                 (" 화면", false),
             ],
             &[("F2", true), (" · ", false), ("Tab", true)],
         ],
         ActiveTab::Live => &[
+            &[
+                ("Enter", true),
+                (" 답변 · ", false),
+                ("F2", true),
+                (" 녹음 · ", false),
+                ("F9", true),
+                (" 마이크 · ", false),
+                ("Tab", true),
+                (" 화면", false),
+            ],
             &[
                 ("Enter", true),
                 (" 답변 · ", false),
@@ -845,12 +871,33 @@ fn render_player_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, b
         return;
     }
 
-    // Build virtual wrapped transcript lines and track line spans for focus scrolling.
+    // Build virtual wrapped transcript lines and track line spans for focus scrolling (U-8, MU-5).
     struct RenderedPlayerLine {
         text: String,
+        x_offset: usize,
         style: Style,
         selected_bg: bool,
     }
+
+    let dialogue_mode = state
+        .player_transcript()
+        .iter()
+        .any(|item| item.speaker.is_some());
+    let left_item_w = if dialogue_mode {
+        dialogue_item_width(width)
+    } else {
+        width
+    };
+    let highlight_idx = if dialogue_mode {
+        current_line.and_then(|cur| {
+            let bound = cur.min(state.player_transcript().len().saturating_sub(1));
+            state.player_transcript()[..=bound]
+                .iter()
+                .rposition(|l| l.speaker != Some(Speaker::Me))
+        })
+    } else {
+        current_line
+    };
 
     let is_following = state.is_player_following();
     let selected_item = state.player_selected();
@@ -861,38 +908,66 @@ fn render_player_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, b
         if idx > 0 {
             lines.push(RenderedPlayerLine {
                 text: String::new(),
+                x_offset: 0,
                 style: Style::default(),
                 selected_bg: false,
             });
         }
         let start = lines.len();
-        let is_current = current_line == Some(idx);
         let is_selected = !is_following && selected_item == idx;
+        let is_me = dialogue_mode && item.speaker == Some(Speaker::Me);
 
-        if let Some(ref ko) = item.translation {
-            if !ko.is_empty() {
-                let ko_style = if is_current { primary_bold } else { body };
-                for wrapped in wrap_text(ko, width) {
-                    lines.push(RenderedPlayerLine {
-                        text: wrapped,
-                        style: ko_style,
-                        selected_bg: is_selected,
-                    });
+        if is_me {
+            // MU-4 / MU-5: Me lines right-aligned; English on top in body, optional Korean below in muted, no bold.
+            for aligned in wrap_right_aligned(&item.source, width) {
+                lines.push(RenderedPlayerLine {
+                    text: aligned.text,
+                    x_offset: aligned.x_offset,
+                    style: body,
+                    selected_bg: is_selected,
+                });
+            }
+            if let Some(ref ko) = item.translation {
+                if !ko.is_empty() {
+                    for aligned in wrap_right_aligned(ko, width) {
+                        lines.push(RenderedPlayerLine {
+                            text: aligned.text,
+                            x_offset: aligned.x_offset,
+                            style: muted,
+                            selected_bg: is_selected,
+                        });
+                    }
                 }
             }
-        }
-
-        let en_style = if is_current && item.translation.as_deref().is_none_or(str::is_empty) {
-            primary_bold
         } else {
-            muted
-        };
-        for wrapped in wrap_text(&item.source, width) {
-            lines.push(RenderedPlayerLine {
-                text: wrapped,
-                style: en_style,
-                selected_bg: is_selected,
-            });
+            let is_current = highlight_idx == Some(idx);
+            if let Some(ref ko) = item.translation {
+                if !ko.is_empty() {
+                    let ko_style = if is_current { primary_bold } else { body };
+                    for wrapped in wrap_text(ko, left_item_w) {
+                        lines.push(RenderedPlayerLine {
+                            text: wrapped,
+                            x_offset: 0,
+                            style: ko_style,
+                            selected_bg: is_selected,
+                        });
+                    }
+                }
+            }
+
+            let en_style = if is_current && item.translation.as_deref().is_none_or(str::is_empty) {
+                primary_bold
+            } else {
+                muted
+            };
+            for wrapped in wrap_text(&item.source, left_item_w) {
+                lines.push(RenderedPlayerLine {
+                    text: wrapped,
+                    x_offset: 0,
+                    style: en_style,
+                    selected_bg: is_selected,
+                });
+            }
         }
         let end = lines.len();
         item_ranges.push((start, end));
@@ -921,13 +996,20 @@ fn render_player_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, b
                 buf[(text_area.x.saturating_add(dx), y)].set_style(selected_style);
             }
         }
-        if !line.text.is_empty() {
+        if !line.text.is_empty() && line.x_offset < width {
             let draw_style = if line.selected_bg {
                 line.style.patch(selected_style)
             } else {
                 line.style
             };
-            buf.set_stringn(text_area.x, y, &line.text, width, draw_style);
+            let avail_w = width.saturating_sub(line.x_offset);
+            buf.set_stringn(
+                text_area.x.saturating_add(line.x_offset as u16),
+                y,
+                &line.text,
+                avail_w,
+                draw_style,
+            );
         }
     }
 
@@ -1039,15 +1121,19 @@ fn render_scrollbar(
     StatefulWidget::render(scrollbar, sb_area, buf, &mut sb_state);
 }
 
-/// Renders the outer status bar (U-3):
-/// - Left (only while recording): `●` (`recording`), `HH:MM:SS` (`body`), 3-bar level (`muted`),
-///   session name (`muted`).
-/// - Right: mode (`body`) · cost (`muted`).
-/// - Shrinks in strict priority: session name -> level -> cost, always keeping mode and `● HH:MM:SS`.
+/// Renders the outer status bar (U-3, MU-2, MU-3):
+/// - Left (only while recording): `●` (`recording`), `HH:MM:SS` (`body`), level meter(s) (`muted`),
+///   session name (`muted`). With a mic track: `상대 ▃▅▂ 나 ▂▁▁`.
+/// - Right: `mode` (`body`) · optional mic state (MU-2) · `cost` (`muted`).
+/// - Shrinks in strict priority: session name -> mic level -> level -> cost -> mic label,
+///   always keeping `● HH:MM:SS` and `mode`.
+#[allow(clippy::too_many_arguments)]
 fn render_status_bar(
     area: Rect,
     recording: Option<&RecordingBadge>,
     mode: DisplayMode,
+    mic_mode: MicMode,
+    mic_captions: &MicCaptionsState,
     cost_text: &str,
     theme: Theme,
     buf: &mut Buffer,
@@ -1059,26 +1145,82 @@ fn render_status_bar(
 
     let body = theme.body();
     let muted = theme.muted();
+    let danger = theme.danger();
     let rec_style = theme.recording();
 
     let mode_label = mode.label();
     let mode_w = display_width(mode_label);
-    let right_full: StyledSpanLine = vec![
-        (mode_label.to_string(), body),
-        (" · ".to_string(), muted),
-        (cost_text.to_string(), muted),
-    ];
-    let right_full_w = mode_w
-        .saturating_add(3)
-        .saturating_add(display_width(cost_text));
+
+    // MU-2: Mic mode label on the right (omitted when MicMode::Off).
+    let mic_segment: Option<(&'static str, Style)> = match mic_mode {
+        MicMode::Off => None,
+        MicMode::Record => Some(("마이크 녹음", body)),
+        MicMode::Transcribe => {
+            if mode == DisplayMode::RecordOnly {
+                Some(("마이크 전사", muted))
+            } else {
+                match mic_captions {
+                    MicCaptionsState::Pending => Some(("마이크 전사…", muted)),
+                    MicCaptionsState::Failed(_) => Some(("마이크 전사 실패", danger)),
+                    MicCaptionsState::On => Some(("마이크 전사", body)),
+                    MicCaptionsState::Off => Some(("마이크 전사", muted)),
+                }
+            }
+        }
+    };
+
     let right_mode_only: StyledSpanLine = vec![(mode_label.to_string(), body)];
+    let right_mode_only_w = mode_w;
+
+    let (right_full, right_full_w, right_no_cost): (
+        StyledSpanLine,
+        usize,
+        Option<(StyledSpanLine, usize)>,
+    ) = if let Some((mic_label, mic_style)) = mic_segment {
+        let mic_w = display_width(mic_label);
+        let full = vec![
+            (mode_label.to_string(), body),
+            (" · ".to_string(), muted),
+            (mic_label.to_string(), mic_style),
+            (" · ".to_string(), muted),
+            (cost_text.to_string(), muted),
+        ];
+        let full_w = mode_w
+            .saturating_add(3)
+            .saturating_add(mic_w)
+            .saturating_add(3)
+            .saturating_add(display_width(cost_text));
+        let no_cost = vec![
+            (mode_label.to_string(), body),
+            (" · ".to_string(), muted),
+            (mic_label.to_string(), mic_style),
+        ];
+        let no_cost_w = mode_w.saturating_add(3).saturating_add(mic_w);
+        (full, full_w, Some((no_cost, no_cost_w)))
+    } else {
+        let full = vec![
+            (mode_label.to_string(), body),
+            (" · ".to_string(), muted),
+            (cost_text.to_string(), muted),
+        ];
+        let full_w = mode_w
+            .saturating_add(3)
+            .saturating_add(display_width(cost_text));
+        (full, full_w, None)
+    };
 
     let Some(badge) = recording else {
-        // Not recording: left side is completely empty; right side shows `mode · cost` (or `mode`).
+        // Not recording: left side is empty; shrink right: cost -> mic -> mode (MU-2).
         let (right_spans, right_w) = if right_full_w <= width {
             (&right_full, right_full_w)
+        } else if let Some((ref nc_spans, nc_w)) = right_no_cost {
+            if nc_w <= width {
+                (nc_spans, nc_w)
+            } else {
+                (&right_mode_only, right_mode_only_w.min(width))
+            }
         } else {
-            (&right_mode_only, mode_w.min(width))
+            (&right_mode_only, right_mode_only_w.min(width))
         };
         let rx = area.x.saturating_add(width.saturating_sub(right_w) as u16);
         render_span_line_clipped(rx, area.y, right_w, right_spans, buf);
@@ -1088,7 +1230,12 @@ fn render_status_bar(
     let hms = format_elapsed_hms(badge.elapsed_ms);
     let level = format_level_meter(badge.level_bars);
     let core_w = 1usize.saturating_add(1).saturating_add(display_width(&hms)); // "● HH:MM:SS"
-    let level_part_w = 1usize.saturating_add(display_width(&level)); // " ▃▅▂"
+    let single_level_str = format!(" {level}");
+    let single_level_w = display_width(&single_level_str);
+    let dual_level_str = badge
+        .mic_level_bars
+        .map(|mb| format!(" 상대 {level} 나 {}", format_level_meter(mb)));
+    let dual_level_w = dual_level_str.as_deref().map(display_width);
     let name_w = display_width(&badge.name);
 
     let mut left_spans: StyledSpanLine = vec![
@@ -1097,40 +1244,82 @@ fn render_status_bar(
         (hms, body),
     ];
 
-    // Decide what fits following U-3 priority: drop session name -> level -> cost;
-    // keep recording core (`● HH:MM:SS`) and mode label to the end.
-    let (chosen_right, chosen_right_w): (&StyledSpanLine, usize) = if core_w
-        .saturating_add(level_part_w)
-        .saturating_add(1)
-        .saturating_add(right_full_w)
-        <= width
-    {
-        // Core + level + mode·cost all fit. Check how much room remains for session name.
-        left_spans.push((" ".to_string(), muted));
-        left_spans.push((level, muted));
-        let used_left = core_w.saturating_add(level_part_w);
-        let spare = width.saturating_sub(used_left.saturating_add(1).saturating_add(right_full_w));
+    let append_name = |left: &mut StyledSpanLine, used_left: usize, right_w: usize| {
+        let spare = width.saturating_sub(used_left.saturating_add(1).saturating_add(right_w));
         if !badge.name.is_empty() && spare >= 2 {
             let name_budget = spare.saturating_sub(2);
             if name_w <= name_budget {
-                left_spans.push(("  ".to_string(), muted));
-                left_spans.push((badge.name.clone(), muted));
+                left.push(("  ".to_string(), muted));
+                left.push((badge.name.clone(), muted));
             } else if name_budget >= 2 {
                 let trimmed = truncate_to_width(&badge.name, name_budget.saturating_sub(1));
                 if !trimmed.is_empty() {
-                    left_spans.push(("  ".to_string(), muted));
-                    left_spans.push((format!("{trimmed}…"), muted));
+                    left.push(("  ".to_string(), muted));
+                    left.push((format!("{trimmed}…"), muted));
                 }
             }
         }
-        (&right_full, right_full_w)
-    } else if core_w.saturating_add(1).saturating_add(right_full_w) <= width {
-        // Tier 3: dropped session name and level; keep core + mode·cost.
-        (&right_full, right_full_w)
-    } else {
-        // Tier 4: dropped session name, level, and cost; keep core + mode.
-        (&right_mode_only, mode_w.min(width))
     };
+
+    // Shrink order (U-3 + MU-2 + MU-3):
+    // session name -> mic level -> system level -> cost -> mic label; keep core & mode.
+    let (chosen_right, chosen_right_w): (&StyledSpanLine, usize) =
+        if let (Some(ref dual_str), Some(dual_w)) = (&dual_level_str, dual_level_w) {
+            if core_w
+                .saturating_add(dual_w)
+                .saturating_add(1)
+                .saturating_add(right_full_w)
+                <= width
+            {
+                left_spans.push((dual_str.clone(), muted));
+                append_name(&mut left_spans, core_w.saturating_add(dual_w), right_full_w);
+                (&right_full, right_full_w)
+            } else if core_w
+                .saturating_add(single_level_w)
+                .saturating_add(1)
+                .saturating_add(right_full_w)
+                <= width
+            {
+                // Dropped name & mic level; keep single system level + full right.
+                left_spans.push((single_level_str, muted));
+                (&right_full, right_full_w)
+            } else if core_w.saturating_add(1).saturating_add(right_full_w) <= width {
+                // Dropped name, mic level, and system level; keep full right.
+                (&right_full, right_full_w)
+            } else if let Some((ref nc_spans, nc_w)) = right_no_cost {
+                if core_w.saturating_add(1).saturating_add(nc_w) <= width {
+                    // Dropped cost; keep mode · mic.
+                    (nc_spans, nc_w)
+                } else {
+                    (&right_mode_only, right_mode_only_w.min(width))
+                }
+            } else {
+                (&right_mode_only, right_mode_only_w.min(width))
+            }
+        } else if core_w
+            .saturating_add(single_level_w)
+            .saturating_add(1)
+            .saturating_add(right_full_w)
+            <= width
+        {
+            left_spans.push((single_level_str, muted));
+            append_name(
+                &mut left_spans,
+                core_w.saturating_add(single_level_w),
+                right_full_w,
+            );
+            (&right_full, right_full_w)
+        } else if core_w.saturating_add(1).saturating_add(right_full_w) <= width {
+            (&right_full, right_full_w)
+        } else if let Some((ref nc_spans, nc_w)) = right_no_cost {
+            if core_w.saturating_add(1).saturating_add(nc_w) <= width {
+                (nc_spans, nc_w)
+            } else {
+                (&right_mode_only, right_mode_only_w.min(width))
+            }
+        } else {
+            (&right_mode_only, right_mode_only_w.min(width))
+        };
 
     let left_budget = width.saturating_sub(chosen_right_w.saturating_add(1));
     if left_budget > 0 {
@@ -1454,6 +1643,214 @@ fn build_past_entry_lines(row: &FormattedRow, width: usize, theme: Theme) -> Vec
     lines
 }
 
+struct PositionedLine {
+    text: String,
+    x_offset: usize,
+    style: Style,
+}
+
+fn build_dialogue_me_lines(
+    row: &FormattedRow,
+    content_width: usize,
+    theme: Theme,
+) -> Vec<PositionedLine> {
+    let mut lines = Vec::new();
+    let body = theme.body();
+    let muted = theme.muted();
+
+    // MU-4: Me lines are right-aligned (80% width, or 100% when < 40), English in `body` (no bold),
+    // optional translation (`translate_me`) below in `muted`.
+    for aligned in wrap_right_aligned(&row.source, content_width) {
+        lines.push(PositionedLine {
+            text: aligned.text,
+            x_offset: aligned.x_offset,
+            style: body,
+        });
+    }
+    if !row.translation.is_empty() {
+        for aligned in wrap_right_aligned(&row.translation, content_width) {
+            lines.push(PositionedLine {
+                text: aligned.text,
+                x_offset: aligned.x_offset,
+                style: muted,
+            });
+        }
+    }
+    lines
+}
+
+fn build_dialogue_row_lines(
+    row: &FormattedRow,
+    content_width: usize,
+    item_width: usize,
+    theme: Theme,
+) -> Vec<PositionedLine> {
+    if row.speaker == Some(Speaker::Me) {
+        build_dialogue_me_lines(row, content_width, theme)
+    } else {
+        build_past_entry_lines(row, item_width, theme)
+            .into_iter()
+            .map(|(text, style)| PositionedLine {
+                text,
+                x_offset: 0,
+                style,
+            })
+            .collect()
+    }
+}
+
+fn render_dialogue_history<R: CurrentSentenceRenderer>(
+    text_area: Rect,
+    sb_area: Rect,
+    state: &mut TuiState,
+    current_renderer: &R,
+    buf: &mut Buffer,
+) {
+    let width = usize::from(text_area.width);
+    let viewport_h = usize::from(text_area.height);
+    let row_count = state.rows().len();
+    let theme = state.theme();
+    let item_w = dialogue_item_width(width);
+    let item_w_u16 = item_w as u16;
+
+    // MU-4: Highlight (`primary_bold`) goes ONLY to the last Them/Unknown/None entry.
+    // Chronological order is strictly preserved: trailing Me entries stay below it.
+    let highlight_idx = state
+        .rows()
+        .iter()
+        .rposition(|r| r.speaker != Some(Speaker::Me));
+
+    let mut before_lines: Vec<PositionedLine> = Vec::new();
+    let before_end_idx = highlight_idx.unwrap_or(row_count);
+    for (idx, row) in state.rows()[..before_end_idx].iter().enumerate() {
+        if idx > 0 {
+            before_lines.push(PositionedLine {
+                text: String::new(),
+                x_offset: 0,
+                style: Style::default(),
+            });
+        }
+        before_lines.extend(build_dialogue_row_lines(row, width, item_w, theme));
+    }
+    if highlight_idx.is_some() && before_end_idx > 0 {
+        before_lines.push(PositionedLine {
+            text: String::new(),
+            x_offset: 0,
+            style: Style::default(),
+        });
+    }
+
+    let current_h = if let Some(hi) = highlight_idx {
+        let row = &state.rows()[hi];
+        current_renderer.measure_height(CurrentSentenceInput {
+            korean: &row.translation,
+            english: &row.source,
+            state: row.state_kind,
+            width: item_w_u16,
+            theme,
+        })
+    } else {
+        0
+    };
+
+    let mut after_lines: Vec<PositionedLine> = Vec::new();
+    if let Some(hi) = highlight_idx {
+        for row in &state.rows()[hi + 1..] {
+            after_lines.push(PositionedLine {
+                text: String::new(),
+                x_offset: 0,
+                style: Style::default(),
+            });
+            after_lines.extend(build_dialogue_row_lines(row, width, item_w, theme));
+        }
+    }
+
+    let before_h = before_lines.len();
+    let cur_end_h = before_h.saturating_add(current_h);
+    let total_lines = cur_end_h.saturating_add(after_lines.len());
+    let scroll_top = state.sync_scroll_metrics(total_lines, viewport_h);
+
+    let y_base = if total_lines < viewport_h {
+        text_area
+            .y
+            .saturating_add(viewport_h.saturating_sub(total_lines) as u16)
+    } else {
+        text_area.y
+    };
+    let visible_end = scroll_top.saturating_add(viewport_h).min(total_lines);
+
+    // 1. Render lines before highlighted entry.
+    if scroll_top < before_h {
+        let seg_end = visible_end.min(before_h);
+        for (offset, line) in before_lines[scroll_top..seg_end].iter().enumerate() {
+            if !line.text.is_empty() && line.x_offset < width {
+                let y = y_base.saturating_add(offset as u16);
+                let avail_w = width.saturating_sub(line.x_offset);
+                buf.set_stringn(
+                    text_area.x.saturating_add(line.x_offset as u16),
+                    y,
+                    &line.text,
+                    avail_w,
+                    line.style,
+                );
+            }
+        }
+    }
+
+    // 2. Render highlighted Them/Unknown/None entry at its chronological position via current_renderer.
+    if let Some(hi) = highlight_idx {
+        if current_h > 0 && visible_end > before_h && scroll_top < cur_end_h {
+            let row = &state.rows()[hi];
+            let current_input = CurrentSentenceInput {
+                korean: &row.translation,
+                english: &row.source,
+                state: row.state_kind,
+                width: item_w_u16,
+                theme,
+            };
+            let seg_start = scroll_top.max(before_h);
+            let seg_end = visible_end.min(cur_end_h);
+            let skip_rows = seg_start.saturating_sub(before_h);
+            let visible_rows = seg_end.saturating_sub(seg_start);
+            let y_offset = seg_start.saturating_sub(scroll_top);
+            let slice_rect = Rect::new(
+                text_area.x,
+                y_base.saturating_add(y_offset as u16),
+                item_w_u16,
+                visible_rows as u16,
+            );
+            current_renderer.render(current_input, slice_rect, skip_rows, buf);
+        }
+    }
+
+    // 3. Render trailing Me entries below the highlighted entry.
+    if visible_end > cur_end_h {
+        let seg_start = scroll_top.max(cur_end_h);
+        let after_start = seg_start.saturating_sub(cur_end_h);
+        let after_end = visible_end.saturating_sub(cur_end_h);
+        let y_start_offset = seg_start.saturating_sub(scroll_top);
+        for (offset, line) in after_lines[after_start..after_end].iter().enumerate() {
+            if !line.text.is_empty() && line.x_offset < width {
+                let y = y_base
+                    .saturating_add(y_start_offset as u16)
+                    .saturating_add(offset as u16);
+                let avail_w = width.saturating_sub(line.x_offset);
+                buf.set_stringn(
+                    text_area.x.saturating_add(line.x_offset as u16),
+                    y,
+                    &line.text,
+                    avail_w,
+                    line.style,
+                );
+            }
+        }
+    }
+
+    if !state.is_following() && total_lines > viewport_h {
+        render_scrollbar(sb_area, total_lines, viewport_h, scroll_top, theme, buf);
+    }
+}
+
 fn render_history<R: CurrentSentenceRenderer>(
     text_area: Rect,
     sb_area: Rect,
@@ -1472,6 +1869,13 @@ fn render_history<R: CurrentSentenceRenderer>(
     let row_count = state.rows().len();
     if row_count == 0 {
         state.sync_scroll_metrics(0, viewport_h);
+        return;
+    }
+
+    // MU-4: Switch to dialogue layout ONLY when at least one row has `speaker.is_some()`.
+    // When all rows have `speaker == None`, the render path below is 100% unchanged.
+    if state.rows().iter().any(|r| r.speaker.is_some()) {
+        render_dialogue_history(text_area, sb_area, state, current_renderer, buf);
         return;
     }
 
@@ -1708,7 +2112,7 @@ mod tests {
         assert_plain_fg_and_no_bg(&buf);
         let text = buffer_to_text(&buf);
         assert!(text.contains("╭ 실시간 · 세션 "));
-        assert!(text.contains("Enter 답변 · F2 녹음 · Tab 화면"));
+        assert!(text.contains("Enter 답변 · F2 녹음 · F9 마이크 · Tab 화면"));
         assert!(text.contains("번역 · 오늘 $0.00"));
     }
 
@@ -1816,7 +2220,7 @@ mod tests {
 
         st.apply_update(UiUpdate::Reply(ReplyState::Idle));
         let b_idle = render_to_buffer(&mut st, 80, 20);
-        assert!(buffer_to_text(&b_idle).contains("Enter 답변 · F2 녹음 · Tab 화면"));
+        assert!(buffer_to_text(&b_idle).contains("Enter 답변 · F2 녹음 · F9 마이크 · Tab 화면"));
 
         st.apply_update(UiUpdate::Reply(ReplyState::Generating {
             text: "partial".to_string(),
@@ -2145,6 +2549,7 @@ mod tests {
                 name: "회의-1125".to_string(),
                 elapsed_ms: 754_000,
                 level_bars: [0.3, 0.7, 0.2],
+                mic_level_bars: None,
             }));
             st.apply_update(UiUpdate::HistoryLoaded(vec![
                 mk_entry(1, "Past one.", Some("지난 문장."), EntryState::Done),
@@ -2308,6 +2713,7 @@ mod tests {
                 name: "회의-1125".to_string(),
                 elapsed_ms: 754_000,
                 level_bars: [0.3, 0.6, 0.2],
+                mic_level_bars: None,
             }));
             st.apply_update(UiUpdate::HistoryLoaded(vec![
                 mk_entry(
@@ -2370,6 +2776,7 @@ mod tests {
             name: "아주긴세션이름-20261125-주간회의".to_string(),
             elapsed_ms: 754_000,
             level_bars: [0.3, 0.7, 0.2],
+            mic_level_bars: None,
         }));
 
         // Player closed -> 2 tabs only.
@@ -2712,7 +3119,7 @@ mod tests {
     fn r4_4_record_only_mode_omits_enter_reply_hint_while_transcribe_and_translate_keep_it() {
         let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
 
-        // RecordOnly framed: bottom border shows "F2 녹음 · Tab 화면" and NO "Enter 답변".
+        // RecordOnly framed: bottom border shows "F2 녹음 · F9 마이크 · Tab 화면" and NO "Enter 답변".
         st.set_display_mode(DisplayMode::RecordOnly);
         let buf_rec = render_to_buffer(&mut st, 80, 12);
         let bottom_rec = buffer_to_text(&buf_rec)
@@ -2721,7 +3128,7 @@ mod tests {
             .unwrap_or("")
             .to_string();
         assert!(
-            bottom_rec.contains("F2 녹음 · Tab 화면"),
+            bottom_rec.contains("F2 녹음 · F9 마이크 · Tab 화면"),
             "got: {bottom_rec}"
         );
         assert!(!bottom_rec.contains("Enter 답변"), "got: {bottom_rec}");
@@ -2735,7 +3142,7 @@ mod tests {
             .to_string();
         assert!(!footer_rec.contains("Enter 답변"), "got: {footer_rec}");
 
-        // Transcribe & Translate framed: keep "Enter 답변 · F2 녹음 · Tab 화면".
+        // Transcribe & Translate framed: keep "Enter 답변 · F2 녹음 · F9 마이크 · Tab 화면".
         for mode in [DisplayMode::Transcribe, DisplayMode::Translate] {
             st.set_display_mode(mode);
             let buf = render_to_buffer(&mut st, 80, 12);
@@ -2745,8 +3152,331 @@ mod tests {
                 .unwrap_or("")
                 .to_string();
             assert!(
-                bottom.contains("Enter 답변 · F2 녹음 · Tab 화면"),
+                bottom.contains("Enter 답변 · F2 녹음 · F9 마이크 · Tab 화면"),
                 "mode {mode:?} got: {bottom}"
+            );
+        }
+    }
+
+    #[test]
+    fn mu2_mu3_status_bar_mic_states_dual_levels_and_shrink_priority() {
+        let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+        st.apply_update(UiUpdate::Stats(StatsSnapshot {
+            today_usd: 0.03,
+            partial_translation_on: true,
+            ..StatsSnapshot::default()
+        }));
+
+        let status_row = |s: &mut TuiState, w: u16| -> (Buffer, String) {
+            let buf = render_to_buffer(s, w, 12);
+            let row = buffer_to_text(&buf)
+                .lines()
+                .last()
+                .unwrap_or("")
+                .to_string();
+            (buf, row)
+        };
+
+        // 1. MicMode::Off -> omitted completely on right.
+        st.set_mic_state(MicMode::Off, MicCaptionsState::Off);
+        let (_, r_off) = status_row(&mut st, 80);
+        assert!(r_off.contains("번역 · 오늘 $0.03"), "got: {r_off}");
+        assert!(!r_off.contains("마이크"), "got: {r_off}");
+
+        // 2. MicMode::Record -> "마이크 녹음" (body).
+        st.set_mic_state(MicMode::Record, MicCaptionsState::Off);
+        let (b_rec, r_rec) = status_row(&mut st, 80);
+        assert!(
+            r_rec.contains("번역 · 마이크 녹음 · 오늘 $0.03"),
+            "got: {r_rec}"
+        );
+        let x_mic = find_substr_x(&b_rec, 11, "마이크 녹음").expect("mic record");
+        assert_eq!(b_rec[(x_mic, 11)].fg, Color::Rgb(0xc8, 0xc8, 0xc8));
+
+        // 3. MicMode::Transcribe Pending -> "마이크 전사…" (muted).
+        st.set_mic_state(MicMode::Transcribe, MicCaptionsState::Pending);
+        let (b_pend, r_pend) = status_row(&mut st, 80);
+        assert!(r_pend.contains("마이크 전사…"), "got: {r_pend}");
+        let x_pend = find_substr_x(&b_pend, 11, "마이크 전사…").expect("mic pending");
+        assert_eq!(b_pend[(x_pend, 11)].fg, Color::Rgb(0x8c, 0x8c, 0x8c));
+
+        // 4. MicMode::Transcribe Failed -> "마이크 전사 실패" (danger).
+        st.set_mic_state(
+            MicMode::Transcribe,
+            MicCaptionsState::Failed("실패".to_string()),
+        );
+        let (b_fail, r_fail) = status_row(&mut st, 80);
+        assert!(r_fail.contains("마이크 전사 실패"), "got: {r_fail}");
+        let x_fail = find_substr_x(&b_fail, 11, "마이크 전사 실패").expect("mic fail");
+        assert_eq!(b_fail[(x_fail, 11)].fg, Color::Rgb(0xf1, 0x4c, 0x4c));
+
+        // 5. RecordOnly + Transcribe -> "마이크 전사" (muted).
+        st.set_display_mode(DisplayMode::RecordOnly);
+        st.set_mic_state(MicMode::Transcribe, MicCaptionsState::Off);
+        let (b_ro, r_ro) = status_row(&mut st, 80);
+        assert!(
+            r_ro.contains("녹음만 · 마이크 전사 · 오늘 $0.03"),
+            "got: {r_ro}"
+        );
+        let x_ro = find_substr_x(&b_ro, 11, "마이크 전사").expect("mic ro");
+        assert_eq!(b_ro[(x_ro, 11)].fg, Color::Rgb(0x8c, 0x8c, 0x8c));
+
+        // 6. Dual-track recording status bar & shrink priority:
+        //    name -> mic level -> system level -> cost -> mic label; core & mode always stay.
+        st.set_display_mode(DisplayMode::Translate);
+        st.set_mic_state(MicMode::Transcribe, MicCaptionsState::On);
+        st.set_recording_badge(Some(RecordingBadge {
+            name: "회의-1125".to_string(),
+            elapsed_ms: 754_000,
+            level_bars: [0.3, 0.7, 0.2],
+            mic_level_bars: Some([0.2, 0.0, 0.0]),
+        }));
+
+        // Wide 90: everything fits including both meters and session name.
+        let (b_wide, r_wide) = status_row(&mut st, 90);
+        assert!(
+            r_wide.contains("● 00:12:34 상대 ▃▆▂ 나 ▂▁▁  회의-1125"),
+            "got: {r_wide}"
+        );
+        assert!(
+            r_wide.contains("번역 · 마이크 전사 · 오늘 $0.03"),
+            "got: {r_wide}"
+        );
+        let x_lbl = find_substr_x(&b_wide, 11, "상대").expect("상대 label");
+        assert_eq!(b_wide[(x_lbl, 11)].fg, Color::Rgb(0x8c, 0x8c, 0x8c));
+
+        // Width 64 (avail 62): dual meter(26) + 1 + right_full(31) = 58 -> name dropped/trimmed,
+        // dual meter + full right still present.
+        let (_, r_64) = status_row(&mut st, 64);
+        assert!(r_64.contains("● 00:12:34 상대 ▃▆▂ 나 ▂▁▁"), "got: {r_64}");
+        assert!(
+            r_64.contains("번역 · 마이크 전사 · 오늘 $0.03"),
+            "got: {r_64}"
+        );
+
+        // Width 52 (avail 50): dual meter doesn't fit with full right (58 > 50), single level
+        // (14 + 1 + 31 = 46 <= 50) fits -> mic level dropped, system level + full right kept.
+        let (_, r_52) = status_row(&mut st, 52);
+        assert!(r_52.contains("● 00:12:34 ▃▆▂"), "got: {r_52}");
+        assert!(!r_52.contains("나 ▂▁▁"), "got: {r_52}");
+        assert!(
+            r_52.contains("번역 · 마이크 전사 · 오늘 $0.03"),
+            "got: {r_52}"
+        );
+
+        // Width 44 (avail 42): single level doesn't fit (46 > 42), core(10)+1+right_full(31)=42 ->
+        // both levels dropped, core + full right kept.
+        let (_, r_44) = status_row(&mut st, 44);
+        assert!(r_44.contains("● 00:12:34"), "got: {r_44}");
+        assert!(!r_44.contains("▃▆▂"), "got: {r_44}");
+        assert!(
+            r_44.contains("번역 · 마이크 전사 · 오늘 $0.03"),
+            "got: {r_44}"
+        );
+
+        // Width 40 (avail 38): core(10)+1+right_full(31)=42 > 38, core(10)+1+mode_mic(18)=29 <= 38
+        // -> cost dropped, mic label kept!
+        let (_, r_40) = status_row(&mut st, 40);
+        assert!(r_40.contains("● 00:12:34"), "got: {r_40}");
+        assert!(r_40.contains("번역 · 마이크 전사"), "got: {r_40}");
+        assert!(!r_40.contains("$0.03"), "got: {r_40}");
+    }
+
+    #[test]
+    fn mu4_mu8_dialogue_layout_widths_40_80_120_right_edge_highlight_and_mic_off_equivalence() {
+        let mk_sp =
+            |id: u64, src: &str, ko: Option<&str>, state: EntryState, speaker: Option<Speaker>| {
+                LogEntry {
+                    id: SentenceId(id),
+                    at: Timestamp::from_millis(1_795_521_600_000 + (id as i64) * 1_000),
+                    source: src.to_string(),
+                    translation: ko.map(str::to_string),
+                    state,
+                    speaker,
+                }
+            };
+
+        // 1. Mic off / all speaker=None must render identically to classic non-dialogue path.
+        let mut st_classic = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+        st_classic.apply_update(UiUpdate::HistoryLoaded(vec![
+            mk_sp(1, "Past line.", Some("지난 문장."), EntryState::Done, None),
+            mk_sp(
+                2,
+                "Current line.",
+                Some("현재 문장."),
+                EntryState::Done,
+                None,
+            ),
+        ]));
+        let buf_classic = render_to_buffer(&mut st_classic, 80, 14);
+        assert_no_dim_and_no_bg(&buf_classic);
+        // Content starts at x=2 (left edge) with no right-aligned shift.
+        let (x_cur, _) = (0..buf_classic.area.height)
+            .find_map(|y| find_substr_x(&buf_classic, y, "현재 문장.").map(|x| (x, y)))
+            .expect("classic current");
+        assert_eq!(x_cur, 2);
+
+        // 2. Dialogue layout with Them, Me (with & without translation), Unknown, and Me as newest.
+        let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+        st.set_mic_state(MicMode::Transcribe, MicCaptionsState::On);
+        st.apply_update(UiUpdate::HistoryLoaded(vec![
+            mk_sp(
+                1,
+                "Hey, welcome back.",
+                Some("안녕, 다시 온 걸 환영해."),
+                EntryState::Done,
+                Some(Speaker::Them),
+            ),
+            mk_sp(
+                2,
+                "I finished the game, 한글 mixed.",
+                Some("게임 다 깼어."),
+                EntryState::Done,
+                Some(Speaker::Me),
+            ),
+            mk_sp(
+                3,
+                "Too easy? I died ten times.",
+                Some("너무 쉽다고? 열 번 죽었는데."),
+                EntryState::Done,
+                Some(Speaker::Unknown),
+            ),
+            mk_sp(
+                4,
+                "Maybe you just need a better build.",
+                None,
+                EntryState::Done,
+                Some(Speaker::Me),
+            ),
+        ]));
+
+        for w in [40u16, 80, 120] {
+            let buf = render_to_buffer(&mut st, w, 24);
+            assert_no_dim_and_no_bg(&buf);
+            assert_no_background_colors(&buf);
+
+            // Content interior is x = 2 .. (w - 2), so rightmost content cell is `w - 3`.
+            let right_edge_x = w - 2;
+
+            // Find highlighted last non-Me entry (id=3, Unknown) and trailing newest Me entry (id=4).
+            let (x_unk, y_unk) = (1..22u16)
+                .find_map(|y| find_substr_x(&buf, y, "너무 쉽다고?").map(|x| (x, y)))
+                .unwrap_or_else(|| {
+                    panic!("missing Unknown entry at w={w}:\n{}", buffer_to_text(&buf))
+                });
+            let (x_me4, y_me4) = (1..22u16)
+                .find_map(|y| find_substr_x(&buf, y, "Maybe you").map(|x| (x, y)))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing newest Me entry at w={w}:\n{}",
+                        buffer_to_text(&buf)
+                    )
+                });
+
+            // Chronological order: Unknown(3) MUST appear above Me(4).
+            assert!(y_unk < y_me4, "expected chronological order at w={w}");
+
+            // Highlight: Unknown(3) Korean is primary + BOLD; left-aligned at x=2.
+            assert_eq!(x_unk, 2);
+            assert_eq!(buf[(x_unk, y_unk)].fg, Color::Rgb(0xff, 0xff, 0xff));
+            assert!(buf[(x_unk, y_unk)].modifier.contains(Modifier::BOLD));
+
+            // Newest Me(4): body (NOT primary, NOT bold), and touches exact right edge!
+            assert_eq!(buf[(x_me4, y_me4)].fg, Color::Rgb(0xc8, 0xc8, 0xc8));
+            assert!(!buf[(x_me4, y_me4)].modifier.contains(Modifier::BOLD));
+            // Check the last non-space cell on y_me4 reaches right_edge_x - 1 (exact right flush).
+            let mut last_used_end = 0u16;
+            let mut cx = 2u16;
+            while cx < right_edge_x {
+                let sym = buf[(cx, y_me4)].symbol();
+                let cw = display_width(sym).max(1) as u16;
+                if sym != " " {
+                    last_used_end = cx + cw;
+                }
+                cx += cw;
+            }
+            assert_eq!(
+                last_used_end,
+                right_edge_x,
+                "Me line must touch exact right content edge at w={w}:\n{}",
+                buffer_to_text(&buf)
+            );
+
+            // Me(2) with translate_me Korean: English on top (body) and Korean below (muted),
+            // both flush right to `right_edge_x`.
+            if let Some((x_me2_ko, y_me2_ko)) =
+                (1..22u16).find_map(|y| find_substr_x(&buf, y, "게임 다 깼어.").map(|x| (x, y)))
+            {
+                assert_eq!(buf[(x_me2_ko, y_me2_ko)].fg, Color::Rgb(0x8c, 0x8c, 0x8c));
+                assert!(!buf[(x_me2_ko, y_me2_ko)].modifier.contains(Modifier::BOLD));
+                let ko_w = display_width("게임 다 깼어.") as u16;
+                assert_eq!(x_me2_ko + ko_w, right_edge_x);
+            }
+        }
+
+        // 3. Narrow frameless layout (38x12): keeps right alignment at 100% width with zero bg.
+        let buf_narrow = render_to_buffer(&mut st, 38, 12);
+        assert_no_background_colors(&buf_narrow);
+        let (_, y_me_n) = (0..10u16)
+            .find_map(|y| find_substr_x(&buf_narrow, y, "Maybe you").map(|x| (x, y)))
+            .expect("Me in narrow layout");
+        let mut last_end_n = 0u16;
+        let mut cx = 1u16;
+        while cx < 37 {
+            let sym = buf_narrow[(cx, y_me_n)].symbol();
+            let cw = display_width(sym).max(1) as u16;
+            if sym != " " {
+                last_end_n = cx + cw;
+            }
+            cx += cw;
+        }
+        assert_eq!(last_end_n, 37, "narrow Me line must touch right edge");
+    }
+
+    #[test]
+    fn mu5_player_dialogue_layout_and_full_width_selected_background() {
+        use crate::fake_backend::FakeSessionBackend;
+        use rtt_session_core::{SessionBackend, SessionCommand, SessionId};
+
+        let mut backend = FakeSessionBackend::new_dialogue_demo(MicMode::Transcribe);
+        let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+        let _ = st.apply_session_updates(backend.snapshot());
+        let _ = st.apply_session_updates(backend.handle(SessionCommand::OpenSession(SessionId(
+            "20261126-dialogue".to_string(),
+        ))));
+        // Seek to line 4 (Me, newest line) -> playback highlights last non-Me line 3 (Them), NOT Me!
+        let _ = st.apply_session_updates(backend.handle(SessionCommand::SeekToLine(4)));
+
+        let buf = render_to_buffer(&mut st, 80, 22);
+        let (x_them, y_them) = (1..20u16)
+            .find_map(|y| find_substr_x(&buf, y, "너무 쉽다고?").map(|x| (x, y)))
+            .expect("Them line in player");
+        assert_eq!(x_them, 2);
+        assert_eq!(buf[(x_them, y_them)].fg, Color::Rgb(0xff, 0xff, 0xff));
+        assert!(buf[(x_them, y_them)].modifier.contains(Modifier::BOLD));
+
+        let (x_me, y_me) = (1..20u16)
+            .find_map(|y| find_substr_x(&buf, y, "Maybe you just need").map(|x| (x, y)))
+            .expect("Me line in player");
+        assert!(x_me > 2, "Me line must be right-aligned in player");
+        assert_eq!(buf[(x_me, y_me)].fg, Color::Rgb(0xc8, 0xc8, 0xc8));
+        assert!(!buf[(x_me, y_me)].modifier.contains(Modifier::BOLD));
+
+        // Manually select Me line (index 4 -> Up then Down disables follow and selects line 4).
+        let t0 = Instant::now();
+        let _ = st.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), t0);
+        let _ = st.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), t0);
+        let buf_sel = render_to_buffer(&mut st, 80, 22);
+        let (_, y_sel_me) = (1..20u16)
+            .find_map(|y| find_substr_x(&buf_sel, y, "Maybe you just need").map(|x| (x, y)))
+            .expect("selected Me line");
+
+        // MU-5: selected background must cover the FULL content width (x = 2..78) of the Me row!
+        for x in 2..78u16 {
+            assert_eq!(
+                buf_sel[(x, y_sel_me)].bg,
+                Color::Rgb(0x37, 0x37, 0x3d),
+                "expected full-width selected bg at ({x}, {y_sel_me})"
             );
         }
     }

@@ -1,6 +1,75 @@
-//! Unicode display-width text wrapping and truncation helpers (docs/tui-plan.md 3.3).
+//! Unicode display-width text wrapping, truncation, and dialogue alignment helpers
+//! (docs/tui-plan.md 3.3, docs/mic-plan.md MU-4 / M4a).
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// Content width below which dialogue items use 100% of available width instead of 80% (MU-4).
+pub const DIALOGUE_NARROW_THRESHOLD: usize = 40;
+
+/// Minimum dialogue item width (cells) when `content_width >= DIALOGUE_NARROW_THRESHOLD` (MU-4).
+pub const DIALOGUE_MIN_ITEM_WIDTH: usize = 30;
+
+/// A single wrapped line positioned horizontally within a content region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlignedLine {
+    /// Wrapped text fitting within the target item width.
+    pub text: String,
+    /// Horizontal cell offset from the left edge of the content region.
+    pub x_offset: usize,
+    /// Terminal cell display width of `text`.
+    pub width: usize,
+}
+
+/// Computes the maximum wrapping width for a single dialogue entry given `content_width` (MU-4):
+/// - If `content_width < 40`, uses 100% (`content_width`).
+/// - Otherwise uses `floor(content_width * 0.8)`, clamped to `[30, content_width]`.
+#[must_use]
+pub const fn dialogue_item_width(content_width: usize) -> usize {
+    if content_width < DIALOGUE_NARROW_THRESHOLD {
+        content_width
+    } else {
+        let eighty_pct = content_width.saturating_mul(80) / 100;
+        let clamped_min = if eighty_pct < DIALOGUE_MIN_ITEM_WIDTH {
+            DIALOGUE_MIN_ITEM_WIDTH
+        } else {
+            eighty_pct
+        };
+        if clamped_min > content_width {
+            content_width
+        } else {
+            clamped_min
+        }
+    }
+}
+
+/// Computes the left-edge horizontal cell offset so a line of `line_width` cells ends flush
+/// against the right edge of `content_width`.
+#[must_use]
+pub const fn right_align_offset(line_width: usize, content_width: usize) -> usize {
+    content_width.saturating_sub(line_width)
+}
+
+/// Wraps `text` to [`dialogue_item_width(content_width)`] and positions every resulting line
+/// flush against the right edge of `content_width` (2-cell Hangul width aware, MU-4 / M4a).
+#[must_use]
+pub fn wrap_right_aligned(text: &str, content_width: usize) -> Vec<AlignedLine> {
+    if content_width == 0 || text.is_empty() {
+        return Vec::new();
+    }
+    let item_width = dialogue_item_width(content_width);
+    wrap_text(text, item_width)
+        .into_iter()
+        .map(|line| {
+            let width = display_width(&line);
+            let x_offset = right_align_offset(width, content_width);
+            AlignedLine {
+                text: line,
+                x_offset,
+                width,
+            }
+        })
+        .collect()
+}
 
 /// Returns the terminal cell display width of `text`.
 #[must_use]
@@ -261,5 +330,64 @@ mod tests {
 
         assert_eq!(middle_truncate_path(path, 0), "");
         assert!(display_width(&middle_truncate_path(path, 3)) <= 3);
+    }
+
+    #[test]
+    fn m4a_dialogue_item_width_follows_80_pct_min_30_and_100_pct_below_40() {
+        assert_eq!(dialogue_item_width(0), 0);
+        assert_eq!(dialogue_item_width(1), 1);
+        assert_eq!(dialogue_item_width(20), 20);
+        assert_eq!(dialogue_item_width(30), 30);
+        assert_eq!(dialogue_item_width(39), 39);
+        assert_eq!(dialogue_item_width(40), 32);
+        assert_eq!(dialogue_item_width(41), 32);
+        assert_eq!(dialogue_item_width(60), 48);
+        assert_eq!(dialogue_item_width(80), 64);
+        assert_eq!(dialogue_item_width(120), 96);
+    }
+
+    #[test]
+    fn m4a_wrap_right_aligned_korean_english_mixed_touches_exact_right_edge() {
+        let samples = [
+            "Maybe you just need a better build.",
+            "한글 문장이 오른쪽 끝에 정확히 붙어서 줄바꿈되는지 확인합니다.",
+            "Honestly I liked it, 근데 last boss가 너무 쉬웠어! 12345",
+            "가나다라마바사아자차카타파하ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        ];
+
+        for content_w in [20usize, 36, 39, 40, 80, 120] {
+            let max_item_w = dialogue_item_width(content_w);
+            for sample in samples {
+                let lines = wrap_right_aligned(sample, content_w);
+                assert!(!lines.is_empty(), "empty lines for width={content_w}");
+
+                let rejoined: String = lines.iter().map(|l| l.text.as_str()).collect();
+                assert_eq!(
+                    non_ws(&rejoined),
+                    non_ws(sample),
+                    "dropped characters for width={content_w}, sample={sample:?}"
+                );
+
+                for line in &lines {
+                    let measured = display_width(&line.text);
+                    assert_eq!(line.width, measured);
+                    assert!(
+                        measured <= max_item_w,
+                        "line {:?} width {measured} exceeded item_width {max_item_w} (content_w={content_w})",
+                        line.text
+                    );
+                    assert_eq!(
+                        line.x_offset + measured,
+                        content_w,
+                        "line {:?} must end flush at content_w={content_w} (x_offset={}, width={measured})",
+                        line.text,
+                        line.x_offset
+                    );
+                }
+            }
+        }
+
+        assert!(wrap_right_aligned("hello", 0).is_empty());
+        assert!(wrap_right_aligned("", 80).is_empty());
     }
 }

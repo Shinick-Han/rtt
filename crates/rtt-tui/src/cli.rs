@@ -1,16 +1,16 @@
-//! Command-line argument parsing for `rtt-tui` (docs/session-plan.md U-10).
+//! Command-line argument parsing for `rtt-tui` (docs/session-plan.md U-10, docs/mic-plan.md MU-6).
 //!
 //! Supported invocation forms:
-//! - `rtt-tui [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate]`
-//! - `rtt-tui [--theme ...] [--mode ...] play <file>`
+//! - `rtt-tui [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe]`
+//! - `rtt-tui [--theme ...] [--mode ...] [--mic ...] play <file>`
 
 use std::path::PathBuf;
 
-use rtt_session_core::WorkMode;
+use rtt_session_core::{MicMode, WorkMode};
 
 use crate::theme::ThemeChoice;
 
-/// Parsed CLI options for launching `rtt-tui` (U-10).
+/// Parsed CLI options for launching `rtt-tui` (U-10, MU-6).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CliArgs {
     /// Requested theme choice (`--theme auto|dark|light|plain`).
@@ -18,12 +18,14 @@ pub struct CliArgs {
     /// Optional operating mode override (`--mode record-only|transcribe|translate`).
     /// When `None`, falls back to `default_mode` in `tui.json`.
     pub mode: Option<WorkMode>,
+    /// Optional microphone mode override (`--mic off|record|transcribe`, MU-6).
+    /// When `None`, falls back to `default_mic` in `tui.json`.
+    pub mic: Option<MicMode>,
     /// Optional audio file path to open immediately in the player (`play <file>`).
     pub play_file: Option<PathBuf>,
 }
 
-const USAGE: &str =
-    "사용법: rtt-tui [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [play <파일>]";
+const USAGE: &str = "사용법: rtt-tui [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [play <파일>]";
 
 /// Parses `rtt-tui` command-line arguments (excluding `argv[0]`).
 pub fn parse_cli_args<I, S>(args: I) -> Result<CliArgs, String>
@@ -52,6 +54,13 @@ where
             out.mode = Some(parse_work_mode(val.as_ref())?);
         } else if let Some(val) = s.strip_prefix("--mode=") {
             out.mode = Some(parse_work_mode(val)?);
+        } else if s == "--mic" {
+            let Some(val) = it.next() else {
+                return Err("--mic 값이 필요합니다 (허용: off, record, transcribe)".to_string());
+            };
+            out.mic = Some(parse_mic_mode(val.as_ref())?);
+        } else if let Some(val) = s.strip_prefix("--mic=") {
+            out.mic = Some(parse_mic_mode(val)?);
         } else if s == "play" {
             if out.play_file.is_some() {
                 return Err(format!("play 인자가 중복되었습니다 ({USAGE})"));
@@ -78,6 +87,11 @@ fn parse_work_mode(raw: &str) -> Result<WorkMode, String> {
     })
 }
 
+fn parse_mic_mode(raw: &str) -> Result<MicMode, String> {
+    MicMode::parse(raw.trim())
+        .ok_or_else(|| format!("알 수 없는 --mic 값: {raw} (허용: off, record, transcribe)"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,6 +113,7 @@ mod tests {
             Ok(CliArgs {
                 theme: ThemeChoice::Dark,
                 mode: Some(WorkMode::RecordOnly),
+                mic: None,
                 play_file: Some(PathBuf::from("C:\\audio\\회의 녹음.flac")),
             })
         );
@@ -109,6 +124,7 @@ mod tests {
             Ok(CliArgs {
                 theme: ThemeChoice::Light,
                 mode: Some(WorkMode::Transcribe),
+                mic: None,
                 play_file: Some(PathBuf::from("sample.wav")),
             })
         );
@@ -117,6 +133,24 @@ mod tests {
             parse_cli_args(["--mode", "translate"]).map(|c| c.mode),
             Ok(Some(WorkMode::Translate))
         );
+    }
+
+    #[test]
+    fn mu6_parses_mic_flag_and_rejects_invalid_values() {
+        assert_eq!(
+            parse_cli_args(["--mic", "off"]).map(|c| c.mic),
+            Ok(Some(MicMode::Off))
+        );
+        assert_eq!(
+            parse_cli_args(["--mic", "record"]).map(|c| c.mic),
+            Ok(Some(MicMode::Record))
+        );
+        assert_eq!(
+            parse_cli_args(["--mic=transcribe", "--mode=translate"]).map(|c| (c.mic, c.mode)),
+            Ok((Some(MicMode::Transcribe), Some(WorkMode::Translate)))
+        );
+        assert!(parse_cli_args(["--mic"]).is_err());
+        assert!(parse_cli_args(["--mic", "both"]).is_err());
     }
 
     #[test]

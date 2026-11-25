@@ -18,8 +18,8 @@ use rtt_runtime::assembly::{prepare_assembly, AssembledRuntime};
 use rtt_runtime::SharedEngineGate;
 use rtt_session::{load_tui_config, SessionController, SessionControllerConfig};
 use rtt_session_core::{
-    EngineGate, Player, PlayerStatus, Recorder, RecordingStatus, SessionBackend, SessionCommand,
-    SessionUpdate, WorkMode,
+    EngineGate, MicMode, Player, PlayerStatus, Recorder, RecordingStatus, SessionBackend,
+    SessionCommand, SessionUpdate, WorkMode,
 };
 use rtt_uicommon::clipboard::copy_text_to_clipboard;
 use rtt_uicommon::format::current_local_offset;
@@ -65,6 +65,10 @@ impl SessionBackend for NoopSessionBackend {
     fn snapshot(&self) -> Vec<SessionUpdate> {
         vec![
             SessionUpdate::Mode(WorkMode::Translate),
+            SessionUpdate::Mic {
+                mode: MicMode::Off,
+                captions: rtt_session_core::MicCaptionsState::Off,
+            },
             SessionUpdate::Recording(RecordingStatus::Idle),
             SessionUpdate::List(Vec::new()),
             SessionUpdate::Player(PlayerStatus::Closed),
@@ -145,13 +149,15 @@ impl Default for TuiOptions {
     }
 }
 
-/// High-level launch options resolved from CLI arguments for [`run_tui_app`] (U-10).
+/// High-level launch options resolved from CLI arguments for [`run_tui_app`] (U-10, MU-6).
 #[derive(Debug, Clone, Default)]
 pub struct TuiLaunchConfig {
     /// Resolved color theme palette.
     pub theme: Theme,
     /// Optional operating mode override (`--mode`); falls back to `tui.json`'s `default_mode`.
     pub mode_override: Option<WorkMode>,
+    /// Optional microphone mode override (`--mic`, MU-6); falls back to `tui.json`'s `default_mic`.
+    pub mic_override: Option<MicMode>,
     /// Optional audio file path to open immediately in the player (`play <file>`).
     pub play_file: Option<PathBuf>,
 }
@@ -547,7 +553,7 @@ pub fn run_tui_app(
     make_caption_source: impl Fn(&Config) -> Box<dyn CaptionSource> + Send + 'static,
 ) -> Result<(), TuiError> {
     let mut assembly_cfg = prepare_assembly(data_dir, key_source);
-    let prepared = prepare_tui_session(
+    let mut prepared = prepare_tui_session(
         data_dir,
         launch.mode_override,
         launch.play_file,
@@ -555,6 +561,10 @@ pub fn run_tui_app(
         Box::new(RodioPlayer::new()),
         Arc::new(SystemClock),
     );
+    if let Some(mic_mode) = launch.mic_override {
+        let mic_updates = prepared.controller.handle(SessionCommand::SetMic(mic_mode));
+        prepared.initial_session_updates.extend(mic_updates);
+    }
     assembly_cfg.startup_notices.extend(prepared.config_notices);
 
     let caption_cfg = assembly_cfg.config.clone();

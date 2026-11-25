@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Offline interactive demo for `rtt-tui` (docs/tui-plan.md 3.8).
+//! Offline interactive demo for `rtt-tui` (docs/tui-plan.md 3.8, docs/mic-plan.md MU-9).
 //!
-//! Runs without Live Captions, network access, or data directory writes.
-//! Uses synthetic sentences that open, receive partial translations, close, include one
-//! translation failure, and respond to `r` with three synthetic reply suggestions.
+//! Runs without Live Captions, microphone, speaker, network access, or data directory writes.
+//! Supports `--theme auto|dark|light|plain`, `--mic off|record|transcribe` (default `transcribe`
+//! so dialogue left/right layout is immediately visible), `--recording` (starts with dual-track
+//! recording status bar active), and `--exit-after-ms <ms>`.
 
 use std::process::ExitCode;
 use std::sync::mpsc;
@@ -13,8 +14,9 @@ use std::time::Duration;
 
 use rtt_core::{
     EntryState, LogEntry, ReplyOutput, ReplyPair, ReplySet, ReplyState, SentenceId, SourceStatus,
-    StatsSnapshot, StopToken, Timestamp, UiCommand, UiSink, UiUpdate, Usage,
+    Speaker, StatsSnapshot, StopToken, Timestamp, UiCommand, UiSink, UiUpdate, Usage,
 };
+use rtt_session_core::{MicMode, SessionBackend, SessionCommand};
 use rtt_tui::{
     is_stdout_terminal, parse_theme_from_args, resolve_theme, run_tui_loop_with_backend,
     FakeSessionBackend, TuiOptions, TuiSink,
@@ -25,42 +27,118 @@ struct ScriptStep {
     ko_partial: &'static str,
     source_final: &'static str,
     ko_final: Option<&'static str>,
+    speaker: Option<Speaker>,
 }
 
-const SYNTHETIC_SCRIPT: &[ScriptStep] = &[
+const DIALOGUE_SCRIPT: &[ScriptStep] = &[
+    ScriptStep {
+        source_partial: "Anyway, are you joining the tournament",
+        ko_partial: "아무튼 다음 주 금요일 대회에",
+        source_final: "Anyway, are you joining the tournament next Friday?",
+        ko_final: Some("아무튼 다음 주 금요일 대회에 참가할 거야?"),
+        speaker: Some(Speaker::Them),
+    },
+    ScriptStep {
+        source_partial: "I want to, but I need to check",
+        ko_partial: "",
+        source_final: "I want to, but I need to check my work schedule first.",
+        ko_final: None,
+        speaker: Some(Speaker::Me),
+    },
+    ScriptStep {
+        source_partial: "No pressure, we can always find another",
+        ko_partial: "부담 갖지 마, 안 되면 다른 사람",
+        source_final: "No pressure, we can always find another player if you can't make it.",
+        ko_final: Some("부담 갖지 마, 안 되면 다른 사람을 찾으면 되니까."),
+        speaker: Some(Speaker::Unknown),
+    },
+    ScriptStep {
+        source_partial: "Let me get back to you by",
+        ko_partial: "",
+        source_final: "Let me get back to you by Wednesday.",
+        ko_final: None,
+        speaker: Some(Speaker::Me),
+    },
+];
+
+const CLASSIC_SCRIPT: &[ScriptStep] = &[
     ScriptStep {
         source_partial: "Are we still testing the new terminal",
         ko_partial: "새 터미널 화면을 아직 테스트하는",
         source_final: "Are we still testing the new terminal interface today?",
         ko_final: Some("오늘 새 터미널 화면을 계속 테스트할 예정이야?"),
+        speaker: None,
     },
     ScriptStep {
         source_partial: "Yes, the text wrapping handles Korean and",
         ko_partial: "응, 줄바꿈이 한글이랑 영어를",
         source_final: "Yes, the text wrapping handles Korean and English smoothly.",
         ko_final: Some("응, 줄바꿈이 한글이랑 영어를 자연스럽게 처리해."),
+        speaker: None,
     },
     ScriptStep {
         source_partial: "This line simulates a temporary translation",
         ko_partial: "이 줄은 일시적인 번역 오류를",
         source_final: "This line simulates a temporary translation failure.",
         ko_final: None,
+        speaker: None,
     },
     ScriptStep {
         source_partial: "Good thing the next sentence recovers right",
         ko_partial: "다행히 다음 문장은 바로 다시",
         source_final: "Good thing the next sentence recovers right away.",
         ko_final: Some("다행히 다음 문장은 바로 정상으로 돌아오네."),
-    },
-    ScriptStep {
-        source_partial: "Press r anytime if you want three quick",
-        ko_partial: "빠른 답변 세 개가 필요하면 언제든 r을",
-        source_final: "Press r anytime if you want three quick reply ideas.",
-        ko_final: Some("빠른 답변 세 개가 필요하면 언제든 r을 눌러 봐."),
+        speaker: None,
     },
 ];
 
-fn initial_entries(base_ms: i64) -> Vec<LogEntry> {
+/// Dialogue initial entries mixing Them, Me, and Unknown, with Me as the newest entry (MU-9).
+fn initial_dialogue_entries(base_ms: i64) -> Vec<LogEntry> {
+    vec![
+        LogEntry {
+            id: SentenceId(1),
+            at: Timestamp::from_millis(base_ms),
+            source: "Hey, welcome back to the stream. How was your weekend?".to_string(),
+            translation: Some("안녕, 방송에 다시 온 걸 환영해. 주말은 어땠어?".to_string()),
+            state: EntryState::Done,
+            speaker: Some(Speaker::Them),
+        },
+        LogEntry {
+            id: SentenceId(2),
+            at: Timestamp::from_millis(base_ms + 2_000),
+            source: "It was pretty good. I finally finished that new game.".to_string(),
+            translation: None,
+            state: EntryState::Done,
+            speaker: Some(Speaker::Me),
+        },
+        LogEntry {
+            id: SentenceId(3),
+            at: Timestamp::from_millis(base_ms + 4_000),
+            source: "I heard the ending is kind of controversial. What did you think?".to_string(),
+            translation: Some("엔딩이 좀 호불호가 갈린다던데, 너는 어땠어?".to_string()),
+            state: EntryState::Done,
+            speaker: Some(Speaker::Unknown),
+        },
+        LogEntry {
+            id: SentenceId(4),
+            at: Timestamp::from_millis(base_ms + 6_000),
+            source: "Too easy? I died like ten times on that boss.".to_string(),
+            translation: Some("너무 쉽다고? 난 그 보스에서 열 번은 죽었는데.".to_string()),
+            state: EntryState::Done,
+            speaker: Some(Speaker::Them),
+        },
+        LogEntry {
+            id: SentenceId(5),
+            at: Timestamp::from_millis(base_ms + 8_000),
+            source: "Maybe you just need a better build.".to_string(),
+            translation: None,
+            state: EntryState::Done,
+            speaker: Some(Speaker::Me),
+        },
+    ]
+}
+
+fn initial_classic_entries(base_ms: i64) -> Vec<LogEntry> {
     vec![
         LogEntry {
             id: SentenceId(1),
@@ -95,20 +173,20 @@ fn synthetic_replies() -> ReplyOutput {
     ReplyOutput {
         raw: "raw".to_string(),
         parsed: Some(ReplySet {
-            target_en: "Press r anytime if you want three quick reply ideas.".to_string(),
-            target_ko: "빠른 답변 세 개가 필요하면 언제든 r을 눌러 봐.".to_string(),
+            target_en: "Too easy? I died like ten times on that boss.".to_string(),
+            target_ko: "너무 쉽다고? 난 그 보스에서 열 번은 죽었는데.".to_string(),
             replies: vec![
                 ReplyPair {
-                    en: "Looks clean and easy to read in the terminal.".to_string(),
-                    ko: "터미널에서 깔끔하고 읽기 편하네.".to_string(),
+                    en: "Try upgrading your shield before phase two.".to_string(),
+                    ko: "2페이즈 들어가기 전에 방패부터 강화해 봐.".to_string(),
                 },
                 ReplyPair {
-                    en: "Nice, I will test copying a reply with the number keys.".to_string(),
-                    ko: "좋아, 숫자 키로 답변 복사하는 것도 확인해 볼게.".to_string(),
+                    en: "Happy to co-op if you want to run it again tonight.".to_string(),
+                    ko: "오늘 밤에 다시 도전할 거면 같이 해 줄 수 있어.".to_string(),
                 },
                 ReplyPair {
-                    en: "Let us check the scroll behavior while new lines come in.".to_string(),
-                    ko: "새 줄이 들어오는 동안 스크롤 동작도 확인해 보자.".to_string(),
+                    en: "Honestly that boss caught me off guard the first time too.".to_string(),
+                    ko: "솔직히 나도 처음엔 그 보스한테 꽤 당황했어.".to_string(),
                 },
             ],
         }),
@@ -121,14 +199,46 @@ fn synthetic_replies() -> ReplyOutput {
     }
 }
 
-fn parse_exit_after_ms() -> Option<u64> {
-    let mut it = std::env::args().skip(1);
-    while let Some(arg) = it.next() {
+struct DemoFlags {
+    exit_after_ms: Option<u64>,
+    mic_mode: MicMode,
+    start_recording: bool,
+    static_scene: bool,
+}
+
+fn parse_demo_flags(args: &[String]) -> Result<DemoFlags, String> {
+    let mut flags = DemoFlags {
+        exit_after_ms: None,
+        mic_mode: MicMode::Transcribe,
+        start_recording: false,
+        static_scene: false,
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
         if arg == "--exit-after-ms" {
-            return it.next().and_then(|v| v.parse::<u64>().ok());
+            if let Some(v) = args.get(i + 1) {
+                flags.exit_after_ms = v.parse::<u64>().ok();
+                i += 1;
+            }
+        } else if arg == "--mic" {
+            let Some(v) = args.get(i + 1) else {
+                return Err("--mic 값이 필요합니다 (허용: off, record, transcribe)".to_string());
+            };
+            flags.mic_mode =
+                MicMode::parse(v.trim()).ok_or_else(|| format!("알 수 없는 --mic 값: {v}"))?;
+            i += 1;
+        } else if let Some(v) = arg.strip_prefix("--mic=") {
+            flags.mic_mode =
+                MicMode::parse(v.trim()).ok_or_else(|| format!("알 수 없는 --mic 값: {v}"))?;
+        } else if arg == "--recording" {
+            flags.start_recording = true;
+        } else if arg == "--static" {
+            flags.static_scene = true;
         }
+        i += 1;
     }
-    None
+    Ok(flags)
 }
 
 fn sleep_interruptible(stop: &StopToken, total_ms: u64) -> bool {
@@ -153,6 +263,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let flags = match parse_demo_flags(&args) {
+        Ok(f) => f,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     if !is_stdout_terminal() {
         eprintln!("표준 출력이 터미널이 아닙니다. 터미널에서 실행해 주세요.");
@@ -162,13 +279,11 @@ fn main() -> ExitCode {
     let resolution = resolve_theme(theme_choice);
     resolution.log_info();
 
-    let exit_after_ms = parse_exit_after_ms();
     let stop = StopToken::new();
     let (sink, updates_rx) = TuiSink::channel();
     let (cmd_tx, cmd_rx) = mpsc::channel::<UiCommand>();
 
-    // Optional timed exit thread for automated console benchmarks.
-    let timer_handle = exit_after_ms.map(|ms| {
+    let timer_handle = flags.exit_after_ms.map(|ms| {
         let timer_stop = stop.clone();
         thread::spawn(move || {
             if sleep_interruptible(&timer_stop, ms) {
@@ -177,7 +292,6 @@ fn main() -> ExitCode {
         })
     });
 
-    // Reply responder thread: responds to `r` with Generating -> 3 synthetic replies.
     let reply_sink = sink.clone();
     let reply_stop = stop.clone();
     let reply_handle = thread::spawn(move || {
@@ -201,13 +315,20 @@ fn main() -> ExitCode {
         }
     });
 
-    // Synthetic caption feeder thread.
+    let dialogue_scene = flags.mic_mode.captions();
+    let static_scene = flags.static_scene;
     let feed_sink = sink.clone();
     let feed_stop = stop.clone();
     let feed_handle = thread::spawn(move || {
         let base_ms = Timestamp::now_utc().as_millis();
         feed_sink.send(UiUpdate::Source(SourceStatus::Ready));
-        feed_sink.send(UiUpdate::HistoryLoaded(initial_entries(base_ms)));
+        let initial = if dialogue_scene {
+            initial_dialogue_entries(base_ms)
+        } else {
+            initial_classic_entries(base_ms)
+        };
+        let mut next_id = (initial.len() as u64) + 1;
+        feed_sink.send(UiUpdate::HistoryLoaded(initial));
 
         let mut stats = StatsSnapshot {
             session_usd: 0.004,
@@ -222,49 +343,62 @@ fn main() -> ExitCode {
         };
         feed_sink.send(UiUpdate::Stats(stats.clone()));
 
-        let mut next_id = 4u64;
+        if static_scene {
+            return;
+        }
+
+        let script = if dialogue_scene {
+            DIALOGUE_SCRIPT
+        } else {
+            CLASSIC_SCRIPT
+        };
         let mut step_idx = 0usize;
 
+        // Pause briefly so the initial dialogue scene (with Me as newest) is clearly visible.
+        if !sleep_interruptible(&feed_stop, 2_500) {
+            return;
+        }
+
         while !feed_stop.is_stopped() {
-            let step = &SYNTHETIC_SCRIPT[step_idx % SYNTHETIC_SCRIPT.len()];
+            let step = &script[step_idx % script.len()];
             let id = SentenceId(next_id);
             let ts = Timestamp::now_utc();
 
-            // 1. Open (no translation yet)
             feed_sink.send(UiUpdate::EntryUpsert(LogEntry {
                 id,
                 at: ts,
                 source: step.source_partial.to_string(),
                 translation: None,
                 state: EntryState::Open,
-                speaker: None,
+                speaker: step.speaker,
             }));
             if !sleep_interruptible(&feed_stop, 800) {
                 break;
             }
 
-            // 2. Translating (partial translation)
-            feed_sink.send(UiUpdate::EntryUpsert(LogEntry {
-                id,
-                at: ts,
-                source: step.source_partial.to_string(),
-                translation: Some(step.ko_partial.to_string()),
-                state: EntryState::Translating,
-                speaker: None,
-            }));
-            if !sleep_interruptible(&feed_stop, 900) {
-                break;
+            if !step.ko_partial.is_empty() {
+                feed_sink.send(UiUpdate::EntryUpsert(LogEntry {
+                    id,
+                    at: ts,
+                    source: step.source_partial.to_string(),
+                    translation: Some(step.ko_partial.to_string()),
+                    state: EntryState::Translating,
+                    speaker: step.speaker,
+                }));
+                if !sleep_interruptible(&feed_stop, 900) {
+                    break;
+                }
             }
 
-            // 3. Closed (Done or Failed)
-            let (final_state, final_ko) = match step.ko_final {
-                Some(ko) => {
+            let (final_state, final_ko) = match (step.speaker, step.ko_final) {
+                (Some(Speaker::Me), None) => (EntryState::Done, None),
+                (_, Some(ko)) => {
                     stats.translate_calls = stats.translate_calls.saturating_add(1);
                     stats.today_usd += 0.001;
                     stats.session_usd += 0.001;
                     (EntryState::Done, Some(ko.to_string()))
                 }
-                None => {
+                (_, None) => {
                     stats.errors = stats.errors.saturating_add(1);
                     (EntryState::Failed, None)
                 }
@@ -275,18 +409,36 @@ fn main() -> ExitCode {
                 source: step.source_final.to_string(),
                 translation: final_ko,
                 state: final_state,
-                speaker: None,
+                speaker: step.speaker,
             }));
             feed_sink.send(UiUpdate::Stats(stats.clone()));
 
             next_id = next_id.saturating_add(1);
             step_idx = step_idx.wrapping_add(1);
 
-            if !sleep_interruptible(&feed_stop, 1_500) {
+            if !sleep_interruptible(&feed_stop, 1_800) {
                 break;
             }
         }
     });
+
+    let mut backend = if dialogue_scene {
+        FakeSessionBackend::new_dialogue_demo(flags.mic_mode)
+    } else {
+        let mut b = FakeSessionBackend::new_demo();
+        if flags.mic_mode != MicMode::Off {
+            let _ = b.handle(SessionCommand::SetMic(flags.mic_mode));
+        }
+        b
+    };
+    let initial_session_updates = if flags.start_recording {
+        let mut u = backend.handle(SessionCommand::ToggleRecording);
+        u.extend(backend.tick());
+        u.extend(backend.tick());
+        u
+    } else {
+        Vec::new()
+    };
 
     let cmd_stop = stop.clone();
     let options = TuiOptions {
@@ -296,7 +448,7 @@ fn main() -> ExitCode {
         theme: resolution.theme,
         sessions_dir_display: "C:\\Users\\demo\\Documents\\RTT (시연)".to_string(),
         last_open_dir: None,
-        initial_session_updates: Vec::new(),
+        initial_session_updates,
     };
 
     let result = run_tui_loop_with_backend(
@@ -308,7 +460,7 @@ fn main() -> ExitCode {
             }
             let _ = cmd_tx.send(cmd);
         }),
-        Box::new(FakeSessionBackend::new_demo()),
+        Box::new(backend),
     );
 
     stop.stop();
