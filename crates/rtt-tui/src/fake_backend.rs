@@ -1,14 +1,14 @@
 //! Offline synthetic [`SessionBackend`] implementation for `rtt-tui --example demo` and
-//! deterministic S3b UI tests (docs/session-plan.md 5, docs/tasks/W6-session.md S3b).
+//! deterministic S3b/M4 UI tests (docs/session-plan.md 5, docs/mic-plan.md MU-1..MU-9).
 //!
 //! Performs zero disk I/O, zero audio device access, and zero network calls.
 
 use std::path::PathBuf;
 
-use rtt_core::{EntryState, Timestamp, UiUpdate};
+use rtt_core::{EntryState, Speaker, Timestamp, UiUpdate};
 use rtt_session_core::{
-    AudioPos, Level, PlayerStatus, RecordingStatus, SessionBackend, SessionCommand, SessionId,
-    SessionSummary, SessionUpdate, TranscriptLine, WorkMode,
+    AudioPos, Level, MicCaptionsState, MicMode, PlayerStatus, RecordingStatus, SessionBackend,
+    SessionCommand, SessionId, SessionSummary, SessionUpdate, TranscriptLine, WorkMode,
 };
 
 /// Default simulated time step advanced on each [`SessionBackend::tick`] call (4 Hz = 250ms).
@@ -28,6 +28,7 @@ struct FakeRecording {
     part: u32,
     elapsed_ms: u64,
     phase: u64,
+    with_mic_track: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -41,10 +42,11 @@ struct FakePlayer {
     live_transcribing: bool,
 }
 
-/// Synthetic in-memory [`SessionBackend`] driving the S3b demo and UI tests without audio or files.
+/// Synthetic in-memory [`SessionBackend`] driving the S3b/M4 demo and UI tests without audio or files.
 #[derive(Debug)]
 pub struct FakeSessionBackend {
     mode: WorkMode,
+    mic_mode: MicMode,
     sessions: Vec<FakeSession>,
     active_session_id: Option<SessionId>,
     recording: Option<FakeRecording>,
@@ -65,6 +67,7 @@ impl FakeSessionBackend {
     pub fn empty() -> Self {
         Self {
             mode: WorkMode::Translate,
+            mic_mode: MicMode::Off,
             sessions: Vec::new(),
             active_session_id: None,
             recording: None,
@@ -75,7 +78,7 @@ impl FakeSessionBackend {
     }
 
     /// Creates a demo backend pre-populated with synthetic recorded, external, and missing-media
-    /// sessions so all S3b screens can be exercised offline.
+    /// sessions (non-dialogue baseline, `mic_mode = Off`) so all S3b screens can be exercised offline.
     #[must_use]
     pub fn new_demo() -> Self {
         let base_ms = 1_795_521_600_000i64; // 2026-11-25T12:00:00Z
@@ -210,6 +213,7 @@ impl FakeSessionBackend {
 
         Self {
             mode: WorkMode::Translate,
+            mic_mode: MicMode::Off,
             sessions,
             active_session_id: None,
             recording: None,
@@ -219,8 +223,116 @@ impl FakeSessionBackend {
         }
     }
 
+    /// Creates a demo backend configured with an initial [`MicMode`] and a dialogue session
+    /// containing `Them`, `Me`, and `Unknown` lines (ending with a `Me` line) for M4 (MU-9).
+    #[must_use]
+    pub fn new_dialogue_demo(initial_mic: MicMode) -> Self {
+        let mut backend = Self::new_demo();
+        backend.mic_mode = initial_mic;
+
+        let base_ms = 1_795_521_600_000i64;
+        let dialogue_lines = vec![
+            TranscriptLine {
+                sentence: 1,
+                pos: AudioPos {
+                    part: 1,
+                    offset_ms: 0,
+                },
+                end_ms: Some(3_500),
+                at: Timestamp::from_millis(base_ms),
+                source: "Hey, welcome back to the stream. How was your weekend?".to_string(),
+                translation: Some("안녕, 방송에 다시 온 걸 환영해. 주말은 어땠어?".to_string()),
+                speaker: Some(Speaker::Them),
+            },
+            TranscriptLine {
+                sentence: 2,
+                pos: AudioPos {
+                    part: 1,
+                    offset_ms: 4_000,
+                },
+                end_ms: Some(7_500),
+                at: Timestamp::from_millis(base_ms + 4_000),
+                source: "It was pretty good. I finally finished that new game.".to_string(),
+                translation: None,
+                speaker: Some(Speaker::Me),
+            },
+            TranscriptLine {
+                sentence: 3,
+                pos: AudioPos {
+                    part: 1,
+                    offset_ms: 8_000,
+                },
+                end_ms: Some(11_500),
+                at: Timestamp::from_millis(base_ms + 8_000),
+                source: "I heard the ending is kind of controversial. What did you think?"
+                    .to_string(),
+                translation: Some("엔딩이 좀 호불호가 갈린다던데, 너는 어땠어?".to_string()),
+                speaker: Some(Speaker::Unknown),
+            },
+            TranscriptLine {
+                sentence: 4,
+                pos: AudioPos {
+                    part: 1,
+                    offset_ms: 12_000,
+                },
+                end_ms: Some(15_500),
+                at: Timestamp::from_millis(base_ms + 12_000),
+                source: "Too easy? I died like ten times on that boss.".to_string(),
+                translation: Some("너무 쉽다고? 난 그 보스에서 열 번은 죽었는데.".to_string()),
+                speaker: Some(Speaker::Them),
+            },
+            TranscriptLine {
+                sentence: 5,
+                pos: AudioPos {
+                    part: 1,
+                    offset_ms: 16_000,
+                },
+                end_ms: Some(19_000),
+                at: Timestamp::from_millis(base_ms + 16_000),
+                source: "Maybe you just need a better build.".to_string(),
+                translation: None,
+                speaker: Some(Speaker::Me),
+            },
+        ];
+
+        backend.sessions.insert(
+            0,
+            FakeSession {
+                summary: SessionSummary {
+                    id: SessionId("20261126-dialogue".to_string()),
+                    name: "대화형 시연 세션".to_string(),
+                    created_at: Timestamp::from_millis(base_ms + 18_000_000),
+                    total_duration_ms: 20_000,
+                    parts: 1,
+                    lines: dialogue_lines.len() as u32,
+                    has_translation: true,
+                    external: false,
+                    missing_media: false,
+                },
+                transcript: dialogue_lines,
+                external_path: None,
+            },
+        );
+        backend
+    }
+
     fn summaries(&self) -> Vec<SessionSummary> {
         self.sessions.iter().map(|s| s.summary.clone()).collect()
+    }
+
+    fn mic_captions_state(&self) -> MicCaptionsState {
+        if self.mic_mode.captions() && self.mode.captions() && self.player.is_none() {
+            MicCaptionsState::On
+        } else {
+            MicCaptionsState::Off
+        }
+    }
+
+    fn mic_update(&self) -> SessionUpdate {
+        SessionUpdate::Mic {
+            mode: self.mic_mode,
+            captions: self.mic_captions_state(),
+        }
     }
 
     fn recording_status(&self) -> RecordingStatus {
@@ -228,13 +340,14 @@ impl FakeSessionBackend {
             None => RecordingStatus::Idle,
             Some(rec) => {
                 let level = synthetic_level(rec.phase);
+                let mic_level = rec.with_mic_track.then(|| synthetic_mic_level(rec.phase));
                 RecordingStatus::Active {
                     session: rec.session_id.clone(),
                     name: rec.name.clone(),
                     part: rec.part,
                     elapsed_ms: rec.elapsed_ms,
                     level,
-                    mic_level: None,
+                    mic_level,
                 }
             }
         }
@@ -315,6 +428,7 @@ impl FakeSessionBackend {
             part: 1,
             elapsed_ms: 0,
             phase: 0,
+            with_mic_track: self.mic_mode.records(),
         });
         vec![
             SessionUpdate::List(self.summaries()),
@@ -349,9 +463,46 @@ impl FakeSessionBackend {
             live_transcribing,
         });
         vec![
+            self.mic_update(),
             SessionUpdate::Transcript(transcript),
             SessionUpdate::Player(self.player_status()),
         ]
+    }
+
+    fn apply_mic_mode(&mut self, next: MicMode) -> Vec<SessionUpdate> {
+        let prev_records = self.mic_mode.records();
+        self.mic_mode = next;
+        let mut out = vec![self.mic_update()];
+
+        // MS-6: when recording and `records()` toggles, roll over to a new part in the same session.
+        if let Some(ref mut rec) = self.recording {
+            let next_records = self.mic_mode.records();
+            if prev_records != next_records {
+                if let Some(session) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.summary.id == rec.session_id)
+                {
+                    session.summary.total_duration_ms = session
+                        .summary
+                        .total_duration_ms
+                        .saturating_add(rec.elapsed_ms);
+                    let next_part = rec.part.saturating_add(1);
+                    session.summary.parts = session.summary.parts.max(next_part);
+                    rec.part = next_part;
+                } else {
+                    rec.part = rec.part.saturating_add(1);
+                }
+                rec.elapsed_ms = 0;
+                rec.with_mic_track = next_records;
+                out.push(SessionUpdate::List(self.summaries()));
+                out.push(SessionUpdate::Recording(self.recording_status()));
+                out.push(SessionUpdate::Notice(
+                    "마이크 설정이 바뀌어 새 part로 이어서 녹음합니다".to_string(),
+                ));
+            }
+        }
+        out
     }
 }
 
@@ -360,13 +511,17 @@ impl SessionBackend for FakeSessionBackend {
         match cmd {
             SessionCommand::SetMode(mode) => {
                 self.mode = mode;
-                vec![SessionUpdate::Mode(self.mode)]
+                vec![SessionUpdate::Mode(self.mode), self.mic_update()]
             }
             SessionCommand::CycleMode => {
                 self.mode = self.mode.next();
-                vec![SessionUpdate::Mode(self.mode)]
+                vec![SessionUpdate::Mode(self.mode), self.mic_update()]
             }
-            SessionCommand::SetMic(_) | SessionCommand::CycleMic => Vec::new(),
+            SessionCommand::SetMic(mic) => self.apply_mic_mode(mic),
+            SessionCommand::CycleMic => {
+                let next = self.mic_mode.next();
+                self.apply_mic_mode(next)
+            }
             SessionCommand::ToggleRecording => {
                 if self.player.is_some() {
                     return vec![SessionUpdate::Notice(
@@ -389,6 +544,7 @@ impl SessionBackend for FakeSessionBackend {
                             part: next_part,
                             elapsed_ms: 0,
                             phase: 0,
+                            with_mic_track: self.mic_mode.records(),
                         });
                         vec![
                             SessionUpdate::List(self.summaries()),
@@ -438,6 +594,7 @@ impl SessionBackend for FakeSessionBackend {
                     part: next_part,
                     elapsed_ms: 0,
                     phase: 0,
+                    with_mic_track: self.mic_mode.records(),
                 });
                 out.push(SessionUpdate::List(self.summaries()));
                 out.push(SessionUpdate::Recording(self.recording_status()));
@@ -540,7 +697,10 @@ impl SessionBackend for FakeSessionBackend {
             }
             SessionCommand::ClosePlayer => {
                 if self.player.take().is_some() {
-                    vec![SessionUpdate::Player(PlayerStatus::Closed)]
+                    vec![
+                        self.mic_update(),
+                        SessionUpdate::Player(PlayerStatus::Closed),
+                    ]
                 } else {
                     Vec::new()
                 }
@@ -657,7 +817,7 @@ impl SessionBackend for FakeSessionBackend {
             } else {
                 None
             },
-            speaker: None,
+            speaker: entry.speaker,
         };
 
         if let Some(session) = self
@@ -725,6 +885,7 @@ impl SessionBackend for FakeSessionBackend {
     fn snapshot(&self) -> Vec<SessionUpdate> {
         vec![
             SessionUpdate::Mode(self.mode),
+            self.mic_update(),
             SessionUpdate::Recording(self.recording_status()),
             SessionUpdate::List(self.summaries()),
             SessionUpdate::Player(self.player_status()),
@@ -744,6 +905,13 @@ fn synthetic_level(phase: u64) -> Level {
     const WAVE: [f32; 8] = [0.18, 0.35, 0.62, 0.48, 0.78, 0.55, 0.30, 0.42];
     let rms = WAVE[(phase as usize) % WAVE.len()];
     let peak = (rms + 0.18).min(1.0);
+    Level { peak, rms }
+}
+
+fn synthetic_mic_level(phase: u64) -> Level {
+    const WAVE: [f32; 8] = [0.12, 0.52, 0.25, 0.10, 0.40, 0.68, 0.20, 0.15];
+    let rms = WAVE[(phase as usize) % WAVE.len()];
+    let peak = (rms + 0.15).min(1.0);
     Level { peak, rms }
 }
 
@@ -829,5 +997,33 @@ mod tests {
             .iter()
             .any(|u| matches!(u, SessionUpdate::Player(PlayerStatus::Closed))));
         assert!(!backend.wants_tick());
+    }
+
+    #[test]
+    fn fake_backend_cycles_mic_and_emits_mic_level_when_recording() {
+        let mut backend = FakeSessionBackend::new_demo();
+        let u1 = backend.handle(SessionCommand::CycleMic);
+        assert!(u1.contains(&SessionUpdate::Mic {
+            mode: MicMode::Record,
+            captions: MicCaptionsState::Off,
+        }));
+        let rec = backend.handle(SessionCommand::ToggleRecording);
+        assert!(rec.iter().any(|u| matches!(
+            u,
+            SessionUpdate::Recording(RecordingStatus::Active {
+                mic_level: Some(_),
+                ..
+            })
+        )));
+        let u2 = backend.handle(SessionCommand::CycleMic);
+        assert!(u2.contains(&SessionUpdate::Mic {
+            mode: MicMode::Transcribe,
+            captions: MicCaptionsState::On,
+        }));
+        let u3 = backend.handle(SessionCommand::CycleMic);
+        assert!(u3.contains(&SessionUpdate::Mic {
+            mode: MicMode::Off,
+            captions: MicCaptionsState::Off,
+        }));
     }
 }

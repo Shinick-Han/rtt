@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rtt_core::{ReplyState, SentenceId, StatsSnapshot, Timestamp, UiCommand, UiUpdate};
 use rtt_session_core::{
-    PlayerStatus, RecordingStatus, SessionCommand, SessionId, SessionSummary, SessionUpdate,
-    TranscriptLine, WorkMode,
+    Level, MicCaptionsState, MicMode, PlayerStatus, RecordingStatus, SessionCommand, SessionId,
+    SessionSummary, SessionUpdate, TranscriptLine, WorkMode,
 };
 use rtt_uicommon::format::{
     format_cost_line, format_entry, format_reply_state, format_source_banner, format_status_line,
@@ -99,18 +99,30 @@ impl From<WorkMode> for DisplayMode {
     }
 }
 
-/// Active recording indicator displayed on the left of the outer status bar (session-plan.md U-3).
+/// Active recording indicator displayed on the left of the outer status bar (U-3, MU-3).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordingBadge {
     /// Session display name (e.g. `"회의-1125"`).
     pub name: String,
     /// Elapsed recording time in milliseconds (`HH:MM:SS`).
     pub elapsed_ms: u64,
-    /// Three normalized audio level samples in `0.0..=1.0`, rendered as 3 block bars.
+    /// Three normalized system audio level samples in `0.0..=1.0`, rendered as 3 block bars.
     pub level_bars: [f32; 3],
+    /// Optional three normalized microphone level samples when recording a mic track (MU-3).
+    pub mic_level_bars: Option<[f32; 3]>,
 }
 
 const LEVEL_BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+fn normalize_level(level: Level) -> f32 {
+    if level.rms.is_finite() && level.rms > 0.0 {
+        level.rms.clamp(0.0, 1.0)
+    } else if level.peak.is_finite() {
+        level.peak.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
 
 /// Formats elapsed milliseconds as `HH:MM:SS` for the status bar recording clock.
 #[must_use]
@@ -216,9 +228,12 @@ pub struct TuiState {
     active_tab: ActiveTab,
     player_open: bool,
     display_mode: DisplayMode,
+    mic_mode: MicMode,
+    mic_captions_state: MicCaptionsState,
     recording_badge: Option<RecordingBadge>,
     recording_session_id: Option<SessionId>,
     level_history: [f32; 3],
+    mic_level_history: [f32; 3],
     history_index: HistoryIndex,
     rows: Vec<FormattedRow>,
 
@@ -283,9 +298,12 @@ impl TuiState {
             active_tab: ActiveTab::Live,
             player_open: false,
             display_mode: DisplayMode::Translate,
+            mic_mode: MicMode::Off,
+            mic_captions_state: MicCaptionsState::Off,
             recording_badge: None,
             recording_session_id: None,
             level_history: [0.0; 3],
+            mic_level_history: [0.0; 3],
             history_index: HistoryIndex::new(),
             rows: Vec::new(),
             source_banner: String::new(),
@@ -443,6 +461,24 @@ impl TuiState {
     /// Sets the displayed work mode label for the status bar.
     pub fn set_display_mode(&mut self, mode: DisplayMode) {
         self.display_mode = mode;
+    }
+
+    /// Returns the current microphone mode driven by `SessionUpdate::Mic` (MU-2).
+    #[must_use]
+    pub fn mic_mode(&self) -> MicMode {
+        self.mic_mode
+    }
+
+    /// Returns the applied Live Captions microphone option state (MU-2).
+    #[must_use]
+    pub fn mic_captions_state(&self) -> &MicCaptionsState {
+        &self.mic_captions_state
+    }
+
+    /// Directly sets the displayed microphone mode and applied state (for unit tests).
+    pub fn set_mic_state(&mut self, mode: MicMode, captions: MicCaptionsState) {
+        self.mic_mode = mode;
+        self.mic_captions_state = captions;
     }
 
     /// Returns the active recording badge for the status bar, or `None` when idle.
@@ -721,6 +757,7 @@ impl TuiState {
                     self.recording_badge = None;
                     self.recording_session_id = None;
                     self.level_history = [0.0; 3];
+                    self.mic_level_history = [0.0; 3];
                     changed
                 }
                 RecordingStatus::Active {
@@ -729,20 +766,27 @@ impl TuiState {
                     part: _,
                     elapsed_ms,
                     level,
-                    mic_level: _,
+                    mic_level,
                 } => {
-                    let sample = if level.rms.is_finite() && level.rms > 0.0 {
-                        level.rms.clamp(0.0, 1.0)
-                    } else if level.peak.is_finite() {
-                        level.peak.clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
+                    let sample = normalize_level(level);
                     self.level_history = [self.level_history[1], self.level_history[2], sample];
+                    let mic_level_bars = match mic_level {
+                        Some(ml) => {
+                            let ms = normalize_level(ml);
+                            self.mic_level_history =
+                                [self.mic_level_history[1], self.mic_level_history[2], ms];
+                            Some(self.mic_level_history)
+                        }
+                        None => {
+                            self.mic_level_history = [0.0; 3];
+                            None
+                        }
+                    };
                     let next_badge = RecordingBadge {
                         name,
                         elapsed_ms,
                         level_bars: self.level_history,
+                        mic_level_bars,
                     };
                     let changed = self.recording_badge.as_ref() != Some(&next_badge)
                         || self.recording_session_id.as_ref() != Some(&session);
@@ -860,7 +904,12 @@ impl TuiState {
                 self.session_alert = next;
                 changed
             }
-            SessionUpdate::Mic { .. } => false,
+            SessionUpdate::Mic { mode, captions } => {
+                let changed = self.mic_mode != mode || self.mic_captions_state != captions;
+                self.mic_mode = mode;
+                self.mic_captions_state = captions;
+                changed
+            }
             SessionUpdate::Error(text) => {
                 let next = if text.is_empty() {
                     None
@@ -1183,6 +1232,10 @@ impl TuiState {
                 self.session_alert = None;
                 self.pending_trash = None;
                 return (false, TuiAction::Session(SessionCommand::NewSession));
+            }
+            KeyCode::F(9) if no_ctrl_alt => {
+                self.session_alert = None;
+                return (false, TuiAction::Session(SessionCommand::CycleMic));
             }
             KeyCode::Char('q' | 'Q' | 'ㅂ') if no_ctrl_alt => {
                 return (false, TuiAction::Command(UiCommand::Quit));
@@ -2297,5 +2350,47 @@ mod tests {
             st.active_alert().map(|a| a.text),
             Some("테스트 안내".to_string())
         );
+    }
+
+    #[test]
+    fn mu1_f9_cycles_mic_globally_and_explorer_takes_precedence() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        let t0 = Instant::now();
+
+        // Global F9 emits CycleMic on Live, Sessions, and Player tabs.
+        assert_eq!(
+            st.handle_key(press(KeyCode::F(9)), t0),
+            (false, TuiAction::Session(SessionCommand::CycleMic))
+        );
+        st.set_active_tab(ActiveTab::Sessions);
+        assert_eq!(
+            st.handle_key(press(KeyCode::F(9)), t0),
+            (false, TuiAction::Session(SessionCommand::CycleMic))
+        );
+        st.set_player_open(true);
+        st.set_active_tab(ActiveTab::Player);
+        assert_eq!(
+            st.handle_key(press(KeyCode::F(9)), t0),
+            (false, TuiAction::Session(SessionCommand::CycleMic))
+        );
+
+        // When explorer is open on Sessions tab, explorer receives F9 first (does NOT emit CycleMic).
+        st.set_active_tab(ActiveTab::Sessions);
+        let _ = st.handle_key(press(KeyCode::F(7)), t0);
+        assert!(st.is_explorer_open());
+        assert_eq!(
+            st.handle_key(press(KeyCode::F(9)), t0),
+            (false, TuiAction::None)
+        );
+        let _ = st.handle_key(press(KeyCode::Esc), t0);
+        assert!(!st.is_explorer_open());
+
+        // SessionUpdate::Mic updates mic_mode and mic_captions_state.
+        assert!(st.apply_session_update(SessionUpdate::Mic {
+            mode: MicMode::Transcribe,
+            captions: MicCaptionsState::Pending,
+        }));
+        assert_eq!(st.mic_mode(), MicMode::Transcribe);
+        assert_eq!(st.mic_captions_state(), &MicCaptionsState::Pending);
     }
 }

@@ -1,6 +1,6 @@
 //! Pure formatting helpers mapping `rtt-core` state into R4-B Korean UI copy.
 
-use rtt_core::{EntryState, LogEntry, ReplyState, SourceStatus, StatsSnapshot, Timestamp};
+use rtt_core::{EntryState, LogEntry, ReplyState, SourceStatus, Speaker, StatsSnapshot, Timestamp};
 use time::{OffsetDateTime, UtcOffset};
 
 /// Translation placeholder for `Failed` entries (R4-B spec: `12.5px / t3`).
@@ -37,6 +37,8 @@ pub struct FormattedRow {
     pub translation: String,
     /// Visual state category for styling.
     pub state_kind: RowStateKind,
+    /// Optional speaker attribution copied from `LogEntry.speaker` (`None` when off or desktop app).
+    pub speaker: Option<Speaker>,
 }
 
 /// Formatted view model for the R4-B reply dock.
@@ -109,6 +111,7 @@ pub fn format_entry(entry: &LogEntry, offset: UtcOffset) -> FormattedRow {
         source: entry.source.clone(),
         translation,
         state_kind,
+        speaker: entry.speaker,
     }
 }
 
