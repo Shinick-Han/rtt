@@ -68,6 +68,7 @@ fn initial_entries(base_ms: i64) -> Vec<LogEntry> {
             source: "Good afternoon, thanks for joining the demo.".to_string(),
             translation: Some("안녕하세요, 시연에 참여해 주셔서 감사합니다.".to_string()),
             state: EntryState::Done,
+            speaker: None,
         },
         LogEntry {
             id: SentenceId(2),
@@ -77,6 +78,7 @@ fn initial_entries(base_ms: i64) -> Vec<LogEntry> {
                 "여기 표시되는 내용은 모두 합성 자막으로 로컬에서 동작합니다.".to_string(),
             ),
             state: EntryState::Done,
+            speaker: None,
         },
         LogEntry {
             id: SentenceId(3),
@@ -84,6 +86,7 @@ fn initial_entries(base_ms: i64) -> Vec<LogEntry> {
             source: "No network calls or Live Captions windows are used.".to_string(),
             translation: Some("네트워크 호출이나 라이브 캡션 창은 사용하지 않습니다.".to_string()),
             state: EntryState::Done,
+            speaker: None,
         },
     ]
 }
@@ -234,6 +237,7 @@ fn main() -> ExitCode {
                 source: step.source_partial.to_string(),
                 translation: None,
                 state: EntryState::Open,
+                speaker: None,
             }));
             if !sleep_interruptible(&feed_stop, 800) {
                 break;
@@ -246,6 +250,7 @@ fn main() -> ExitCode {
                 source: step.source_partial.to_string(),
                 translation: Some(step.ko_partial.to_string()),
                 state: EntryState::Translating,
+                speaker: None,
             }));
             if !sleep_interruptible(&feed_stop, 900) {
                 break;
@@ -270,6 +275,7 @@ fn main() -> ExitCode {
                 source: step.source_final.to_string(),
                 translation: final_ko,
                 state: final_state,
+                speaker: None,
             }));
             feed_sink.send(UiUpdate::Stats(stats.clone()));
 

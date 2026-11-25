@@ -27,11 +27,12 @@ pub use llm::{
     TranslateOutput, TranslateRequest, Translator, Usage,
 };
 pub use ui::{
-    EntryState, LogEntry, ReplyState, StatsSnapshot, UiCommand, UiCommandSink, UiSink, UiUpdate,
+    EntryState, LogEntry, ReplyState, Speaker, StatsSnapshot, UiCommand, UiCommandSink, UiSink,
+    UiUpdate,
 };
 
 /// Monotonically incremented contract version for `rtt-core`.
-pub const CONTRACT_VERSION: u32 = 1;
+pub const CONTRACT_VERSION: u32 = 2;
 
 /// Identifier of a caption sentence, incrementing from 1 within a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -190,5 +191,45 @@ mod tests {
         assert_eq!(t1.as_millis(), 1_250);
         assert_eq!(t1.saturating_elapsed_ms(t0), 250);
         assert_eq!(t0.saturating_elapsed_ms(t1), 0);
+    }
+
+    #[test]
+    fn contract_version_is_two_and_speaker_roundtrips() {
+        assert_eq!(CONTRACT_VERSION, 2);
+
+        for (speaker, expected) in [
+            (Speaker::Them, "\"them\""),
+            (Speaker::Me, "\"me\""),
+            (Speaker::Unknown, "\"unknown\""),
+        ] {
+            assert_eq!(serde_json::to_string(&speaker).unwrap(), expected);
+            assert_eq!(serde_json::from_str::<Speaker>(expected).unwrap(), speaker);
+        }
+
+        let entry_none = LogEntry {
+            id: SentenceId(1),
+            at: Timestamp::from_millis(100),
+            source: "hello".to_string(),
+            translation: Some("안녕".to_string()),
+            state: EntryState::Done,
+            speaker: None,
+        };
+        let json_none = serde_json::to_string(&entry_none).unwrap();
+        assert!(!json_none.contains("speaker"));
+        assert_eq!(
+            serde_json::from_str::<LogEntry>(&json_none).unwrap(),
+            entry_none
+        );
+
+        let entry_me = LogEntry {
+            speaker: Some(Speaker::Me),
+            ..entry_none
+        };
+        let json_me = serde_json::to_string(&entry_me).unwrap();
+        assert!(json_me.contains("\"speaker\":\"me\""));
+        assert_eq!(
+            serde_json::from_str::<LogEntry>(&json_me).unwrap(),
+            entry_me
+        );
     }
 }

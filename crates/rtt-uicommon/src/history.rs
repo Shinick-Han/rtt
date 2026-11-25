@@ -128,6 +128,7 @@ mod tests {
             source: format!("Sentence {id}"),
             translation: Some(format!("문장 {id}")),
             state: EntryState::Done,
+            speaker: None,
         }
     }
 

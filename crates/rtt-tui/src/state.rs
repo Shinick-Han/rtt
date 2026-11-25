@@ -729,6 +729,7 @@ impl TuiState {
                     part: _,
                     elapsed_ms,
                     level,
+                    mic_level: _,
                 } => {
                     let sample = if level.rms.is_finite() && level.rms > 0.0 {
                         level.rms.clamp(0.0, 1.0)
@@ -859,6 +860,7 @@ impl TuiState {
                 self.session_alert = next;
                 changed
             }
+            SessionUpdate::Mic { .. } => false,
             SessionUpdate::Error(text) => {
                 let next = if text.is_empty() {
                     None
@@ -1606,6 +1608,7 @@ mod tests {
             source: src.to_string(),
             translation: ko.map(str::to_string),
             state,
+            speaker: None,
         }
     }
 
@@ -2211,6 +2214,7 @@ mod tests {
             at: Timestamp::from_millis(1_795_521_600_000),
             source: src.to_string(),
             translation: ko.map(str::to_string),
+            speaker: None,
         };
 
         assert!(

@@ -172,6 +172,7 @@ fn build_r4_history(total_rows: usize, last_entry: LogEntry) -> Vec<LogEntry> {
                 source: en.to_string(),
                 translation: Some(ko.to_string()),
                 state: EntryState::Done,
+                speaker: None,
             });
         }
     } else {
@@ -183,6 +184,7 @@ fn build_r4_history(total_rows: usize, last_entry: LogEntry) -> Vec<LogEntry> {
                 source: en.to_string(),
                 translation: Some(ko.to_string()),
                 state: EntryState::Done,
+                speaker: None,
             });
         }
     }
@@ -201,6 +203,7 @@ fn live_last_entry() -> LogEntry {
         source: "What about you, how did you get into".to_string(),
         translation: Some("너는 어때, 어떻게 시작하게".to_string()),
         state: EntryState::Translating,
+        speaker: None,
     }
 }
 
@@ -211,6 +214,7 @@ fn done_last_entry() -> LogEntry {
         source: "What about you, how did you get into this?".to_string(),
         translation: Some("너는 어때, 어떻게 이 일을 시작하게 됐어?".to_string()),
         state: EntryState::Done,
+        speaker: None,
     }
 }
 
@@ -427,6 +431,7 @@ fn main() {
                         "초당 20회 자막 스트레스 갱신 틱 #{tick} — UI 끊김 없음 확인 중."
                     )),
                     state,
+                    speaker: None,
                 }));
                 if tick.is_multiple_of(20) {
                     driver_sink.send(UiUpdate::Stats(StatsSnapshot {
