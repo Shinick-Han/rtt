@@ -183,15 +183,17 @@ impl Player for RodioPlayer {
         }
 
         // If the previous source already drained (finished), re-open and queue a fresh decoder
-        // because rodio::Player::try_seek is a no-op when sound_count == 0.
+        // in paused state because rodio::Player::try_seek is a no-op when sound_count == 0.
         if track.finished_at_end || track.player.empty() {
             let (decoder, _info) = open_decoder(&track.path)?;
-            let was_playing = !track.finished_at_end && !track.player.is_paused();
             track.player.pause();
             track.player.clear();
             track.player.append(decoder);
             track.finished_at_end = false;
-            if clamped_ms > 0 {
+            if clamped_ms == 0 {
+                // Fresh decoder is already at 0ms; best-effort seek syncs rodio's position cache.
+                let _ = track.player.try_seek(Duration::ZERO);
+            } else {
                 track
                     .player
                     .try_seek(Duration::from_millis(clamped_ms))
@@ -200,9 +202,6 @@ impl Player for RodioPlayer {
                     })?;
             }
             track.last_pos_ms = clamped_ms;
-            if was_playing {
-                track.player.play();
-            }
             return Ok(());
         }
 
@@ -476,6 +475,69 @@ mod tests {
         assert_eq!(player.position_ms(), 0);
         assert!(player.take_failure().is_none());
 
+        let _ = std::fs::remove_file(&flac_path);
+    }
+
+    #[test]
+    fn r1_q2_q3_player_finished_is_not_playing_and_replays_after_seek_zero_and_play() {
+        let flac_path =
+            std::env::temp_dir().join(format!("rtt-r1-q2-q3-replay-{}.flac", std::process::id()));
+        // 250ms silent FLAC at 48kHz mono (0 audible sound).
+        let samples = vec![0i16; 12_000];
+        {
+            let mut w = AudioFileWriter::create(&flac_path, CodecKind::Flac, 48_000, 1)
+                .expect("create flac");
+            w.write_interleaved_i16(&samples).expect("write flac");
+            w.finalize().expect("finalize flac");
+        }
+
+        let mut player = RodioPlayer::with_volume(0.0);
+        match player.load(&flac_path) {
+            Err(e) if e.kind == AudioErrorKind::NoDevice => {
+                let _ = std::fs::remove_file(&flac_path);
+                return;
+            }
+            Err(e) => panic!("unexpected load error: {e}"),
+            Ok(info) => assert_eq!(info.duration_ms, Some(250)),
+        }
+
+        // First playthrough to natural EOF (Q2).
+        player.play();
+        assert!(player.is_playing());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !player.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(player.is_finished(), "first playback must reach EOF");
+        assert!(
+            !player.is_playing(),
+            "Q2: is_playing() must be false after playback finishes"
+        );
+        assert_eq!(player.position_ms(), 250);
+
+        // Seek back to 0 while finished stays paused at 0ms, then play() replays to EOF (Q3).
+        player.seek_to(0).expect("Q3: seek_to(0) after finish");
+        assert!(!player.is_finished(), "seek_to(0) must clear finished");
+        assert!(
+            !player.is_playing(),
+            "seek_to(0) from finished must stay paused until play()"
+        );
+        assert_eq!(player.position_ms(), 0);
+
+        player.play();
+        assert!(player.is_playing(), "Q3: play() after seek_to(0) must play");
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(3);
+        while !player.is_finished() && std::time::Instant::now() < deadline2 {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(player.is_finished(), "Q3: replay must reach EOF again");
+        assert!(
+            !player.is_playing(),
+            "Q2/Q3: is_playing() must return false again after replay finishes"
+        );
+        assert_eq!(player.position_ms(), 250);
+
+        player.unload();
         let _ = std::fs::remove_file(&flac_path);
     }
 }
