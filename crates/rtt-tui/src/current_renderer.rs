@@ -2,9 +2,10 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use rtt_uicommon::format::RowStateKind;
 
+use crate::theme::Theme;
 use crate::wrap::wrap_text;
 
 /// Input passed to a [`CurrentSentenceRenderer`] for measuring and drawing the current sentence.
@@ -16,8 +17,10 @@ pub struct CurrentSentenceInput<'a> {
     pub english: &'a str,
     /// Visual state category from `rtt_uicommon::format`.
     pub state: RowStateKind,
-    /// Available horizontal width in terminal cells.
+    /// Available horizontal width in terminal cells (already excludes left/right side padding).
     pub width: u16,
+    /// Active resolved role-based theme palette.
+    pub theme: Theme,
 }
 
 /// Extension point separating how the newest caption entry is measured and drawn from the rest
@@ -40,9 +43,9 @@ pub trait CurrentSentenceRenderer {
     );
 }
 
-/// Default current-sentence renderer: bold Korean translation for both completed and live partial
-/// entries (`Done` and `Pending`), dim only for `"번역 실패"` (`Failed`), above dim English
-/// source text (docs/tui-plan.md 3.2 & 3.4).
+/// Default current-sentence renderer: `primary + BOLD` Korean translation for both completed and
+/// live partial entries (`Done` and `Pending`), `muted` only for `"번역 실패"` (`Failed`), above
+/// `muted` English source text (docs/tui-plan.md 3.2 & 3.4).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BoldCurrentRenderer;
 
@@ -57,17 +60,15 @@ impl BoldCurrentRenderer {
         let show_korean = !input.korean.is_empty();
         if show_korean {
             let ko_style = match input.state {
-                RowStateKind::Done | RowStateKind::Pending => {
-                    Style::default().add_modifier(Modifier::BOLD)
-                }
-                RowStateKind::Failed => Style::default().add_modifier(Modifier::DIM),
+                RowStateKind::Done | RowStateKind::Pending => input.theme.primary_bold(),
+                RowStateKind::Failed => input.theme.muted(),
             };
             for line in wrap_text(input.korean, width) {
                 out.push((line, ko_style));
             }
         }
 
-        let en_style = Style::default().add_modifier(Modifier::DIM);
+        let en_style = input.theme.muted();
         for line in wrap_text(input.english, width) {
             out.push((line, en_style));
         }
@@ -106,6 +107,8 @@ impl CurrentSentenceRenderer for BoldCurrentRenderer {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::style::{Color, Modifier};
+
     use super::*;
 
     #[test]
@@ -117,6 +120,7 @@ mod tests {
             english: "Hello world.",
             state: RowStateKind::Pending,
             width: 40,
+            theme: Theme::Plain,
         };
         assert_eq!(renderer.measure_height(pending_empty), 1);
 
@@ -125,6 +129,7 @@ mod tests {
             english: "Hello",
             state: RowStateKind::Pending,
             width: 40,
+            theme: Theme::Plain,
         };
         assert_eq!(renderer.measure_height(pending_partial), 2);
         let area = Rect::new(0, 0, 40, 2);
@@ -139,6 +144,7 @@ mod tests {
             english: "Hello world.",
             state: RowStateKind::Done,
             width: 40,
+            theme: Theme::Plain,
         };
         assert_eq!(renderer.measure_height(done), 2);
         let mut buf_done = Buffer::empty(area);
@@ -151,11 +157,24 @@ mod tests {
             english: "Hello world.",
             state: RowStateKind::Failed,
             width: 40,
+            theme: Theme::Plain,
         };
         let mut buf_failed = Buffer::empty(area);
         renderer.render(failed, area, 0, &mut buf_failed);
         assert!(buf_failed[(0, 0)].modifier.contains(Modifier::DIM));
         assert!(!buf_failed[(0, 0)].modifier.contains(Modifier::BOLD));
         assert!(buf_failed[(0, 1)].modifier.contains(Modifier::DIM));
+
+        // Dark theme uses RGB roles without DIM.
+        let done_dark = CurrentSentenceInput {
+            theme: Theme::Dark,
+            ..done
+        };
+        let mut buf_dark = Buffer::empty(area);
+        renderer.render(done_dark, area, 0, &mut buf_dark);
+        assert_eq!(buf_dark[(0, 0)].fg, Color::Rgb(0xff, 0xff, 0xff));
+        assert!(buf_dark[(0, 0)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf_dark[(0, 1)].fg, Color::Rgb(0x8c, 0x8c, 0x8c));
+        assert!(!buf_dark[(0, 1)].modifier.contains(Modifier::DIM));
     }
 }

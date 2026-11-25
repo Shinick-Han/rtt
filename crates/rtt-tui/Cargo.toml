@@ -17,6 +17,7 @@ rtt-core.workspace = true
 rtt-llm.workspace = true
 rtt-runtime.workspace = true
 rtt-uicommon.workspace = true
+terminal-colorsaurus.workspace = true
 throbber-widgets-tui.workspace = true
 time.workspace = true
 unicode-width.workspace = true

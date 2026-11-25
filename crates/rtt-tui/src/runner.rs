@@ -20,6 +20,7 @@ use crate::current_renderer::BoldCurrentRenderer;
 use crate::render::render_tui;
 use crate::state::{TuiAction, TuiState};
 use crate::terminal::LiveTerminal;
+use crate::theme::Theme;
 
 /// Maximum poll wait while idle: keeps `UiUpdate` reflection well under 100ms while keeping
 /// idle CPU well below 1% of one core.
@@ -70,6 +71,8 @@ pub struct TuiOptions {
     pub enable_hotkey: bool,
     /// Optional external stop token to terminate the loop cleanly.
     pub stop_token: Option<StopToken>,
+    /// Resolved color theme palette.
+    pub theme: Theme,
 }
 
 impl Default for TuiOptions {
@@ -78,6 +81,7 @@ impl Default for TuiOptions {
             hotkey: "ctrl+alt+r".to_string(),
             enable_hotkey: true,
             stop_token: None,
+            theme: Theme::Plain,
         }
     }
 }
@@ -121,7 +125,7 @@ pub fn run_tui_loop(
     on_command: UiCommandSink,
 ) -> Result<(), TuiError> {
     let mut live = LiveTerminal::enter()?;
-    let mut state = TuiState::new(current_local_offset());
+    let mut state = TuiState::with_theme(current_local_offset(), options.theme);
     let renderer = BoldCurrentRenderer;
 
     let (hk_tx, hk_rx) = mpsc::channel::<HotkeyEvent>();
@@ -289,6 +293,7 @@ pub fn run_tui_loop(
 pub fn run_tui_app(
     data_dir: &Path,
     key_source: KeySource,
+    theme: Theme,
     make_caption_source: impl FnOnce(&Config) -> Box<dyn CaptionSource>,
 ) -> Result<(), TuiError> {
     let assembly_cfg = prepare_assembly(data_dir, key_source);
@@ -297,6 +302,7 @@ pub fn run_tui_app(
         hotkey: assembly_cfg.config.hotkey.clone(),
         enable_hotkey: true,
         stop_token: None,
+        theme,
     };
 
     let cmd_slot: Arc<Mutex<Option<UiCommandSink>>> = Arc::new(Mutex::new(None));

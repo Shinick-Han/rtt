@@ -14,6 +14,8 @@ use rtt_uicommon::history::{HistoryIndex, UpsertAction};
 use throbber_widgets_tui::ThrobberState;
 use time::UtcOffset;
 
+use crate::theme::Theme;
+
 /// Duration for which `"복사됨"` remains visible after copying a reply (docs/tui-plan.md 3.5).
 pub const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(1);
 
@@ -49,6 +51,7 @@ pub enum TuiAction {
 #[derive(Debug)]
 pub struct TuiState {
     local_offset: UtcOffset,
+    theme: Theme,
     history_index: HistoryIndex,
     rows: Vec<FormattedRow>,
 
@@ -78,11 +81,18 @@ pub struct TuiState {
 }
 
 impl TuiState {
-    /// Creates an empty TUI state with the supplied local UTC offset.
+    /// Creates an empty TUI state with the supplied local UTC offset and [`Theme::Plain`].
     #[must_use]
     pub fn new(local_offset: UtcOffset) -> Self {
+        Self::with_theme(local_offset, Theme::Plain)
+    }
+
+    /// Creates an empty TUI state with the supplied local UTC offset and resolved [`Theme`].
+    #[must_use]
+    pub fn with_theme(local_offset: UtcOffset, theme: Theme) -> Self {
         Self {
             local_offset,
+            theme,
             history_index: HistoryIndex::new(),
             rows: Vec::new(),
             source_banner: String::new(),
@@ -109,6 +119,17 @@ impl TuiState {
             last_total_lines: 0,
             pending_evicted_rows: 0,
         }
+    }
+
+    /// Returns the active resolved [`Theme`].
+    #[must_use]
+    pub fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    /// Updates the active resolved [`Theme`].
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
     }
 
     /// Returns the formatted history rows in chronological order (oldest first).

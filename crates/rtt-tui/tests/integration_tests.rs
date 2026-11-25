@@ -195,3 +195,18 @@ fn non_tty_stdout_exits_with_code_one_without_entering_tui() {
         "expected one-line error on stderr, got: {stderr:?}"
     );
 }
+
+#[test]
+fn invalid_theme_flag_exits_with_code_one_and_error_line() {
+    let bin = env!("CARGO_BIN_EXE_rtt-tui");
+    let output = Command::new(bin)
+        .args(["--theme", "invalid-palette"])
+        .output()
+        .expect("spawn rtt-tui with invalid --theme");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.lines().count() == 1 && stderr.contains("--theme"),
+        "expected one-line --theme error on stderr, got: {stderr:?}"
+    );
+}

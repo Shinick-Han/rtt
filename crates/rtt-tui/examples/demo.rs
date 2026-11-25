@@ -15,7 +15,9 @@ use rtt_core::{
     EntryState, LogEntry, ReplyOutput, ReplyPair, ReplySet, ReplyState, SentenceId, SourceStatus,
     StatsSnapshot, StopToken, Timestamp, UiCommand, UiSink, UiUpdate, Usage,
 };
-use rtt_tui::{is_stdout_terminal, run_tui_loop, TuiOptions, TuiSink};
+use rtt_tui::{
+    is_stdout_terminal, parse_theme_from_args, resolve_theme, run_tui_loop, TuiOptions, TuiSink,
+};
 
 struct ScriptStep {
     source_partial: &'static str,
@@ -139,10 +141,22 @@ fn sleep_interruptible(stop: &StopToken, total_ms: u64) -> bool {
 }
 
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let theme_choice = match parse_theme_from_args(&args, true) {
+        Ok(choice) => choice,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     if !is_stdout_terminal() {
         eprintln!("표준 출력이 터미널이 아닙니다. 터미널에서 실행해 주세요.");
         return ExitCode::FAILURE;
     }
+
+    let resolution = resolve_theme(theme_choice);
+    resolution.log_info();
 
     let exit_after_ms = parse_exit_after_ms();
     let stop = StopToken::new();
@@ -272,6 +286,7 @@ fn main() -> ExitCode {
         hotkey: "ctrl+alt+r".to_string(),
         enable_hotkey: false,
         stop_token: Some(stop.clone()),
+        theme: resolution.theme,
     };
 
     let result = run_tui_loop(
