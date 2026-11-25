@@ -902,16 +902,18 @@ impl SessionBackend for FakeSessionBackend {
 }
 
 fn synthetic_level(phase: u64) -> Level {
-    const WAVE: [f32; 8] = [0.18, 0.35, 0.62, 0.48, 0.78, 0.55, 0.30, 0.42];
+    // Linear RMS values spanning roughly -50 to -20 dBFS for the dBFS bar meter.
+    const WAVE: [f32; 8] = [0.004, 0.010, 0.032, 0.018, 0.100, 0.045, 0.008, 0.016];
     let rms = WAVE[(phase as usize) % WAVE.len()];
-    let peak = (rms + 0.18).min(1.0);
+    let peak = (rms * 1.6).min(1.0);
     Level { peak, rms }
 }
 
 fn synthetic_mic_level(phase: u64) -> Level {
-    const WAVE: [f32; 8] = [0.12, 0.52, 0.25, 0.10, 0.40, 0.68, 0.20, 0.15];
+    // Linear RMS values spanning roughly -50 to -20 dBFS, out of phase with system audio.
+    const WAVE: [f32; 8] = [0.0032, 0.025, 0.007, 0.0035, 0.016, 0.070, 0.006, 0.0045];
     let rms = WAVE[(phase as usize) % WAVE.len()];
-    let peak = (rms + 0.15).min(1.0);
+    let peak = (rms * 1.6).min(1.0);
     Level { peak, rms }
 }
 

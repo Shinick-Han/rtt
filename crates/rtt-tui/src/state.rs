@@ -115,13 +115,18 @@ pub struct RecordingBadge {
 const LEVEL_BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 fn normalize_level(level: Level) -> f32 {
-    if level.rms.is_finite() && level.rms > 0.0 {
-        level.rms.clamp(0.0, 1.0)
-    } else if level.peak.is_finite() {
-        level.peak.clamp(0.0, 1.0)
+    let x = if level.rms.is_finite() && level.rms > 0.0 {
+        level.rms
+    } else if level.peak.is_finite() && level.peak > 0.0 {
+        level.peak
     } else {
         0.0
+    };
+    if x <= 0.0 {
+        return 0.0;
     }
+    let db = 20.0 * x.log10();
+    ((db + 60.0) / 60.0).clamp(0.0, 1.0)
 }
 
 /// Formats elapsed milliseconds as `HH:MM:SS` for the status bar recording clock.
@@ -2392,5 +2397,101 @@ mod tests {
         }));
         assert_eq!(st.mic_mode(), MicMode::Transcribe);
         assert_eq!(st.mic_captions_state(), &MicCaptionsState::Pending);
+    }
+
+    #[test]
+    fn level_meter_uses_dbfs_scale() {
+        let from_dbfs = |db: f32| 10.0_f32.powf(db / 20.0);
+        let glyph_for = |level: Level| -> char {
+            let v = normalize_level(level);
+            let s = format_level_meter([v, v, v]);
+            s.chars().next().expect("meter char")
+        };
+
+        // Silence, negative, and non-finite inputs map to '▁'.
+        assert_eq!(
+            glyph_for(Level {
+                peak: 0.0,
+                rms: 0.0
+            }),
+            '▁'
+        );
+        assert_eq!(
+            glyph_for(Level {
+                peak: -0.5,
+                rms: -0.5
+            }),
+            '▁'
+        );
+        assert_eq!(
+            glyph_for(Level {
+                peak: f32::NAN,
+                rms: f32::NAN
+            }),
+            '▁'
+        );
+
+        // Specified dBFS anchor points: -70 -> ▁, -60 -> ▁, -42 -> ▃, -33 -> ▄, -26 -> ▅, -6 -> ▇, 0 -> █.
+        let cases: &[(f32, char)] = &[
+            (-70.0, '▁'),
+            (-60.0, '▁'),
+            (-42.0, '▃'),
+            (-33.0, '▄'),
+            (-26.0, '▅'),
+            (-6.0, '▇'),
+            (0.0, '█'),
+        ];
+        for &(db, expected) in cases {
+            let amp = from_dbfs(db);
+            assert_eq!(
+                glyph_for(Level {
+                    peak: amp,
+                    rms: amp
+                }),
+                expected,
+                "{db} dBFS (rms={amp}) should render as {expected}"
+            );
+        }
+
+        // Peak fallback when rms is 0 or non-finite.
+        assert_eq!(
+            glyph_for(Level {
+                peak: from_dbfs(-33.0),
+                rms: 0.0
+            }),
+            '▄'
+        );
+        assert_eq!(
+            glyph_for(Level {
+                peak: from_dbfs(-26.0),
+                rms: f32::NAN
+            }),
+            '▅'
+        );
+
+        // Both primary level and mic_level in TuiState share the same dBFS scale.
+        let mut st = TuiState::new(UtcOffset::UTC);
+        let amp_sys = from_dbfs(-33.0);
+        let amp_mic = from_dbfs(-26.0);
+        let _ = st.apply_session_update(SessionUpdate::Recording(RecordingStatus::Active {
+            session: SessionId("20261126-level".to_string()),
+            name: "레벨".to_string(),
+            part: 1,
+            elapsed_ms: 1_000,
+            level: Level {
+                peak: amp_sys,
+                rms: amp_sys,
+            },
+            mic_level: Some(Level {
+                peak: amp_mic,
+                rms: amp_mic,
+            }),
+        }));
+        let badge = st.recording_badge().expect("active badge");
+        assert_eq!(format_level_meter(badge.level_bars), "▁▁▄");
+        assert_eq!(
+            format_level_meter(badge.mic_level_bars.expect("mic bars")),
+            "▁▁▅"
+        );
     }
 }
