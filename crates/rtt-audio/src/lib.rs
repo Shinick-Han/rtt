@@ -9,11 +9,13 @@ pub mod convert;
 pub mod encoder;
 pub mod error;
 pub mod level;
+pub mod meter;
 pub mod player;
 pub mod recorder;
 pub mod ring;
 pub mod timing;
 pub mod writer;
 
+pub use meter::WasapiActivityMeter;
 pub use player::{is_supported_extension, RodioPlayer, SUPPORTED_EXTENSIONS};
 pub use recorder::WasapiRecorder;

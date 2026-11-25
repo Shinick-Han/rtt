@@ -344,3 +344,117 @@ fn au1_dual_system_and_mic_recording_under_10s() {
     assert!(sys_diff <= 200, "sys drift {sys_diff}ms > 200ms");
     assert!(mic_diff <= 200, "mic drift {mic_diff}ms > 200ms");
 }
+
+#[test]
+#[ignore = "AU-2 real-device dual WasapiActivityMeter resource check (<= 10s, no values saved)"]
+fn au2_activity_meter_real_device_under_10s() {
+    use std::sync::Arc;
+
+    use rtt_audio::WasapiActivityMeter;
+    use rtt_core::{Clock, SystemClock};
+    use rtt_session_core::{ActivityMeter, SpeakerParams};
+
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let meter = WasapiActivityMeter::new(SpeakerParams::default(), Arc::clone(&clock));
+    let t_start = clock.now();
+    meter.start().expect("start WasapiActivityMeter");
+    // Idempotent second start.
+    meter.start().expect("idempotent start");
+
+    assert!(meter.is_running(CaptureSource::SystemOutput));
+    assert!(meter.is_running(CaptureSource::Microphone));
+
+    // Run for 5 seconds (strictly <= 10s); never store or log audio/speech values.
+    let mut max_query_us = 0u128;
+    for _ in 0..25 {
+        thread::sleep(Duration::from_millis(200));
+        let now = clock.now();
+        let from = rtt_core::Timestamp::from_millis(now.as_millis().saturating_sub(1_500));
+        let q0 = Instant::now();
+        let _s = meter.activity(CaptureSource::SystemOutput, from, now);
+        let _m = meter.activity(CaptureSource::Microphone, from, now);
+        max_query_us = max_query_us.max(q0.elapsed().as_micros());
+        assert!(meter.take_failure().is_none(), "unexpected meter failure");
+    }
+
+    let t_end = clock.now();
+    let sys_act = meter.activity(CaptureSource::SystemOutput, t_start, t_end);
+    let mic_act = meter.activity(CaptureSource::Microphone, t_start, t_end);
+    let elapsed_ms = t_end.saturating_elapsed_ms(t_start);
+
+    meter.stop();
+    meter.stop(); // Idempotent stop.
+    assert!(!meter.is_running(CaptureSource::SystemOutput));
+    assert!(!meter.is_running(CaptureSource::Microphone));
+
+    // Only report timing coverage and query latency (no speech/voiced content).
+    println!(
+        "[AU-2][Meter 5s] wall={}ms sys_covered={}ms(drift={}ms) mic_covered={}ms(drift={}ms) max_query_us={}us",
+        elapsed_ms,
+        sys_act.covered_ms,
+        elapsed_ms.abs_diff(sys_act.covered_ms),
+        mic_act.covered_ms,
+        elapsed_ms.abs_diff(mic_act.covered_ms),
+        max_query_us
+    );
+    assert!(
+        elapsed_ms.abs_diff(sys_act.covered_ms) <= 200,
+        "sys coverage drift too large"
+    );
+    assert!(
+        elapsed_ms.abs_diff(mic_act.covered_ms) <= 200,
+        "mic coverage drift too large"
+    );
+    assert!(max_query_us <= 1_000, "activity() lock exceeded 1ms");
+}
+
+#[test]
+#[ignore = "AU-3 two-track playback sync measurement (release, muted 0.0)"]
+fn au3_dual_track_sync_measure_release() {
+    use rtt_session_core::TrackSpec;
+
+    let p1 = temp_file("au3-sync-p1.flac");
+    let p2 = temp_file("au3-sync-p2.flac");
+    let samples = vec![0i16; 48_000 * 2]; // 2.0s silent FLAC
+    for guard in [&p1, &p2] {
+        let mut w =
+            AudioFileWriter::create(&guard.0, CodecKind::Flac, 48_000, 1).expect("create flac");
+        w.write_interleaved_i16(&samples).expect("write");
+        w.finalize().expect("finalize");
+    }
+
+    let mut player = RodioPlayer::with_volume(0.0);
+    let mut max_diff_ms = 0u64;
+    for offset_ms in [0i64, 250, -250] {
+        player
+            .load_tracks(&[
+                TrackSpec {
+                    path: p1.0.clone(),
+                    offset_ms: 0,
+                },
+                TrackSpec {
+                    path: p2.0.clone(),
+                    offset_ms,
+                },
+            ])
+            .expect("load_tracks");
+        player.play();
+        for _ in 0..5 {
+            thread::sleep(Duration::from_millis(80));
+            let pos = player.track_positions_ms();
+            max_diff_ms = max_diff_ms.max(pos[0].abs_diff(pos[1]));
+        }
+        player.seek_to(1_000).expect("seek 1000ms");
+        for _ in 0..5 {
+            thread::sleep(Duration::from_millis(80));
+            let pos = player.track_positions_ms();
+            max_diff_ms = max_diff_ms.max(pos[0].abs_diff(pos[1]));
+        }
+        player.unload();
+    }
+    println!("[AU-3][Dual Track Sync] offsets=[0, +250, -250] max_position_diff_ms={max_diff_ms}ms (limit <= 30ms)");
+    assert!(
+        max_diff_ms <= 30,
+        "dual track sync diff {max_diff_ms}ms > 30ms"
+    );
+}
