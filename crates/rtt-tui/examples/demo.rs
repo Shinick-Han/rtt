@@ -289,6 +289,8 @@ fn main() -> ExitCode {
         stop_token: Some(stop.clone()),
         theme: resolution.theme,
         sessions_dir_display: "C:\\Users\\demo\\Documents\\RTT (시연)".to_string(),
+        last_open_dir: None,
+        initial_session_updates: Vec::new(),
     };
 
     let result = run_tui_loop_with_backend(

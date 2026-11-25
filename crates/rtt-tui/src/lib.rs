@@ -6,6 +6,7 @@
 //! Shares engine assembly (`rtt-runtime`) and UI-toolkit-independent formatting, history,
 //! global hotkey, and clipboard helpers (`rtt-uicommon`) with the desktop Slint version.
 
+pub mod cli;
 pub mod current_renderer;
 pub mod explorer;
 pub mod fake_backend;
@@ -16,6 +17,7 @@ pub mod terminal;
 pub mod theme;
 pub mod wrap;
 
+pub use cli::{parse_cli_args, CliArgs};
 pub use current_renderer::{BoldCurrentRenderer, CurrentSentenceInput, CurrentSentenceRenderer};
 pub use explorer::{
     enumerate_drives, AudioFileExplorer, ExplorerAction, DEFAULT_SUPPORTED_EXTENSIONS,
@@ -26,8 +28,9 @@ pub use render::{
     SCROLLBAR_THUMB_SYMBOL,
 };
 pub use runner::{
-    run_tui_app, run_tui_loop, run_tui_loop_with_backend, NoopSessionBackend, SessionTickScheduler,
-    TuiError, TuiOptions, TuiSink, SESSION_TICK_INTERVAL,
+    prepare_tui_session, run_tui_app, run_tui_loop, run_tui_loop_with_backend, NoopSessionBackend,
+    PreparedTuiSession, SessionTickScheduler, TuiError, TuiLaunchConfig, TuiOptions, TuiSink,
+    SESSION_TICK_INTERVAL,
 };
 pub use state::{
     format_duration_compact, format_elapsed_hms, format_level_meter, format_session_datetime,

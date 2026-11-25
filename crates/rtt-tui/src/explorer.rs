@@ -12,8 +12,8 @@ use ratatui_explorer::{File, FileExplorer, FileExplorerBuilder, Input, Theme as 
 use crate::theme::Theme;
 use crate::wrap::{display_width, middle_truncate_path, truncate_to_width};
 
-/// Default audio file extensions shown by the explorer until S4 wires `rtt_audio::SUPPORTED_EXTENSIONS`.
-pub const DEFAULT_SUPPORTED_EXTENSIONS: &[&str] = &["wav", "flac", "mp3", "m4a", "ogg"];
+/// Audio file extensions supported by `rtt-audio` (wired in S4, U-9).
+pub const DEFAULT_SUPPORTED_EXTENSIONS: &[&str] = rtt_audio::SUPPORTED_EXTENSIONS;
 
 /// Result of handling a key event inside [`AudioFileExplorer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,21 +357,23 @@ impl AudioFileExplorer {
         let body = theme.body();
         let selected = theme.selected();
 
-        // Row 0: Current path (middle-truncated if long) + right-aligned `F8 드라이브` hint.
+        // Row 0: Current path (middle-truncated if long); show "드라이브 선택" only in drive picker.
+        // (`F8 드라이브` already appears in the bottom frame border hints.)
         let header_y = area.y;
-        let drive_hint = if self.picking_drive {
-            "드라이브 선택"
-        } else {
-            "F8 드라이브"
-        };
-        let hint_w = display_width(drive_hint);
         let cwd_text = self.cwd.to_string_lossy();
-        if width > hint_w.saturating_add(4) {
-            let path_budget = width.saturating_sub(hint_w.saturating_add(2));
-            let clipped = middle_truncate_path(&cwd_text, path_budget);
-            buf.set_stringn(area.x, header_y, &clipped, path_budget, muted);
-            let hx = area.x.saturating_add(width.saturating_sub(hint_w) as u16);
-            buf.set_stringn(hx, header_y, drive_hint, hint_w, muted);
+        if self.picking_drive {
+            let picker_label = "드라이브 선택";
+            let label_w = display_width(picker_label);
+            if width > label_w.saturating_add(4) {
+                let path_budget = width.saturating_sub(label_w.saturating_add(2));
+                let clipped = middle_truncate_path(&cwd_text, path_budget);
+                buf.set_stringn(area.x, header_y, &clipped, path_budget, muted);
+                let hx = area.x.saturating_add(width.saturating_sub(label_w) as u16);
+                buf.set_stringn(hx, header_y, picker_label, label_w, muted);
+            } else {
+                let clipped = middle_truncate_path(&cwd_text, width);
+                buf.set_stringn(area.x, header_y, &clipped, width, muted);
+            }
         } else {
             let clipped = middle_truncate_path(&cwd_text, width);
             buf.set_stringn(area.x, header_y, &clipped, width, muted);
@@ -650,11 +652,14 @@ mod tests {
         let (_, sel_action) = exp.handle_key(press(KeyCode::Enter));
         assert_eq!(sel_action, ExplorerAction::Selected(wav));
 
-        // Render with Dark theme and verify selected row has only selected bg.
+        // Render with Dark theme and verify selected row has only selected bg and no duplicate F8 hint.
         let buf = render_explorer_buf(&mut exp, Theme::Dark, 60, 12);
         let text = buffer_text(&buf);
         assert!(text.contains("오전회의.wav"), "screen:\n{text}");
-        assert!(text.contains("F8 드라이브"), "screen:\n{text}");
+        assert!(
+            !text.contains("F8 드라이브"),
+            "top row must not duplicate bottom-border F8 hint:\n{text}"
+        );
         let mut selected_bg_cells = 0usize;
         for y in 0..buf.area.height {
             for x in 0..buf.area.width {
