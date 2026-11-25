@@ -1,5 +1,5 @@
-//! Main-thread event loop, non-blocking [`TuiSink`], global hotkey wiring, and full runtime
-//! assembly for `rtt-tui` (docs/tui-plan.md 3.5–3.7).
+//! Main-thread event loop, non-blocking [`TuiSink`], single-threaded [`SessionBackend`]
+//! integration (session-plan.md 2.2), global hotkey wiring, and runtime assembly for `rtt-tui`.
 
 use std::fmt;
 use std::io;
@@ -12,6 +12,9 @@ use ratatui::crossterm::event::{self, Event};
 use rtt_core::{CaptionSource, Config, StopToken, UiCommand, UiCommandSink, UiSink, UiUpdate};
 use rtt_llm::KeySource;
 use rtt_runtime::assembly::{prepare_assembly, AssembledRuntime};
+use rtt_session_core::{
+    PlayerStatus, RecordingStatus, SessionBackend, SessionCommand, SessionUpdate, WorkMode,
+};
 use rtt_uicommon::clipboard::copy_text_to_clipboard;
 use rtt_uicommon::format::current_local_offset;
 use rtt_uicommon::hotkey::HotkeyHandle;
@@ -25,6 +28,47 @@ use crate::theme::Theme;
 /// Maximum poll wait while idle: keeps `UiUpdate` reflection well under 100ms while keeping
 /// idle CPU well below 1% of one core.
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Maximum tick interval for polling [`SessionBackend::tick`] while recording or playing
+/// (4 Hz = 250ms, docs/session-plan.md 2.2).
+pub const SESSION_TICK_INTERVAL: Duration = Duration::from_millis(250);
+
+/// No-op [`SessionBackend`] used when running without an attached session controller.
+///
+/// Always reports `wants_tick() == false` so idle redraws remain strictly 0.
+#[derive(Debug, Default)]
+pub struct NoopSessionBackend;
+
+impl SessionBackend for NoopSessionBackend {
+    fn handle(&mut self, _cmd: SessionCommand) -> Vec<SessionUpdate> {
+        Vec::new()
+    }
+
+    fn on_ui_update(&mut self, _update: &UiUpdate) -> Vec<SessionUpdate> {
+        Vec::new()
+    }
+
+    fn tick(&mut self) -> Vec<SessionUpdate> {
+        Vec::new()
+    }
+
+    fn wants_tick(&self) -> bool {
+        false
+    }
+
+    fn snapshot(&self) -> Vec<SessionUpdate> {
+        vec![
+            SessionUpdate::Mode(WorkMode::Translate),
+            SessionUpdate::Recording(RecordingStatus::Idle),
+            SessionUpdate::List(Vec::new()),
+            SessionUpdate::Player(PlayerStatus::Closed),
+        ]
+    }
+
+    fn shutdown(&mut self) -> Vec<SessionUpdate> {
+        Vec::new()
+    }
+}
 
 /// Non-blocking, thread-safe [`UiSink`] implementation feeding [`UiUpdate`]s into the TUI loop.
 #[derive(Clone)]
@@ -73,6 +117,8 @@ pub struct TuiOptions {
     pub stop_token: Option<StopToken>,
     /// Resolved color theme palette.
     pub theme: Theme,
+    /// Optional sessions folder path shown at the top of the Sessions tab (U-7).
+    pub sessions_dir_display: String,
 }
 
 impl Default for TuiOptions {
@@ -82,6 +128,7 @@ impl Default for TuiOptions {
             enable_hotkey: true,
             stop_token: None,
             theme: Theme::Plain,
+            sessions_dir_display: String::new(),
         }
     }
 }
@@ -114,18 +161,97 @@ enum HotkeyEvent {
     Failed,
 }
 
-/// Runs the interactive terminal event loop on the calling (main) thread until the user quits
-/// (`q` / `Q` / `ㅂ` / `Ctrl+C`) or `options.stop_token` is triggered.
-///
-/// Guarantees terminal restoration on normal exit, error return, and panic unwind, and joins
-/// the global hotkey thread before returning.
+/// Deterministic scheduler enforcing the 2.2 redraw/tick contract:
+/// - Calls `backend.tick()` **only** when `backend.wants_tick()` is `true`.
+/// - Caps polling rate to at most 4 Hz ([`SESSION_TICK_INTERVAL`]).
+/// - Produces 0 ticks and 0 redraws whenever `backend.wants_tick()` is `false`.
+#[derive(Debug, Default)]
+pub struct SessionTickScheduler {
+    next_tick: Option<Instant>,
+}
+
+impl SessionTickScheduler {
+    /// Creates an idle tick scheduler.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { next_tick: None }
+    }
+
+    /// Returns the next scheduled session tick deadline, if `backend.wants_tick()` is active.
+    #[must_use]
+    pub const fn next_deadline(&self) -> Option<Instant> {
+        self.next_tick
+    }
+
+    /// Evaluates whether `backend.tick()` is due at `now`, applies returned updates to `state`,
+    /// and returns `true` if `state` changed and needs a redraw.
+    pub fn poll(
+        &mut self,
+        backend: &mut dyn SessionBackend,
+        state: &mut TuiState,
+        now: Instant,
+    ) -> bool {
+        if !backend.wants_tick() {
+            self.next_tick = None;
+            return false;
+        }
+
+        match self.next_tick {
+            None => {
+                self.next_tick = Some(now + SESSION_TICK_INTERVAL);
+                false
+            }
+            Some(deadline) if now >= deadline => {
+                let updates = backend.tick();
+                let changed = if updates.is_empty() {
+                    false
+                } else {
+                    state.apply_session_updates(updates)
+                };
+                self.next_tick = if backend.wants_tick() {
+                    Some(now + SESSION_TICK_INTERVAL)
+                } else {
+                    None
+                };
+                changed
+            }
+            Some(_) => false,
+        }
+    }
+}
+
+/// Runs the interactive terminal event loop with a default [`NoopSessionBackend`].
 pub fn run_tui_loop(
     options: TuiOptions,
     updates_rx: Receiver<UiUpdate>,
     on_command: UiCommandSink,
 ) -> Result<(), TuiError> {
+    run_tui_loop_with_backend(
+        options,
+        updates_rx,
+        on_command,
+        Box::new(NoopSessionBackend),
+    )
+}
+
+/// Runs the interactive terminal event loop on the calling (main) thread owning `backend`
+/// exclusively (single-threaded, lock-free per docs/session-plan.md 2.2) until the user quits
+/// (`q` / `Q` / `ㅂ` / `Ctrl+C`) or `options.stop_token` is triggered.
+///
+/// Shutdown order: `backend.shutdown()` runs before `on_command(UiCommand::Quit)` and terminal
+/// restoration so active recordings are finalized cleanly.
+pub fn run_tui_loop_with_backend(
+    options: TuiOptions,
+    updates_rx: Receiver<UiUpdate>,
+    on_command: UiCommandSink,
+    mut backend: Box<dyn SessionBackend>,
+) -> Result<(), TuiError> {
     let mut live = LiveTerminal::enter()?;
     let mut state = TuiState::with_theme(current_local_offset(), options.theme);
+    if !options.sessions_dir_display.is_empty() {
+        state.set_sessions_dir_display(options.sessions_dir_display);
+    }
+    let _ = state.apply_session_updates(backend.snapshot());
     let renderer = BoldCurrentRenderer;
 
     let (hk_tx, hk_rx) = mpsc::channel::<HotkeyEvent>();
@@ -151,6 +277,7 @@ pub fn run_tui_loop(
         None
     };
 
+    let mut tick_scheduler = SessionTickScheduler::new();
     let mut dirty = true;
     let mut should_quit = false;
     let mut loop_err: Option<io::Error> = None;
@@ -164,9 +291,11 @@ pub fn run_tui_loop(
             break;
         }
 
-        // 1. Drain all pending UiUpdates.
+        // 1. Drain all pending UiUpdates and tap them into SessionBackend (2.2).
         while let Ok(update) = updates_rx.try_recv() {
+            let session_updates = backend.on_ui_update(&update);
             state.apply_update(update);
+            let _ = state.apply_session_updates(session_updates);
             dirty = true;
         }
 
@@ -187,13 +316,16 @@ pub fn run_tui_loop(
             }
         }
 
-        // 3. Check 1-second "복사됨" expiration timer.
+        // 3. Advance local UI timers and (only when wants_tick()) SessionBackend at <= 4 Hz.
         let now = Instant::now();
         if state.tick(now) {
             dirty = true;
         }
+        if tick_scheduler.poll(backend.as_mut(), &mut state, now) {
+            dirty = true;
+        }
 
-        // 4. Redraw ONLY when state, size, or timer changed (docs/tui-plan.md 3.6).
+        // 4. Redraw ONLY when state, size, or active timer changed (docs/session-plan.md 2.2).
         if dirty {
             if let Err(err) = live
                 .terminal_mut()
@@ -205,8 +337,14 @@ pub fn run_tui_loop(
             dirty = false;
         }
 
-        // 5. Wait for keyboard/resize events up to IDLE_POLL_INTERVAL (or earlier timer expiry).
-        let wait = match state.next_timer_deadline() {
+        // 5. Wait for keyboard/resize events up to IDLE_POLL_INTERVAL (or earlier deadline).
+        let earliest = match (state.next_timer_deadline(), tick_scheduler.next_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let wait = match earliest {
             Some(deadline) => deadline
                 .saturating_duration_since(Instant::now())
                 .min(IDLE_POLL_INTERVAL),
@@ -233,6 +371,12 @@ pub fn run_tui_loop(
                                         should_quit = true;
                                     }
                                     on_command(cmd);
+                                }
+                                TuiAction::Session(cmd) => {
+                                    let updates = backend.handle(cmd);
+                                    if state.apply_session_updates(updates) {
+                                        dirty = true;
+                                    }
                                 }
                             }
                         }
@@ -273,6 +417,9 @@ pub fn run_tui_loop(
         handle.stop_and_join();
     }
 
+    // Finalize session (stop recording, unload player, flush transcript) before engine shutdown.
+    let _ = backend.shutdown();
+
     // Ensure Quit is always emitted on exit (including external stop token or error).
     on_command(UiCommand::Quit);
 
@@ -303,6 +450,7 @@ pub fn run_tui_app(
         enable_hotkey: true,
         stop_token: None,
         theme,
+        sessions_dir_display: String::new(),
     };
 
     let cmd_slot: Arc<Mutex<Option<UiCommandSink>>> = Arc::new(Mutex::new(None));
@@ -332,4 +480,52 @@ pub fn run_tui_app(
     let _report = runtime.shutdown();
 
     tui_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake_backend::FakeSessionBackend;
+    use time::UtcOffset;
+
+    #[test]
+    fn redraw_rule_produces_zero_ticks_when_idle_and_caps_at_4hz_when_active() {
+        let mut backend = FakeSessionBackend::new_demo();
+        let mut state = TuiState::new(UtcOffset::UTC);
+        let _ = state.apply_session_updates(backend.snapshot());
+        let mut scheduler = SessionTickScheduler::new();
+
+        let t0 = Instant::now();
+        // Idle -> wants_tick is false -> 0 ticks / 0 redraws across arbitrary elapsed time.
+        assert!(!backend.wants_tick());
+        for step in 0..20 {
+            let now = t0 + Duration::from_millis(step * 100);
+            assert!(
+                !scheduler.poll(&mut backend, &mut state, now),
+                "idle scheduler must never trigger redraw"
+            );
+            assert!(scheduler.next_deadline().is_none());
+        }
+
+        // Start recording -> wants_tick is true -> ticks at most every 250ms (4 Hz).
+        let _ = state.apply_session_updates(backend.handle(SessionCommand::ToggleRecording));
+        assert!(backend.wants_tick());
+
+        // First poll arms the deadline without double-ticking.
+        assert!(!scheduler.poll(&mut backend, &mut state, t0));
+        assert_eq!(scheduler.next_deadline(), Some(t0 + SESSION_TICK_INTERVAL));
+
+        // Before 250ms: no tick, no redraw.
+        assert!(!scheduler.poll(&mut backend, &mut state, t0 + Duration::from_millis(249)));
+
+        // At 250ms: exactly 1 tick -> redraw = true.
+        assert!(scheduler.poll(&mut backend, &mut state, t0 + Duration::from_millis(250)));
+        assert!(state.recording_badge().is_some());
+
+        // Stop recording -> returns to 0 ticks immediately.
+        let _ = state.apply_session_updates(backend.handle(SessionCommand::ToggleRecording));
+        assert!(!backend.wants_tick());
+        assert!(!scheduler.poll(&mut backend, &mut state, t0 + Duration::from_secs(5)));
+        assert!(scheduler.next_deadline().is_none());
+    }
 }

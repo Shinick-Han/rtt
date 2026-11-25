@@ -1,0 +1,824 @@
+//! Offline synthetic [`SessionBackend`] implementation for `rtt-tui --example demo` and
+//! deterministic S3b UI tests (docs/session-plan.md 5, docs/tasks/W6-session.md S3b).
+//!
+//! Performs zero disk I/O, zero audio device access, and zero network calls.
+
+use std::path::PathBuf;
+
+use rtt_core::{EntryState, Timestamp, UiUpdate};
+use rtt_session_core::{
+    AudioPos, Level, PlayerStatus, RecordingStatus, SessionBackend, SessionCommand, SessionId,
+    SessionSummary, SessionUpdate, TranscriptLine, WorkMode,
+};
+
+/// Default simulated time step advanced on each [`SessionBackend::tick`] call (4 Hz = 250ms).
+pub const FAKE_TICK_STEP_MS: u64 = 250;
+
+#[derive(Debug, Clone)]
+struct FakeSession {
+    summary: SessionSummary,
+    transcript: Vec<TranscriptLine>,
+    external_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+struct FakeRecording {
+    session_id: SessionId,
+    name: String,
+    part: u32,
+    elapsed_ms: u64,
+    phase: u64,
+}
+
+#[derive(Debug, Clone)]
+struct FakePlayer {
+    session_id: SessionId,
+    title: String,
+    duration_ms: Option<u64>,
+    position_ms: u64,
+    playing: bool,
+    finished: bool,
+    live_transcribing: bool,
+}
+
+/// Synthetic in-memory [`SessionBackend`] driving the S3b demo and UI tests without audio or files.
+#[derive(Debug)]
+pub struct FakeSessionBackend {
+    mode: WorkMode,
+    sessions: Vec<FakeSession>,
+    active_session_id: Option<SessionId>,
+    recording: Option<FakeRecording>,
+    player: Option<FakePlayer>,
+    next_session_seq: u32,
+    tick_step_ms: u64,
+}
+
+impl Default for FakeSessionBackend {
+    fn default() -> Self {
+        Self::new_demo()
+    }
+}
+
+impl FakeSessionBackend {
+    /// Creates an empty synthetic backend with no pre-populated sessions.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            mode: WorkMode::Translate,
+            sessions: Vec::new(),
+            active_session_id: None,
+            recording: None,
+            player: None,
+            next_session_seq: 1,
+            tick_step_ms: FAKE_TICK_STEP_MS,
+        }
+    }
+
+    /// Creates a demo backend pre-populated with synthetic recorded, external, and missing-media
+    /// sessions so all S3b screens can be exercised offline.
+    #[must_use]
+    pub fn new_demo() -> Self {
+        let base_ms = 1_795_521_600_000i64; // 2026-11-25T12:00:00Z
+        let recorded_lines = vec![
+            TranscriptLine {
+                sentence: 1,
+                pos: AudioPos {
+                    part: 1,
+                    offset_ms: 0,
+                },
+                end_ms: Some(4_500),
+                at: Timestamp::from_millis(base_ms),
+                source: "Welcome everyone, let us review the terminal milestone today.".to_string(),
+                translation: Some(
+                    "모두 환영합니다, 오늘 터미널 마일스톤을 함께 점검해 보죠.".to_string(),
+                ),
+            },
+            TranscriptLine {
+                sentence: 2,
+                pos: AudioPos {
+                    part: 1,
+                    offset_ms: 5_000,
+                },
+                end_ms: Some(11_000),
+                at: Timestamp::from_millis(base_ms + 5_000),
+                source: "Recording and playback now share a single-threaded session state."
+                    .to_string(),
+                translation: Some(
+                    "녹음과 재생이 이제 단일 스레드 세션 상태를 공유합니다.".to_string(),
+                ),
+            },
+            TranscriptLine {
+                sentence: 3,
+                pos: AudioPos {
+                    part: 1,
+                    offset_ms: 12_000,
+                },
+                end_ms: Some(18_500),
+                at: Timestamp::from_millis(base_ms + 12_000),
+                source: "You can press Space to pause or Enter on any sentence to jump."
+                    .to_string(),
+                translation: Some(
+                    "Space로 일시정지하거나 문장에서 Enter를 눌러 그 시점으로 이동할 수 있습니다."
+                        .to_string(),
+                ),
+            },
+            TranscriptLine {
+                sentence: 4,
+                pos: AudioPos {
+                    part: 1,
+                    offset_ms: 19_000,
+                },
+                end_ms: Some(26_000),
+                at: Timestamp::from_millis(base_ms + 19_000),
+                source: "Switch between Translate, Transcribe, and Record-only using F3."
+                    .to_string(),
+                translation: Some(
+                    "F3으로 번역, 전사, 녹음만 모드를 바로 전환할 수 있습니다.".to_string(),
+                ),
+            },
+            TranscriptLine {
+                sentence: 5,
+                pos: AudioPos {
+                    part: 1,
+                    offset_ms: 27_000,
+                },
+                end_ms: Some(34_000),
+                at: Timestamp::from_millis(base_ms + 27_000),
+                source: "Everything in this demo runs offline with zero network calls.".to_string(),
+                translation: Some(
+                    "이 시연의 모든 기능은 네트워크 호출 없이 오프라인으로 동작합니다.".to_string(),
+                ),
+            },
+        ];
+
+        let recorded_id = SessionId("20261125-143000".to_string());
+        let external_id = SessionId("20261125-110000".to_string());
+        let missing_id = SessionId("20261124-091500".to_string());
+
+        let sessions = vec![
+            FakeSession {
+                summary: SessionSummary {
+                    id: recorded_id,
+                    name: "주간 제품 회의".to_string(),
+                    created_at: Timestamp::from_millis(base_ms + 9_000_000),
+                    total_duration_ms: 35_000,
+                    parts: 2,
+                    lines: recorded_lines.len() as u32,
+                    has_translation: true,
+                    external: false,
+                    missing_media: false,
+                },
+                transcript: recorded_lines,
+                external_path: None,
+            },
+            FakeSession {
+                summary: SessionSummary {
+                    id: external_id,
+                    name: "podcast-clip.mp3".to_string(),
+                    created_at: Timestamp::from_millis(base_ms - 3_600_000),
+                    total_duration_ms: 200_000,
+                    parts: 1,
+                    lines: 0,
+                    has_translation: false,
+                    external: true,
+                    missing_media: false,
+                },
+                transcript: Vec::new(),
+                external_path: Some(PathBuf::from("C:\\Audio\\podcast-clip.mp3")),
+            },
+            FakeSession {
+                summary: SessionSummary {
+                    id: missing_id,
+                    name: "deleted-audio.wav".to_string(),
+                    created_at: Timestamp::from_millis(base_ms - 90_000_000),
+                    total_duration_ms: 105_000,
+                    parts: 1,
+                    lines: 2,
+                    has_translation: true,
+                    external: true,
+                    missing_media: true,
+                },
+                transcript: Vec::new(),
+                external_path: Some(PathBuf::from("C:\\Audio\\deleted-audio.wav")),
+            },
+        ];
+
+        Self {
+            mode: WorkMode::Translate,
+            sessions,
+            active_session_id: None,
+            recording: None,
+            player: None,
+            next_session_seq: 1,
+            tick_step_ms: FAKE_TICK_STEP_MS,
+        }
+    }
+
+    fn summaries(&self) -> Vec<SessionSummary> {
+        self.sessions.iter().map(|s| s.summary.clone()).collect()
+    }
+
+    fn recording_status(&self) -> RecordingStatus {
+        match &self.recording {
+            None => RecordingStatus::Idle,
+            Some(rec) => {
+                let level = synthetic_level(rec.phase);
+                RecordingStatus::Active {
+                    session: rec.session_id.clone(),
+                    name: rec.name.clone(),
+                    part: rec.part,
+                    elapsed_ms: rec.elapsed_ms,
+                    level,
+                }
+            }
+        }
+    }
+
+    fn player_status(&self) -> PlayerStatus {
+        match &self.player {
+            None => PlayerStatus::Closed,
+            Some(pl) => {
+                let current_line = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.summary.id == pl.session_id)
+                    .and_then(|s| compute_current_line(&s.transcript, pl.position_ms));
+                PlayerStatus::Open {
+                    session: pl.session_id.clone(),
+                    title: pl.title.clone(),
+                    duration_ms: pl.duration_ms,
+                    position_ms: pl.position_ms,
+                    playing: pl.playing,
+                    finished: pl.finished,
+                    current_line,
+                    live_transcribing: pl.live_transcribing,
+                }
+            }
+        }
+    }
+
+    fn stop_recording_internal(&mut self) -> Vec<SessionUpdate> {
+        let Some(rec) = self.recording.take() else {
+            return Vec::new();
+        };
+        if let Some(session) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.summary.id == rec.session_id)
+        {
+            session.summary.total_duration_ms = session
+                .summary
+                .total_duration_ms
+                .saturating_add(rec.elapsed_ms);
+            session.summary.parts = session.summary.parts.max(rec.part);
+        }
+        vec![
+            SessionUpdate::Recording(RecordingStatus::Idle),
+            SessionUpdate::List(self.summaries()),
+        ]
+    }
+
+    fn start_new_session_recording(&mut self) -> Vec<SessionUpdate> {
+        let seq = self.next_session_seq;
+        self.next_session_seq = self.next_session_seq.saturating_add(1);
+        let id = SessionId(format!("20261125-demo-{seq:02}"));
+        let name = format!("녹음-{seq:02}");
+        let created = Timestamp::now_utc();
+        self.sessions.insert(
+            0,
+            FakeSession {
+                summary: SessionSummary {
+                    id: id.clone(),
+                    name: name.clone(),
+                    created_at: created,
+                    total_duration_ms: 0,
+                    parts: 1,
+                    lines: 0,
+                    has_translation: false,
+                    external: false,
+                    missing_media: false,
+                },
+                transcript: Vec::new(),
+                external_path: None,
+            },
+        );
+        self.active_session_id = Some(id.clone());
+        self.recording = Some(FakeRecording {
+            session_id: id,
+            name,
+            part: 1,
+            elapsed_ms: 0,
+            phase: 0,
+        });
+        vec![
+            SessionUpdate::List(self.summaries()),
+            SessionUpdate::Recording(self.recording_status()),
+        ]
+    }
+
+    fn open_session_by_id(&mut self, id: &SessionId) -> Vec<SessionUpdate> {
+        if self.recording.is_some() {
+            return vec![SessionUpdate::Notice(
+                "녹음 중에는 재생할 수 없습니다".to_string(),
+            )];
+        }
+        let Some(session) = self.sessions.iter().find(|s| s.summary.id == *id) else {
+            return vec![SessionUpdate::Error("세션을 찾을 수 없습니다".to_string())];
+        };
+        if session.summary.missing_media {
+            return vec![SessionUpdate::Error(
+                "원본 오디오 파일을 찾을 수 없습니다".to_string(),
+            )];
+        }
+        let live_transcribing = session.transcript.is_empty() && self.mode.captions();
+        let duration_ms = Some(session.summary.total_duration_ms.max(30_000));
+        let transcript = session.transcript.clone();
+        self.player = Some(FakePlayer {
+            session_id: session.summary.id.clone(),
+            title: session.summary.name.clone(),
+            duration_ms,
+            position_ms: 0,
+            playing: false,
+            finished: false,
+            live_transcribing,
+        });
+        vec![
+            SessionUpdate::Transcript(transcript),
+            SessionUpdate::Player(self.player_status()),
+        ]
+    }
+}
+
+impl SessionBackend for FakeSessionBackend {
+    fn handle(&mut self, cmd: SessionCommand) -> Vec<SessionUpdate> {
+        match cmd {
+            SessionCommand::SetMode(mode) => {
+                self.mode = mode;
+                vec![SessionUpdate::Mode(self.mode)]
+            }
+            SessionCommand::CycleMode => {
+                self.mode = self.mode.next();
+                vec![SessionUpdate::Mode(self.mode)]
+            }
+            SessionCommand::ToggleRecording => {
+                if self.player.is_some() {
+                    return vec![SessionUpdate::Notice(
+                        "재생 중에는 녹음할 수 없습니다".to_string(),
+                    )];
+                }
+                if self.recording.is_some() {
+                    self.stop_recording_internal()
+                } else if let Some(active_id) = self.active_session_id.clone() {
+                    if let Some(session) = self
+                        .sessions
+                        .iter_mut()
+                        .find(|s| s.summary.id == active_id && !s.summary.external)
+                    {
+                        let next_part = session.summary.parts.saturating_add(1);
+                        session.summary.parts = next_part;
+                        self.recording = Some(FakeRecording {
+                            session_id: session.summary.id.clone(),
+                            name: session.summary.name.clone(),
+                            part: next_part,
+                            elapsed_ms: 0,
+                            phase: 0,
+                        });
+                        vec![
+                            SessionUpdate::List(self.summaries()),
+                            SessionUpdate::Recording(self.recording_status()),
+                        ]
+                    } else {
+                        self.start_new_session_recording()
+                    }
+                } else {
+                    self.start_new_session_recording()
+                }
+            }
+            SessionCommand::NewSession => {
+                if self.recording.is_some() {
+                    let mut out = self.stop_recording_internal();
+                    out.extend(self.start_new_session_recording());
+                    out
+                } else {
+                    self.active_session_id = None;
+                    vec![SessionUpdate::Notice(
+                        "새 세션이 준비되었습니다".to_string(),
+                    )]
+                }
+            }
+            SessionCommand::ContinueSession(id) => {
+                if self.player.is_some() {
+                    return vec![SessionUpdate::Notice(
+                        "재생 중에는 녹음할 수 없습니다".to_string(),
+                    )];
+                }
+                let Some(idx) = self.sessions.iter().position(|s| s.summary.id == id) else {
+                    return vec![SessionUpdate::Error("세션을 찾을 수 없습니다".to_string())];
+                };
+                if self.sessions[idx].summary.external {
+                    return vec![SessionUpdate::Notice(
+                        "외부 파일 세션에는 이어서 녹음할 수 없습니다".to_string(),
+                    )];
+                }
+                let mut out = self.stop_recording_internal();
+                let session = &mut self.sessions[idx];
+                let next_part = session.summary.parts.saturating_add(1);
+                session.summary.parts = next_part;
+                self.active_session_id = Some(session.summary.id.clone());
+                self.recording = Some(FakeRecording {
+                    session_id: session.summary.id.clone(),
+                    name: session.summary.name.clone(),
+                    part: next_part,
+                    elapsed_ms: 0,
+                    phase: 0,
+                });
+                out.push(SessionUpdate::List(self.summaries()));
+                out.push(SessionUpdate::Recording(self.recording_status()));
+                out
+            }
+            SessionCommand::RefreshList => vec![SessionUpdate::List(self.summaries())],
+            SessionCommand::Rename { id, name } => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Vec::new();
+                }
+                if let Some(session) = self.sessions.iter_mut().find(|s| s.summary.id == id) {
+                    session.summary.name = trimmed.to_string();
+                }
+                if let Some(ref mut rec) = self.recording {
+                    if rec.session_id == id {
+                        rec.name = trimmed.to_string();
+                    }
+                }
+                if let Some(ref mut pl) = self.player {
+                    if pl.session_id == id {
+                        pl.title = trimmed.to_string();
+                    }
+                }
+                let mut out = vec![SessionUpdate::List(self.summaries())];
+                if self.recording.is_some() {
+                    out.push(SessionUpdate::Recording(self.recording_status()));
+                }
+                if self.player.is_some() {
+                    out.push(SessionUpdate::Player(self.player_status()));
+                }
+                out
+            }
+            SessionCommand::Trash(id) => {
+                if self.recording.as_ref().is_some_and(|r| r.session_id == id)
+                    || self.player.as_ref().is_some_and(|p| p.session_id == id)
+                {
+                    return vec![SessionUpdate::Notice(
+                        "녹음 중이거나 재생 중인 세션은 삭제할 수 없습니다".to_string(),
+                    )];
+                }
+                let before = self.sessions.len();
+                self.sessions.retain(|s| s.summary.id != id);
+                if self.active_session_id.as_ref() == Some(&id) {
+                    self.active_session_id = None;
+                }
+                if self.sessions.len() != before {
+                    vec![
+                        SessionUpdate::List(self.summaries()),
+                        SessionUpdate::Notice("세션을 휴지통으로 옮겼습니다".to_string()),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+            SessionCommand::OpenSession(id) => self.open_session_by_id(&id),
+            SessionCommand::OpenFile(path) => {
+                if self.recording.is_some() {
+                    return vec![SessionUpdate::Notice(
+                        "녹음 중에는 재생할 수 없습니다".to_string(),
+                    )];
+                }
+                if let Some(existing_id) = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.external_path.as_ref() == Some(&path))
+                    .map(|s| s.summary.id.clone())
+                {
+                    return self.open_session_by_id(&existing_id);
+                }
+
+                let seq = self.next_session_seq;
+                self.next_session_seq = self.next_session_seq.saturating_add(1);
+                let id = SessionId(format!("20261125-ext-{seq:02}"));
+                let title = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "external-audio".to_string());
+                self.sessions.insert(
+                    0,
+                    FakeSession {
+                        summary: SessionSummary {
+                            id: id.clone(),
+                            name: title,
+                            created_at: Timestamp::now_utc(),
+                            total_duration_ms: 120_000,
+                            parts: 1,
+                            lines: 0,
+                            has_translation: false,
+                            external: true,
+                            missing_media: false,
+                        },
+                        transcript: Vec::new(),
+                        external_path: Some(path),
+                    },
+                );
+                let mut out = vec![SessionUpdate::List(self.summaries())];
+                out.extend(self.open_session_by_id(&id));
+                out
+            }
+            SessionCommand::ClosePlayer => {
+                if self.player.take().is_some() {
+                    vec![SessionUpdate::Player(PlayerStatus::Closed)]
+                } else {
+                    Vec::new()
+                }
+            }
+            SessionCommand::PlayPause => {
+                let Some(ref mut pl) = self.player else {
+                    return Vec::new();
+                };
+                if pl.playing {
+                    pl.playing = false;
+                } else {
+                    if pl.finished {
+                        pl.position_ms = 0;
+                        pl.finished = false;
+                    }
+                    pl.playing = true;
+                }
+                vec![SessionUpdate::Player(self.player_status())]
+            }
+            SessionCommand::SeekBy(delta_ms) => {
+                let Some(ref mut pl) = self.player else {
+                    return Vec::new();
+                };
+                let target = if delta_ms >= 0 {
+                    pl.position_ms.saturating_add(delta_ms as u64)
+                } else {
+                    pl.position_ms.saturating_sub(delta_ms.unsigned_abs())
+                };
+                let clamped = pl.duration_ms.map_or(target, |d| target.min(d));
+                pl.position_ms = clamped;
+                pl.finished = pl.duration_ms.is_some_and(|d| clamped >= d);
+                if pl.finished {
+                    pl.playing = false;
+                }
+                vec![SessionUpdate::Player(self.player_status())]
+            }
+            SessionCommand::SeekTo(target_ms) => {
+                let Some(ref mut pl) = self.player else {
+                    return Vec::new();
+                };
+                let clamped = pl.duration_ms.map_or(target_ms, |d| target_ms.min(d));
+                pl.position_ms = clamped;
+                pl.finished = pl.duration_ms.is_some_and(|d| clamped >= d);
+                if pl.finished {
+                    pl.playing = false;
+                }
+                vec![SessionUpdate::Player(self.player_status())]
+            }
+            SessionCommand::SeekToLine(idx) => {
+                let Some(session_id) = self.player.as_ref().map(|p| p.session_id.clone()) else {
+                    return Vec::new();
+                };
+                let target_ms = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.summary.id == session_id)
+                    .and_then(|s| s.transcript.get(idx))
+                    .map(|line| line.pos.offset_ms);
+                let Some(ms) = target_ms else {
+                    return Vec::new();
+                };
+                if let Some(ref mut pl) = self.player {
+                    let clamped = pl.duration_ms.map_or(ms, |d| ms.min(d));
+                    pl.position_ms = clamped;
+                    pl.finished = false;
+                }
+                vec![SessionUpdate::Player(self.player_status())]
+            }
+        }
+    }
+
+    fn on_ui_update(&mut self, update: &UiUpdate) -> Vec<SessionUpdate> {
+        let UiUpdate::EntryUpsert(entry) = update else {
+            return Vec::new();
+        };
+        if !matches!(entry.state, EntryState::Done | EntryState::Failed) {
+            return Vec::new();
+        }
+
+        // Timeline exists only while recording OR while player is live_transcribing (C-6).
+        let (target_session_id, pos, emit_upsert) = if let Some(ref rec) = self.recording {
+            (
+                rec.session_id.clone(),
+                AudioPos {
+                    part: rec.part,
+                    offset_ms: rec.elapsed_ms,
+                },
+                false,
+            )
+        } else if let Some(ref pl) = self.player {
+            if !pl.live_transcribing {
+                return Vec::new();
+            }
+            (
+                pl.session_id.clone(),
+                AudioPos {
+                    part: 1,
+                    offset_ms: pl.position_ms,
+                },
+                true,
+            )
+        } else {
+            return Vec::new();
+        };
+
+        let line = TranscriptLine {
+            sentence: entry.id.0,
+            pos,
+            end_ms: Some(pos.offset_ms),
+            at: entry.at,
+            source: entry.source.clone(),
+            translation: if entry.state == EntryState::Done && self.mode.translation() {
+                entry.translation.clone()
+            } else {
+                None
+            },
+        };
+
+        if let Some(session) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.summary.id == target_session_id)
+        {
+            if let Some(existing) = session
+                .transcript
+                .iter_mut()
+                .find(|t| t.sentence == line.sentence)
+            {
+                *existing = line.clone();
+            } else {
+                session.transcript.push(line.clone());
+                session
+                    .transcript
+                    .sort_by_key(|t| (t.pos.part, t.pos.offset_ms, t.sentence));
+            }
+            session.summary.lines = session.transcript.len() as u32;
+            session.summary.has_translation =
+                session.transcript.iter().any(|t| t.translation.is_some());
+        }
+
+        let mut out = vec![SessionUpdate::List(self.summaries())];
+        if emit_upsert {
+            out.push(SessionUpdate::TranscriptUpsert(line));
+            out.push(SessionUpdate::Player(self.player_status()));
+        }
+        out
+    }
+
+    fn tick(&mut self) -> Vec<SessionUpdate> {
+        let step = self.tick_step_ms;
+        if let Some(ref mut rec) = self.recording {
+            rec.elapsed_ms = rec.elapsed_ms.saturating_add(step);
+            rec.phase = rec.phase.wrapping_add(1);
+            return vec![SessionUpdate::Recording(self.recording_status())];
+        }
+        if let Some(ref mut pl) = self.player {
+            if !pl.playing {
+                return Vec::new();
+            }
+            let next_pos = pl.position_ms.saturating_add(step);
+            if let Some(dur) = pl.duration_ms {
+                if next_pos >= dur {
+                    pl.position_ms = dur;
+                    pl.playing = false;
+                    pl.finished = true;
+                } else {
+                    pl.position_ms = next_pos;
+                }
+            } else {
+                pl.position_ms = next_pos;
+            }
+            return vec![SessionUpdate::Player(self.player_status())];
+        }
+        Vec::new()
+    }
+
+    fn wants_tick(&self) -> bool {
+        self.recording.is_some() || self.player.as_ref().is_some_and(|p| p.playing)
+    }
+
+    fn snapshot(&self) -> Vec<SessionUpdate> {
+        vec![
+            SessionUpdate::Mode(self.mode),
+            SessionUpdate::Recording(self.recording_status()),
+            SessionUpdate::List(self.summaries()),
+            SessionUpdate::Player(self.player_status()),
+        ]
+    }
+
+    fn shutdown(&mut self) -> Vec<SessionUpdate> {
+        let mut out = self.stop_recording_internal();
+        if self.player.take().is_some() {
+            out.push(SessionUpdate::Player(PlayerStatus::Closed));
+        }
+        out
+    }
+}
+
+fn synthetic_level(phase: u64) -> Level {
+    const WAVE: [f32; 8] = [0.18, 0.35, 0.62, 0.48, 0.78, 0.55, 0.30, 0.42];
+    let rms = WAVE[(phase as usize) % WAVE.len()];
+    let peak = (rms + 0.18).min(1.0);
+    Level { peak, rms }
+}
+
+fn compute_current_line(lines: &[TranscriptLine], position_ms: u64) -> Option<usize> {
+    lines.iter().rposition(|l| l.pos.offset_ms <= position_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtt_core::{LogEntry, SentenceId};
+
+    #[test]
+    fn fake_backend_wants_tick_only_when_recording_or_playing() {
+        let mut backend = FakeSessionBackend::new_demo();
+        assert!(!backend.wants_tick());
+
+        // Start recording -> wants_tick = true
+        let _ = backend.handle(SessionCommand::ToggleRecording);
+        assert!(backend.wants_tick());
+        let ticks = backend.tick();
+        assert_eq!(ticks.len(), 1);
+        assert!(matches!(ticks[0], SessionUpdate::Recording(_)));
+
+        // Stop recording -> wants_tick = false
+        let _ = backend.handle(SessionCommand::ToggleRecording);
+        assert!(!backend.wants_tick());
+
+        // Open session (paused) -> wants_tick = false
+        let first_id = SessionId("20261125-143000".to_string());
+        let _ = backend.handle(SessionCommand::OpenSession(first_id));
+        assert!(!backend.wants_tick());
+
+        // Play -> wants_tick = true; Pause -> wants_tick = false
+        let _ = backend.handle(SessionCommand::PlayPause);
+        assert!(backend.wants_tick());
+        let _ = backend.handle(SessionCommand::PlayPause);
+        assert!(!backend.wants_tick());
+    }
+
+    #[test]
+    fn fake_backend_enforces_exclusivity_seek_and_live_transcribe_upsert() {
+        let mut backend = FakeSessionBackend::new_demo();
+
+        // Missing media returns Error
+        let err = backend.handle(SessionCommand::OpenSession(SessionId(
+            "20261124-091500".to_string(),
+        )));
+        assert!(err.iter().any(|u| matches!(u, SessionUpdate::Error(_))));
+
+        // Open external clip with no transcript -> live_transcribing = true
+        let opened = backend.handle(SessionCommand::OpenSession(SessionId(
+            "20261125-110000".to_string(),
+        )));
+        assert!(opened.iter().any(|u| matches!(
+            u,
+            SessionUpdate::Player(PlayerStatus::Open {
+                live_transcribing: true,
+                ..
+            })
+        )));
+
+        // Recording while player open -> Notice
+        let denied = backend.handle(SessionCommand::ToggleRecording);
+        assert!(denied.iter().any(|u| matches!(u, SessionUpdate::Notice(_))));
+
+        // UiUpdate during live_transcribing -> emits TranscriptUpsert
+        let up = backend.on_ui_update(&UiUpdate::EntryUpsert(LogEntry {
+            id: SentenceId(99),
+            at: Timestamp::from_millis(1_795_521_600_000),
+            source: "External clip sentence.".to_string(),
+            translation: Some("외부 클립 문장.".to_string()),
+            state: EntryState::Done,
+        }));
+        assert!(up
+            .iter()
+            .any(|u| matches!(u, SessionUpdate::TranscriptUpsert(_))));
+
+        // Shutdown closes player cleanly
+        let closed = backend.shutdown();
+        assert!(closed
+            .iter()
+            .any(|u| matches!(u, SessionUpdate::Player(PlayerStatus::Closed))));
+        assert!(!backend.wants_tick());
+    }
+}

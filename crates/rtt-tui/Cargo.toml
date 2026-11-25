@@ -12,10 +12,12 @@ path = "src/main.rs"
 [dependencies]
 log = { workspace = true, features = ["std"] }
 ratatui.workspace = true
+ratatui-explorer.workspace = true
 rtt-captions.workspace = true
 rtt-core.workspace = true
 rtt-llm.workspace = true
 rtt-runtime.workspace = true
+rtt-session-core.workspace = true
 rtt-uicommon.workspace = true
 terminal-colorsaurus.workspace = true
 throbber-widgets-tui.workspace = true

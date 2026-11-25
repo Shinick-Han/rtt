@@ -27,6 +27,57 @@ pub fn truncate_to_width(text: &str, max_width: usize) -> String {
     out
 }
 
+/// Truncates a long path or single-line string in the middle (`prefix…suffix`) so its display
+/// width is at most `max_width` terminal cells, preserving both the drive/root prefix and the
+/// trailing folder/file name (docs/session-plan.md U-7, U-9).
+#[must_use]
+pub fn middle_truncate_path(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if display_width(text) <= max_width {
+        return text.to_string();
+    }
+    if max_width <= 3 {
+        return truncate_to_width(text, max_width);
+    }
+
+    let budget = max_width.saturating_sub(1); // reserve 1 cell for '…'
+    let head_budget = budget / 2;
+    let tail_budget = budget.saturating_sub(head_budget);
+
+    let mut head = String::new();
+    let mut head_w = 0usize;
+    for ch in text.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if head_w.saturating_add(cw) > head_budget {
+            break;
+        }
+        head.push(ch);
+        head_w = head_w.saturating_add(cw);
+    }
+
+    let mut tail_chars: Vec<char> = Vec::new();
+    let mut tail_w = 0usize;
+    for ch in text.chars().rev() {
+        let cw = ch.width().unwrap_or(0);
+        if tail_w.saturating_add(cw) > tail_budget {
+            break;
+        }
+        tail_chars.push(ch);
+        tail_w = tail_w.saturating_add(cw);
+    }
+    tail_chars.reverse();
+
+    let mut out = String::with_capacity(head.len() + 3 + tail_chars.len() * 3);
+    out.push_str(&head);
+    out.push('…');
+    for ch in tail_chars {
+        out.push(ch);
+    }
+    out
+}
+
 /// Wraps `text` into lines whose display width fits within `max_width` terminal cells.
 ///
 /// Rules:
@@ -192,5 +243,23 @@ mod tests {
         assert_eq!(truncate_to_width("오늘 $0.05", 5), "오늘 ");
         assert_eq!(truncate_to_width("오늘 $0.05", 3), "오");
         assert_eq!(truncate_to_width("abc", 0), "");
+    }
+
+    #[test]
+    fn middle_truncate_path_preserves_prefix_and_tail_within_width() {
+        let path = "C:\\Users\\korean_user\\Documents\\RTT\\회의녹음폴더";
+        assert_eq!(middle_truncate_path(path, 100), path);
+
+        let short = middle_truncate_path(path, 22);
+        assert!(display_width(&short) <= 22, "got {short:?}");
+        assert!(short.contains('…'), "expected ellipsis in {short:?}");
+        assert!(
+            short.starts_with("C:\\"),
+            "expected root prefix in {short:?}"
+        );
+        assert!(short.ends_with("폴더"), "expected tail in {short:?}");
+
+        assert_eq!(middle_truncate_path(path, 0), "");
+        assert!(display_width(&middle_truncate_path(path, 3)) <= 3);
     }
 }

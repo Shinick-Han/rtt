@@ -6,16 +6,17 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
 use ratatui::Frame;
+use rtt_session_core::PlayerStatus;
 use rtt_uicommon::format::{FormattedRow, RowStateKind};
 use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 
 use crate::current_renderer::{CurrentSentenceInput, CurrentSentenceRenderer};
 use crate::state::{
-    format_elapsed_hms, format_level_meter, ActiveTab, AlertLine, DisplayMode, RecordingBadge,
-    TuiState, COPIED_LABEL,
+    format_duration_compact, format_elapsed_hms, format_level_meter, format_session_datetime,
+    ActiveTab, AlertLine, DisplayMode, RecordingBadge, TuiState, COPIED_LABEL,
 };
 use crate::theme::Theme;
-use crate::wrap::{display_width, truncate_to_width, wrap_text};
+use crate::wrap::{display_width, middle_truncate_path, truncate_to_width, wrap_text};
 
 const MAX_RAW_ALERT_LINES: usize = 3;
 
@@ -89,11 +90,15 @@ fn render_framed<R: CurrentSentenceRenderer>(
     let active_tab = state.active_tab();
     let reply_open = state.is_reply_open();
     let reply_generating = state.is_reply_generating();
+    let rename_active = state.rename_buffer().is_some();
+    let explorer_open = state.is_explorer_open();
     render_bottom_border_hints(
         Rect::new(left_x, bottom_border_y, area.width, 1),
         active_tab,
         reply_open,
         reply_generating,
+        rename_active,
+        explorer_open,
         theme,
         state.throbber_state_mut(),
         buf,
@@ -135,30 +140,20 @@ fn render_framed<R: CurrentSentenceRenderer>(
             );
         }
         ActiveTab::Sessions => {
-            state.sync_scroll_metrics(0, usize::from(content_h));
-            if content_h > 0 && content_w > 0 {
-                let text = truncate_to_width("세션 화면 (준비 중)", usize::from(content_w));
-                buf.set_stringn(
-                    content_x,
-                    content_y,
-                    &text,
-                    usize::from(content_w),
-                    theme.muted(),
-                );
-            }
+            render_sessions_content(
+                Rect::new(content_x, content_y, content_w, content_h),
+                Rect::new(sb_x, content_y, 1, content_h),
+                state,
+                buf,
+            );
         }
         ActiveTab::Player => {
-            state.sync_scroll_metrics(0, usize::from(content_h));
-            if content_h > 0 && content_w > 0 {
-                let text = truncate_to_width("재생 화면 (준비 중)", usize::from(content_w));
-                buf.set_stringn(
-                    content_x,
-                    content_y,
-                    &text,
-                    usize::from(content_w),
-                    theme.muted(),
-                );
-            }
+            render_player_content(
+                Rect::new(content_x, content_y, content_w, content_h),
+                Rect::new(sb_x, content_y, 1, content_h),
+                state,
+                buf,
+            );
         }
     }
 }
@@ -344,11 +339,14 @@ fn render_top_border_tabs(
     render_span_line_clipped(area.x.saturating_add(1), y, inner_w, &spans, buf);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_bottom_border_hints(
     area: Rect,
     active_tab: ActiveTab,
     reply_open: bool,
     reply_generating: bool,
+    rename_active: bool,
+    explorer_open: bool,
     theme: Theme,
     throbber_state: &mut ThrobberState,
     buf: &mut Buffer,
@@ -466,37 +464,83 @@ fn render_bottom_border_hints(
             ],
             &[("Enter", true), (" · ", false), ("Tab", true)],
         ],
-        ActiveTab::Sessions => &[
+        ActiveTab::Sessions if rename_active => &[
             &[
-                ("Tab", true),
-                (" 화면 · ", false),
-                ("F2", true),
-                (" 녹음 · ", false),
-                ("q", true),
-                (" 종료", false),
+                ("Enter", true),
+                (" 확정 · ", false),
+                ("Esc", true),
+                (" 취소", false),
+            ],
+            &[("Enter", true), (" · ", false), ("Esc", true)],
+        ],
+        ActiveTab::Sessions if explorer_open => &[
+            &[
+                ("Enter", true),
+                (" 열기 · ", false),
+                ("←", true),
+                (" 상위 · ", false),
+                ("F8", true),
+                (" 드라이브 · ", false),
+                ("Esc", true),
+                (" 닫기", false),
             ],
             &[
-                ("Tab", true),
-                (" 화면 · ", false),
-                ("q", true),
-                (" 종료", false),
+                ("Enter", true),
+                (" 열기 · ", false),
+                ("F8", true),
+                (" 드라이브 · ", false),
+                ("Esc", true),
+            ],
+            &[("Enter", true), (" · ", false), ("Esc", true)],
+        ],
+        ActiveTab::Sessions => &[
+            &[
+                ("Enter", true),
+                (" 열기 · ", false),
+                ("F5", true),
+                (" 이어서 · ", false),
+                ("F6", true),
+                (" 이름 · ", false),
+                ("Del", true),
+                (" 삭제 · ", false),
+                ("F7", true),
+                (" 파일", false),
+            ],
+            &[
+                ("Enter", true),
+                (" 열기 · ", false),
+                ("F5", true),
+                (" 이어서 · ", false),
+                ("F7", true),
+                (" 파일", false),
+            ],
+            &[
+                ("Enter", true),
+                (" · ", false),
+                ("F7", true),
+                (" 파일", false),
             ],
         ],
         ActiveTab::Player => &[
             &[
-                ("Tab", true),
-                (" 화면 · ", false),
+                ("Space", true),
+                (" 재생 · ", false),
+                ("←→", true),
+                (" 이동 · ", false),
+                ("Enter", true),
+                (" 점프 · ", false),
                 ("Esc", true),
-                (" 닫기 · ", false),
-                ("q", true),
-                (" 종료", false),
+                (" 닫기", false),
             ],
             &[
-                ("Tab", true),
-                (" 화면 · ", false),
-                ("q", true),
-                (" 종료", false),
+                ("Space", true),
+                (" 재생 · ", false),
+                ("←→", true),
+                (" · ", false),
+                ("Esc", true),
+                (" 닫기", false),
             ],
+            &[("Space", true), (" · ", false), ("Esc", true)],
         ],
     };
 
@@ -518,6 +562,460 @@ fn render_bottom_border_hints(
         spans.push((" ".to_string(), rule));
         render_span_line_clipped(start_x, y, padded_w, &spans, buf);
     }
+}
+
+/// Renders the Sessions screen (U-7) or the audio file explorer modal (U-9) inside the frame.
+fn render_sessions_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, buf: &mut Buffer) {
+    let theme = state.theme();
+    if text_area.width == 0 || text_area.height == 0 {
+        return;
+    }
+
+    // If the file explorer overlay is open (F7), it occupies the full Sessions content area (U-9).
+    if let Some(explorer) = state.explorer_mut() {
+        explorer.render(text_area, theme, buf);
+        return;
+    }
+
+    let width = usize::from(text_area.width);
+    let muted = theme.muted();
+    let body = theme.body();
+    let selected_style = theme.selected();
+    let rec_style = theme.recording();
+
+    // Row 0: sessions_dir path (muted, middle-truncated if wider than content width, U-7).
+    let mut cur_y = text_area.y;
+    let mut rem_h = text_area.height;
+    let dir_display = state.sessions_dir_display().to_string();
+    if !dir_display.is_empty() && rem_h > 0 {
+        let clipped = middle_truncate_path(&dir_display, width);
+        buf.set_stringn(text_area.x, cur_y, &clipped, width, muted);
+        cur_y = cur_y.saturating_add(1);
+        rem_h = rem_h.saturating_sub(1);
+    }
+
+    if rem_h == 0 {
+        return;
+    }
+
+    // Bottom slot: inline rename prompt, delete-confirm notice, or session alert.
+    let bottom_bar: Option<StyledSpanLine> = if let Some(buf_text) = state.rename_buffer() {
+        Some(vec![
+            ("이름 변경: ".to_string(), muted),
+            (format!("{buf_text}_"), theme.primary()),
+        ])
+    } else if state.pending_trash_id().is_some() {
+        Some(vec![(
+            "한 번 더 Delete를 누르면 휴지통으로 이동합니다".to_string(),
+            muted,
+        )])
+    } else if let Some(alert) = state.session_alert() {
+        let style = if alert.is_error {
+            theme.danger()
+        } else {
+            muted
+        };
+        Some(vec![(alert.text.clone(), style)])
+    } else {
+        None
+    };
+
+    if let Some(bar_spans) = bottom_bar {
+        let bar_y = cur_y.saturating_add(rem_h.saturating_sub(1));
+        render_span_line_clipped(text_area.x, bar_y, width, &bar_spans, buf);
+        rem_h = rem_h.saturating_sub(1);
+    }
+
+    if rem_h == 0 {
+        return;
+    }
+
+    // Blank spacer below directory header when height allows.
+    if !dir_display.is_empty() && rem_h >= 3 {
+        cur_y = cur_y.saturating_add(1);
+        rem_h = rem_h.saturating_sub(1);
+    }
+
+    let list_h = usize::from(rem_h);
+    let scroll_top = state.sync_session_list_scroll(list_h);
+
+    if state.sessions().is_empty() {
+        let empty_msg = truncate_to_width("세션이 없습니다 · F2 녹음 · F7 파일 열기", width);
+        buf.set_stringn(text_area.x, cur_y, &empty_msg, width, muted);
+        return;
+    }
+
+    let local_offset = state.local_offset();
+    let selected_idx = state.session_selected();
+    let rec_id = state.recording_session_id().cloned();
+    let total = state.sessions().len();
+
+    for (row_offset, session) in state
+        .sessions()
+        .iter()
+        .skip(scroll_top)
+        .take(list_h)
+        .enumerate()
+    {
+        let idx = scroll_top + row_offset;
+        let y = cur_y.saturating_add(row_offset as u16);
+        let is_selected = idx == selected_idx;
+        let is_recording = rec_id.as_ref() == Some(&session.id);
+
+        if is_selected {
+            for dx in 0..text_area.width {
+                buf[(text_area.x.saturating_add(dx), y)].set_style(selected_style);
+            }
+        }
+
+        let apply_sel = |base: Style| -> Style {
+            if is_selected {
+                base.patch(selected_style)
+            } else {
+                base
+            }
+        };
+
+        let date_str = format_session_datetime(session.created_at, local_offset);
+        let name_str = if session.external {
+            format!("{} (외부)", session.name)
+        } else {
+            session.name.clone()
+        };
+        let meta_str = if session.missing_media {
+            "원본 없음".to_string()
+        } else {
+            let dur = format_duration_compact(session.total_duration_ms);
+            format!("{dur}  전사 {}줄", session.lines)
+        };
+
+        let mut spans: StyledSpanLine = Vec::new();
+        if is_recording {
+            spans.push(("● ".to_string(), apply_sel(rec_style)));
+        }
+
+        if session.missing_media {
+            spans.push((
+                format!("{date_str}  {name_str}  {meta_str}"),
+                apply_sel(muted),
+            ));
+        } else {
+            spans.push((format!("{date_str}  "), apply_sel(muted)));
+            spans.push((name_str, apply_sel(body)));
+            spans.push((format!("  {meta_str}"), apply_sel(muted)));
+        }
+
+        render_span_line_clipped(text_area.x, y, width, &spans, buf);
+    }
+
+    if total > list_h {
+        render_scrollbar(
+            Rect::new(sb_area.x, cur_y, 1, rem_h),
+            total,
+            list_h,
+            scroll_top,
+            theme,
+            buf,
+        );
+    }
+}
+
+/// Renders the Player screen (U-8) inside the frame:
+/// - Top row: session title (+ live_transcribing badge)
+/// - Middle rows: transcript list (Korean on top, English below; current line `primary_bold`,
+///   selected line `selected` background, others `body`/`muted`; or `"전사 없음"`)
+/// - Bottom row: progress bar (`━` elapsed `body`, `─` remaining `rule`, right-aligned `MM:SS / MM:SS`)
+fn render_player_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, buf: &mut Buffer) {
+    let theme = state.theme();
+    if text_area.width == 0 || text_area.height == 0 {
+        return;
+    }
+
+    let PlayerStatus::Open {
+        title,
+        duration_ms,
+        position_ms,
+        playing,
+        finished,
+        current_line,
+        live_transcribing,
+        ..
+    } = state.player_status().clone()
+    else {
+        let msg = truncate_to_width("열린 재생 항목이 없습니다", usize::from(text_area.width));
+        buf.set_stringn(
+            text_area.x,
+            text_area.y,
+            &msg,
+            usize::from(text_area.width),
+            theme.muted(),
+        );
+        return;
+    };
+
+    let width = usize::from(text_area.width);
+    let muted = theme.muted();
+    let body = theme.body();
+    let rule = theme.rule();
+    let primary_bold = theme.primary_bold();
+    let selected_style = theme.selected();
+
+    // Row 0: Title (+ live_transcribing indicator when active).
+    let mut top_y = text_area.y;
+    let mut rem_h = text_area.height;
+    let mut title_spans: StyledSpanLine = vec![(title, primary_bold)];
+    if live_transcribing {
+        title_spans.push((" · 실시간 전사 중".to_string(), muted));
+    }
+    render_span_line_clipped(text_area.x, top_y, width, &title_spans, buf);
+    top_y = top_y.saturating_add(1);
+    rem_h = rem_h.saturating_sub(1);
+
+    if rem_h == 0 {
+        return;
+    }
+
+    // Optional bottom alert row (SessionUpdate::Notice / Error).
+    if let Some(alert) = state.session_alert().cloned() {
+        let alert_y = top_y.saturating_add(rem_h.saturating_sub(1));
+        let style = if alert.is_error {
+            theme.danger()
+        } else {
+            muted
+        };
+        let clipped = truncate_to_width(&alert.text, width);
+        buf.set_stringn(text_area.x, alert_y, &clipped, width, style);
+        rem_h = rem_h.saturating_sub(1);
+        if rem_h == 0 {
+            return;
+        }
+    }
+
+    // Progress bar row at the bottom of the Player content area (U-8).
+    let bar_y = top_y.saturating_add(rem_h.saturating_sub(1));
+    render_player_progress_bar(
+        Rect::new(text_area.x, bar_y, text_area.width, 1),
+        position_ms,
+        duration_ms,
+        playing,
+        finished,
+        body,
+        rule,
+        muted,
+        buf,
+    );
+    rem_h = rem_h.saturating_sub(1);
+
+    if rem_h == 0 {
+        return;
+    }
+
+    // Blank spacer below title when height allows.
+    if rem_h >= 3 {
+        top_y = top_y.saturating_add(1);
+        rem_h = rem_h.saturating_sub(1);
+    }
+
+    let list_h = usize::from(rem_h);
+    if state.player_transcript().is_empty() {
+        let _ = state.sync_player_scroll(0, list_h, None);
+        let msg = truncate_to_width("전사 없음", width);
+        buf.set_stringn(text_area.x, top_y, &msg, width, muted);
+        return;
+    }
+
+    // Build virtual wrapped transcript lines and track line spans for focus scrolling.
+    struct RenderedPlayerLine {
+        text: String,
+        style: Style,
+        selected_bg: bool,
+    }
+
+    let is_following = state.is_player_following();
+    let selected_item = state.player_selected();
+    let mut lines: Vec<RenderedPlayerLine> = Vec::new();
+    let mut item_ranges: Vec<(usize, usize)> = Vec::with_capacity(state.player_transcript().len());
+
+    for (idx, item) in state.player_transcript().iter().enumerate() {
+        if idx > 0 {
+            lines.push(RenderedPlayerLine {
+                text: String::new(),
+                style: Style::default(),
+                selected_bg: false,
+            });
+        }
+        let start = lines.len();
+        let is_current = current_line == Some(idx);
+        let is_selected = !is_following && selected_item == idx;
+
+        if let Some(ref ko) = item.translation {
+            if !ko.is_empty() {
+                let ko_style = if is_current { primary_bold } else { body };
+                for wrapped in wrap_text(ko, width) {
+                    lines.push(RenderedPlayerLine {
+                        text: wrapped,
+                        style: ko_style,
+                        selected_bg: is_selected,
+                    });
+                }
+            }
+        }
+
+        let en_style = if is_current && item.translation.as_deref().is_none_or(str::is_empty) {
+            primary_bold
+        } else {
+            muted
+        };
+        for wrapped in wrap_text(&item.source, width) {
+            lines.push(RenderedPlayerLine {
+                text: wrapped,
+                style: en_style,
+                selected_bg: is_selected,
+            });
+        }
+        let end = lines.len();
+        item_ranges.push((start, end));
+    }
+
+    let focus_idx = if is_following {
+        current_line.or_else(|| {
+            if live_transcribing {
+                item_ranges.len().checked_sub(1)
+            } else {
+                None
+            }
+        })
+    } else {
+        Some(selected_item.min(item_ranges.len().saturating_sub(1)))
+    };
+    let focus_range = focus_idx.and_then(|i| item_ranges.get(i).copied());
+
+    let total_lines = lines.len();
+    let scroll_top = state.sync_player_scroll(total_lines, list_h, focus_range);
+
+    for (row_offset, line) in lines.iter().skip(scroll_top).take(list_h).enumerate() {
+        let y = top_y.saturating_add(row_offset as u16);
+        if line.selected_bg {
+            for dx in 0..text_area.width {
+                buf[(text_area.x.saturating_add(dx), y)].set_style(selected_style);
+            }
+        }
+        if !line.text.is_empty() {
+            let draw_style = if line.selected_bg {
+                line.style.patch(selected_style)
+            } else {
+                line.style
+            };
+            buf.set_stringn(text_area.x, y, &line.text, width, draw_style);
+        }
+    }
+
+    if total_lines > list_h {
+        render_scrollbar(
+            Rect::new(sb_area.x, top_y, 1, rem_h),
+            total_lines,
+            list_h,
+            scroll_top,
+            theme,
+            buf,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_player_progress_bar(
+    area: Rect,
+    position_ms: u64,
+    duration_ms: Option<u64>,
+    playing: bool,
+    finished: bool,
+    body: Style,
+    rule: Style,
+    muted: Style,
+    buf: &mut Buffer,
+) {
+    let width = usize::from(area.width);
+    if width == 0 || area.height == 0 {
+        return;
+    }
+
+    let pos_str = format_duration_compact(position_ms);
+    let dur_str = duration_ms.map_or_else(|| "--:--".to_string(), format_duration_compact);
+    let status_tag = if finished {
+        "끝"
+    } else if playing {
+        "재생"
+    } else {
+        "일시정지"
+    };
+    let full_label = format!("{pos_str} / {dur_str} · {status_tag}");
+    let short_label = format!("{pos_str} / {dur_str}");
+
+    let label = if display_width(&full_label).saturating_add(4) <= width {
+        full_label
+    } else {
+        short_label
+    };
+    let label_w = display_width(&label);
+
+    if label_w >= width {
+        let clipped = truncate_to_width(&label, width);
+        buf.set_stringn(area.x, area.y, &clipped, width, muted);
+        return;
+    }
+
+    let bar_w = width.saturating_sub(label_w.saturating_add(1));
+    if bar_w > 0 {
+        let filled = match duration_ms {
+            Some(dur) if dur > 0 => {
+                let clamped = position_ms.min(dur);
+                ((u128::from(clamped) * (bar_w as u128)) / u128::from(dur)) as usize
+            }
+            _ => 0,
+        }
+        .min(bar_w);
+        let remaining = bar_w.saturating_sub(filled);
+
+        if filled > 0 {
+            buf.set_stringn(area.x, area.y, "━".repeat(filled), filled, body);
+        }
+        if remaining > 0 {
+            buf.set_stringn(
+                area.x.saturating_add(filled as u16),
+                area.y,
+                "─".repeat(remaining),
+                remaining,
+                rule,
+            );
+        }
+    }
+
+    let lx = area.x.saturating_add(width.saturating_sub(label_w) as u16);
+    buf.set_stringn(lx, area.y, &label, label_w, muted);
+}
+
+fn render_scrollbar(
+    sb_area: Rect,
+    total_lines: usize,
+    viewport_h: usize,
+    scroll_top: usize,
+    theme: Theme,
+    buf: &mut Buffer,
+) {
+    if sb_area.height == 0 || total_lines <= viewport_h {
+        return;
+    }
+    let max_scroll = total_lines.saturating_sub(viewport_h);
+    let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
+        .viewport_content_length(viewport_h)
+        .position(scroll_top.min(max_scroll));
+    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(None)
+        .thumb_symbol(SCROLLBAR_THUMB_SYMBOL)
+        .thumb_style(theme.rule());
+    StatefulWidget::render(scrollbar, sb_area, buf, &mut sb_state);
 }
 
 /// Renders the outer status bar (U-3):
@@ -1890,5 +2388,188 @@ mod tests {
             .to_string();
         assert!(!s_idle.contains('●'));
         assert!(s_idle.contains("녹음만 · 오늘 $0.03"));
+    }
+
+    #[test]
+    fn u7_sessions_screen_renders_path_empty_state_rows_recording_dot_and_selected_bg() {
+        use crate::fake_backend::FakeSessionBackend;
+        use rtt_session_core::{SessionBackend, SessionCommand};
+
+        // 1. Empty state shows the exact U-7 message and middle-truncated path.
+        let mut empty_st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+        empty_st.set_sessions_dir_display(
+            "C:\\Users\\very_long_username_for_test\\Documents\\RTT\\SessionsFolder",
+        );
+        empty_st.set_active_tab(ActiveTab::Sessions);
+        let empty_buf = render_to_buffer(&mut empty_st, 50, 12);
+        let empty_text = buffer_to_text(&empty_buf);
+        assert!(
+            empty_text.contains("세션이 없습니다 · F2 녹음 · F7 파일 열기"),
+            "missing empty message:\n{empty_text}"
+        );
+        assert!(
+            empty_text.contains('…'),
+            "expected middle-truncated path:\n{empty_text}"
+        );
+
+        // 2. Populated state from FakeSessionBackend across all 3 themes.
+        for (theme, sel_bg) in [
+            (Theme::Dark, Some(Color::Rgb(0x37, 0x37, 0x3d))),
+            (Theme::Light, Some(Color::Rgb(0xe4, 0xe4, 0xe4))),
+            (Theme::Plain, None),
+        ] {
+            let mut backend = FakeSessionBackend::new_demo();
+            let mut st = TuiState::with_theme(UtcOffset::UTC, theme);
+            st.set_sessions_dir_display("C:\\Users\\demo\\Documents\\RTT");
+            let _ = st.apply_session_updates(backend.snapshot());
+            // Start recording so first row gets `●` indicator.
+            let _ = st.apply_session_updates(backend.handle(SessionCommand::ToggleRecording));
+            st.set_active_tab(ActiveTab::Sessions);
+
+            let buf = render_to_buffer(&mut st, 90, 16);
+            let text = buffer_to_text(&buf);
+            assert!(
+                text.contains("C:\\Users\\demo\\Documents\\RTT"),
+                "screen:\n{text}"
+            );
+            assert!(text.contains("● "), "expected recording dot:\n{text}");
+            assert!(text.contains("주간 제품 회의"), "screen:\n{text}");
+            assert!(text.contains("전사 5줄"), "screen:\n{text}");
+            assert!(text.contains("podcast-clip.mp3 (외부)"), "screen:\n{text}");
+            assert!(text.contains("원본 없음"), "screen:\n{text}");
+            assert!(
+                text.contains("Enter 열기 · F5 이어서 · F6 이름 · Del 삭제 · F7 파일"),
+                "expected Sessions key hints:\n{text}"
+            );
+
+            // Only the selected row may carry a background color (U-5).
+            let mut sel_bg_rows: Vec<u16> = Vec::new();
+            for y in 0..buf.area.height {
+                let mut row_has_bg = false;
+                for x in 0..buf.area.width {
+                    let bg = buf[(x, y)].style().bg;
+                    if let Some(expected_bg) = sel_bg {
+                        assert!(
+                            bg.is_none() || bg == Some(Color::Reset) || bg == Some(expected_bg),
+                            "unexpected bg {bg:?} in theme {theme:?} at ({x},{y})"
+                        );
+                        if bg == Some(expected_bg) {
+                            row_has_bg = true;
+                        }
+                    } else {
+                        assert!(
+                            bg.is_none() || bg == Some(Color::Reset),
+                            "plain theme must not use bg color, got {bg:?}"
+                        );
+                    }
+                }
+                if row_has_bg {
+                    sel_bg_rows.push(y);
+                }
+            }
+            if sel_bg.is_some() {
+                assert_eq!(
+                    sel_bg_rows.len(),
+                    1,
+                    "exactly one selected row must have bg"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn u8_player_screen_renders_title_transcript_highlight_progress_bar_and_empty_state() {
+        use crate::fake_backend::FakeSessionBackend;
+        use rtt_session_core::{SessionBackend, SessionCommand, SessionId};
+
+        let mut backend = FakeSessionBackend::new_demo();
+        let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+        let _ = st.apply_session_updates(backend.snapshot());
+
+        // 1. Open recorded session with 5 transcript lines & seek to line 1 (5s / 35s).
+        let _ = st.apply_session_updates(backend.handle(SessionCommand::OpenSession(SessionId(
+            "20261125-143000".to_string(),
+        ))));
+        let _ = st.apply_session_updates(backend.handle(SessionCommand::SeekToLine(1)));
+        assert_eq!(st.active_tab(), ActiveTab::Player);
+
+        let buf = render_to_buffer(&mut st, 90, 20);
+        let text = buffer_to_text(&buf);
+        assert!(text.contains("주간 제품 회의"), "title missing:\n{text}");
+        assert!(
+            text.contains("녹음과 재생이 이제 단일 스레드 세션 상태를 공유합니다."),
+            "current Korean line missing:\n{text}"
+        );
+        assert!(
+            text.contains("Recording and playback now share"),
+            "English line missing:\n{text}"
+        );
+        assert!(
+            text.contains("00:05 / 00:35"),
+            "progress time missing:\n{text}"
+        );
+        assert!(text.contains('━'), "elapsed bar missing:\n{text}");
+        assert!(text.contains('─'), "remaining bar missing:\n{text}");
+        assert!(
+            text.contains("Space 재생 · ←→ 이동 · Enter 점프 · Esc 닫기"),
+            "player hints missing:\n{text}"
+        );
+
+        // Current line Korean text must use primary + BOLD.
+        let (x_cur, y_cur) = (0..buf.area.height)
+            .find_map(|y| find_substr_x(&buf, y, "녹음과 재생이").map(|x| (x, y)))
+            .expect("find current Korean line");
+        assert_eq!(buf[(x_cur, y_cur)].fg, Color::Rgb(0xff, 0xff, 0xff));
+        assert!(buf[(x_cur, y_cur)].modifier.contains(Modifier::BOLD));
+
+        // Moving selection with Down highlights the selected sentence with `selected` bg.
+        let _ = st.handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            Instant::now(),
+        );
+        let buf_sel = render_to_buffer(&mut st, 90, 20);
+        let (x_sel, y_sel) = (0..buf_sel.area.height)
+            .find_map(|y| find_substr_x(&buf_sel, y, "Space로 일시정지").map(|x| (x, y)))
+            .expect("find selected line");
+        assert_eq!(buf_sel[(x_sel, y_sel)].bg, Color::Rgb(0x37, 0x37, 0x3d));
+
+        // 2. Open external clip with zero transcript lines -> shows "전사 없음" & live_transcribing.
+        let _ = st.apply_session_updates(backend.handle(SessionCommand::ClosePlayer));
+        let _ = st.apply_session_updates(backend.handle(SessionCommand::OpenSession(SessionId(
+            "20261125-110000".to_string(),
+        ))));
+        let buf_empty = render_to_buffer(&mut st, 80, 14);
+        let text_empty = buffer_to_text(&buf_empty);
+        assert!(text_empty.contains("전사 없음"), "screen:\n{text_empty}");
+        assert!(
+            text_empty.contains("실시간 전사 중"),
+            "screen:\n{text_empty}"
+        );
+    }
+
+    #[test]
+    fn s3b_sessions_and_player_never_panic_across_five_sizes_and_three_themes() {
+        use crate::fake_backend::FakeSessionBackend;
+        use rtt_session_core::{SessionBackend, SessionCommand, SessionId};
+
+        let sizes = [(120, 40), (80, 24), (60, 16), (40, 10), (39, 9)];
+        for theme in [Theme::Dark, Theme::Light, Theme::Plain] {
+            let mut backend = FakeSessionBackend::new_demo();
+            let mut st = TuiState::with_theme(UtcOffset::UTC, theme);
+            st.set_sessions_dir_display("C:\\Users\\demo\\Documents\\RTT");
+            let _ = st.apply_session_updates(backend.snapshot());
+            st.set_active_tab(ActiveTab::Sessions);
+
+            for (w, h) in sizes {
+                let _ = render_to_buffer(&mut st, w, h);
+            }
+
+            let _ = st.apply_session_updates(backend.handle(SessionCommand::OpenSession(
+                SessionId("20261125-143000".to_string()),
+            )));
+            for (w, h) in sizes {
+                let _ = render_to_buffer(&mut st, w, h);
+            }
+        }
     }
 }
