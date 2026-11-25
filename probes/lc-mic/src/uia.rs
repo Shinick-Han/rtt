@@ -1,15 +1,16 @@
 //! Live Windows UI Automation backend for inspecting `LiveCaptionsDesktopWindow`
-//! and its settings flyouts/popups.
+//! and controlling its "Include microphone audio" toggle via UI Automation.
 //!
 //! References:
 //! - SettingsButton AutomationId + InvokePattern pattern verified in
 //!   `SakiRinn/LiveCaptions-Translator` (`src/utils/LiveCaptionsHandler.cs`, Apache-2.0).
 
+use std::mem::size_of;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, BOOL, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, RPC_E_CHANGED_MODE, WPARAM};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
@@ -26,11 +27,14 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, MoveWindow, PostMessageW, SetWindowLongW, ShowWindow, GWL_EXSTYLE,
-    SW_MINIMIZE, SW_RESTORE, WM_KEYDOWN, WM_KEYUP, WS_EX_TOOLWINDOW,
+    EnumWindows, FindWindowW, GetSystemMetrics, GetWindowLongW, GetWindowPlacement, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MoveWindow, PostMessageW,
+    SetWindowLongW, SetWindowPlacement, ShowWindow, GWL_EXSTYLE, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_KEYDOWN,
+    WM_KEYUP, WS_EX_TOOLWINDOW,
 };
 
+use crate::mic::{HideStrategy, MicControlBackend};
 use crate::tree::{
     control_type_label, count_snapshot_nodes, is_caption_text_automation_id,
     is_redacted_subtree_automation_id, ActivationKind, ExpandKind, NodeLocator, NodePatterns,
@@ -38,19 +42,29 @@ use crate::tree::{
 };
 
 const MAX_TREE_DEPTH: usize = 16;
-const POPUP_POLL_SLICE: Duration = Duration::from_millis(50);
-const POPUP_SETTLE_DELAY: Duration = Duration::from_millis(150);
+const POPUP_POLL_SLICE: Duration = Duration::from_millis(30);
+const POPUP_SETTLE_DELAY: Duration = Duration::from_millis(120);
+const REVEAL_SETTLE_TIMEOUT: Duration = Duration::from_millis(300);
+const REVEAL_POST_DELAY: Duration = Duration::from_millis(100);
 
 struct ComGuard {
-    initialized: bool,
+    should_uninit: bool,
 }
 
 impl ComGuard {
     fn init_mta() -> Result<Self, String> {
-        // SAFETY: Initializes COM MTA on the calling thread; paired with CoUninitialize in Drop.
+        // SAFETY: Initializes COM MTA on the calling thread; paired with CoUninitialize in Drop
+        // when `hr.is_ok()` (S_OK or S_FALSE). RPC_E_CHANGED_MODE means COM is already active on
+        // this thread in STA and does not need a matching CoUninitialize.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr.is_ok() {
-            Ok(Self { initialized: true })
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self {
+                should_uninit: false,
+            })
         } else {
             Err(format!("CoInitializeEx failed: {hr:?}"))
         }
@@ -59,7 +73,7 @@ impl ComGuard {
 
 impl Drop for ComGuard {
     fn drop(&mut self) {
-        if self.initialized {
+        if self.should_uninit {
             // SAFETY: Paired 1:1 with successful CoInitializeEx on the same thread.
             unsafe {
                 CoUninitialize();
@@ -68,12 +82,14 @@ impl Drop for ComGuard {
     }
 }
 
-/// Captures original Live Captions window state so it is always restored on exit.
+/// Captures original Live Captions window state so it is always restored on exit without
+/// stealing keyboard focus (`SetForegroundWindow` is never called).
 struct WindowStateGuard {
     hwnd: HWND,
     modified: bool,
     original_ex_style: i32,
     was_minimized: bool,
+    original_placement: Option<WINDOWPLACEMENT>,
     original_rect: Option<RECT>,
 }
 
@@ -83,6 +99,7 @@ impl WindowStateGuard {
         let original_ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) };
         // SAFETY: `IsIconic` safely inspects window minimized state.
         let was_minimized = unsafe { IsIconic(hwnd).as_bool() };
+        let original_placement = get_window_placement(hwnd);
         let mut rect = RECT::default();
         // SAFETY: `rect` is an initialized stack local.
         let original_rect = unsafe { GetWindowRect(hwnd, &mut rect) }
@@ -94,6 +111,7 @@ impl WindowStateGuard {
             modified: false,
             original_ex_style,
             was_minimized,
+            original_placement,
             original_rect,
         }
     }
@@ -102,9 +120,9 @@ impl WindowStateGuard {
         if !is_hwnd_alive(self.hwnd) {
             return;
         }
-        // SAFETY: Mirrors RTT's `fix_and_hide` (SW_MINIMIZE + WS_EX_TOOLWINDOW) on live HWND.
+        // SAFETY: Mirrors RTT's `fix_and_hide` (minimized + WS_EX_TOOLWINDOW) without focus steal.
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+            let _ = ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
             SetWindowLongW(
                 self.hwnd,
                 GWL_EXSTYLE,
@@ -119,13 +137,23 @@ impl WindowStateGuard {
             self.modified = false;
             return;
         }
-        // SAFETY: Restores the exact original ex-style, show state, and rect captured on attach.
+        // SAFETY: Restores the exact original ex-style, show state, and rect captured on attach
+        // using non-activating Win32 calls (no SetForegroundWindow / SW_RESTORE focus steal).
         unsafe {
             SetWindowLongW(self.hwnd, GWL_EXSTYLE, self.original_ex_style);
-            if self.was_minimized {
-                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+            if let Some(mut wp) = self.original_placement {
+                wp.showCmd = if self.was_minimized {
+                    SW_SHOWMINNOACTIVE.0 as u32
+                } else {
+                    SW_SHOWNOACTIVATE.0 as u32
+                };
+                let _ = SetWindowPlacement(self.hwnd, &wp);
+            } else if self.was_minimized {
+                let _ = ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
             } else {
-                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+            if !self.was_minimized {
                 if let Some(r) = self.original_rect {
                     let w = r.right - r.left;
                     let h = r.bottom - r.top;
@@ -143,6 +171,11 @@ impl Drop for WindowStateGuard {
     fn drop(&mut self) {
         self.restore();
     }
+}
+
+struct SavedRevealState {
+    ex_style: i32,
+    placement: Option<WINDOWPLACEMENT>,
 }
 
 struct CapturedNode {
@@ -164,7 +197,8 @@ pub struct Win32ProbeBackend {
     hwnd: HWND,
     pid: u32,
     wait_timeout: Duration,
-    _window_guard: WindowStateGuard,
+    window_guard: WindowStateGuard,
+    saved_reveal: Option<SavedRevealState>,
     last_main_tree: Option<CapturedNode>,
     last_popup_trees: Vec<(HWND, CapturedNode)>,
     expanded_elements: Vec<IUIAutomationElement>,
@@ -195,7 +229,7 @@ impl Win32ProbeBackend {
         let mut window_guard = WindowStateGuard::capture(hwnd);
         if hide {
             window_guard.apply_rtt_hide();
-            thread::sleep(Duration::from_millis(150));
+            thread::sleep(Duration::from_millis(120));
         }
 
         Ok(Self {
@@ -205,7 +239,8 @@ impl Win32ProbeBackend {
             hwnd,
             pid,
             wait_timeout,
-            _window_guard: window_guard,
+            window_guard,
+            saved_reveal: None,
             last_main_tree: None,
             last_popup_trees: Vec::new(),
             expanded_elements: Vec::new(),
@@ -266,46 +301,14 @@ impl Win32ProbeBackend {
         })
     }
 
-    fn wait_for_tree_change(&self, prev_total_nodes: usize, prev_popup_count: usize) {
-        let deadline = Instant::now() + self.wait_timeout;
-        while Instant::now() < deadline {
-            if let Ok(cap) = self.capture_tree() {
-                if cap.snapshot.popups.len() != prev_popup_count
-                    || count_snapshot_nodes(&cap.snapshot) != prev_total_nodes
-                {
-                    thread::sleep(POPUP_SETTLE_DELAY);
-                    return;
-                }
-            }
-            thread::sleep(POPUP_POLL_SLICE);
-        }
-    }
-}
-
-impl ProbeBackend for Win32ProbeBackend {
-    fn snapshot(&mut self) -> Result<WindowTreeSnapshot, String> {
+    fn capture_and_store(&mut self) -> Result<WindowTreeSnapshot, String> {
         let cap = self.capture_tree()?;
         self.last_main_tree = Some(cap.main_tree);
         self.last_popup_trees = cap.popup_trees;
         Ok(cap.snapshot)
     }
 
-    fn activate(&mut self, locator: &NodeLocator) -> Result<(), String> {
-        let prev_total = self
-            .last_main_tree
-            .as_ref()
-            .map(|_| {
-                self.capture_tree()
-                    .map(|cap| {
-                        (
-                            count_snapshot_nodes(&cap.snapshot),
-                            cap.snapshot.popups.len(),
-                        )
-                    })
-                    .unwrap_or((0, 0))
-            })
-            .unwrap_or((0, 0));
-
+    fn activate_without_wait(&mut self, locator: &NodeLocator) -> Result<(), String> {
         let elem = self.resolve_live_element(locator)?;
         match locator.activation {
             ActivationKind::Invoke => {
@@ -331,12 +334,25 @@ impl ProbeBackend for Win32ProbeBackend {
                 self.expanded_elements.push(elem);
             }
         }
-
-        self.wait_for_tree_change(prev_total.0, prev_total.1);
         Ok(())
     }
 
-    fn close_menus(&mut self, depth: usize) {
+    fn wait_for_tree_change(&self, prev_total_nodes: usize, prev_popup_count: usize) {
+        let deadline = Instant::now() + self.wait_timeout;
+        while Instant::now() < deadline {
+            if let Ok(cap) = self.capture_tree() {
+                if cap.snapshot.popups.len() != prev_popup_count
+                    || count_snapshot_nodes(&cap.snapshot) != prev_total_nodes
+                {
+                    thread::sleep(POPUP_SETTLE_DELAY);
+                    return;
+                }
+            }
+            thread::sleep(POPUP_POLL_SLICE);
+        }
+    }
+
+    fn close_menus_inner(&mut self, depth: usize) {
         // First collapse any explicitly expanded elements in reverse order.
         for elem in self.expanded_elements.drain(..).rev() {
             // SAFETY: Best-effort Collapse on previously expanded UIA element.
@@ -357,12 +373,194 @@ impl ProbeBackend for Win32ProbeBackend {
                 send_escape(*phwnd);
             }
             send_escape(self.hwnd);
-            thread::sleep(Duration::from_millis(60));
+            thread::sleep(Duration::from_millis(50));
             if find_same_pid_popups(self.pid, self.hwnd).is_empty() {
                 break;
             }
         }
     }
+}
+
+impl ProbeBackend for Win32ProbeBackend {
+    fn snapshot(&mut self) -> Result<WindowTreeSnapshot, String> {
+        self.capture_and_store()
+    }
+
+    fn activate(&mut self, locator: &NodeLocator) -> Result<(), String> {
+        let prev_total = self
+            .last_main_tree
+            .as_ref()
+            .map(|_| {
+                self.capture_tree()
+                    .map(|cap| {
+                        (
+                            count_snapshot_nodes(&cap.snapshot),
+                            cap.snapshot.popups.len(),
+                        )
+                    })
+                    .unwrap_or((0, 0))
+            })
+            .unwrap_or((0, 0));
+
+        self.activate_without_wait(locator)?;
+        self.wait_for_tree_change(prev_total.0, prev_total.1);
+        Ok(())
+    }
+
+    fn close_menus(&mut self, depth: usize) {
+        self.close_menus_inner(depth);
+    }
+}
+
+impl MicControlBackend for Win32ProbeBackend {
+    fn is_window_hidden(&self) -> bool {
+        if !is_hwnd_alive(self.hwnd) {
+            return false;
+        }
+        // SAFETY: `IsIconic` safely queries minimized state on a valid HWND.
+        unsafe { IsIconic(self.hwnd).as_bool() }
+    }
+
+    fn reveal_for_menu(&mut self, strategy: HideStrategy) -> Result<(), String> {
+        if !is_hwnd_alive(self.hwnd) {
+            return Err("LiveCaptionsDesktopWindow is no longer alive".to_string());
+        }
+        // SAFETY: `self.hwnd` is verified alive above.
+        let ex_style = unsafe { GetWindowLongW(self.hwnd, GWL_EXSTYLE) };
+        let placement = get_window_placement(self.hwnd);
+        self.saved_reveal = Some(SavedRevealState {
+            ex_style,
+            placement,
+        });
+        self.window_guard.modified = true;
+
+        match strategy {
+            HideStrategy::Restore => {
+                // SAFETY: Non-activating restore (`SW_SHOWNOACTIVATE`) preserves terminal focus.
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+            HideStrategy::Offscreen => {
+                if let Some(mut wp) = placement {
+                    let w = (wp.rcNormalPosition.right - wp.rcNormalPosition.left).max(400);
+                    let h = (wp.rcNormalPosition.bottom - wp.rcNormalPosition.top).max(160);
+                    // SAFETY: `GetSystemMetrics` safely queries virtual screen origin.
+                    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+                    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+                    // Place outside all monitors while avoiding the Win32 -32000 minimized sentinel.
+                    let off_x = vx.saturating_sub(w).saturating_sub(500);
+                    let off_y = vy.saturating_sub(h).saturating_sub(500);
+                    wp.rcNormalPosition = RECT {
+                        left: off_x,
+                        top: off_y,
+                        right: off_x + w,
+                        bottom: off_y + h,
+                    };
+                    wp.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+                    // SAFETY: Atomic non-activating offscreen placement avoids on-screen flash.
+                    unsafe {
+                        let _ = SetWindowPlacement(self.hwnd, &wp);
+                    }
+                } else {
+                    // SAFETY: Fallback non-activating restore when placement is unavailable.
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                    }
+                }
+            }
+        }
+
+        let deadline = Instant::now() + REVEAL_SETTLE_TIMEOUT;
+        while Instant::now() < deadline {
+            // SAFETY: `IsIconic` safely checks whether un-minimize completed.
+            if !unsafe { IsIconic(self.hwnd).as_bool() } {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(REVEAL_POST_DELAY);
+        Ok(())
+    }
+
+    fn rehide_after_menu(&mut self, strategy: HideStrategy) {
+        let Some(saved) = self.saved_reveal.take() else {
+            return;
+        };
+        if !is_hwnd_alive(self.hwnd) {
+            return;
+        }
+        // SAFETY: Re-applies the pre-reveal minimized + WS_EX_TOOLWINDOW state without focus steal.
+        unsafe {
+            match strategy {
+                HideStrategy::Restore => {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
+                }
+                HideStrategy::Offscreen => {
+                    if let Some(mut wp) = saved.placement {
+                        wp.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+                        let _ = SetWindowPlacement(self.hwnd, &wp);
+                    } else {
+                        let _ = ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
+                    }
+                }
+            }
+            SetWindowLongW(self.hwnd, GWL_EXSTYLE, saved.ex_style);
+        }
+    }
+
+    fn snapshot(&mut self) -> Result<WindowTreeSnapshot, String> {
+        self.capture_and_store()
+    }
+
+    fn activate(&mut self, locator: &NodeLocator) -> Result<(), String> {
+        self.activate_without_wait(locator)
+    }
+
+    fn toggle(&mut self, locator: &NodeLocator) -> Result<(), String> {
+        let elem = self.resolve_live_element(locator)?;
+        // SAFETY: Valid UIA element advertising TogglePattern.
+        let pattern_unk = unsafe { elem.GetCurrentPattern(UIA_TogglePatternId) }
+            .map_err(|e| format!("GetCurrentPattern(Toggle) failed: {e}"))?;
+        let toggle: IUIAutomationTogglePattern = pattern_unk
+            .cast()
+            .map_err(|e| format!("cast to IUIAutomationTogglePattern failed: {e}"))?;
+        // SAFETY: Valid `IUIAutomationTogglePattern` COM interface.
+        unsafe { toggle.Toggle() }.map_err(|e| format!("Toggle() failed: {e}"))
+    }
+
+    fn wait_until(
+        &mut self,
+        timeout: Duration,
+        predicate: &mut dyn FnMut(&WindowTreeSnapshot) -> bool,
+    ) -> Result<WindowTreeSnapshot, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let snap = self.capture_and_store()?;
+            if predicate(&snap) {
+                return Ok(snap);
+            }
+            if Instant::now() >= deadline {
+                return Ok(snap);
+            }
+            thread::sleep(POPUP_POLL_SLICE);
+        }
+    }
+
+    fn close_menus(&mut self, depth: usize) {
+        self.close_menus_inner(depth);
+    }
+}
+
+fn get_window_placement(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
+    let mut wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `wp` is initialized with its exact struct byte size as required by Win32.
+    unsafe { GetWindowPlacement(hwnd, &mut wp) }
+        .ok()
+        .map(|()| wp)
 }
 
 fn send_escape(hwnd: HWND) {

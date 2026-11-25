@@ -11,6 +11,7 @@
 //! - [`LiveCaptionsSource`]: [`rtt_core::CaptionSource`] wiring the above components together.
 
 pub mod controller;
+mod mic_menu;
 pub mod preprocess;
 pub mod segmenter;
 pub mod snapshot;
