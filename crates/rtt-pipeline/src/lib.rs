@@ -13,7 +13,7 @@ pub mod runtime;
 pub use cost::CostMeter;
 pub use engine::{
     PipelineAction, PipelineEngine, PipelineInput, TranslateKind, DEFAULT_HISTORY_LOAD_LIMIT,
-    NO_CAPTIONS_MESSAGE,
+    DEFAULT_MAX_RETAINED_SENTENCES, NO_CAPTIONS_MESSAGE,
 };
 pub use runtime::{
     spawn_pipeline, InlineSpawner, ManualSpawner, PipelineDeps, PipelineDriver, PipelineHandle,

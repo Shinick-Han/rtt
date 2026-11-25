@@ -15,6 +15,13 @@ use crate::CostMeter;
 /// Default number of recent history entries pushed to the UI at startup (T4.6).
 pub const DEFAULT_HISTORY_LOAD_LIMIT: usize = 300;
 
+/// Default maximum number of completed sentences retained in `PipelineEngine` memory.
+///
+/// At ~680 sentences/hour (~34 sentences per 3 minutes), 256 covers ~22 minutes of captions
+/// (well beyond `reply_context_seconds = 180` and `reply_context_lines = 8`) while preventing
+/// unbounded growth during multi-hour sessions.
+pub const DEFAULT_MAX_RETAINED_SENTENCES: usize = 256;
+
 /// Exact user-facing failure message required by R3 when no captions exist yet.
 pub const NO_CAPTIONS_MESSAGE: &str = "최근 자막이 없습니다.";
 
@@ -182,13 +189,15 @@ pub struct PipelineEngine {
 
     startup_notices: Vec<String>,
     history_load_limit: usize,
+    max_retained_sentences: usize,
     started: bool,
 
     next_seq: u64,
     next_job_id: u64,
 
     sentences: HashMap<SentenceId, SentenceState>,
-    sentence_order: Vec<SentenceId>,
+    sentence_order: VecDeque<SentenceId>,
+    open_sentences: VecDeque<SentenceId>,
 
     closed_queue: VecDeque<SentenceId>,
     in_flight_closed: Option<InFlightTranslate>,
@@ -226,6 +235,7 @@ impl PipelineEngine {
         startup_notices: Vec<String>,
     ) -> Self {
         let now = clock.now();
+        let max_retained_sentences = DEFAULT_MAX_RETAINED_SENTENCES.max(config.reply_context_lines);
         let cost_meter = CostMeter::new(config.prices.clone(), utc_offset, now, 0.0);
 
         Self {
@@ -236,11 +246,13 @@ impl PipelineEngine {
             cost_meter,
             startup_notices,
             history_load_limit: DEFAULT_HISTORY_LOAD_LIMIT,
+            max_retained_sentences,
             started: false,
             next_seq: 0,
             next_job_id: 0,
             sentences: HashMap::new(),
-            sentence_order: Vec::new(),
+            sentence_order: VecDeque::new(),
+            open_sentences: VecDeque::new(),
             closed_queue: VecDeque::new(),
             in_flight_closed: None,
             pending_closed_retry: None,
@@ -398,6 +410,18 @@ impl PipelineEngine {
         self.closed_queue.len()
     }
 
+    /// Returns the number of sentences currently retained in the engine's map.
+    #[must_use]
+    pub fn retained_sentence_count(&self) -> usize {
+        self.sentences.len()
+    }
+
+    /// Returns the number of entries currently retained in `sentence_order`.
+    #[must_use]
+    pub fn sentence_order_len(&self) -> usize {
+        self.sentence_order.len()
+    }
+
     /// Returns a read-only reference to the internal [`CostMeter`].
     #[must_use]
     pub fn cost_meter(&self) -> &CostMeter {
@@ -433,7 +457,7 @@ impl PipelineEngine {
 
         let is_new = !self.sentences.contains_key(&id);
         if is_new {
-            self.sentence_order.push(id);
+            self.sentence_order.push_back(id);
             let initial_state = if self.missing_key && phase == Phase::Closed {
                 EntryState::Done
             } else {
@@ -474,6 +498,11 @@ impl PipelineEngine {
             }
         }
 
+        match phase {
+            Phase::Open => self.mark_open(id),
+            Phase::Closed => self.mark_closed(id),
+        }
+
         // P11: When API key is missing, record captions without invoking any LLM.
         if self.missing_key {
             let source_for_history = self.sentences.get(&id).map(|state| {
@@ -485,6 +514,7 @@ impl PipelineEngine {
                     self.persist_closed_sentence(id, seq, &source, "", "");
                 }
             }
+            self.evict_old_sentences();
             return;
         }
 
@@ -506,12 +536,21 @@ impl PipelineEngine {
                 }
                 self.maybe_dispatch_closed(actions);
                 self.maybe_dispatch_partial(actions);
+                self.evict_old_sentences();
             }
             Phase::Closed => {
-                // P6: Cancel any in-flight partial translation for this sentence ID.
+                // P6: Cancel any in-flight partial translation for this sentence ID unless its
+                // source text already matches the closed text (ignoring trailing punct/space).
                 if let Some(ref partial) = self.in_flight_partial {
                     if partial.sentence_id == id {
-                        partial.cancel.cancel();
+                        let closed_stripped = self
+                            .sentences
+                            .get(&id)
+                            .map(|s| strip_trailing_punct_and_space(&s.latest_text))
+                            .unwrap_or("");
+                        if strip_trailing_punct_and_space(&partial.source_text) != closed_stripped {
+                            partial.cancel.cancel();
+                        }
                     }
                 }
 
@@ -536,6 +575,7 @@ impl PipelineEngine {
                         self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
                     }
                     self.maybe_dispatch_closed(actions);
+                    self.evict_old_sentences();
                     return;
                 }
 
@@ -580,6 +620,7 @@ impl PipelineEngine {
                 }
 
                 self.maybe_dispatch_closed(actions);
+                self.evict_old_sentences();
             }
         }
     }
@@ -806,6 +847,7 @@ impl PipelineEngine {
         self.update_backlog_guard();
         self.maybe_dispatch_closed(actions);
         self.maybe_dispatch_partial(actions);
+        self.evict_old_sentences();
     }
 
     fn apply_translation_success(
@@ -821,7 +863,7 @@ impl PipelineEngine {
         };
 
         // P5: Drop stale results when a newer text's translation has already been applied,
-        // or when a late partial arrives after the sentence has closed (or predates a Closed result).
+        // or when a late partial arrives after a Closed translation was already applied.
         if seq < state.translated_seq {
             log::debug!(
                 "dropping stale translation id={sentence_id} seq={seq} < translated_seq={}",
@@ -829,11 +871,26 @@ impl PipelineEngine {
             );
             return;
         }
-        if kind == TranslateKind::Partial
-            && (state.phase == Phase::Closed || seq <= state.last_closed_translated_seq)
-        {
-            log::debug!("dropping late partial for closed sentence id={sentence_id} seq={seq}");
-            return;
+        if kind == TranslateKind::Partial {
+            if seq <= state.last_closed_translated_seq {
+                log::debug!(
+                    "dropping late partial predating closed translation id={sentence_id} seq={seq}"
+                );
+                return;
+            }
+            if state.phase == Phase::Closed {
+                let matches_closed_text = strip_trailing_punct_and_space(&source_text)
+                    == strip_trailing_punct_and_space(&state.latest_text);
+                if Self::is_closed_translation_up_to_date(state)
+                    || state.entry_state == EntryState::Failed
+                    || !matches_closed_text
+                {
+                    log::debug!(
+                        "dropping late partial for closed sentence id={sentence_id} seq={seq}"
+                    );
+                    return;
+                }
+            }
         }
         if kind == TranslateKind::Closed && seq <= state.last_closed_translated_seq {
             return;
@@ -848,8 +905,13 @@ impl PipelineEngine {
         if kind == TranslateKind::Closed {
             state.last_closed_translated_source = Some(source_text.clone());
             state.last_closed_translated_seq = seq;
+            state.entry_state = EntryState::Done;
+        } else if state.phase == Phase::Closed {
+            // Pre-close matching partial displayed while Closed translation is still pending.
+            state.entry_state = EntryState::Translating;
+        } else {
+            state.entry_state = EntryState::Done;
         }
-        state.entry_state = EntryState::Done;
 
         let entry = state.to_log_entry();
         self.ui.send(UiUpdate::EntryUpsert(entry));
@@ -1057,14 +1119,17 @@ impl PipelineEngine {
 
     fn maybe_dispatch_partial(&mut self, actions: &mut Vec<PipelineAction>) {
         // P3, P4, P9, P10, P11
-        if !self.is_partial_translation_active() || self.in_flight_partial.is_some() {
+        if !self.is_partial_translation_active()
+            || self.in_flight_partial.is_some()
+            || self.open_sentences.is_empty()
+        {
             return;
         }
 
         let now = self.clock.now();
 
-        // Pick the most recent open sentence eligible under P3.
-        let candidate_id = self.sentence_order.iter().rev().copied().find(|id| {
+        // Pick the most recently updated open sentence eligible under P3 (O(1) when few open).
+        let candidate_id = self.open_sentences.iter().rev().copied().find(|id| {
             self.sentences.get(id).is_some_and(|s| {
                 if s.phase != Phase::Open
                     || s.latest_text.chars().count() < self.config.partial_min_chars
@@ -1281,6 +1346,80 @@ impl PipelineEngine {
                     self.ui
                         .send(UiUpdate::Notice(format!("기록 파일 저장 실패: {err}")));
                 }
+            }
+        }
+    }
+
+    fn mark_open(&mut self, id: SentenceId) {
+        self.open_sentences.retain(|&x| x != id);
+        self.open_sentences.push_back(id);
+    }
+
+    fn mark_closed(&mut self, id: SentenceId) {
+        self.open_sentences.retain(|&x| x != id);
+    }
+
+    fn is_sentence_evictable(&self, id: SentenceId) -> bool {
+        let Some(state) = self.sentences.get(&id) else {
+            return true;
+        };
+        if state.phase != Phase::Closed {
+            return false;
+        }
+        let finished = if self.missing_key {
+            state.entry_state == EntryState::Done || state.entry_state == EntryState::Failed
+        } else {
+            Self::is_closed_translation_up_to_date(state) || state.entry_state == EntryState::Failed
+        };
+        if !finished {
+            return false;
+        }
+        if self
+            .in_flight_closed
+            .as_ref()
+            .is_some_and(|c| c.sentence_id == id)
+        {
+            return false;
+        }
+        if self
+            .in_flight_partial
+            .as_ref()
+            .is_some_and(|p| p.sentence_id == id)
+        {
+            return false;
+        }
+        if self
+            .pending_closed_retry
+            .as_ref()
+            .is_some_and(|r| r.sentence_id == id)
+        {
+            return false;
+        }
+        if self.closed_queue.contains(&id) {
+            return false;
+        }
+        true
+    }
+
+    fn evict_old_sentences(&mut self) {
+        while self.sentences.len() > self.max_retained_sentences {
+            if let Some(&front_id) = self.sentence_order.front() {
+                if self.is_sentence_evictable(front_id) {
+                    self.sentence_order.pop_front();
+                    self.sentences.remove(&front_id);
+                    continue;
+                }
+            }
+            let evict_pos = self
+                .sentence_order
+                .iter()
+                .position(|&id| self.is_sentence_evictable(id));
+            if let Some(pos) = evict_pos {
+                if let Some(id) = self.sentence_order.remove(pos) {
+                    self.sentences.remove(&id);
+                }
+            } else {
+                break;
             }
         }
     }
