@@ -200,6 +200,7 @@ mod tests {
             source: "Hello world.".to_string(),
             translation: None,
             state: EntryState::Open,
+            speaker: None,
         };
 
         // Untranslated open entry omits Korean text so only English renders.

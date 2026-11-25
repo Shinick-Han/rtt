@@ -1607,6 +1607,7 @@ mod tests {
             source: src.to_string(),
             translation: ko.map(str::to_string),
             state,
+            speaker: None,
         }
     }
 

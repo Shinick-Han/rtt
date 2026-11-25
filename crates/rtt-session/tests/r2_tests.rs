@@ -59,6 +59,7 @@ fn entry_upsert(
         source: source.to_string(),
         translation: translation.map(ToOwned::to_owned),
         state,
+        speaker: None,
     })
 }
 

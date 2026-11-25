@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rtt_session_core::{
-    AudioCodec, AudioError, AudioErrorKind, EngineGate, Level, MediaInfo, PartInfo, Player,
-    Recorder, RecorderConfig,
+    AudioCodec, AudioError, AudioErrorKind, EngineGate, Level, MediaInfo, MicCaptionsState,
+    PartInfo, Player, Recorder, RecorderConfig, TrackSpec,
 };
 
 use crate::media_probe::probe_audio_file;
@@ -433,6 +433,17 @@ impl Player for FakePlayer {
         })
     }
 
+    fn load_tracks(&mut self, tracks: &[TrackSpec]) -> Result<MediaInfo, AudioError> {
+        if let [single] = tracks {
+            return self.load(&single.path);
+        }
+        self.unload();
+        Err(AudioError::new(
+            AudioErrorKind::Unsupported,
+            "multi-track playback not implemented in M0",
+        ))
+    }
+
     fn play(&mut self) {
         let mut g = self.lock();
         if g.loaded_path.is_some() && !g.finished {
@@ -498,6 +509,7 @@ impl Player for FakePlayer {
 pub struct FakeEngineGate {
     captions: Arc<AtomicBool>,
     translation: Arc<AtomicBool>,
+    mic_captions: Arc<AtomicBool>,
     history: Arc<Mutex<Vec<(bool, bool)>>>,
 }
 
@@ -514,6 +526,7 @@ impl FakeEngineGate {
         Self {
             captions: Arc::new(AtomicBool::new(true)),
             translation: Arc::new(AtomicBool::new(true)),
+            mic_captions: Arc::new(AtomicBool::new(false)),
             history: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -553,6 +566,22 @@ impl EngineGate for FakeEngineGate {
 
     fn translation(&self) -> bool {
         self.translation.load(Ordering::SeqCst)
+    }
+
+    fn set_mic_captions(&self, on: bool) {
+        self.mic_captions.store(on, Ordering::SeqCst);
+    }
+
+    fn mic_captions(&self) -> bool {
+        self.mic_captions.load(Ordering::SeqCst)
+    }
+
+    fn mic_captions_state(&self) -> MicCaptionsState {
+        if self.mic_captions() {
+            MicCaptionsState::Pending
+        } else {
+            MicCaptionsState::Off
+        }
     }
 }
 

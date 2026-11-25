@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use rtt_core::StopToken;
 use rtt_pipeline::TranslationSwitch;
-use rtt_session_core::{EngineGate, WorkMode};
+use rtt_session_core::{EngineGate, MicCaptionsState, WorkMode};
 
 /// Debounce window applied to consecutive caption-gate transitions (G-6).
 pub const CAPTION_GATE_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -38,6 +38,7 @@ pub struct SharedEngineGate {
     captions_state: Mutex<CaptionsGateState>,
     captions_cv: Condvar,
     translation: TranslationSwitch,
+    mic_captions_flag: AtomicBool,
 }
 
 impl SharedEngineGate {
@@ -52,6 +53,7 @@ impl SharedEngineGate {
             }),
             captions_cv: Condvar::new(),
             translation: TranslationSwitch::new(translation),
+            mic_captions_flag: AtomicBool::new(false),
         }
     }
 
@@ -155,6 +157,22 @@ impl EngineGate for SharedEngineGate {
 
     fn translation(&self) -> bool {
         self.translation.is_enabled()
+    }
+
+    fn set_mic_captions(&self, on: bool) {
+        self.mic_captions_flag.store(on, Ordering::SeqCst);
+    }
+
+    fn mic_captions(&self) -> bool {
+        self.mic_captions_flag.load(Ordering::SeqCst)
+    }
+
+    fn mic_captions_state(&self) -> MicCaptionsState {
+        if self.mic_captions() {
+            MicCaptionsState::Pending
+        } else {
+            MicCaptionsState::Off
+        }
     }
 }
 
