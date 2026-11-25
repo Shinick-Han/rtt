@@ -560,3 +560,685 @@ fn s4_measure_real_recording_session_25s() {
     // Delete all temporary recorded audio immediately (session-plan.md section 8).
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+// ---- M5 (MU-7) assembly integration tests ----
+
+struct CountingActivityMeter {
+    running: std::sync::atomic::AtomicBool,
+    start_count: std::sync::atomic::AtomicUsize,
+    stop_count: std::sync::atomic::AtomicUsize,
+    activity_queries: std::sync::atomic::AtomicUsize,
+    me_after: Option<Timestamp>,
+}
+
+impl CountingActivityMeter {
+    fn new(me_after: Option<Timestamp>) -> Self {
+        Self {
+            running: std::sync::atomic::AtomicBool::new(false),
+            start_count: std::sync::atomic::AtomicUsize::new(0),
+            stop_count: std::sync::atomic::AtomicUsize::new(0),
+            activity_queries: std::sync::atomic::AtomicUsize::new(0),
+            me_after,
+        }
+    }
+
+    fn start_count(&self) -> usize {
+        self.start_count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn stop_count(&self) -> usize {
+        self.stop_count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn activity_queries(&self) -> usize {
+        self.activity_queries
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl rtt_session_core::ActivityMeter for CountingActivityMeter {
+    fn start(&self) -> Result<(), rtt_session_core::AudioError> {
+        self.start_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn stop(&self) {
+        self.stop_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn is_running(&self, _source: rtt_session_core::CaptureSource) -> bool {
+        self.running.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn activity(
+        &self,
+        source: rtt_session_core::CaptureSource,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> rtt_session_core::Activity {
+        self.activity_queries
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if !self.running.load(std::sync::atomic::Ordering::SeqCst) {
+            return rtt_session_core::Activity::default();
+        }
+        let covered_ms = to.as_millis().saturating_sub(from.as_millis()).max(0) as u64;
+        let is_me_window = self.me_after.is_some_and(|cutoff| from >= cutoff);
+        let voiced = match (source, is_me_window) {
+            (rtt_session_core::CaptureSource::Microphone, true)
+            | (rtt_session_core::CaptureSource::SystemOutput, false) => covered_ms.min(900),
+            _ => 0,
+        };
+        rtt_session_core::Activity {
+            voiced_ms: voiced,
+            covered_ms,
+        }
+    }
+
+    fn take_failure(&self) -> Option<rtt_session_core::AudioError> {
+        None
+    }
+}
+
+struct MicAwareReplaySource {
+    records: Vec<ReplayRecord>,
+    mic_switch: Arc<rtt_session_core::MicCaptionsSwitch>,
+    mic_setting_accesses: Arc<std::sync::atomic::AtomicUsize>,
+    apply_state: rtt_session_core::MicCaptionsState,
+}
+
+impl rtt_core::CaptionSource for MicAwareReplaySource {
+    fn run(self: Box<Self>, sink: rtt_core::CaptionSink, stop: rtt_core::StopToken) {
+        // Mirror LiveCaptionsSource (CAP-2 / CAP-5): touch the Live Captions mic setting
+        // ONLY when `mic_switch.desired()` is true.
+        if self.mic_switch.desired() {
+            self.mic_setting_accesses
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.mic_switch.set_state(self.apply_state);
+        }
+        Box::new(ReplaySource::new(self.records, ReplayMode::Immediate)).run(sink, stop);
+    }
+}
+
+#[test]
+fn mu7_mic_off_default_starts_zero_meter_zero_mic_recorder_and_zero_mic_switch_access() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use rtt_session::testing::{FakePlayer, FakeRecorder};
+    use rtt_session_core::{
+        EngineGate, MicCaptionsState, MicMode, SessionBackend, SessionCommand, WorkMode,
+    };
+    use rtt_tui::{prepare_tui_session_with_deps, TuiSessionDeps};
+
+    let data_dir = unique_temp_dir("mu7_mic_off");
+    let sessions_dir = data_dir.join("sessions");
+    fs::write(
+        data_dir.join("tui.json"),
+        serde_json::json!({ "sessions_dir": sessions_dir }).to_string(),
+    )
+    .expect("write tui.json");
+
+    let base_ts = Timestamp::from_millis(1_795_521_600_000);
+    let clock: Arc<dyn rtt_core::Clock> = Arc::new(ManualClock::new(base_ts));
+    let sys_recorder = FakeRecorder::new();
+    let mic_recorder = FakeRecorder::new();
+    let meter = Arc::new(CountingActivityMeter::new(None));
+    let meter_for_factory = Arc::clone(&meter);
+
+    let mut prepared = prepare_tui_session_with_deps(
+        &data_dir,
+        Some(WorkMode::Translate),
+        None, // no --mic override; default_mic is Off
+        None,
+        TuiSessionDeps {
+            recorder: Box::new(sys_recorder.clone()),
+            mic_recorder: Some(Box::new(mic_recorder.clone())),
+            player: Box::new(FakePlayer::new()),
+            make_meter: Some(Box::new(move |_params, _clock| meter_for_factory)),
+            clock: Arc::clone(&clock),
+        },
+    );
+
+    assert_eq!(prepared.controller.mic_mode(), MicMode::Off);
+    assert!(!prepared.gate.mic_captions());
+    assert!(!prepared.gate.mic_switch().desired());
+    assert_eq!(prepared.gate.mic_captions_state(), MicCaptionsState::Off);
+    assert_eq!(
+        meter.start_count(),
+        0,
+        "RT-1: meter must never start when mic is Off"
+    );
+
+    let records = vec![
+        ReplayRecord {
+            t_ms: 0,
+            event: CaptionEvent::Status(SourceStatus::Ready),
+        },
+        ReplayRecord {
+            t_ms: 10,
+            event: CaptionEvent::Sentence(SentenceUpdate {
+                id: SentenceId(1),
+                text: "Hello without microphone.".to_string(),
+                phase: Phase::Closed,
+                at: base_ts.add_ms(5_000),
+            }),
+        },
+    ];
+    let translator = Arc::new(FakeTranslator::new());
+    translator.push_ok("마이크 없이 안녕하세요.");
+    let suggester = Arc::new(FakeReplySuggester::new());
+    let (tui_sink, updates_rx) = TuiSink::channel();
+    let records_slot = Arc::new(Mutex::new(Some(records)));
+    let mic_switch = prepared.gate.mic_switch();
+    let mic_setting_accesses = Arc::new(AtomicUsize::new(0));
+    let accesses_ref = Arc::clone(&mic_setting_accesses);
+
+    let (runtime, cmd_sink) = AssembledRuntime::start_gated(
+        AssemblyConfig {
+            data_dir: data_dir.clone(),
+            config: Config {
+                partial_translation: false,
+                ..Config::default()
+            },
+            startup_notices: prepared.config_notices,
+            translator: translator.clone(),
+            reply_suggester: suggester,
+            has_api_key: true,
+            clock: Arc::clone(&clock),
+            utc_offset: UtcOffset::UTC,
+            session_id: Some("mu7-mic-off".to_string()),
+        },
+        Box::new(move || {
+            let batch = records_slot
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .unwrap_or_default();
+            Box::new(MicAwareReplaySource {
+                records: batch,
+                mic_switch: Arc::clone(&mic_switch),
+                mic_setting_accesses: Arc::clone(&accesses_ref),
+                apply_state: MicCaptionsState::On,
+            })
+        }),
+        Arc::new(tui_sink),
+        Arc::clone(&prepared.gate),
+    )
+    .expect("start gated runtime");
+
+    let mut state = TuiState::new(UtcOffset::UTC);
+    let _ = state.apply_session_updates(prepared.controller.snapshot());
+    let _ =
+        state.apply_session_updates(prepared.controller.handle(SessionCommand::ToggleRecording));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        while let Ok(update) = updates_rx.try_recv() {
+            let su = prepared.controller.on_ui_update(&update);
+            state.apply_update(update);
+            let _ = state.apply_session_updates(su);
+        }
+        if state
+            .rows()
+            .iter()
+            .any(|r| r.translation == "마이크 없이 안녕하세요.")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let _ = prepared.controller.shutdown();
+    cmd_sink(UiCommand::Quit);
+    drop(cmd_sink);
+    let report = runtime.shutdown();
+    assert_eq!(report.captions, ThreadExit::Completed);
+
+    // RT-1: zero meter starts and zero activity queries.
+    assert_eq!(meter.start_count(), 0);
+    assert_eq!(meter.activity_queries(), 0);
+    // CAP-5: zero Live Captions microphone setting reads/writes.
+    assert_eq!(mic_setting_accesses.load(Ordering::SeqCst), 0);
+    assert!(!prepared.gate.mic_switch().desired());
+    // Mic recorder never started even during recording.
+    assert_eq!(sys_recorder.start_count(), 1);
+    assert_eq!(mic_recorder.start_count(), 0);
+    assert!(mic_recorder.started_paths().is_empty());
+    // Pipeline & translation identical to pre-mic behavior.
+    assert_eq!(translator.call_count(), 1);
+    assert_eq!(state.rows().len(), 1);
+    assert_eq!(state.rows()[0].speaker, None);
+
+    // Persisted session.json has no "mic" key, transcript.jsonl has no "speaker" key.
+    let session_dir = fs::read_dir(&sessions_dir)
+        .expect("read sessions_dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.join("session.json").is_file())
+        .expect("session dir");
+    let session_json = fs::read_to_string(session_dir.join("session.json")).expect("session.json");
+    assert!(
+        !session_json.contains("\"mic\""),
+        "mic-off session.json must omit mic key: {session_json}"
+    );
+    let transcript_jsonl =
+        fs::read_to_string(session_dir.join("transcript.jsonl")).expect("transcript.jsonl");
+    assert!(
+        !transcript_jsonl.contains("\"speaker\""),
+        "mic-off transcript.jsonl must omit speaker key: {transcript_jsonl}"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn mu7_initial_mic_uses_cli_override_over_tui_json_and_record_mode_starts_dual_recorders() {
+    use std::sync::Mutex;
+
+    use rtt_session::testing::{FakePlayer, FakeRecorder};
+    use rtt_session_core::{EngineGate, MicMode, SessionBackend, SessionCommand, WorkMode};
+    use rtt_tui::{prepare_tui_session_with_deps, TuiSessionDeps};
+
+    let data_dir = unique_temp_dir("mu7_initial_mic");
+    let sessions_dir = data_dir.join("sessions");
+    fs::write(
+        data_dir.join("tui.json"),
+        serde_json::json!({
+            "sessions_dir": sessions_dir,
+            "default_mic": "transcribe",
+            "speaker": { "min_voiced_ms": 420 }
+        })
+        .to_string(),
+    )
+    .expect("write tui.json");
+
+    let base_ts = Timestamp::from_millis(1_795_521_600_000);
+    let shared_clock: Arc<dyn rtt_core::Clock> = Arc::new(ManualClock::new(base_ts));
+
+    // Case A: mic_override = None -> uses tui.json default_mic ("transcribe"), passes tui.json
+    // SpeakerParams and the exact same Clock Arc into the meter factory.
+    let seen_params = Arc::new(Mutex::new(None));
+    let seen_params_ref = Arc::clone(&seen_params);
+    let clock_same_ptr = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let clock_same_ref = Arc::clone(&clock_same_ptr);
+    let expected_clock = Arc::clone(&shared_clock);
+    let meter_a = Arc::new(CountingActivityMeter::new(None));
+    let meter_a_ref = Arc::clone(&meter_a);
+
+    let mut prep_a = prepare_tui_session_with_deps(
+        &data_dir,
+        Some(WorkMode::Translate),
+        None,
+        None,
+        TuiSessionDeps {
+            recorder: Box::new(FakeRecorder::new()),
+            mic_recorder: Some(Box::new(FakeRecorder::new())),
+            player: Box::new(FakePlayer::new()),
+            make_meter: Some(Box::new(move |params, meter_clock| {
+                *seen_params_ref.lock().expect("lock params") = Some(params);
+                clock_same_ref.store(
+                    Arc::ptr_eq(&meter_clock, &expected_clock),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                meter_a_ref
+            })),
+            clock: Arc::clone(&shared_clock),
+        },
+    );
+    assert_eq!(prep_a.controller.mic_mode(), MicMode::Transcribe);
+    assert!(prep_a.gate.mic_captions());
+    assert!(prep_a.gate.mic_switch().desired());
+    assert_eq!(meter_a.start_count(), 1);
+    assert_eq!(
+        seen_params
+            .lock()
+            .expect("lock")
+            .expect("params recorded")
+            .min_voiced_ms,
+        420
+    );
+    assert!(
+        clock_same_ptr.load(std::sync::atomic::Ordering::SeqCst),
+        "MU-7: activity meter must receive the exact shared Clock instance"
+    );
+    let _ = prep_a.controller.shutdown();
+
+    // Case B: mic_override = Some(MicMode::Record) beats tui.json's default_mic ("transcribe"),
+    // starts BOTH system and mic recorders on ToggleRecording, and keeps meter start count == 0.
+    let sys_rec = FakeRecorder::new();
+    let mic_rec = FakeRecorder::new();
+    let meter_b = Arc::new(CountingActivityMeter::new(None));
+    let meter_b_ref = Arc::clone(&meter_b);
+
+    let mut prep_b = prepare_tui_session_with_deps(
+        &data_dir,
+        Some(WorkMode::Translate),
+        Some(MicMode::Record),
+        None,
+        TuiSessionDeps {
+            recorder: Box::new(sys_rec.clone()),
+            mic_recorder: Some(Box::new(mic_rec.clone())),
+            player: Box::new(FakePlayer::new()),
+            make_meter: Some(Box::new(move |_params, _clock| meter_b_ref)),
+            clock: Arc::clone(&shared_clock),
+        },
+    );
+
+    assert_eq!(prep_b.controller.mic_mode(), MicMode::Record);
+    assert!(!prep_b.gate.mic_captions());
+    assert!(!prep_b.gate.mic_switch().desired());
+    assert_eq!(meter_b.start_count(), 0);
+
+    let _ = prep_b.controller.handle(SessionCommand::ToggleRecording);
+    assert_eq!(sys_rec.start_count(), 1);
+    assert_eq!(mic_rec.start_count(), 1);
+    assert_eq!(meter_b.start_count(), 0);
+
+    let _ = prep_b.controller.shutdown();
+
+    let session_dir = fs::read_dir(&sessions_dir)
+        .expect("read sessions_dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.join("session.json").is_file())
+        .expect("session dir");
+    let session_json = fs::read_to_string(session_dir.join("session.json")).expect("session.json");
+    assert!(
+        session_json.contains("\"mic\""),
+        "Record mode must persist mic track in session.json: {session_json}"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn mu7_transcribe_mode_starts_meter_attributes_speakers_and_renders_dialogue() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use rtt_core::Speaker;
+    use rtt_session::testing::{FakePlayer, FakeRecorder};
+    use rtt_session_core::{EngineGate, MicCaptionsState, MicMode, SessionBackend, WorkMode};
+    use rtt_tui::{prepare_tui_session_with_deps, TuiSessionDeps};
+
+    let data_dir = unique_temp_dir("mu7_transcribe");
+    let sessions_dir = data_dir.join("sessions");
+    fs::write(
+        data_dir.join("tui.json"),
+        serde_json::json!({ "sessions_dir": sessions_dir }).to_string(),
+    )
+    .expect("write tui.json");
+
+    let base_ts = Timestamp::from_millis(1_795_521_600_000);
+    let clock: Arc<dyn rtt_core::Clock> = Arc::new(ManualClock::new(base_ts));
+    // Window before base_ts + 7_000 -> SystemOutput voiced (Them); at/after -> Microphone voiced (Me).
+    let meter = Arc::new(CountingActivityMeter::new(Some(base_ts.add_ms(7_000))));
+    let meter_ref = Arc::clone(&meter);
+
+    let mut prepared = prepare_tui_session_with_deps(
+        &data_dir,
+        Some(WorkMode::Translate),
+        Some(MicMode::Transcribe),
+        None,
+        TuiSessionDeps {
+            recorder: Box::new(FakeRecorder::new()),
+            mic_recorder: Some(Box::new(FakeRecorder::new())),
+            player: Box::new(FakePlayer::new()),
+            make_meter: Some(Box::new(move |_params, _clock| meter_ref)),
+            clock: Arc::clone(&clock),
+        },
+    );
+
+    assert_eq!(prepared.controller.mic_mode(), MicMode::Transcribe);
+    assert!(prepared.gate.mic_captions());
+    assert!(prepared.gate.mic_switch().desired());
+    assert!(meter.start_count() >= 1);
+
+    let records = vec![
+        ReplayRecord {
+            t_ms: 0,
+            event: CaptionEvent::Status(SourceStatus::Ready),
+        },
+        ReplayRecord {
+            t_ms: 10,
+            event: CaptionEvent::Sentence(SentenceUpdate {
+                id: SentenceId(1),
+                text: "Can you share the schedule?".to_string(),
+                phase: Phase::Closed,
+                at: base_ts.add_ms(5_000),
+            }),
+        },
+        ReplayRecord {
+            t_ms: 20,
+            event: CaptionEvent::Sentence(SentenceUpdate {
+                id: SentenceId(2),
+                text: "Sure, sending it right now.".to_string(),
+                phase: Phase::Closed,
+                at: base_ts.add_ms(10_000),
+            }),
+        },
+    ];
+
+    let translator = Arc::new(FakeTranslator::new());
+    translator.push_ok("일정을 공유해 주실 수 있나요?");
+    let suggester = Arc::new(FakeReplySuggester::new());
+    let (tui_sink, updates_rx) = TuiSink::channel();
+    let records_slot = Arc::new(Mutex::new(Some(records)));
+    let mic_switch = prepared.gate.mic_switch();
+    let mic_setting_accesses = Arc::new(AtomicUsize::new(0));
+    let accesses_ref = Arc::clone(&mic_setting_accesses);
+
+    let (runtime, cmd_sink) = AssembledRuntime::start_gated(
+        AssemblyConfig {
+            data_dir: data_dir.clone(),
+            config: Config {
+                partial_translation: false,
+                ..Config::default()
+            },
+            startup_notices: prepared.config_notices,
+            translator: translator.clone(),
+            reply_suggester: suggester,
+            has_api_key: true,
+            clock: Arc::clone(&clock),
+            utc_offset: UtcOffset::UTC,
+            session_id: Some("mu7-transcribe".to_string()),
+        },
+        Box::new(move || {
+            let batch = records_slot
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .unwrap_or_default();
+            Box::new(MicAwareReplaySource {
+                records: batch,
+                mic_switch: Arc::clone(&mic_switch),
+                mic_setting_accesses: Arc::clone(&accesses_ref),
+                apply_state: MicCaptionsState::On,
+            })
+        }),
+        Arc::new(tui_sink),
+        Arc::clone(&prepared.gate),
+    )
+    .expect("start gated runtime");
+
+    let mut state = TuiState::new(UtcOffset::UTC);
+    let _ = state.apply_session_updates(prepared.controller.snapshot());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        while let Ok(update) = updates_rx.try_recv() {
+            let su = prepared.controller.on_ui_update(&update);
+            state.apply_update(update);
+            let _ = state.apply_session_updates(su);
+        }
+        let tick_updates = prepared.controller.tick();
+        let _ = state.apply_session_updates(tick_updates);
+
+        let ready = state.rows().len() >= 2
+            && state.rows()[0].translation == "일정을 공유해 주실 수 있나요?"
+            && state.mic_captions_state() == &MicCaptionsState::On;
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(mic_setting_accesses.load(Ordering::SeqCst), 1);
+    assert_eq!(state.mic_mode(), MicMode::Transcribe);
+    assert_eq!(state.mic_captions_state(), &MicCaptionsState::On);
+    assert_eq!(state.rows().len(), 2);
+    assert_eq!(state.rows()[0].speaker, Some(Speaker::Them));
+    assert_eq!(state.rows()[0].translation, "일정을 공유해 주실 수 있나요?");
+    assert_eq!(state.rows()[1].speaker, Some(Speaker::Me));
+    assert!(
+        state.rows()[1].translation.is_empty(),
+        "SP-6: Me line must not be translated when translate_me=false"
+    );
+    assert_eq!(
+        translator.call_count(),
+        1,
+        "SP-6: only Them line should invoke translator"
+    );
+
+    let screen = render_text(&mut state, 80, 24);
+    assert!(
+        screen.contains("마이크 전사"),
+        "status bar must display mic transcribe indicator:\n{screen}"
+    );
+    let me_line = screen
+        .lines()
+        .find(|line| line.contains("Sure, sending it right now."))
+        .expect("Me sentence rendered on screen");
+    assert!(
+        me_line.starts_with("│          "),
+        "Me sentence must be right-aligned inside the frame:\n{me_line}"
+    );
+
+    let _ = prepared.controller.shutdown();
+    cmd_sink(UiCommand::Quit);
+    drop(cmd_sink);
+    let report = runtime.shutdown();
+    assert_eq!(report.captions, ThreadExit::Completed);
+    assert!(
+        meter.stop_count() >= 1,
+        "shutdown must stop the activity meter"
+    );
+    assert!(!prepared.gate.mic_switch().desired());
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn mu7_cap1_unavailable_surfaces_mic_captions_failed_without_hiding() {
+    use std::sync::atomic::AtomicUsize;
+
+    use rtt_session::testing::{FakePlayer, FakeRecorder};
+    use rtt_session_core::{MicCaptionsState, MicMode, SessionBackend, WorkMode};
+    use rtt_tui::{prepare_tui_session_with_deps, TuiSessionDeps};
+
+    let data_dir = unique_temp_dir("mu7_cap1_failed");
+    let sessions_dir = data_dir.join("sessions");
+    fs::write(
+        data_dir.join("tui.json"),
+        serde_json::json!({ "sessions_dir": sessions_dir }).to_string(),
+    )
+    .expect("write tui.json");
+
+    let base_ts = Timestamp::from_millis(1_795_521_600_000);
+    let clock: Arc<dyn rtt_core::Clock> = Arc::new(ManualClock::new(base_ts));
+    let meter = Arc::new(CountingActivityMeter::new(None));
+    let meter_ref = Arc::clone(&meter);
+
+    let mut prepared = prepare_tui_session_with_deps(
+        &data_dir,
+        Some(WorkMode::Translate),
+        Some(MicMode::Transcribe),
+        None,
+        TuiSessionDeps {
+            recorder: Box::new(FakeRecorder::new()),
+            mic_recorder: Some(Box::new(FakeRecorder::new())),
+            player: Box::new(FakePlayer::new()),
+            make_meter: Some(Box::new(move |_params, _clock| meter_ref)),
+            clock: Arc::clone(&clock),
+        },
+    );
+
+    let mic_switch = prepared.gate.mic_switch();
+    let accesses = Arc::new(AtomicUsize::new(0));
+    let accesses_ref = Arc::clone(&accesses);
+    let (tui_sink, updates_rx) = TuiSink::channel();
+
+    let (runtime, cmd_sink) = AssembledRuntime::start_gated(
+        AssemblyConfig {
+            data_dir: data_dir.clone(),
+            config: Config::default(),
+            startup_notices: prepared.config_notices,
+            translator: Arc::new(FakeTranslator::new()),
+            reply_suggester: Arc::new(FakeReplySuggester::new()),
+            has_api_key: false,
+            clock: Arc::clone(&clock),
+            utc_offset: UtcOffset::UTC,
+            session_id: Some("mu7-cap1-failed".to_string()),
+        },
+        Box::new(move || {
+            Box::new(MicAwareReplaySource {
+                records: vec![ReplayRecord {
+                    t_ms: 0,
+                    event: CaptionEvent::Status(SourceStatus::Ready),
+                }],
+                mic_switch: Arc::clone(&mic_switch),
+                mic_setting_accesses: Arc::clone(&accesses_ref),
+                apply_state: MicCaptionsState::Failed(
+                    "Live Captions 마이크 옵션을 제어할 수 없습니다".to_string(),
+                ),
+            })
+        }),
+        Arc::new(tui_sink),
+        Arc::clone(&prepared.gate),
+    )
+    .expect("start gated runtime");
+
+    let mut state = TuiState::new(UtcOffset::UTC);
+    let _ = state.apply_session_updates(prepared.controller.snapshot());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        while let Ok(update) = updates_rx.try_recv() {
+            let su = prepared.controller.on_ui_update(&update);
+            state.apply_update(update);
+            let _ = state.apply_session_updates(su);
+        }
+        let _ = state.apply_session_updates(prepared.controller.tick());
+        if matches!(state.mic_captions_state(), MicCaptionsState::Failed(_)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(state.mic_mode(), MicMode::Transcribe);
+    assert!(
+        matches!(state.mic_captions_state(), MicCaptionsState::Failed(_)),
+        "CAP-1 failure must propagate to TuiState without hiding: {:?}",
+        state.mic_captions_state()
+    );
+    let screen = render_text(&mut state, 80, 24);
+    assert!(
+        screen.contains("마이크 전사 실패"),
+        "status bar must display '마이크 전사 실패' when CAP-1 returns Unavailable:\n{screen}"
+    );
+
+    let _ = prepared.controller.shutdown();
+    cmd_sink(UiCommand::Quit);
+    drop(cmd_sink);
+    let report = runtime.shutdown();
+    assert_eq!(report.captions, ThreadExit::Completed);
+    assert!(meter.stop_count() >= 1);
+
+    let _ = fs::remove_dir_all(&data_dir);
+}

@@ -9,17 +9,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event};
-use rtt_audio::{RodioPlayer, WasapiRecorder};
+use rtt_audio::{RodioPlayer, WasapiActivityMeter, WasapiRecorder};
 use rtt_core::{
-    CaptionSource, Config, StopToken, SystemClock, UiCommand, UiCommandSink, UiSink, UiUpdate,
+    CaptionSource, Clock, Config, StopToken, SystemClock, UiCommand, UiCommandSink, UiSink,
+    UiUpdate,
 };
 use rtt_llm::KeySource;
 use rtt_runtime::assembly::{prepare_assembly, AssembledRuntime};
 use rtt_runtime::SharedEngineGate;
 use rtt_session::{load_tui_config, SessionController, SessionControllerConfig};
 use rtt_session_core::{
-    EngineGate, MicMode, Player, PlayerStatus, Recorder, RecordingStatus, SessionBackend,
-    SessionCommand, SessionUpdate, WorkMode,
+    ActivityMeter, EngineGate, MicCaptionsSwitch, MicMode, Player, PlayerStatus, Recorder,
+    RecordingStatus, SessionBackend, SessionCommand, SessionUpdate, SpeakerParams, WorkMode,
 };
 use rtt_uicommon::clipboard::copy_text_to_clipboard;
 use rtt_uicommon::format::current_local_offset;
@@ -182,6 +183,25 @@ pub struct PreparedTuiSession {
     pub initial_session_updates: Vec<SessionUpdate>,
 }
 
+/// Factory building an [`ActivityMeter`] from loaded [`SpeakerParams`] and a shared [`Clock`].
+pub type ActivityMeterFactory =
+    Box<dyn FnOnce(SpeakerParams, Arc<dyn Clock>) -> Arc<dyn ActivityMeter>>;
+
+/// Injectable hardware/backend dependencies for [`prepare_tui_session_with_deps`] (MU-7).
+pub struct TuiSessionDeps {
+    /// Primary audio recorder (system output loopback by default).
+    pub recorder: Box<dyn Recorder>,
+    /// Optional secondary microphone recorder for dual-track recording (MS-3, MU-7).
+    pub mic_recorder: Option<Box<dyn Recorder>>,
+    /// Audio player for recorded sessions and external files.
+    pub player: Box<dyn Player>,
+    /// Optional factory creating the [`ActivityMeter`] from `tui.json`'s [`SpeakerParams`]
+    /// and the shared [`Clock`] (MU-7, RT-1).
+    pub make_meter: Option<ActivityMeterFactory>,
+    /// Shared clock used across session controller, activity meter, caption source, and engine.
+    pub clock: Arc<dyn Clock>,
+}
+
 /// Loads `tui.json`, resolves the initial [`WorkMode`] (`mode_override` or `default_mode`),
 /// builds the [`SharedEngineGate`] and [`SessionController`], and executes startup `OpenFile`
 /// when `play_file` is supplied (U-10, C-1).
@@ -192,10 +212,40 @@ pub fn prepare_tui_session(
     play_file: Option<PathBuf>,
     recorder: Box<dyn Recorder>,
     player: Box<dyn Player>,
-    clock: Arc<dyn rtt_core::Clock>,
+    clock: Arc<dyn Clock>,
+) -> PreparedTuiSession {
+    prepare_tui_session_with_deps(
+        data_dir,
+        mode_override,
+        None,
+        play_file,
+        TuiSessionDeps {
+            recorder,
+            mic_recorder: None,
+            player,
+            make_meter: None,
+            clock,
+        },
+    )
+}
+
+/// Loads `tui.json`, resolves initial [`WorkMode`] and [`MicMode`] (`mode_override` /
+/// `mic_override` falling back to `default_mode` / `default_mic`), builds [`SharedEngineGate`]
+/// (with optional [`ActivityMeter`] + [`SpeakerParams`]) and [`SessionController`] (with optional
+/// microphone [`Recorder`]), and executes startup `OpenFile` when `play_file` is supplied
+/// (U-10, C-1, MU-7).
+#[must_use]
+pub fn prepare_tui_session_with_deps(
+    data_dir: &Path,
+    mode_override: Option<WorkMode>,
+    mic_override: Option<MicMode>,
+    play_file: Option<PathBuf>,
+    deps: TuiSessionDeps,
 ) -> PreparedTuiSession {
     let loaded_tui = load_tui_config(data_dir);
     let initial_mode = mode_override.unwrap_or(loaded_tui.config.default_mode);
+    let initial_mic = mic_override.unwrap_or(loaded_tui.config.default_mic);
+    let speaker_params = loaded_tui.config.speaker;
     let user_profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
     let local_offset = current_local_offset();
 
@@ -206,16 +256,26 @@ pub fn prepare_tui_session(
         local_offset,
     );
     ctrl_cfg.initial_mode = initial_mode;
+    ctrl_cfg.initial_mic = initial_mic;
     let sessions_dir_display = ctrl_cfg.sessions_dir.to_string_lossy().into_owned();
 
-    let gate = Arc::new(SharedEngineGate::from_mode(initial_mode));
+    let mut gate = SharedEngineGate::from_mode(initial_mode);
+    if let Some(make_meter) = deps.make_meter {
+        let meter = make_meter(speaker_params, Arc::clone(&deps.clock));
+        gate = gate.with_speaker(meter, speaker_params);
+    }
+    let gate = Arc::new(gate);
+
     let mut controller = SessionController::new(
         ctrl_cfg,
-        recorder,
-        player,
+        deps.recorder,
+        deps.player,
         Arc::clone(&gate) as Arc<dyn EngineGate>,
-        clock,
+        deps.clock,
     );
+    if let Some(mic_recorder) = deps.mic_recorder {
+        controller = controller.with_mic_recorder(mic_recorder);
+    }
 
     let initial_session_updates = match play_file {
         Some(path) => controller.handle(SessionCommand::OpenFile(path)),
@@ -536,40 +596,60 @@ pub fn run_tui_loop_with_backend(
 
 /// Runs the complete RTT terminal application on the main thread using `rtt-session`,
 /// `rtt-audio`, and gated `rtt-runtime` assembly (`prepare_assembly` + `AssembledRuntime::start_gated`,
-/// docs/session-plan.md S4 / U-10).
+/// docs/session-plan.md S4 / U-10, docs/mic-plan.md MU-7).
 ///
 /// Startup order:
-/// 1. Load `config.json` and `tui.json`, build `SharedEngineGate` + `SessionController` (with
-///    `WasapiRecorder` and `RodioPlayer`), and apply startup `play <file>` if requested.
-/// 2. Start `AssembledRuntime::start_gated` (pipeline + gated captions supervisor).
+/// 1. Share a single [`SystemClock`] across caption source, [`WasapiActivityMeter`], engine,
+///    and [`SessionController`].
+/// 2. Load `config.json` and `tui.json`, build [`SharedEngineGate`] (with [`WasapiActivityMeter`]
+///    and `tui.json` [`SpeakerParams`]) + [`SessionController`] (with primary and microphone
+///    [`WasapiRecorder`]s and [`RodioPlayer`]), and apply startup `play <file>` if requested.
+/// 3. Start `AssembledRuntime::start_gated` (pipeline + gated captions supervisor passing
+///    `gate.mic_switch()` into each created caption source).
 ///
 /// Shutdown order (docs/tasks/W6-session.md S4):
 /// 1. `SessionController::shutdown()` (finalizes active recording, unloads player, writes `transcript.txt`).
-/// 2. `UiCommand::Quit` + `AssembledRuntime::shutdown()` (stops captions supervisor, joins pipeline, flushes `usage.json`).
+/// 2. `UiCommand::Quit` + `AssembledRuntime::shutdown()` (stops mic meter + captions supervisor,
+///    joins pipeline, flushes `usage.json`).
 pub fn run_tui_app(
     data_dir: &Path,
     key_source: KeySource,
     launch: TuiLaunchConfig,
-    make_caption_source: impl Fn(&Config) -> Box<dyn CaptionSource> + Send + 'static,
+    make_caption_source: impl Fn(&Config, Arc<dyn Clock>, Arc<MicCaptionsSwitch>) -> Box<dyn CaptionSource>
+        + Send
+        + 'static,
 ) -> Result<(), TuiError> {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let mut assembly_cfg = prepare_assembly(data_dir, key_source);
-    let mut prepared = prepare_tui_session(
+    assembly_cfg.clock = Arc::clone(&clock);
+
+    let prepared = prepare_tui_session_with_deps(
         data_dir,
         launch.mode_override,
+        launch.mic_override,
         launch.play_file,
-        Box::new(WasapiRecorder::new()),
-        Box::new(RodioPlayer::new()),
-        Arc::new(SystemClock),
+        TuiSessionDeps {
+            recorder: Box::new(WasapiRecorder::new()),
+            mic_recorder: Some(Box::new(WasapiRecorder::new())),
+            player: Box::new(RodioPlayer::new()),
+            make_meter: Some(Box::new(|params, meter_clock| {
+                Arc::new(WasapiActivityMeter::new(params, meter_clock))
+            })),
+            clock: Arc::clone(&clock),
+        },
     );
-    if let Some(mic_mode) = launch.mic_override {
-        let mic_updates = prepared.controller.handle(SessionCommand::SetMic(mic_mode));
-        prepared.initial_session_updates.extend(mic_updates);
-    }
     assembly_cfg.startup_notices.extend(prepared.config_notices);
 
     let caption_cfg = assembly_cfg.config.clone();
-    let source_factory: Box<dyn Fn() -> Box<dyn CaptionSource> + Send> =
-        Box::new(move || make_caption_source(&caption_cfg));
+    let caption_clock = Arc::clone(&clock);
+    let mic_switch = prepared.gate.mic_switch();
+    let source_factory: Box<dyn Fn() -> Box<dyn CaptionSource> + Send> = Box::new(move || {
+        make_caption_source(
+            &caption_cfg,
+            Arc::clone(&caption_clock),
+            Arc::clone(&mic_switch),
+        )
+    });
 
     let tui_options = TuiOptions {
         hotkey: assembly_cfg.config.hotkey.clone(),
