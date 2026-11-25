@@ -46,4 +46,8 @@ pub use theme::{
     detect_terminal_theme, is_no_color_env_set, parse_theme_from_args, resolve_theme,
     resolve_theme_with, Theme, ThemeChoice, ThemeResolution, AUTO_DETECT_TIMEOUT,
 };
-pub use wrap::{display_width, middle_truncate_path, truncate_to_width, wrap_text};
+pub use wrap::{
+    dialogue_item_width, display_width, middle_truncate_path, right_align_offset,
+    truncate_to_width, wrap_right_aligned, wrap_text, AlignedLine, DIALOGUE_MIN_ITEM_WIDTH,
+    DIALOGUE_NARROW_THRESHOLD,
+};
