@@ -100,8 +100,8 @@
 | `rtt-pipeline` engine.rs `NO_CAPTIONS_MESSAGE` | `No recent captions.` |
 | `rtt-pipeline` engine.rs 키 없음 알림, `rtt-runtime` startup.rs | `No API key. Add one in the Settings tab to turn on translation and reply suggestions. Transcription only for now.` |
 | `rtt-pipeline` `MISSING_KEY_REPLY_MESSAGE` | `No API key.` |
-| `rtt-captions` first_run.rs, `rtt-tui` onboarding.rs(한 줄짜리) | `Live Captions is not available on this Windows (requires Windows 11 22H2 or later). Only recording and playback work.` |
-| `rtt-tui` onboarding.rs(두 줄 표시) | `Live Captions is not available on this Windows (requires Windows 11 22H2 or later).` / `Only recording and playback work.` |
+| `rtt-captions` first_run.rs, `rtt-tui` onboarding.rs(한 줄짜리) | `Live Captions is not available on this version of Windows (requires Windows 11 22H2 or later). Only recording and playback work.` (11장 F-1로 바뀜) |
+| `rtt-tui` onboarding.rs(두 줄 표시) | `Live Captions is not available on this version of Windows (requires Windows 11 22H2 or later).` / `Only recording and playback work.` (11장 F-1로 바뀜) |
 | `rtt-session` controller.rs, `rtt-tui` fake_backend.rs | `{} speech language pack is not installed on this PC` |
 | 〃 | `Mic settings changed; recording continues in a new part` |
 | 〃 | `Cannot record during playback` |
@@ -187,3 +187,69 @@
 ## 10. 사용자 확인
 - E3에서 캡처(80×24)를 보여 주고 문구를 확인받는다.
 - npm 공개 전에 파일 목록을 확인받는다.
+
+## 11. EN-FIX1 (0.4.0 공개 전, 2026-11-26 사용자 승인)
+
+E3에서 캡처를 확인한 뒤 공개 전에 고치기로 한 두 가지. 작업자는 W3 혼자다.
+
+### 11.1 소유 (이번 단계만)
+
+W3 기존 소유에 더해 아래를 이번 단계에서만 고친다. W1은 이 단계에서 일하지 않으므로 겹치지 않는다.
+- `crates/rtt-tui/src/onboarding.rs`: F-1 문장 두 곳만.
+- `crates/rtt-tui/tests/**`: F-1 문장을 확인하는 곳(있으면)과 H-6의 새 통합 테스트.
+- `reports/W1-en-captures.md`: 기존 U-6 캡처 생성 테스트로 다시 만든 결과로만 바꾼다(손으로 고치지 않는다).
+- `README.md`: H-7 한 줄.
+
+### 11.2 F-1 문장
+
+4.2 표의 라이브 캡션 없음 문장을 `on this Windows` → `on this version of Windows`로 바꾼다. 나머지 글자는 그대로이고, `first_run.rs`의 상수와 `onboarding.rs`의 두 곳(한 줄짜리 상수, 두 줄 표시의 첫 줄)이 바이트 단위로 4.2 표와 같아야 한다.
+
+### 11.3 `--help` (H 규칙)
+
+- **H-1** `-h` 또는 `--help`가 인자 어디에든 있으면 다른 인자는 보지 않고(잘못된 값이 있어도) 도움말로 처리한다. `CliArgs`에 `help: bool`을 더한다. `--help`와 `--version`이 같이 오면 도움말이 이긴다.
+- **H-2** `main.rs`는 `--version`과 같은 자리에서 도움말을 stdout에 쓰고 종료 코드 0으로 끝낸다. 화면 모드·콘솔 모드 변경, 파일 쓰기, 라이브 캡션 실행, 중복 실행 잠금, 네트워크가 없다. stderr는 비어 있다.
+- **H-3** 도움말 글은 `cli.rs`의 `pub fn help_text() -> String` 하나에서 만든다(테스트가 같은 함수를 부른다). 내용은 아래와 바이트 단위로 같고, `{version}`은 `--version`과 같은 값(`APP_VERSION`), 두 목록은 코드에서 만든다.
+
+```text
+rtt {version}
+Real-time captions, translation and reply suggestions for Windows Live Captions.
+
+Usage:
+  rtt [options]              Start live captions
+  rtt [options] play <file>  Open an audio file
+
+Options:
+  --mode <mode>    Start mode: translate, transcribe, record-only
+  --mic <mode>     Microphone: off, record, transcribe
+  --from <tag>     Caption language (see below)
+  --to <code>      Translate to, this run only (see below)
+  --theme <name>   Colors: auto, dark, light, plain
+  --version        Print the version
+  -h, --help       Print this help
+
+Caption languages (--from):
+  {CaptionLocale::ALL의 tag를 ", "로 이은 것}
+
+Translate to (--to):
+  {Lang::ALL의 code를 ", "로 이은 것}
+
+In the app: Tab switches tabs, F10 changes languages, q quits.
+```
+
+- **H-4** 두 목록은 줄마다 공백 두 칸으로 시작하고, 어떤 줄도 80칸을 넘지 않게 `", "` 뒤에서만 줄을 바꾼다. 마지막 항목 뒤에는 쉼표가 없다. 글 끝에는 줄바꿈 하나.
+- **H-5** 오류에 붙는 `USAGE` 문자열 맨 앞에 `[--help]`를 더한다: `Usage: rtt [--help] [--version] [--theme ...] ...`. 나머지 오류 문장은 그대로.
+- **H-6** 테스트:
+  - `cli.rs` 단위: `--help`, `-h`, `["--bogus", "--help"]`, `["--mode", "nope", "-h"]`, `["--help", "--version"]`가 모두 `help: true`. `help_text()`의 모든 줄이 80칸 이하, 한글 없음, `Lang::ALL`의 모든 code와 `CaptionLocale::ALL`의 모든 tag를 포함, 첫 줄이 `rtt {APP_VERSION}`.
+  - 통합(`crates/rtt-tui/tests/integration_tests.rs`, 기존 `b2_version_flag_prints_version_and_exits_zero_without_tty` 옆): 실제 바이너리로 `--help`와 `-h`를 실행해 종료 코드 0, stdout이 `help_text()`와 같음(줄 끝 `\r\n`/`\n` 차이는 무시), stderr 비어 있음.
+- **H-7** `README.md` Getting started의 `rtt --version` 예시 옆에 `rtt --help`(옵션 목록 보기)를 한 줄 더한다.
+
+### 11.4 수용
+
+- `check.ps1` 통과(한글 검사 포함), 테스트 수는 451 + 새 테스트 수, 실패 0.
+- `git diff main -- crates/rtt-llm/prompts` 비어 있음.
+- 보고서 `reports/W3-en.md`에 FIX1 절: 바꾼 파일, 실제 `rtt.exe --help` 출력 전문, 다시 만든 캡처에서 F-1 문장이 보이는 두 화면(80×24, 52×16).
+- 보고 첫 줄: `[W3] EN-FIX1 <한 줄 결과> commit=<해시>`.
+
+### 11.5 다음 후보로 미룬 것
+
+- 52칸 정도 좁은 폭에서 세션 목록 줄 끝이 잘리는 문제(`5 li`, `Missi`). 안내 줄이 아니라 A-3은 통과. 0.4.0 뒤에 다룬다.
