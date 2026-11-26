@@ -139,7 +139,7 @@ fn replay_source_and_fake_translator_through_assembled_runtime_render_expected_t
             && state
                 .rows()
                 .iter()
-                .all(|r| !r.translation.is_empty() && r.translation != "번역 실패");
+                .all(|r| !r.translation.is_empty() && r.translation != "Translation failed");
         if all_translated {
             break;
         }
@@ -182,7 +182,7 @@ fn replay_source_and_fake_translator_through_assembled_runtime_render_expected_t
         "expected second source on screen:\n{screen}"
     );
     assert!(
-        screen.contains("1-3 복사 · Enter 다시 · Esc 닫기"),
+        screen.contains("1-3 Copy · Enter Retry · Esc Close"),
         "expected open reply key hints on screen:\n{screen}"
     );
 
@@ -1118,7 +1118,7 @@ fn mu7_transcribe_mode_starts_meter_attributes_speakers_and_renders_dialogue() {
 
     let screen = render_text(&mut state, 80, 24);
     assert!(
-        screen.contains("마이크 전사"),
+        screen.contains("Mic transcribe"),
         "status bar must display mic transcribe indicator:\n{screen}"
     );
     let me_line = screen
@@ -1205,7 +1205,7 @@ fn mu7_cap1_unavailable_surfaces_mic_captions_failed_without_hiding() {
                 mic_switch: Arc::clone(&mic_switch),
                 mic_setting_accesses: Arc::clone(&accesses_ref),
                 apply_state: MicCaptionsState::Failed(
-                    "Live Captions 마이크 옵션을 제어할 수 없습니다".to_string(),
+                    "Could not control Live Captions microphone option".to_string(),
                 ),
             })
         }),
@@ -1239,8 +1239,8 @@ fn mu7_cap1_unavailable_surfaces_mic_captions_failed_without_hiding() {
     );
     let screen = render_text(&mut state, 80, 24);
     assert!(
-        screen.contains("마이크 전사 실패"),
-        "status bar must display '마이크 전사 실패' when CAP-1 returns Unavailable:\n{screen}"
+        screen.contains("Mic transcribe failed"),
+        "status bar must display 'Mic transcribe failed' when CAP-1 returns Unavailable:\n{screen}"
     );
 
     let _ = prepared.controller.shutdown();

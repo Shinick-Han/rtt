@@ -461,8 +461,8 @@ fn render_bottom_border_hints(
 
     if active_tab == ActiveTab::Live && reply_generating {
         let candidates: &[&[(&str, bool)]] = &[
-            &[("추천 중 · ", false), ("q", true), (" 종료", false)],
-            &[("추천 중", false)],
+            &[("Suggesting… · ", false), ("q", true), (" Quit", false)],
+            &[("Suggesting…", false)],
         ];
         let spinner_prefix_w = 2usize;
         if let Some(segments) = candidates
@@ -507,15 +507,15 @@ fn render_bottom_border_hints(
         ActiveTab::Live if reply_open => &[
             &[
                 ("1-3", true),
-                (" 복사 · ", false),
+                (" Copy · ", false),
                 ("Enter", true),
-                (" 다시 · ", false),
+                (" Retry · ", false),
                 ("Esc", true),
-                (" 닫기", false),
+                (" Close", false),
             ],
             &[
                 ("1-3", true),
-                (" 복사 · ", false),
+                (" Copy · ", false),
                 ("Enter", true),
                 (" · ", false),
                 ("Esc", true),
@@ -525,120 +525,120 @@ fn render_bottom_border_hints(
         ActiveTab::Live if display_mode == DisplayMode::RecordOnly => &[
             &[
                 ("F2", true),
-                (" 녹음 · ", false),
+                (" Record · ", false),
                 ("F9", true),
-                (" 마이크 · ", false),
+                (" Mic · ", false),
                 ("Tab", true),
-                (" 화면 · ", false),
+                (" Next tab · ", false),
                 ("F10", true),
-                (" 언어 · ", false),
+                (" Lang · ", false),
                 ("Ctrl+L", true),
-                (" 비우기", false),
+                (" Clear", false),
             ],
             &[
                 ("F2", true),
-                (" 녹음 · ", false),
+                (" Record · ", false),
                 ("F9", true),
-                (" 마이크 · ", false),
+                (" Mic · ", false),
                 ("Tab", true),
-                (" 화면 · ", false),
+                (" Next tab · ", false),
                 ("F10", true),
-                (" 언어", false),
+                (" Lang", false),
             ],
             &[
                 ("F2", true),
-                (" 녹음 · ", false),
+                (" Record · ", false),
                 ("F9", true),
-                (" 마이크 · ", false),
+                (" Mic · ", false),
                 ("Tab", true),
-                (" 화면", false),
+                (" Next tab", false),
             ],
             &[
                 ("F2", true),
-                (" 녹음 · ", false),
+                (" Record · ", false),
                 ("Tab", true),
-                (" 화면", false),
+                (" Next tab", false),
             ],
             &[("F2", true), (" · ", false), ("Tab", true)],
         ],
         ActiveTab::Live => &[
             &[
                 ("Enter", true),
-                (" 답변 · ", false),
+                (" Reply · ", false),
                 ("F2", true),
-                (" 녹음 · ", false),
+                (" Record · ", false),
                 ("F9", true),
-                (" 마이크 · ", false),
+                (" Mic · ", false),
                 ("Tab", true),
-                (" 화면 · ", false),
+                (" Next tab · ", false),
                 ("F10", true),
-                (" 언어 · ", false),
+                (" Lang · ", false),
                 ("Ctrl+L", true),
-                (" 비우기", false),
+                (" Clear", false),
             ],
             &[
                 ("Enter", true),
-                (" 답변 · ", false),
+                (" Reply · ", false),
                 ("F2", true),
-                (" 녹음 · ", false),
+                (" Record · ", false),
                 ("F9", true),
-                (" 마이크 · ", false),
+                (" Mic · ", false),
                 ("Tab", true),
-                (" 화면 · ", false),
+                (" Next tab · ", false),
                 ("F10", true),
-                (" 언어", false),
+                (" Lang", false),
             ],
             &[
                 ("Enter", true),
-                (" 답변 · ", false),
+                (" Reply · ", false),
                 ("F2", true),
-                (" 녹음 · ", false),
+                (" Record · ", false),
                 ("F9", true),
-                (" 마이크 · ", false),
+                (" Mic · ", false),
                 ("Tab", true),
-                (" 화면", false),
+                (" Next tab", false),
             ],
             &[
                 ("Enter", true),
-                (" 답변 · ", false),
+                (" Reply · ", false),
                 ("F2", true),
-                (" 녹음 · ", false),
+                (" Record · ", false),
                 ("Tab", true),
-                (" 화면", false),
+                (" Next tab", false),
             ],
             &[
                 ("Enter", true),
-                (" 답변 · ", false),
+                (" Reply · ", false),
                 ("Tab", true),
-                (" 화면", false),
+                (" Next tab", false),
             ],
             &[("Enter", true), (" · ", false), ("Tab", true)],
         ],
         ActiveTab::Sessions if rename_active => &[
             &[
                 ("Enter", true),
-                (" 확정 · ", false),
+                (" Confirm · ", false),
                 ("Esc", true),
-                (" 취소", false),
+                (" Cancel", false),
             ],
             &[("Enter", true), (" · ", false), ("Esc", true)],
         ],
         ActiveTab::Sessions if explorer_open => &[
             &[
                 ("Enter", true),
-                (" 열기 · ", false),
+                (" Open · ", false),
                 ("←", true),
-                (" 상위 · ", false),
+                (" Up · ", false),
                 ("F8", true),
-                (" 드라이브 · ", false),
+                (" Drives · ", false),
                 ("Esc", true),
-                (" 닫기", false),
+                (" Close", false),
             ],
             &[
                 ("Enter", true),
-                (" 열기 · ", false),
+                (" Open · ", false),
                 ("F8", true),
-                (" 드라이브 · ", false),
+                (" Drives · ", false),
                 ("Esc", true),
             ],
             &[("Enter", true), (" · ", false), ("Esc", true)],
@@ -646,70 +646,70 @@ fn render_bottom_border_hints(
         ActiveTab::Sessions => &[
             &[
                 ("Enter", true),
-                (" 열기 · ", false),
+                (" Open · ", false),
                 ("F5", true),
-                (" 이어서 · ", false),
+                (" Resume · ", false),
                 ("F6", true),
-                (" 이름 · ", false),
+                (" Rename · ", false),
                 ("Del", true),
-                (" 삭제 · ", false),
+                (" Delete · ", false),
                 ("F7", true),
-                (" 파일", false),
+                (" File", false),
             ],
             &[
                 ("Enter", true),
-                (" 열기 · ", false),
+                (" Open · ", false),
                 ("F5", true),
-                (" 이어서 · ", false),
+                (" Resume · ", false),
                 ("F7", true),
-                (" 파일", false),
+                (" File", false),
             ],
             &[
                 ("Enter", true),
                 (" · ", false),
                 ("F7", true),
-                (" 파일", false),
+                (" File", false),
             ],
         ],
         ActiveTab::Player => &[
             &[
                 ("Space", true),
-                (" 재생 · ", false),
+                (" Play · ", false),
                 ("←→", true),
-                (" 이동 · ", false),
+                (" Seek · ", false),
                 ("Enter", true),
-                (" 점프 · ", false),
+                (" Jump · ", false),
                 ("Esc", true),
-                (" 닫기", false),
+                (" Close", false),
             ],
             &[
                 ("Space", true),
-                (" 재생 · ", false),
+                (" Play · ", false),
                 ("←→", true),
                 (" · ", false),
                 ("Esc", true),
-                (" 닫기", false),
+                (" Close", false),
             ],
             &[("Space", true), (" · ", false), ("Esc", true)],
         ],
         ActiveTab::Settings => &[
             &[
                 ("↑↓", true),
-                (" 줄 · ", false),
+                (" Move · ", false),
                 ("Enter", true),
-                (" 바꾸기 · ", false),
+                (" Change · ", false),
                 ("Del", true),
-                (" 키 지우기 · ", false),
+                (" Delete key · ", false),
                 ("Tab", true),
-                (" 화면", false),
+                (" Next tab", false),
             ],
             &[
                 ("↑↓", true),
-                (" 줄 · ", false),
+                (" Move · ", false),
                 ("Enter", true),
-                (" 바꾸기 · ", false),
+                (" Change · ", false),
                 ("Tab", true),
-                (" 화면", false),
+                (" Next tab", false),
             ],
             &[("Enter", true), (" · ", false), ("Tab", true)],
         ],
@@ -772,12 +772,12 @@ fn render_sessions_content(text_area: Rect, sb_area: Rect, state: &mut TuiState,
     // Bottom slot: inline rename prompt, delete-confirm notice, or session alert.
     let bottom_bar: Option<StyledSpanLine> = if let Some(buf_text) = state.rename_buffer() {
         Some(vec![
-            ("이름 변경: ".to_string(), muted),
+            ("Rename: ".to_string(), muted),
             (format!("{buf_text}_"), theme.primary()),
         ])
     } else if state.pending_trash_id().is_some() {
         Some(vec![(
-            "한 번 더 Delete를 누르면 휴지통으로 이동합니다".to_string(),
+            "Press Delete again to move to trash.".to_string(),
             muted,
         )])
     } else if let Some(alert) = state.session_alert() {
@@ -815,7 +815,7 @@ fn render_sessions_content(text_area: Rect, sb_area: Rect, state: &mut TuiState,
     let scroll_top = state.sync_session_list_scroll(list_h);
 
     if state.sessions().is_empty() {
-        let empty_msg = truncate_to_width("세션이 없습니다 · F2 녹음 · F7 파일 열기", width);
+        let empty_msg = truncate_to_width("No sessions · F2 Record · F7 Open file", width);
         buf.set_stringn(text_area.x, cur_y, &empty_msg, width, muted);
         return;
     }
@@ -853,15 +853,19 @@ fn render_sessions_content(text_area: Rect, sb_area: Rect, state: &mut TuiState,
 
         let date_str = format_session_datetime(session.created_at, local_offset);
         let name_str = if session.external {
-            format!("{} (외부)", session.name)
+            format!("{} (external)", session.name)
         } else {
             session.name.clone()
         };
         let meta_str = if session.missing_media {
-            "원본 없음".to_string()
+            "Missing audio".to_string()
         } else {
             let dur = format_duration_compact(session.total_duration_ms);
-            format!("{dur}  전사 {}줄", session.lines)
+            if session.lines == 1 {
+                format!("{dur}  1 line")
+            } else {
+                format!("{dur}  {} lines", session.lines)
+            }
         };
 
         let mut spans: StyledSpanLine = Vec::new();
@@ -897,8 +901,8 @@ fn render_sessions_content(text_area: Rect, sb_area: Rect, state: &mut TuiState,
 
 /// Renders the Player screen (U-8) inside the frame:
 /// - Top row: session title (+ live_transcribing badge)
-/// - Middle rows: transcript list (Korean on top, English below; current line `primary_bold`,
-///   selected line `selected` background, others `body`/`muted`; or `"전사 없음"`)
+/// - Middle rows: transcript list (translation on top, source below; current line `primary_bold`,
+///   selected line `selected` background, others `body`/`muted`; or `"No transcript"`)
 /// - Bottom row: progress bar (`━` elapsed `body`, `─` remaining `rule`, right-aligned `MM:SS / MM:SS`)
 fn render_player_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, buf: &mut Buffer) {
     let theme = state.theme();
@@ -917,7 +921,7 @@ fn render_player_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, b
         ..
     } = state.player_status().clone()
     else {
-        let msg = truncate_to_width("열린 재생 항목이 없습니다", usize::from(text_area.width));
+        let msg = truncate_to_width("No playback open", usize::from(text_area.width));
         buf.set_stringn(
             text_area.x,
             text_area.y,
@@ -940,7 +944,7 @@ fn render_player_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, b
     let mut rem_h = text_area.height;
     let mut title_spans: StyledSpanLine = vec![(title, primary_bold)];
     if live_transcribing {
-        title_spans.push((" · 실시간 전사 중".to_string(), muted));
+        title_spans.push((" · Transcribing live".to_string(), muted));
     }
     render_span_line_clipped(text_area.x, top_y, width, &title_spans, buf);
     top_y = top_y.saturating_add(1);
@@ -994,7 +998,7 @@ fn render_player_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, b
     let list_h = usize::from(rem_h);
     if state.player_transcript().is_empty() {
         let _ = state.sync_player_scroll(0, list_h, None);
-        let msg = truncate_to_width("전사 없음", width);
+        let msg = truncate_to_width("No transcript", width);
         buf.set_stringn(text_area.x, top_y, &msg, width, muted);
         return;
     }
@@ -1173,11 +1177,11 @@ fn render_player_progress_bar(
     let pos_str = format_duration_compact(position_ms);
     let dur_str = duration_ms.map_or_else(|| "--:--".to_string(), format_duration_compact);
     let status_tag = if finished {
-        "끝"
+        "Ended"
     } else if playing {
-        "재생"
+        "Playing"
     } else {
-        "일시정지"
+        "Paused"
     };
     let full_label = format!("{pos_str} / {dur_str} · {status_tag}");
     let short_label = format!("{pos_str} / {dur_str}");
@@ -1327,7 +1331,7 @@ fn build_mode_with_lang_spans(
 
 /// Renders the outer status bar (U-3, MU-2, MU-3, U-L2):
 /// - Left (only while recording): `●` (`recording`), `HH:MM:SS` (`body`), level meter(s) (`muted`),
-///   session name (`muted`). With a mic track: `상대 ▃▅▂ 나 ▂▁▁`.
+///   session name (`muted`). With a mic track: `Them ▃▅▂ Me ▂▁▁`.
 /// - Right: `mode [lang]` (`body`/`muted`) · optional mic state (MU-2) · `cost` (`muted`).
 /// - Shrinks in strict priority: language part FIRST (U-L2) -> session name -> mic level ->
 ///   system level -> cost -> mic label, always keeping `● HH:MM:SS` and `mode`.
@@ -1359,16 +1363,16 @@ fn render_status_bar(
     // MU-2: Mic mode label on the right (omitted when MicMode::Off).
     let mic_segment: Option<(&'static str, Style)> = match mic_mode {
         MicMode::Off => None,
-        MicMode::Record => Some(("마이크 녹음", body)),
+        MicMode::Record => Some(("Mic record", body)),
         MicMode::Transcribe => {
             if mode == DisplayMode::RecordOnly {
-                Some(("마이크 전사", muted))
+                Some(("Mic transcribe", muted))
             } else {
                 match mic_captions {
-                    MicCaptionsState::Pending => Some(("마이크 전사…", muted)),
-                    MicCaptionsState::Failed(_) => Some(("마이크 전사 실패", danger)),
-                    MicCaptionsState::On => Some(("마이크 전사", body)),
-                    MicCaptionsState::Off => Some(("마이크 전사", muted)),
+                    MicCaptionsState::Pending => Some(("Mic transcribe…", muted)),
+                    MicCaptionsState::Failed(_) => Some(("Mic transcribe failed", danger)),
+                    MicCaptionsState::On => Some(("Mic transcribe", body)),
+                    MicCaptionsState::Off => Some(("Mic transcribe", muted)),
                 }
             }
         }
@@ -1474,7 +1478,7 @@ fn render_status_bar(
     let single_level_w = display_width(&single_level_str);
     let dual_level_str = badge
         .mic_level_bars
-        .map(|mb| format!(" 상대 {level} 나 {}", format_level_meter(mb)));
+        .map(|mb| format!(" Them {level} Me {}", format_level_meter(mb)));
     let dual_level_w = dual_level_str.as_deref().map(display_width);
     let name_w = display_width(&badge.name);
 
@@ -1686,7 +1690,7 @@ fn build_lang_panel_lines(
         body
     };
     out.push(vec![
-        ("듣는 언어   ".to_string(), muted),
+        ("Caption language   ".to_string(), muted),
         (caption_val.to_string(), caption_style),
     ]);
 
@@ -1696,13 +1700,13 @@ fn build_lang_panel_lines(
         body
     };
     out.push(vec![
-        ("번역 언어   ".to_string(), muted),
+        ("Translate to       ".to_string(), muted),
         (panel.selected_target.label().to_string(), target_style),
     ]);
 
     if installed.len() <= 1 {
         for line in wrap_text(
-            "다른 언어는 Windows에서 그 언어의 음성 언어팩을 받으면 나옵니다",
+            "Other languages appear after you install their speech language pack in Windows Settings",
             width,
         ) {
             out.push(vec![(line, muted)]);
@@ -1714,27 +1718,27 @@ fn build_lang_panel_lines(
     let hint_candidates: &[&[(&str, bool)]] = &[
         &[
             ("↑↓", true),
-            (" 항목 · ", false),
+            (" Move · ", false),
             ("←→", true),
-            (" 바꾸기 · ", false),
+            (" Change · ", false),
             ("Enter", true),
-            (" 적용 · ", false),
+            (" Apply · ", false),
             ("Esc", true),
-            (" 닫기", false),
+            (" Close", false),
         ],
         &[
             ("↑↓←→", true),
             (" · ", false),
             ("Enter", true),
-            (" 적용 · ", false),
+            (" Apply · ", false),
             ("Esc", true),
-            (" 닫기", false),
+            (" Close", false),
         ],
         &[
             ("Enter", true),
-            (" 적용 · ", false),
+            (" Apply · ", false),
             ("Esc", true),
-            (" 닫기", false),
+            (" Close", false),
         ],
         &[("Enter", true), (" · ", false), ("Esc", true)],
     ];
@@ -1861,8 +1865,8 @@ fn render_frameless_footer(
 
     if reply_generating && !lang_panel_open {
         let candidates: &[&[(&str, bool)]] = &[
-            &[("추천 중 · ", false), ("q", true), (" 종료", false)],
-            &[("추천 중", false)],
+            &[("Suggesting… · ", false), ("q", true), (" Quit", false)],
+            &[("Suggesting…", false)],
         ];
         let spinner_prefix_w = 2usize;
         if let Some(segments) = candidates.iter().copied().find(|segs| {
@@ -1897,7 +1901,7 @@ fn render_frameless_footer(
                 .throbber_set(BRAILLE_SIX)
                 .use_type(WhichUse::Spin);
             let sym = throbber.to_symbol_span(throbber_state);
-            let combined = format!("{}추천 중", sym.content);
+            let combined = format!("{}Suggesting…", sym.content);
             let truncated = truncate_to_width(&combined, available_for_hint);
             let trunc_w = display_width(&truncated);
             if trunc_w > 0 && cost_w.saturating_add(1).saturating_add(trunc_w) <= width {
@@ -1912,9 +1916,9 @@ fn render_frameless_footer(
         &[
             &[
                 ("Enter", true),
-                (" 적용 · ", false),
+                (" Apply · ", false),
                 ("Esc", true),
-                (" 닫기", false),
+                (" Close", false),
             ],
             &[("Enter", true), (" · ", false), ("Esc", true)],
         ]
@@ -1922,15 +1926,15 @@ fn render_frameless_footer(
         &[
             &[
                 ("1-3", true),
-                (" 복사 · ", false),
+                (" Copy · ", false),
                 ("Enter", true),
-                (" 다시 · ", false),
+                (" Retry · ", false),
                 ("Esc", true),
-                (" 닫기", false),
+                (" Close", false),
             ],
             &[
                 ("1-3", true),
-                (" 복사 · ", false),
+                (" Copy · ", false),
                 ("Enter", true),
                 (" · ", false),
                 ("Esc", true),
@@ -1941,19 +1945,19 @@ fn render_frameless_footer(
         &[
             &[
                 ("F2", true),
-                (" 녹음 · ", false),
+                (" Record · ", false),
                 ("q", true),
-                (" 종료", false),
+                (" Quit", false),
             ],
-            &[("q", true), (" 종료", false)],
+            &[("q", true), (" Quit", false)],
         ]
     } else {
         &[
             &[
                 ("Enter", true),
-                (" 답변 · ", false),
+                (" Reply · ", false),
                 ("q", true),
-                (" 종료", false),
+                (" Quit", false),
             ],
             &[("Enter", true), (" · ", false), ("q", true)],
         ]
@@ -2476,9 +2480,9 @@ mod tests {
         let buf = render_to_buffer(&mut st, 80, 10);
         assert_plain_fg_and_no_bg(&buf);
         let text = buffer_to_text(&buf);
-        assert!(text.contains("╭ 실시간 · 세션 "));
-        assert!(text.contains("Enter 답변 · F2 녹음 · F9 마이크 · Tab 화면"));
-        assert!(text.contains("번역 · 오늘 $0.00"));
+        assert!(text.contains("╭ Live · Sessions "));
+        assert!(text.contains("Enter Reply · F2 Record · F9 Mic · Tab Next tab"));
+        assert!(text.contains("Translate · Today $0.00"));
     }
 
     #[test]
@@ -2493,7 +2497,7 @@ mod tests {
         let buf_open = render_to_buffer(&mut st, 80, 10);
         let text_open = buffer_to_text(&buf_open);
         assert!(text_open.contains("Open sentence without translation"));
-        assert!(!text_open.contains("번역 실패"));
+        assert!(!text_open.contains("Translation failed"));
 
         // Framed 80x10: top@0, content rows 1..=7, bottom border@8, status@9; text at x=2 -> ko@6, en@7.
         st.apply_update(UiUpdate::EntryUpsert(mk_entry(
@@ -2551,26 +2555,26 @@ mod tests {
 
         st.apply_update(UiUpdate::Source(SourceStatus::Starting));
         let b1 = render_to_buffer(&mut st, 80, 10);
-        assert!(buffer_to_text(&b1).contains("라이브 캡션 연결 중…"));
+        assert!(buffer_to_text(&b1).contains("Connecting to Live Captions…"));
 
         st.apply_update(UiUpdate::Source(SourceStatus::Lost {
             reason: "closed".to_string(),
         }));
         let b2 = render_to_buffer(&mut st, 80, 10);
-        assert!(buffer_to_text(&b2).contains("라이브 캡션이 끊겼습니다. 다시 연결 중…"));
+        assert!(buffer_to_text(&b2).contains("Live Captions disconnected. Reconnecting…"));
 
         // Framed 80x10 -> alert at last interior row y=7, x=2
         st.apply_update(UiUpdate::Source(SourceStatus::Unavailable {
-            reason: "없음".to_string(),
+            reason: "missing".to_string(),
         }));
         let b3 = render_to_buffer(&mut st, 80, 10);
-        assert!(buffer_to_text(&b3).contains("라이브 캡션을 사용할 수 없습니다: 없음"));
+        assert!(buffer_to_text(&b3).contains("Live Captions unavailable: missing"));
         assert_eq!(b3[(2, 7)].fg, Color::Red);
 
         st.apply_update(UiUpdate::Source(SourceStatus::Ready));
-        st.apply_update(UiUpdate::Notice("설정 파일 경고".to_string()));
+        st.apply_update(UiUpdate::Notice("Config file warning".to_string()));
         let b4 = render_to_buffer(&mut st, 80, 10);
-        assert!(buffer_to_text(&b4).contains("설정 파일 경고"));
+        assert!(buffer_to_text(&b4).contains("Config file warning"));
         assert_eq!(b4[(2, 7)].fg, Color::Reset);
     }
 
@@ -2585,7 +2589,7 @@ mod tests {
 
         st.apply_update(UiUpdate::Reply(ReplyState::Idle));
         let b_idle = render_to_buffer(&mut st, 80, 20);
-        assert!(buffer_to_text(&b_idle).contains("Enter 답변 · F2 녹음 · F9 마이크 · Tab 화면"));
+        assert!(buffer_to_text(&b_idle).contains("Enter Reply · F2 Record · F9 Mic · Tab Next tab"));
 
         st.apply_update(UiUpdate::Reply(ReplyState::Generating {
             text: "partial".to_string(),
@@ -2593,8 +2597,7 @@ mod tests {
         let b_gen = render_to_buffer(&mut st, 80, 20);
         assert_plain_fg_and_no_bg(&b_gen);
         let t_gen = buffer_to_text(&b_gen);
-        assert!(t_gen.contains("추천 중"));
-        assert!(!t_gen.contains("추천 중…"));
+        assert!(t_gen.contains("Suggesting…"));
         assert!(BRAILLE_SIX.symbols.iter().any(|sym| t_gen.contains(sym)));
 
         st.apply_update(UiUpdate::Reply(ReplyState::Done(sample_replies())));
@@ -2604,27 +2607,27 @@ mod tests {
         assert!(t_struct.contains("────"));
         assert!(t_struct.contains("1 Doing great, thanks!"));
         assert!(t_struct.contains("잘 지내, 고마워!"));
-        assert!(t_struct.contains("1-3 복사 · Enter 다시 · Esc 닫기"));
+        assert!(t_struct.contains("1-3 Copy · Enter Retry · Esc Close"));
 
         let now = Instant::now();
         let _ = st.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), now);
         let b_copied = render_to_buffer(&mut st, 80, 20);
-        assert!(buffer_to_text(&b_copied).contains("Doing great, thanks! 복사됨"));
+        assert!(buffer_to_text(&b_copied).contains("Doing great, thanks! Copied"));
 
         st.apply_update(UiUpdate::Reply(ReplyState::Done(ReplyOutput {
-            raw: "아직 충분한 문맥이 없습니다.".to_string(),
+            raw: "Not enough context yet.".to_string(),
             parsed: None,
             usage: Usage::default(),
         })));
         let b_raw = render_to_buffer(&mut st, 80, 20);
-        assert!(buffer_to_text(&b_raw).contains("아직 충분한 문맥이 없습니다."));
+        assert!(buffer_to_text(&b_raw).contains("Not enough context yet."));
 
         // Framed 80x20 -> alert at y=17, x=2
         st.apply_update(UiUpdate::Reply(ReplyState::Failed {
-            message: "최근 자막이 없습니다.".to_string(),
+            message: "No recent captions.".to_string(),
         }));
         let b_fail = render_to_buffer(&mut st, 80, 20);
-        assert!(buffer_to_text(&b_fail).contains("오류: 최근 자막이 없습니다."));
+        assert!(buffer_to_text(&b_fail).contains("Error: No recent captions."));
         assert_eq!(b_fail[(2, 17)].fg, Color::Red);
     }
 
@@ -2658,7 +2661,7 @@ mod tests {
                 assert_plain_fg_and_no_bg(&buf);
                 let text = buffer_to_text(&buf);
                 assert!(
-                    text.contains("오늘 $0.05"),
+                    text.contains("Today $0.05"),
                     "cost missing at {width}x{height}:\n{text}"
                 );
             }
@@ -2666,12 +2669,12 @@ mod tests {
 
         // Narrow frameless fallback (< 40 cols) preserves cost and shrinks hints.
         let narrow = render_to_buffer(&mut st, 18, 10);
-        assert!(buffer_to_text(&narrow).contains("오늘 $0.05"));
+        assert!(buffer_to_text(&narrow).contains("Today $0.05"));
 
         st.apply_update(UiUpdate::Reply(ReplyState::Idle));
         let w24_idle = render_to_buffer(&mut st, 24, 10);
         let w24_text = buffer_to_text(&w24_idle);
-        assert!(w24_text.contains("오늘 $0.05"));
+        assert!(w24_text.contains("Today $0.05"));
         assert!(w24_text.contains("Enter · q"));
     }
 
@@ -2748,7 +2751,7 @@ mod tests {
             text: String::new(),
         }));
 
-        // Framed mode (40x10 and 80x10): spinner + "추천 중 · q 종료" in bottom border y=8.
+        // Framed mode (40x10 and 80x10): spinner + "Suggesting… · q Quit" in bottom border y=8.
         for width in [40u16, 80u16] {
             let buf = render_to_buffer(&mut st, width, 10);
             assert_plain_fg_and_no_bg(&buf);
@@ -2756,24 +2759,23 @@ mod tests {
             let border_y = 8u16;
             let text = buffer_to_text(&buf);
             let sym0 = BRAILLE_SIX.symbols[0];
-            let expected = format!("{sym0} 추천 중 · q 종료");
+            let expected = format!("{sym0} Suggesting… · q Quit");
             assert!(
                 text.contains(&expected),
                 "expected {expected:?} at width={width}, got:\n{text}"
             );
-            assert!(!text.contains("추천 중…"));
 
             let spinner_x = find_substr_x(&buf, border_y, sym0).expect("spinner in bottom border");
             assert!(buf[(spinner_x, border_y)].modifier.contains(Modifier::DIM));
             assert_eq!(buf[(spinner_x, border_y)].fg, Color::Reset);
             assert_eq!(buf[(spinner_x + 1, border_y)].symbol(), " ");
-            assert_eq!(buf[(spinner_x + 2, border_y)].symbol(), "추");
+            assert_eq!(buf[(spinner_x + 2, border_y)].symbol(), "S");
         }
 
         let later = Instant::now() + std::time::Duration::from_millis(120);
         assert!(st.tick(later));
         let buf_next = render_to_buffer(&mut st, 80, 10);
-        let expected_next = format!("{} 추천 중 · q 종료", BRAILLE_SIX.symbols[1]);
+        let expected_next = format!("{} Suggesting… · q Quit", BRAILLE_SIX.symbols[1]);
         assert!(buffer_to_text(&buf_next).contains(&expected_next));
     }
 
@@ -2911,7 +2913,7 @@ mod tests {
                 ..StatsSnapshot::default()
             }));
             st.set_recording_badge(Some(RecordingBadge {
-                name: "회의-1125".to_string(),
+                name: "Meeting-1125".to_string(),
                 elapsed_ms: 754_000,
                 level_bars: [0.3, 0.7, 0.2],
                 mic_level_bars: None,
@@ -2926,7 +2928,7 @@ mod tests {
                 Instant::now(),
             );
             st.apply_update(UiUpdate::Source(SourceStatus::Unavailable {
-                reason: "없음".to_string(),
+                reason: "missing".to_string(),
             }));
 
             let buf = render_to_buffer(&mut st, 80, 20);
@@ -2947,10 +2949,10 @@ mod tests {
             // Top frame border & tabs (U-1, U-2)
             assert_eq!(buf[(0, 0)].symbol(), "╭");
             assert_eq!(buf[(0, 0)].fg, rule_fg);
-            let x_live_tab = find_substr_x(&buf, 0, "실시간").expect("live tab");
+            let x_live_tab = find_substr_x(&buf, 0, "Live").expect("live tab");
             assert_eq!(buf[(x_live_tab, 0)].fg, primary_fg);
             assert!(buf[(x_live_tab, 0)].modifier.contains(Modifier::BOLD));
-            let x_sess_tab = find_substr_x(&buf, 0, "세션").expect("sessions tab");
+            let x_sess_tab = find_substr_x(&buf, 0, "Sessions").expect("sessions tab");
             assert_eq!(buf[(x_sess_tab, 0)].fg, muted_fg);
 
             // Current Korean = primary + BOLD, Past Done = body, English = muted
@@ -2965,7 +2967,7 @@ mod tests {
             let (x, y) = find_row("Current one.");
             assert_eq!(buf[(x, y)].fg, muted_fg);
 
-            // Reply divider = rule; Reply number = muted; Reply En = primary (no bold); 복사됨/Ko = muted
+            // Reply divider = rule; Reply number = muted; Reply En = primary (no bold); Copied/Ko = muted
             let (x, y) = find_row("────");
             assert_eq!(buf[(x, y)].fg, rule_fg);
 
@@ -2974,29 +2976,29 @@ mod tests {
             let (x_en, _) = find_row("Doing great, thanks!");
             assert_eq!(buf[(x_en, y_rep)].fg, primary_fg);
             assert!(!buf[(x_en, y_rep)].modifier.contains(Modifier::BOLD));
-            let (x_cop, _) = find_row("복사됨");
+            let (x_cop, _) = find_row("Copied");
             assert_eq!(buf[(x_cop, y_rep)].fg, muted_fg);
             let (x_rko, y_rko) = find_row("잘 지내, 고마워!");
             assert_eq!(buf[(x_rko, y_rko)].fg, muted_fg);
 
             // Error alert = danger
-            let (x_err, y_err) = find_row("라이브 캡션을 사용할 수 없습니다");
+            let (x_err, y_err) = find_row("Live Captions unavailable");
             assert_eq!(buf[(x_err, y_err)].fg, danger_fg);
 
             // Bottom border hints (y=18): keys = body, desc = muted
             let x_enter = find_substr_x(&buf, 18, "Enter").expect("Enter key");
             assert_eq!(buf[(x_enter, 18)].fg, body_fg);
-            let x_desc = find_substr_x(&buf, 18, "닫기").expect("desc");
+            let x_desc = find_substr_x(&buf, 18, "Close").expect("desc");
             assert_eq!(buf[(x_desc, 18)].fg, muted_fg);
 
             // Outer status bar (y=19): ● = recording (= danger), mode = body, cost & name = muted
             let x_dot = find_substr_x(&buf, 19, "●").expect("recording dot");
             assert_eq!(buf[(x_dot, 19)].fg, danger_fg);
-            let x_name = find_substr_x(&buf, 19, "회의-1125").expect("session name");
+            let x_name = find_substr_x(&buf, 19, "Meeting-1125").expect("session name");
             assert_eq!(buf[(x_name, 19)].fg, muted_fg);
-            let x_mode = find_substr_x(&buf, 19, "번역").expect("mode");
+            let x_mode = find_substr_x(&buf, 19, "Translate").expect("mode");
             assert_eq!(buf[(x_mode, 19)].fg, body_fg);
-            let x_cost = find_substr_x(&buf, 19, "오늘 $0.03").expect("cost");
+            let x_cost = find_substr_x(&buf, 19, "Today $0.03").expect("cost");
             assert_eq!(buf[(x_cost, 19)].fg, muted_fg);
 
             // Scrollbar thumb = rule at x = 78 inside frame
@@ -3045,7 +3047,7 @@ mod tests {
         st.apply_update(UiUpdate::HistoryLoaded(many.clone()));
         let buf8 = render_to_buffer(&mut st, 80, 8);
         assert_row_is_completely_blank(&buf8, 6);
-        assert!(find_substr_x(&buf8, 7, "오늘 $0.00").is_some());
+        assert!(find_substr_x(&buf8, 7, "Today $0.00").is_some());
         assert_ne!(buf8[(0, 0)].symbol(), "╭");
 
         // Height 7 (< 8 -> frameless without spacer): last history line directly above footer@6.
@@ -3053,7 +3055,7 @@ mod tests {
         st7.apply_update(UiUpdate::HistoryLoaded(many));
         let buf7 = render_to_buffer(&mut st7, 80, 7);
         assert!(find_substr_x(&buf7, 5, "Caption line 12.").is_some());
-        assert!(find_substr_x(&buf7, 6, "오늘 $0.00").is_some());
+        assert!(find_substr_x(&buf7, 6, "Today $0.00").is_some());
     }
 
     #[test]
@@ -3075,7 +3077,7 @@ mod tests {
             }));
             st.set_display_mode(DisplayMode::Transcribe);
             st.set_recording_badge(Some(RecordingBadge {
-                name: "회의-1125".to_string(),
+                name: "Meeting-1125".to_string(),
                 elapsed_ms: 754_000,
                 level_bars: [0.3, 0.6, 0.2],
                 mic_level_bars: None,
@@ -3106,16 +3108,16 @@ mod tests {
                     // Outer status bar left/right 1-cell padding and content
                     assert_eq!(buf[(0, h - 1)].symbol(), " ");
                     assert_eq!(buf[(w - 1, h - 1)].symbol(), " ");
-                    assert!(text.contains("실시간"));
-                    assert!(text.contains("세션"));
-                    assert!(!text.contains("재생"), "player closed -> tab hidden");
+                    assert!(text.contains("Live"));
+                    assert!(text.contains("Sessions"));
+                    assert!(!text.contains("Playback"), "player closed -> tab hidden");
                     assert!(text.contains("● 00:12:34"));
-                    assert!(text.contains("전사"));
+                    assert!(text.contains("Transcribe"));
                 } else {
                     // 39x9 narrow fallback: NO frame, NO tabs, falls back to R3b layout.
                     assert_ne!(buf[(0, 0)].symbol(), "╭", "39x9 must not draw frame");
-                    assert!(!text.contains("실시간 · 세션"));
-                    assert!(text.contains("오늘 $0.03"));
+                    assert!(!text.contains("Live · Sessions"));
+                    assert!(text.contains("Today $0.03"));
                     // 39x9 still has blank row above footer (height 9 >= 8)
                     assert_row_is_completely_blank(&buf, h - 2);
                 }
@@ -3138,23 +3140,23 @@ mod tests {
         }));
         st.set_display_mode(DisplayMode::RecordOnly);
         st.set_recording_badge(Some(RecordingBadge {
-            name: "아주긴세션이름-20261125-주간회의".to_string(),
+            name: "VeryLongSessionName-20261125-WeeklyMeeting".to_string(),
             elapsed_ms: 754_000,
             level_bars: [0.3, 0.7, 0.2],
             mic_level_bars: None,
         }));
 
-        // Player closed -> 2 tabs only.
+        // Player closed -> Live · Sessions · Settings only.
         let buf_closed = render_to_buffer(&mut st, 80, 12);
         let top_closed = buffer_to_text(&buf_closed)
             .lines()
             .next()
             .unwrap_or("")
             .to_string();
-        assert!(top_closed.contains("실시간 · 세션"));
-        assert!(!top_closed.contains("재생"));
+        assert!(top_closed.contains("Live · Sessions · Settings"));
+        assert!(!top_closed.contains("Playback"));
 
-        // Player open -> 3 tabs shown, switching to Sessions highlights Sessions tab.
+        // Player open -> Playback tab shown, switching to Sessions highlights Sessions tab.
         st.set_player_open(true);
         st.set_active_tab(ActiveTab::Sessions);
         let buf_open = render_to_buffer(&mut st, 80, 12);
@@ -3163,8 +3165,8 @@ mod tests {
             .next()
             .unwrap_or("")
             .to_string();
-        assert!(top_open.contains("실시간 · 세션 · 재생"));
-        let x_sess = find_substr_x(&buf_open, 0, "세션").expect("sessions tab");
+        assert!(top_open.contains("Live · Sessions · Playback · Settings"));
+        let x_sess = find_substr_x(&buf_open, 0, "Sessions").expect("sessions tab");
         assert!(buf_open[(x_sess, 0)].modifier.contains(Modifier::BOLD));
 
         // Status bar at wide 80 keeps name, level, mode, cost.
@@ -3175,11 +3177,23 @@ mod tests {
             .to_string();
         assert!(s80.contains("● 00:12:34"));
         assert!(s80.contains("▃▆▂"));
-        assert!(s80.contains("아주긴세션이름"));
-        assert!(s80.contains("녹음만 · 오늘 $0.03"));
+        assert!(s80.contains("VeryLongSessionName"));
+        assert!(s80.contains("Record only · Today $0.03"));
 
-        // Status bar at 40 cols (avail 38): core(10)+level(4)+1+mode_cost(19)=34 -> drops/trims long name first,
+        // Status bar at 44 cols (avail 42): core(10)+level(4)+1+mode_cost(25)=40 <= 42 -> drops/trims long name first,
         // keeps level, mode, cost, and recording core!
+        let buf44 = render_to_buffer(&mut st, 44, 10);
+        let s44 = buffer_to_text(&buf44)
+            .lines()
+            .last()
+            .unwrap_or("")
+            .to_string();
+        assert!(s44.contains("● 00:12:34"));
+        assert!(s44.contains("▃▆▂"));
+        assert!(s44.contains("Record only · Today $0.03"));
+        assert!(!s44.contains("WeeklyMeeting"));
+
+        // Status bar at 40 cols (avail 38): core(10)+1+mode_cost(25)=36 <= 38 -> drops level, keeps core + mode + cost.
         let buf40 = render_to_buffer(&mut st, 40, 10);
         let s40 = buffer_to_text(&buf40)
             .lines()
@@ -3187,9 +3201,8 @@ mod tests {
             .unwrap_or("")
             .to_string();
         assert!(s40.contains("● 00:12:34"));
-        assert!(s40.contains("▃▆▂"));
-        assert!(s40.contains("녹음만 · 오늘 $0.03"));
-        assert!(!s40.contains("주간회의"));
+        assert!(!s40.contains("▃▆▂"));
+        assert!(s40.contains("Record only · Today $0.03"));
 
         // Idle (not recording): left side of status bar is blank, right side shows mode · cost.
         st.set_recording_badge(None);
@@ -3200,7 +3213,7 @@ mod tests {
             .unwrap_or("")
             .to_string();
         assert!(!s_idle.contains('●'));
-        assert!(s_idle.contains("녹음만 · 오늘 $0.03"));
+        assert!(s_idle.contains("Record only · Today $0.03"));
     }
 
     #[test]
@@ -3217,7 +3230,7 @@ mod tests {
         let empty_buf = render_to_buffer(&mut empty_st, 50, 12);
         let empty_text = buffer_to_text(&empty_buf);
         assert!(
-            empty_text.contains("세션이 없습니다 · F2 녹음 · F7 파일 열기"),
+            empty_text.contains("No sessions · F2 Record · F7 Open file"),
             "missing empty message:\n{empty_text}"
         );
         assert!(
@@ -3246,12 +3259,15 @@ mod tests {
                 "screen:\n{text}"
             );
             assert!(text.contains("● "), "expected recording dot:\n{text}");
-            assert!(text.contains("주간 제품 회의"), "screen:\n{text}");
-            assert!(text.contains("전사 5줄"), "screen:\n{text}");
-            assert!(text.contains("podcast-clip.mp3 (외부)"), "screen:\n{text}");
-            assert!(text.contains("원본 없음"), "screen:\n{text}");
+            assert!(text.contains("Weekly product meeting"), "screen:\n{text}");
+            assert!(text.contains("5 lines"), "screen:\n{text}");
             assert!(
-                text.contains("Enter 열기 · F5 이어서 · F6 이름 · Del 삭제 · F7 파일"),
+                text.contains("podcast-clip.mp3 (external)"),
+                "screen:\n{text}"
+            );
+            assert!(text.contains("Missing audio"), "screen:\n{text}");
+            assert!(
+                text.contains("Enter Open · F5 Resume · F6 Rename · Del Delete · F7 File"),
                 "expected Sessions key hints:\n{text}"
             );
 
@@ -3308,7 +3324,10 @@ mod tests {
 
         let buf = render_to_buffer(&mut st, 90, 20);
         let text = buffer_to_text(&buf);
-        assert!(text.contains("주간 제품 회의"), "title missing:\n{text}");
+        assert!(
+            text.contains("Weekly product meeting"),
+            "title missing:\n{text}"
+        );
         assert!(
             text.contains("녹음과 재생이 이제 단일 스레드 세션 상태를 공유합니다."),
             "current Korean line missing:\n{text}"
@@ -3324,7 +3343,7 @@ mod tests {
         assert!(text.contains('━'), "elapsed bar missing:\n{text}");
         assert!(text.contains('─'), "remaining bar missing:\n{text}");
         assert!(
-            text.contains("Space 재생 · ←→ 이동 · Enter 점프 · Esc 닫기"),
+            text.contains("Space Play · ←→ Seek · Enter Jump · Esc Close"),
             "player hints missing:\n{text}"
         );
 
@@ -3346,16 +3365,19 @@ mod tests {
             .expect("find selected line");
         assert_eq!(buf_sel[(x_sel, y_sel)].bg, Color::Rgb(0x37, 0x37, 0x3d));
 
-        // 2. Open external clip with zero transcript lines -> shows "전사 없음" & live_transcribing.
+        // 2. Open external clip with zero transcript lines -> shows "No transcript" & live_transcribing.
         let _ = st.apply_session_updates(backend.handle(SessionCommand::ClosePlayer));
         let _ = st.apply_session_updates(backend.handle(SessionCommand::OpenSession(SessionId(
             "20261125-110000".to_string(),
         ))));
         let buf_empty = render_to_buffer(&mut st, 80, 14);
         let text_empty = buffer_to_text(&buf_empty);
-        assert!(text_empty.contains("전사 없음"), "screen:\n{text_empty}");
         assert!(
-            text_empty.contains("실시간 전사 중"),
+            text_empty.contains("No transcript"),
+            "screen:\n{text_empty}"
+        );
+        assert!(
+            text_empty.contains("Transcribing live"),
             "screen:\n{text_empty}"
         );
     }
@@ -3450,9 +3472,9 @@ mod tests {
         // 1. Framed layout (80x14): alert sits at y=11, blank spacer at y=10, last line at y=9.
         let mut framed = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
         framed.apply_update(UiUpdate::HistoryLoaded(entries.clone()));
-        framed.apply_update(UiUpdate::Notice("알림 문구".to_string()));
+        framed.apply_update(UiUpdate::Notice("Alert text".to_string()));
         let buf_framed = render_to_buffer(&mut framed, 80, 14);
-        assert!(find_substr_x(&buf_framed, 11, "알림 문구").is_some());
+        assert!(find_substr_x(&buf_framed, 11, "Alert text").is_some());
         // Interior of row 10 (`x = 1..79`) must be completely blank (between vertical borders │).
         for x in 1..79u16 {
             assert_eq!(
@@ -3473,9 +3495,9 @@ mod tests {
         //    R4-3 blank spacer at y=5, last line at y=4.
         let mut narrow = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
         narrow.apply_update(UiUpdate::HistoryLoaded(entries));
-        narrow.apply_update(UiUpdate::Notice("좁은 알림".to_string()));
+        narrow.apply_update(UiUpdate::Notice("Narrow alert".to_string()));
         let buf_narrow = render_to_buffer(&mut narrow, 38, 9);
-        assert!(find_substr_x(&buf_narrow, 6, "좁은 알림").is_some());
+        assert!(find_substr_x(&buf_narrow, 6, "Narrow alert").is_some());
         assert_row_is_completely_blank(&buf_narrow, 5);
         assert!(find_substr_x(&buf_narrow, 4, "Last line.").is_some());
     }
@@ -3484,7 +3506,7 @@ mod tests {
     fn r4_4_record_only_mode_omits_enter_reply_hint_while_transcribe_and_translate_keep_it() {
         let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
 
-        // RecordOnly framed: bottom border shows "F2 녹음 · F9 마이크 · Tab 화면" and NO "Enter 답변".
+        // RecordOnly framed: bottom border shows "F2 Record · F9 Mic · Tab Next tab" and NO "Enter Reply".
         st.set_display_mode(DisplayMode::RecordOnly);
         let buf_rec = render_to_buffer(&mut st, 80, 12);
         let bottom_rec = buffer_to_text(&buf_rec)
@@ -3493,21 +3515,21 @@ mod tests {
             .unwrap_or("")
             .to_string();
         assert!(
-            bottom_rec.contains("F2 녹음 · F9 마이크 · Tab 화면"),
+            bottom_rec.contains("F2 Record · F9 Mic · Tab Next tab"),
             "got: {bottom_rec}"
         );
-        assert!(!bottom_rec.contains("Enter 답변"), "got: {bottom_rec}");
+        assert!(!bottom_rec.contains("Enter Reply"), "got: {bottom_rec}");
 
-        // RecordOnly narrow frameless: omits "Enter 답변".
+        // RecordOnly narrow frameless: omits "Enter Reply".
         let buf_rec_narrow = render_to_buffer(&mut st, 38, 9);
         let footer_rec = buffer_to_text(&buf_rec_narrow)
             .lines()
             .last()
             .unwrap_or("")
             .to_string();
-        assert!(!footer_rec.contains("Enter 답변"), "got: {footer_rec}");
+        assert!(!footer_rec.contains("Enter Reply"), "got: {footer_rec}");
 
-        // Transcribe & Translate framed: keep "Enter 답변 · F2 녹음 · F9 마이크 · Tab 화면".
+        // Transcribe & Translate framed: keep "Enter Reply · F2 Record · F9 Mic · Tab Next tab".
         for mode in [DisplayMode::Transcribe, DisplayMode::Translate] {
             st.set_display_mode(mode);
             let buf = render_to_buffer(&mut st, 80, 12);
@@ -3517,7 +3539,7 @@ mod tests {
                 .unwrap_or("")
                 .to_string();
             assert!(
-                bottom.contains("Enter 답변 · F2 녹음 · F9 마이크 · Tab 화면"),
+                bottom.contains("Enter Reply · F2 Record · F9 Mic · Tab Next tab"),
                 "mode {mode:?} got: {bottom}"
             );
         }
@@ -3545,45 +3567,45 @@ mod tests {
         // 1. MicMode::Off -> omitted completely on right.
         st.set_mic_state(MicMode::Off, MicCaptionsState::Off);
         let (_, r_off) = status_row(&mut st, 80);
-        assert!(r_off.contains("번역 · 오늘 $0.03"), "got: {r_off}");
-        assert!(!r_off.contains("마이크"), "got: {r_off}");
+        assert!(r_off.contains("Translate · Today $0.03"), "got: {r_off}");
+        assert!(!r_off.contains("Mic"), "got: {r_off}");
 
-        // 2. MicMode::Record -> "마이크 녹음" (body).
+        // 2. MicMode::Record -> "Mic record" (body).
         st.set_mic_state(MicMode::Record, MicCaptionsState::Off);
         let (b_rec, r_rec) = status_row(&mut st, 80);
         assert!(
-            r_rec.contains("번역 · 마이크 녹음 · 오늘 $0.03"),
+            r_rec.contains("Translate · Mic record · Today $0.03"),
             "got: {r_rec}"
         );
-        let x_mic = find_substr_x(&b_rec, 11, "마이크 녹음").expect("mic record");
+        let x_mic = find_substr_x(&b_rec, 11, "Mic record").expect("mic record");
         assert_eq!(b_rec[(x_mic, 11)].fg, Color::Rgb(0xc8, 0xc8, 0xc8));
 
-        // 3. MicMode::Transcribe Pending -> "마이크 전사…" (muted).
+        // 3. MicMode::Transcribe Pending -> "Mic transcribe…" (muted).
         st.set_mic_state(MicMode::Transcribe, MicCaptionsState::Pending);
         let (b_pend, r_pend) = status_row(&mut st, 80);
-        assert!(r_pend.contains("마이크 전사…"), "got: {r_pend}");
-        let x_pend = find_substr_x(&b_pend, 11, "마이크 전사…").expect("mic pending");
+        assert!(r_pend.contains("Mic transcribe…"), "got: {r_pend}");
+        let x_pend = find_substr_x(&b_pend, 11, "Mic transcribe…").expect("mic pending");
         assert_eq!(b_pend[(x_pend, 11)].fg, Color::Rgb(0x8c, 0x8c, 0x8c));
 
-        // 4. MicMode::Transcribe Failed -> "마이크 전사 실패" (danger).
+        // 4. MicMode::Transcribe Failed -> "Mic transcribe failed" (danger).
         st.set_mic_state(
             MicMode::Transcribe,
-            MicCaptionsState::Failed("실패".to_string()),
+            MicCaptionsState::Failed("failed".to_string()),
         );
         let (b_fail, r_fail) = status_row(&mut st, 80);
-        assert!(r_fail.contains("마이크 전사 실패"), "got: {r_fail}");
-        let x_fail = find_substr_x(&b_fail, 11, "마이크 전사 실패").expect("mic fail");
+        assert!(r_fail.contains("Mic transcribe failed"), "got: {r_fail}");
+        let x_fail = find_substr_x(&b_fail, 11, "Mic transcribe failed").expect("mic fail");
         assert_eq!(b_fail[(x_fail, 11)].fg, Color::Rgb(0xf1, 0x4c, 0x4c));
 
-        // 5. RecordOnly + Transcribe -> "마이크 전사" (muted).
+        // 5. RecordOnly + Transcribe -> "Mic transcribe" (muted).
         st.set_display_mode(DisplayMode::RecordOnly);
         st.set_mic_state(MicMode::Transcribe, MicCaptionsState::Off);
         let (b_ro, r_ro) = status_row(&mut st, 80);
         assert!(
-            r_ro.contains("녹음만 · 마이크 전사 · 오늘 $0.03"),
+            r_ro.contains("Record only · Mic transcribe · Today $0.03"),
             "got: {r_ro}"
         );
-        let x_ro = find_substr_x(&b_ro, 11, "마이크 전사").expect("mic ro");
+        let x_ro = find_substr_x(&b_ro, 11, "Mic transcribe").expect("mic ro");
         assert_eq!(b_ro[(x_ro, 11)].fg, Color::Rgb(0x8c, 0x8c, 0x8c));
 
         // 6. Dual-track recording status bar & shrink priority:
@@ -3591,60 +3613,57 @@ mod tests {
         st.set_display_mode(DisplayMode::Translate);
         st.set_mic_state(MicMode::Transcribe, MicCaptionsState::On);
         st.set_recording_badge(Some(RecordingBadge {
-            name: "회의-1125".to_string(),
+            name: "Meeting-1125".to_string(),
             elapsed_ms: 754_000,
             level_bars: [0.3, 0.7, 0.2],
             mic_level_bars: Some([0.2, 0.0, 0.0]),
         }));
 
-        // Wide 90: everything fits including both meters and session name.
+        // Wide 90 (avail 88): core(10)+dual(16)+name(14)+1+right_full(40)=81 <= 88 -> everything fits.
         let (b_wide, r_wide) = status_row(&mut st, 90);
         assert!(
-            r_wide.contains("● 00:12:34 상대 ▃▆▂ 나 ▂▁▁  회의-1125"),
+            r_wide.contains("● 00:12:34 Them ▃▆▂ Me ▂▁▁  Meeting-1125"),
             "got: {r_wide}"
         );
         assert!(
-            r_wide.contains("번역 · 마이크 전사 · 오늘 $0.03"),
+            r_wide.contains("Translate · Mic transcribe · Today $0.03"),
             "got: {r_wide}"
         );
-        let x_lbl = find_substr_x(&b_wide, 11, "상대").expect("상대 label");
+        let x_lbl = find_substr_x(&b_wide, 11, "Them").expect("Them label");
         assert_eq!(b_wide[(x_lbl, 11)].fg, Color::Rgb(0x8c, 0x8c, 0x8c));
 
-        // Width 64 (avail 62): dual meter(26) + 1 + right_full(31) = 58 -> name dropped/trimmed,
-        // dual meter + full right still present.
-        let (_, r_64) = status_row(&mut st, 64);
-        assert!(r_64.contains("● 00:12:34 상대 ▃▆▂ 나 ▂▁▁"), "got: {r_64}");
+        // Width 70 (avail 68): dual(26)+1+right_full(40)=67 <= 68 -> name dropped, dual meter + full right kept.
+        let (_, r_70) = status_row(&mut st, 70);
+        assert!(r_70.contains("● 00:12:34 Them ▃▆▂ Me ▂▁▁"), "got: {r_70}");
+        assert!(!r_70.contains("Meeting-1125"), "got: {r_70}");
         assert!(
-            r_64.contains("번역 · 마이크 전사 · 오늘 $0.03"),
-            "got: {r_64}"
+            r_70.contains("Translate · Mic transcribe · Today $0.03"),
+            "got: {r_70}"
         );
 
-        // Width 52 (avail 50): dual meter doesn't fit with full right (58 > 50), single level
-        // (14 + 1 + 31 = 46 <= 50) fits -> mic level dropped, system level + full right kept.
-        let (_, r_52) = status_row(&mut st, 52);
-        assert!(r_52.contains("● 00:12:34 ▃▆▂"), "got: {r_52}");
-        assert!(!r_52.contains("나 ▂▁▁"), "got: {r_52}");
+        // Width 58 (avail 56): dual(67 > 56), single(14+1+40=55 <= 56) -> mic level dropped, system level + full right kept.
+        let (_, r_58) = status_row(&mut st, 58);
+        assert!(r_58.contains("● 00:12:34 ▃▆▂"), "got: {r_58}");
+        assert!(!r_58.contains("Me ▂▁▁"), "got: {r_58}");
         assert!(
-            r_52.contains("번역 · 마이크 전사 · 오늘 $0.03"),
-            "got: {r_52}"
+            r_58.contains("Translate · Mic transcribe · Today $0.03"),
+            "got: {r_58}"
         );
 
-        // Width 44 (avail 42): single level doesn't fit (46 > 42), core(10)+1+right_full(31)=42 ->
-        // both levels dropped, core + full right kept.
+        // Width 54 (avail 52): single(55 > 52), core(10+1+40=51 <= 52) -> both levels dropped, core + full right kept.
+        let (_, r_54) = status_row(&mut st, 54);
+        assert!(r_54.contains("● 00:12:34"), "got: {r_54}");
+        assert!(!r_54.contains("▃▆▂"), "got: {r_54}");
+        assert!(
+            r_54.contains("Translate · Mic transcribe · Today $0.03"),
+            "got: {r_54}"
+        );
+
+        // Width 44 (avail 42): core+full(51 > 42), core+mode_mic(10+1+26=37 <= 42) -> cost dropped, mic label kept!
         let (_, r_44) = status_row(&mut st, 44);
         assert!(r_44.contains("● 00:12:34"), "got: {r_44}");
-        assert!(!r_44.contains("▃▆▂"), "got: {r_44}");
-        assert!(
-            r_44.contains("번역 · 마이크 전사 · 오늘 $0.03"),
-            "got: {r_44}"
-        );
-
-        // Width 40 (avail 38): core(10)+1+right_full(31)=42 > 38, core(10)+1+mode_mic(18)=29 <= 38
-        // -> cost dropped, mic label kept!
-        let (_, r_40) = status_row(&mut st, 40);
-        assert!(r_40.contains("● 00:12:34"), "got: {r_40}");
-        assert!(r_40.contains("번역 · 마이크 전사"), "got: {r_40}");
-        assert!(!r_40.contains("$0.03"), "got: {r_40}");
+        assert!(r_44.contains("Translate · Mic transcribe"), "got: {r_44}");
+        assert!(!r_44.contains("$0.03"), "got: {r_44}");
     }
 
     #[test]
@@ -3857,54 +3876,54 @@ mod tests {
                 .to_string()
         };
 
-        // 1. All three modes include "F10 언어 · Ctrl+L 비우기" at width 80 while keeping existing hints intact.
+        // 1. All three modes include "F10 Lang · Ctrl+L Clear" at width 80 while keeping existing hints intact.
         for (mode, expected_existing) in [
             (
                 DisplayMode::Translate,
-                "Enter 답변 · F2 녹음 · F9 마이크 · Tab 화면",
+                "Enter Reply · F2 Record · F9 Mic · Tab Next tab",
             ),
             (
                 DisplayMode::Transcribe,
-                "Enter 답변 · F2 녹음 · F9 마이크 · Tab 화면",
+                "Enter Reply · F2 Record · F9 Mic · Tab Next tab",
             ),
-            (DisplayMode::RecordOnly, "F2 녹음 · F9 마이크 · Tab 화면"),
+            (DisplayMode::RecordOnly, "F2 Record · F9 Mic · Tab Next tab"),
         ] {
             let mut st = TuiState::new(UtcOffset::UTC);
             st.set_display_mode(mode);
             let buf = render_to_buffer(&mut st, 80, 14);
             let bottom_border = row_at(&buf, 12);
-            let expected_full = format!("{expected_existing} · F10 언어 · Ctrl+L 비우기");
+            let expected_full = format!("{expected_existing} · F10 Lang · Ctrl+L Clear");
             assert!(
                 bottom_border.contains(&expected_full),
                 "mode {mode:?} at w=80 must show '{expected_full}', got: {bottom_border}"
             );
         }
 
-        // 2. Narrow framed width drops "Ctrl+L 비우기" FIRST while keeping F10 언어 and existing hints intact.
+        // 2. Narrow framed width drops "Ctrl+L Clear" FIRST while keeping F10 Lang and existing hints intact.
         let mut st_tr = TuiState::new(UtcOffset::UTC);
         st_tr.set_display_mode(DisplayMode::Translate);
-        let buf_narrow_tr = render_to_buffer(&mut st_tr, 60, 14);
+        let buf_narrow_tr = render_to_buffer(&mut st_tr, 64, 14);
         let border_narrow_tr = row_at(&buf_narrow_tr, 12);
         assert!(
             !border_narrow_tr.contains("Ctrl+L"),
-            "Translate at w=60 must drop Ctrl+L first: {border_narrow_tr}"
+            "Translate at w=64 must drop Ctrl+L first: {border_narrow_tr}"
         );
         assert!(
-            border_narrow_tr.contains("Enter 답변 · F2 녹음 · F9 마이크 · Tab 화면 · F10 언어"),
-            "Translate at w=60 must keep F10 언어 when Ctrl+L drops: {border_narrow_tr}"
+            border_narrow_tr.contains("Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang"),
+            "Translate at w=64 must keep F10 Lang when Ctrl+L drops: {border_narrow_tr}"
         );
 
         let mut st_rec = TuiState::new(UtcOffset::UTC);
         st_rec.set_display_mode(DisplayMode::RecordOnly);
-        let buf_narrow_rec = render_to_buffer(&mut st_rec, 48, 14);
+        let buf_narrow_rec = render_to_buffer(&mut st_rec, 52, 14);
         let border_narrow_rec = row_at(&buf_narrow_rec, 12);
         assert!(
             !border_narrow_rec.contains("Ctrl+L"),
-            "RecordOnly at w=48 must drop Ctrl+L first: {border_narrow_rec}"
+            "RecordOnly at w=52 must drop Ctrl+L first: {border_narrow_rec}"
         );
         assert!(
-            border_narrow_rec.contains("F2 녹음 · F9 마이크 · Tab 화면 · F10 언어"),
-            "RecordOnly at w=48 must keep F10 언어 when Ctrl+L drops: {border_narrow_rec}"
+            border_narrow_rec.contains("F2 Record · F9 Mic · Tab Next tab · F10 Lang"),
+            "RecordOnly at w=52 must keep F10 Lang when Ctrl+L drops: {border_narrow_rec}"
         );
 
         // 3. Clearing produces the normal empty state with no new toast/notice text.
@@ -3919,7 +3938,7 @@ mod tests {
         assert_eq!(st_cleared.active_alert(), None);
         let cleared_screen = buffer_to_text(&render_to_buffer(&mut st_cleared, 80, 14));
         assert!(!cleared_screen.contains("Hello."));
-        assert!(!cleared_screen.contains("비웠습니다"));
+        assert!(!cleared_screen.contains("Cleared"));
     }
 
     #[test]
@@ -3948,7 +3967,7 @@ mod tests {
             ..StatsSnapshot::default()
         }));
 
-        // 1. Translate: "번역 영어→한국어" (body)
+        // 1. Translate: "Translate English→Korean" (body)
         st.set_display_mode(DisplayMode::Translate);
         let _ = st.apply_session_update(SessionUpdate::Languages(LanguageStatus {
             caption: CaptionLocaleState::Set(CaptionLocale::EnUs),
@@ -3957,25 +3976,28 @@ mod tests {
         }));
         let (b_tr, r_tr) = status_row(&mut st, 80);
         assert!(
-            r_tr.contains("번역 영어→한국어 · 오늘 $0.03"),
+            r_tr.contains("Translate English→Korean · Today $0.03"),
             "got: {r_tr}"
         );
-        let x_tr = find_substr_x(&b_tr, 11, "번역 영어→한국어").expect("translate lang");
+        let x_tr = find_substr_x(&b_tr, 11, "Translate English→Korean").expect("translate lang");
         assert_eq!(b_tr[(x_tr, 11)].fg, body_fg);
 
-        // 2. Transcribe: "전사 영어" (body)
+        // 2. Transcribe: "Transcribe English" (body)
         st.set_display_mode(DisplayMode::Transcribe);
         let (_, r_ts) = status_row(&mut st, 80);
-        assert!(r_ts.contains("전사 영어 · 오늘 $0.03"), "got: {r_ts}");
+        assert!(
+            r_ts.contains("Transcribe English · Today $0.03"),
+            "got: {r_ts}"
+        );
         assert!(!r_ts.contains('→'), "got: {r_ts}");
 
-        // 3. RecordOnly: "녹음만" (no language part)
+        // 3. RecordOnly: "Record only" (no language part)
         st.set_display_mode(DisplayMode::RecordOnly);
         let (_, r_ro) = status_row(&mut st, 80);
-        assert!(r_ro.contains("녹음만 · 오늘 $0.03"), "got: {r_ro}");
-        assert!(!r_ro.contains("영어"), "got: {r_ro}");
+        assert!(r_ro.contains("Record only · Today $0.03"), "got: {r_ro}");
+        assert!(!r_ro.contains("English"), "got: {r_ro}");
 
-        // 4. Same language in Translate: "번역 한국어→한국어" (muted) + one-shot notice
+        // 4. Same language in Translate: "Translate Korean→Korean" (muted) + one-shot notice
         st.set_display_mode(DisplayMode::Translate);
         let _ = st.apply_session_update(SessionUpdate::Languages(LanguageStatus {
             caption: CaptionLocaleState::Set(CaptionLocale::KoKr),
@@ -3984,12 +4006,14 @@ mod tests {
         }));
         let (b_same, r_same) = status_row(&mut st, 80);
         assert!(
-            r_same.contains("번역 한국어→한국어 · 오늘 $0.03"),
+            r_same.contains("Translate Korean→Korean · Today $0.03"),
             "got: {r_same}"
         );
-        let x_same = find_substr_x(&b_same, 11, "번역 한국어→한국어").expect("same lang");
+        let x_same = find_substr_x(&b_same, 11, "Translate Korean→Korean").expect("same lang");
         assert_eq!(b_same[(x_same, 11)].fg, muted_fg);
-        assert!(buffer_to_text(&b_same).contains("듣는 언어와 번역 언어가 같아 번역하지 않습니다"));
+        assert!(buffer_to_text(&b_same).contains(
+            "Caption language and target language are the same, so nothing is translated"
+        ));
 
         // 5. Applying: "<to>…" (muted)
         let _ = st.apply_session_update(SessionUpdate::Languages(LanguageStatus {
@@ -4001,10 +4025,10 @@ mod tests {
         }));
         let (b_app, r_app) = status_row(&mut st, 80);
         assert!(
-            r_app.contains("번역 한국어…→영어 · 오늘 $0.03"),
+            r_app.contains("Translate Korean…→English · Today $0.03"),
             "got: {r_app}"
         );
-        let x_app = find_substr_x(&b_app, 11, "한국어…").expect("applying");
+        let x_app = find_substr_x(&b_app, 11, "Korean…").expect("applying");
         assert_eq!(b_app[(x_app, 11)].fg, muted_fg);
 
         // 6. NeedsRestart: "<to>" (muted) + notice alert
@@ -4017,32 +4041,32 @@ mod tests {
         }));
         let (b_nr, r_nr) = status_row(&mut st, 80);
         assert!(
-            r_nr.contains("번역 한국어→영어 · 오늘 $0.03"),
+            r_nr.contains("Translate Korean→English · Today $0.03"),
             "got: {r_nr}"
         );
-        let x_nr = find_substr_x(&b_nr, 11, "한국어").expect("needs restart");
+        let x_nr = find_substr_x(&b_nr, 11, "Korean").expect("needs restart");
         assert_eq!(b_nr[(x_nr, 11)].fg, muted_fg);
-        assert!(buffer_to_text(&b_nr).contains("라이브 캡션을 껐다 켜면 한국어로 바뀝니다"));
+        assert!(buffer_to_text(&b_nr).contains("Restart Live Captions to switch to Korean"));
 
         // 7. Failed: "<to>" (muted) + RED danger alert
         let _ = st.apply_session_update(SessionUpdate::Languages(LanguageStatus {
             caption: CaptionLocaleState::Failed {
                 to: CaptionLocale::KoKr,
-                reason: "시간 초과".to_string(),
+                reason: "timeout".to_string(),
             },
             installed: installed.clone(),
             target: Lang::En,
         }));
         let (b_fl, r_fl) = status_row(&mut st, 80);
         assert!(
-            r_fl.contains("번역 한국어→영어 · 오늘 $0.03"),
+            r_fl.contains("Translate Korean→English · Today $0.03"),
             "got: {r_fl}"
         );
-        let x_fl = find_substr_x(&b_fl, 11, "한국어").expect("failed status");
+        let x_fl = find_substr_x(&b_fl, 11, "Korean").expect("failed status");
         assert_eq!(b_fl[(x_fl, 11)].fg, muted_fg);
         let (x_err, y_err) = (0..b_fl.area.height)
             .find_map(|y| {
-                find_substr_x(&b_fl, y, "한국어로 바꾸지 못했습니다: 시간 초과").map(|x| (x, y))
+                find_substr_x(&b_fl, y, "Could not switch to Korean: timeout").map(|x| (x, y))
             })
             .expect("failed red alert");
         assert_eq!(b_fl[(x_err, y_err)].fg, danger_fg);
@@ -4054,7 +4078,7 @@ mod tests {
             target: Lang::Ko,
         }));
         let (_, r_unk) = status_row(&mut st, 80);
-        assert!(r_unk.contains("번역 · 오늘 $0.03"), "got: {r_unk}");
+        assert!(r_unk.contains("Translate · Today $0.03"), "got: {r_unk}");
         assert!(!r_unk.contains('→'), "got: {r_unk}");
 
         // 9. Narrow width drops language part FIRST while keeping mode, mic, cost, and recording.
@@ -4064,36 +4088,39 @@ mod tests {
             target: Lang::Ko,
         }));
         st.set_mic_state(MicMode::Transcribe, MicCaptionsState::On);
-        // Idle at width 40 (avail 38): "번역 영어→한국어 · 마이크 전사 · 오늘 $0.03" = 42 > 38,
-        // dropping language gives "번역 · 마이크 전사 · 오늘 $0.03" = 30 <= 38 -> mic and cost stay!
-        let (_, r_narrow_idle) = status_row(&mut st, 40);
+        // Idle at width 44 (avail 42): "Translate English→Korean · Mic transcribe · Today $0.03" = 55 > 42,
+        // dropping language gives "Translate · Mic transcribe · Today $0.03" = 40 <= 42 -> mic and cost stay!
+        let (_, r_narrow_idle) = status_row(&mut st, 44);
         assert!(
-            r_narrow_idle.contains("번역 · 마이크 전사 · 오늘 $0.03"),
+            r_narrow_idle.contains("Translate · Mic transcribe · Today $0.03"),
             "narrow idle must drop language first while keeping mode/mic/cost, got: {r_narrow_idle}"
         );
         assert!(
-            !r_narrow_idle.contains("영어→한국어"),
+            !r_narrow_idle.contains("English→Korean"),
             "got: {r_narrow_idle}"
         );
 
-        // Recording at width 50 (avail 48) with session name: language drops before name/level/cost.
+        // Recording at width 56 (avail 54) with session name: language drops before name/level/cost.
         st.set_mic_state(MicMode::Off, MicCaptionsState::Off);
         st.set_recording_badge(Some(RecordingBadge {
-            name: "회의-1125".to_string(),
+            name: "Meeting-1125".to_string(),
             elapsed_ms: 754_000,
             level_bars: [0.3, 0.7, 0.2],
             mic_level_bars: None,
         }));
-        let (_, r_narrow_rec) = status_row(&mut st, 50);
+        let (_, r_narrow_rec) = status_row(&mut st, 56);
         assert!(
-            r_narrow_rec.contains("● 00:12:34 ▃▆▂  회의-1125"),
+            r_narrow_rec.contains("● 00:12:34 ▃▆▂  Meeting-1125"),
             "got: {r_narrow_rec}"
         );
         assert!(
-            r_narrow_rec.contains("번역 · 오늘 $0.03"),
+            r_narrow_rec.contains("Translate · Today $0.03"),
             "got: {r_narrow_rec}"
         );
-        assert!(!r_narrow_rec.contains("영어→한국어"), "got: {r_narrow_rec}");
+        assert!(
+            !r_narrow_rec.contains("English→Korean"),
+            "got: {r_narrow_rec}"
+        );
     }
 
     #[test]
@@ -4107,45 +4134,45 @@ mod tests {
                 .to_string()
         };
 
-        // Translate / Transcribe: w=80 has both, w=60 drops Ctrl+L keeping F10, w=50 drops F10 keeping Tab 화면.
+        // Translate / Transcribe: w=80 has both, w=64 drops Ctrl+L keeping F10, w=52 drops F10 keeping Tab Next tab.
         for mode in [DisplayMode::Translate, DisplayMode::Transcribe] {
             let mut st = TuiState::new(UtcOffset::UTC);
             st.set_display_mode(mode);
 
             let w80 = bottom_row(&mut st, 80);
             assert!(
-                w80.contains("Tab 화면 · F10 언어 · Ctrl+L 비우기"),
+                w80.contains("Tab Next tab · F10 Lang · Ctrl+L Clear"),
                 "mode {mode:?} w=80: {w80}"
             );
 
-            let w60 = bottom_row(&mut st, 60);
-            assert!(!w60.contains("Ctrl+L"), "mode {mode:?} w=60: {w60}");
+            let w64 = bottom_row(&mut st, 64);
+            assert!(!w64.contains("Ctrl+L"), "mode {mode:?} w=64: {w64}");
             assert!(
-                w60.contains("Tab 화면 · F10 언어"),
-                "mode {mode:?} w=60: {w60}"
+                w64.contains("Tab Next tab · F10 Lang"),
+                "mode {mode:?} w=64: {w64}"
             );
 
-            let w50 = bottom_row(&mut st, 50);
-            assert!(!w50.contains("Ctrl+L"), "mode {mode:?} w=50: {w50}");
-            assert!(!w50.contains("F10"), "mode {mode:?} w=50: {w50}");
+            let w52 = bottom_row(&mut st, 52);
+            assert!(!w52.contains("Ctrl+L"), "mode {mode:?} w=52: {w52}");
+            assert!(!w52.contains("F10"), "mode {mode:?} w=52: {w52}");
             assert!(
-                w50.contains("Enter 답변 · F2 녹음 · F9 마이크 · Tab 화면"),
-                "mode {mode:?} w=50: {w50}"
+                w52.contains("Enter Reply · F2 Record · F9 Mic · Tab Next tab"),
+                "mode {mode:?} w=52: {w52}"
             );
         }
 
-        // RecordOnly: w=80 has both, w=48 drops Ctrl+L keeping F10, w=40 drops F10 keeping Tab 화면.
+        // RecordOnly: w=80 has both, w=52 drops Ctrl+L keeping F10, w=40 drops F10 keeping Tab Next tab.
         let mut st_ro = TuiState::new(UtcOffset::UTC);
         st_ro.set_display_mode(DisplayMode::RecordOnly);
         let ro80 = bottom_row(&mut st_ro, 80);
-        assert!(ro80.contains("F2 녹음 · F9 마이크 · Tab 화면 · F10 언어 · Ctrl+L 비우기"));
-        let ro48 = bottom_row(&mut st_ro, 48);
-        assert!(!ro48.contains("Ctrl+L"));
-        assert!(ro48.contains("F2 녹음 · F9 마이크 · Tab 화면 · F10 언어"));
+        assert!(ro80.contains("F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear"));
+        let ro52 = bottom_row(&mut st_ro, 52);
+        assert!(!ro52.contains("Ctrl+L"));
+        assert!(ro52.contains("F2 Record · F9 Mic · Tab Next tab · F10 Lang"));
         let ro40 = bottom_row(&mut st_ro, 40);
         assert!(!ro40.contains("Ctrl+L"));
         assert!(!ro40.contains("F10"));
-        assert!(ro40.contains("F2 녹음 · F9 마이크 · Tab 화면"));
+        assert!(ro40.contains("F2 Record · F9 Mic · Tab Next tab"));
     }
 
     #[test]
@@ -4251,27 +4278,27 @@ mod tests {
         assert_no_dim_and_no_bg(&buf_multi);
         let text_multi = buffer_to_text(&buf_multi);
         assert!(
-            text_multi.contains("듣는 언어   영어(미국)"),
+            text_multi.contains("Caption language   English (US)"),
             "got:\n{text_multi}"
         );
         assert!(
-            text_multi.contains("번역 언어   한국어"),
+            text_multi.contains("Translate to       Korean"),
             "got:\n{text_multi}"
         );
         assert!(
-            text_multi.contains("↑↓ 항목 · ←→ 바꾸기 · Enter 적용 · Esc 닫기"),
+            text_multi.contains("↑↓ Move · ←→ Change · Enter Apply · Esc Close"),
             "got:\n{text_multi}"
         );
         assert!(
-            !text_multi.contains("음성 언어팩을 받으면 나옵니다"),
+            !text_multi.contains("speech language pack in Windows Settings"),
             "multi-pack must not show single-pack hint:\n{text_multi}"
         );
 
         // Selected row value = primary + BOLD; other row value = body; labels = muted; keys = body; desc = muted.
         let (x_lbl1, y_row1) = (0..buf_multi.area.height)
-            .find_map(|y| find_substr_x(&buf_multi, y, "듣는 언어").map(|x| (x, y)))
+            .find_map(|y| find_substr_x(&buf_multi, y, "Caption language").map(|x| (x, y)))
             .expect("caption label");
-        let x_val1 = find_substr_x(&buf_multi, y_row1, "영어(미국)").expect("caption value");
+        let x_val1 = find_substr_x(&buf_multi, y_row1, "English (US)").expect("caption value");
         assert_eq!(buf_multi[(x_lbl1, y_row1)].fg, muted_fg);
         assert_eq!(buf_multi[(x_val1, y_row1)].fg, primary_fg);
         assert!(buf_multi[(x_val1, y_row1)]
@@ -4279,9 +4306,9 @@ mod tests {
             .contains(Modifier::BOLD));
 
         let (x_lbl2, y_row2) = (0..buf_multi.area.height)
-            .find_map(|y| find_substr_x(&buf_multi, y, "번역 언어").map(|x| (x, y)))
+            .find_map(|y| find_substr_x(&buf_multi, y, "Translate to").map(|x| (x, y)))
             .expect("target label");
-        let x_val2 = find_substr_x(&buf_multi, y_row2, "한국어").expect("target value");
+        let x_val2 = find_substr_x(&buf_multi, y_row2, "Korean").expect("target value");
         assert_eq!(buf_multi[(x_lbl2, y_row2)].fg, muted_fg);
         assert_eq!(buf_multi[(x_val2, y_row2)].fg, body_fg);
         assert!(!buf_multi[(x_val2, y_row2)]
@@ -4291,9 +4318,9 @@ mod tests {
         // Key hints inside panel: key names brighter (body) than descriptions (muted),
         // and not duplicated on the bottom frame border.
         let (x_key, y_hint_row) = (0..buf_multi.area.height)
-            .find_map(|y| find_substr_x(&buf_multi, y, "↑↓ 항목").map(|x| (x, y)))
+            .find_map(|y| find_substr_x(&buf_multi, y, "↑↓ Move").map(|x| (x, y)))
             .expect("panel key hints row");
-        let x_desc = find_substr_x(&buf_multi, y_hint_row, "항목").expect("panel key desc");
+        let x_desc = find_substr_x(&buf_multi, y_hint_row, "Move").expect("panel key desc");
         assert_eq!(buf_multi[(x_key, y_hint_row)].fg, body_fg);
         assert_eq!(buf_multi[(x_desc, y_hint_row)].fg, muted_fg);
         let bottom_border = buffer_to_text(&buf_multi)
@@ -4302,7 +4329,7 @@ mod tests {
             .unwrap_or("")
             .to_string();
         assert!(
-            !bottom_border.contains("항목"),
+            !bottom_border.contains("Move"),
             "panel hints must not duplicate on bottom border: {bottom_border}"
         );
 
@@ -4319,11 +4346,16 @@ mod tests {
         assert_no_dim_and_no_bg(&buf_one);
         let text_one = buffer_to_text(&buf_one);
         assert!(
-            text_one.contains("다른 언어는 Windows에서 그 언어의 음성 언어팩을 받으면 나옵니다"),
+            text_one
+                .contains("Other languages appear after you install their speech language pack"),
             "T-8 single-pack hint missing:\n{text_one}"
         );
+        assert!(
+            text_one.contains("Windows Settings"),
+            "T-8 single-pack hint Windows Settings missing:\n{text_one}"
+        );
         let (x_hint, y_hint) = (0..buf_one.area.height)
-            .find_map(|y| find_substr_x(&buf_one, y, "다른 언어는 Windows에서").map(|x| (x, y)))
+            .find_map(|y| find_substr_x(&buf_one, y, "Other languages appear").map(|x| (x, y)))
             .expect("single-pack hint row");
         assert_eq!(buf_one[(x_hint, y_hint)].fg, muted_fg);
 
@@ -4332,11 +4364,11 @@ mod tests {
         assert_no_dim_and_no_bg(&buf_40);
         let text_40 = buffer_to_text(&buf_40);
         assert!(
-            text_40.contains("듣는 언어   영어(미국)"),
+            text_40.contains("Caption language   English (US)"),
             "40 cols:\n{text_40}"
         );
         assert!(
-            text_40.contains("번역 언어   한국어"),
+            text_40.contains("Translate to       Korean"),
             "40 cols:\n{text_40}"
         );
     }

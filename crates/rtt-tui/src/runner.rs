@@ -481,7 +481,7 @@ pub fn run_tui_loop(
 
 /// Runs the interactive terminal event loop on the calling (main) thread owning `backend`
 /// exclusively (single-threaded, lock-free per docs/session-plan.md 2.2) until the user quits
-/// (`q` / `Q` / `ㅂ` / `Ctrl+C`) or `options.stop_token` is triggered.
+/// (`q` / `Q` / Korean IME `q`-key alias / `Ctrl+C`) or `options.stop_token` is triggered.
 ///
 /// Shutdown order: `backend.shutdown()` runs before `on_command(UiCommand::Quit)` and terminal
 /// restoration so active recordings are finalized cleanly.

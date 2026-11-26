@@ -76,7 +76,7 @@ impl AudioFileExplorer {
                 picking_drive: false,
                 drives: Vec::new(),
                 drive_selected: 0,
-                error_message: Some(format!("폴더를 열 수 없습니다: {err}")),
+                error_message: Some(format!("Could not open folder: {err}")),
             },
         }
     }
@@ -146,7 +146,7 @@ impl AudioFileExplorer {
     /// Opens the drive picker populated with the supplied list of root paths.
     pub fn open_drive_picker_with(&mut self, drives: Vec<PathBuf>) {
         if drives.is_empty() {
-            self.error_message = Some("사용 가능한 드라이브가 없습니다".to_string());
+            self.error_message = Some("No drives available.".to_string());
             return;
         }
         let current_prefix = self
@@ -180,7 +180,7 @@ impl AudioFileExplorer {
                     true
                 }
                 Err(err) => {
-                    self.error_message = Some(format!("폴더를 열 수 없습니다: {err}"));
+                    self.error_message = Some(format!("Could not open folder: {err}"));
                     true
                 }
             }
@@ -193,7 +193,7 @@ impl AudioFileExplorer {
                     true
                 }
                 Err(err) => {
-                    self.error_message = Some(format!("폴더를 열 수 없습니다: {err}"));
+                    self.error_message = Some(format!("Could not open folder: {err}"));
                     true
                 }
             }
@@ -340,7 +340,7 @@ impl AudioFileExplorer {
                 exp.selected_idx() != prev_idx || *exp.cwd() != prev_cwd
             }
             Err(err) => {
-                self.error_message = Some(format!("폴더를 열 수 없습니다: {err}"));
+                self.error_message = Some(format!("Could not open folder: {err}"));
                 true
             }
         }
@@ -357,12 +357,12 @@ impl AudioFileExplorer {
         let body = theme.body();
         let selected = theme.selected();
 
-        // Row 0: Current path (middle-truncated if long); show "드라이브 선택" only in drive picker.
-        // (`F8 드라이브` already appears in the bottom frame border hints.)
+        // Row 0: Current path (middle-truncated if long); show "Select drive" only in drive picker.
+        // (`F8 Drives` already appears in the bottom frame border hints.)
         let header_y = area.y;
         let cwd_text = self.cwd.to_string_lossy();
         if self.picking_drive {
-            let picker_label = "드라이브 선택";
+            let picker_label = "Select drive";
             let label_w = display_width(picker_label);
             if width > label_w.saturating_add(4) {
                 let path_budget = width.saturating_sub(label_w.saturating_add(2));
@@ -418,14 +418,14 @@ impl AudioFileExplorer {
 
         if let Some(ref mut exp) = self.explorer {
             if exp.files().is_empty() {
-                let msg = truncate_to_width("표시할 오디오 파일이 없습니다", width);
+                let msg = truncate_to_width("No audio files to show", width);
                 buf.set_stringn(list_area.x, list_area.y, &msg, width, muted);
             } else {
                 exp.set_theme(build_explorer_theme(theme));
                 exp.widget().render_ref(list_area, buf);
             }
         } else {
-            let msg = truncate_to_width("폴더를 표시할 수 없습니다", width);
+            let msg = truncate_to_width("Could not display folder", width);
             buf.set_stringn(list_area.x, list_area.y, &msg, width, muted);
         }
     }
@@ -657,7 +657,7 @@ mod tests {
         let text = buffer_text(&buf);
         assert!(text.contains("오전회의.wav"), "screen:\n{text}");
         assert!(
-            !text.contains("F8 드라이브"),
+            !text.contains("F8 Drives"),
             "top row must not duplicate bottom-border F8 hint:\n{text}"
         );
         let mut selected_bg_cells = 0usize;
@@ -720,7 +720,7 @@ mod tests {
             picking_drive: false,
             drives: Vec::new(),
             drive_selected: 0,
-            error_message: Some("폴더를 열 수 없습니다".to_string()),
+            error_message: Some("Could not open folder".to_string()),
         };
         assert!(exp.is_empty());
         assert!(exp.current().is_none());
@@ -738,9 +738,6 @@ mod tests {
         }
         let buf = render_explorer_buf(&mut exp, Theme::Dark, 50, 10);
         let text = buffer_text(&buf);
-        assert!(
-            text.contains("폴더를 표시할 수 없습니다"),
-            "screen:\n{text}"
-        );
+        assert!(text.contains("Could not display folder"), "screen:\n{text}");
     }
 }

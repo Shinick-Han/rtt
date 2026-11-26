@@ -19,7 +19,7 @@ use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 use crate::render::SCROLLBAR_THUMB_SYMBOL;
 use crate::state::{AlertLine, LangPanelRow, TRASH_CONFIRM_DURATION};
 use crate::theme::Theme;
-use crate::wrap::{display_width, middle_truncate_path, truncate_to_width};
+use crate::wrap::{display_width, middle_truncate_path, truncate_to_width, wrap_text};
 
 /// All providers selectable with `←`/`→` in the key input provider picker (`onboard-plan` U-2).
 pub const ALL_PROVIDERS: [Provider; 7] = [
@@ -33,10 +33,10 @@ pub const ALL_PROVIDERS: [Provider; 7] = [
 ];
 
 /// Hint shown in muted style when non-ASCII characters are entered or pasted into the API key field.
-pub const NON_ASCII_KEY_HINT: &str = "영문 입력 상태에서 붙여 넣어 주세요.";
+pub const NON_ASCII_KEY_HINT: &str = "Switch the keyboard to English input and paste again.";
 
 /// Confirmation prompt shown after pressing `Delete` once on the API key row in Settings (U-4).
-pub const KEY_REMOVE_CONFIRM_TEXT: &str = "한 번 더 Delete를 누르면 저장된 키를 지웁니다";
+pub const KEY_REMOVE_CONFIRM_TEXT: &str = "Press Delete again to remove the saved key.";
 
 /// Currently focused input field inside [`KeyInputState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,7 +383,7 @@ impl KeyInputState {
 
     fn handle_enter(&mut self) -> (bool, KeyInputAction) {
         let Some(secret) = SecretText::new(self.raw_key.clone()) else {
-            self.error = Some("API 키를 붙여 넣어 주세요.".to_string());
+            self.error = Some("Paste an API key.".to_string());
             return (true, KeyInputAction::None);
         };
 
@@ -403,7 +403,7 @@ impl KeyInputState {
                     self.focus = KeyInputFocus::BaseUrl;
                     self.error = None;
                 } else {
-                    self.error = Some("API 주소를 입력해 주세요.".to_string());
+                    self.error = Some("Enter an API base URL.".to_string());
                 }
                 return (true, KeyInputAction::None);
             }
@@ -513,12 +513,12 @@ impl ModelPickerState {
         self.probe_both_then_apply
     }
 
-    /// Returns the Korean label for this picker's purpose (`"번역 모델"` or `"답변 모델"`).
+    /// Returns the English label for this picker's purpose (`"Translation model"` or `"Reply model"`).
     #[must_use]
     pub const fn purpose_label(&self) -> &'static str {
         match self.purpose {
-            ModelPurpose::Translate => "번역 모델",
-            ModelPurpose::Reply => "답변 모델",
+            ModelPurpose::Translate => "Translation model",
+            ModelPurpose::Reply => "Reply model",
         }
     }
 
@@ -821,26 +821,26 @@ pub fn format_model_price(price: &Price) -> String {
     format!("${:.2} / ${:.2}", price.input, price.output)
 }
 
-/// Formats a model probe duration as `"시험 0.8초"` (U-3, U-4).
+/// Formats a model probe duration as `"Test 0.8s"` (U-3, U-4).
 #[must_use]
 pub fn format_probe_seconds(latency_ms: u64) -> String {
-    format!("시험 {:.1}초", (latency_ms as f64) / 1_000.0)
+    format!("Test {:.1}s", (latency_ms as f64) / 1_000.0)
 }
 
 /// Focusable row inside the Settings tab (`onboard-plan` U-4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsRow {
-    /// API provider (`공급자`).
+    /// API provider (`Provider`).
     Provider,
-    /// API key hint (`키`).
+    /// API key hint (`Key`).
     Key,
-    /// Translation model (`번역 모델`).
+    /// Translation model (`Translation model`).
     TranslateModel,
-    /// Reply suggestion model (`답변 모델`).
+    /// Reply suggestion model (`Reply model`).
     ReplyModel,
-    /// Live Captions recognition language (`듣는 언어`).
+    /// Live Captions recognition language (`Caption language`).
     CaptionLocale,
-    /// Translation and reply-gloss language (`번역 언어`).
+    /// Translation and reply-gloss language (`Translate to`).
     TargetLang,
 }
 
@@ -883,7 +883,7 @@ pub enum SettingsSubView {
     },
     /// U-3 model picker expanded under the selected model row (or after a new key).
     ModelPicker(ModelPickerState),
-    /// Inline language selector on the `듣는 언어` or `번역 언어` row.
+    /// Inline language selector on the `Caption language` or `Translate to` row.
     LangEdit {
         /// Which language row is being edited.
         row: LangPanelRow,
@@ -1059,7 +1059,7 @@ pub fn render_key_input_rows(
     let mut y = area.y;
     let end_y = area.y.saturating_add(area.height);
 
-    // 1. Key line: "키  ●●●●●●●●●●●●…f2a9   OpenAI 키로 보입니다"
+    // 1. Key line: "Key  ●●●●●●●●●●●●…f2a9   OpenAI key detected"
     if y < end_y {
         let masked = input.masked_key_display();
         let key_style = if input.focus() == KeyInputFocus::Key {
@@ -1067,7 +1067,7 @@ pub fn render_key_input_rows(
         } else {
             body
         };
-        let mut spans: StyledSpanLine = vec![("키  ".to_string(), muted)];
+        let mut spans: StyledSpanLine = vec![("Key  ".to_string(), muted)];
         if masked.is_empty() {
             spans.push(("_".to_string(), key_style));
         } else {
@@ -1075,7 +1075,7 @@ pub fn render_key_input_rows(
         }
         if !input.is_provider_picker_open() {
             if let Some(detected) = input.detected_provider() {
-                spans.push((format!("   {} 키로 보입니다", detected.label()), muted));
+                spans.push((format!("   {} key detected", detected.label()), muted));
             }
         }
         render_span_line_clipped(area.x, y, width, &spans, buf);
@@ -1091,7 +1091,7 @@ pub fn render_key_input_rows(
             body
         };
         let spans: StyledSpanLine = vec![
-            ("공급자  ".to_string(), muted),
+            ("Provider  ".to_string(), muted),
             ("← ".to_string(), muted),
             (provider.label().to_string(), val_style),
             (" →".to_string(), muted),
@@ -1104,7 +1104,7 @@ pub fn render_key_input_rows(
     if input.effective_provider() == Some(Provider::Custom) && y < end_y {
         let url_focused = input.focus() == KeyInputFocus::BaseUrl;
         let url_style = if url_focused { primary_bold } else { body };
-        let mut spans: StyledSpanLine = vec![("주소  ".to_string(), muted)];
+        let mut spans: StyledSpanLine = vec![("Base URL  ".to_string(), muted)];
         if input.base_url().is_empty() {
             if url_focused {
                 spans.push(("_".to_string(), url_style));
@@ -1133,7 +1133,7 @@ pub fn render_key_input_rows(
             area.x,
             y,
             width,
-            "모델 목록을 불러오는 중",
+            "Loading models…",
             theme,
             throbber_state,
             buf,
@@ -1175,13 +1175,13 @@ pub fn render_model_picker(
     let muted = theme.muted();
     let danger = theme.danger();
 
-    // Row 0: "<목적>  <filter>_                 입력해서 거르기"
+    // Row 0: "<purpose>  <filter>_                 Type to filter"
     let header_y = area.y;
     let label = picker.purpose_label();
     let left_prefix = format!("{label}  ");
     let filter_disp = format!("{}_", picker.filter());
     let left_w = display_width(&left_prefix).saturating_add(display_width(&filter_disp));
-    let right_hint = "입력해서 거르기";
+    let right_hint = "Type to filter";
     let right_w = display_width(right_hint);
 
     let left_spans: StyledSpanLine = vec![(left_prefix, muted), (filter_disp, primary_bold)];
@@ -1223,7 +1223,7 @@ pub fn render_model_picker(
 
     if list_h > 0 {
         if total == 0 {
-            let empty_msg = truncate_to_width("  일치하는 모델이 없습니다", width);
+            let empty_msg = truncate_to_width("  No matching models", width);
             buf.set_stringn(area.x, list_y, &empty_msg, width, muted);
         } else {
             let visible = &filtered_ids[scroll_top..total.min(scroll_top.saturating_add(list_h))];
@@ -1254,14 +1254,14 @@ pub fn render_model_picker(
 
                 let mut meta_parts: Vec<String> = Vec::new();
                 if *suggested {
-                    meta_parts.push("기본".to_string());
+                    meta_parts.push("Default".to_string());
                 }
                 if let Some(p) = price {
                     meta_parts.push(format_model_price(p));
                 }
 
                 if is_probing_this {
-                    // Render id first, then inline spinner + "시험 중"
+                    // Render id first, then inline spinner + "Testing…"
                     let prefix_w = 2usize.saturating_add(id_w);
                     render_span_line_clipped(area.x, y, width, &spans, buf);
                     let spin_offset = prefix_w.saturating_add(3);
@@ -1270,7 +1270,7 @@ pub fn render_model_picker(
                             area.x.saturating_add(spin_offset as u16),
                             y,
                             width.saturating_sub(spin_offset),
-                            "시험 중",
+                            "Testing…",
                             theme,
                             throbber_state,
                             buf,
@@ -1329,14 +1329,27 @@ pub fn render_model_picker(
     }
 
     if footer_y < max_y {
-        let summary = if picker.speech_count() > 0 {
-            format!(
-                "대화 모델 {}개 · 음성 인식 모델 {}개는 다국어 2단계에서 씁니다",
-                picker.total_chat_count(),
-                picker.speech_count()
-            )
+        let chat_n = picker.total_chat_count();
+        let chat_word = if chat_n == 1 {
+            "chat model"
         } else {
-            format!("대화 모델 {}개", picker.total_chat_count())
+            "chat models"
+        };
+        let summary = if picker.speech_count() > 0 {
+            let speech_n = picker.speech_count();
+            let speech_word = if speech_n == 1 {
+                "speech-to-text model"
+            } else {
+                "speech-to-text models"
+            };
+            let full = format!("{chat_n} {chat_word} · {speech_n} {speech_word} (for future use)");
+            if display_width(&full) <= width {
+                full
+            } else {
+                format!("{chat_n} {chat_word} · {speech_n} {speech_word}")
+            }
+        } else {
+            format!("{chat_n} {chat_word}")
         };
         let clipped = truncate_to_width(&summary, width);
         buf.set_stringn(area.x, footer_y, &clipped, width, muted);
@@ -1346,11 +1359,11 @@ pub fn render_model_picker(
     if show_bottom_hints && footer_y < max_y {
         let hint_spans: StyledSpanLine = vec![
             ("↑↓".to_string(), body),
-            (" 고르기   ".to_string(), muted),
+            (" Select   ".to_string(), muted),
             ("Enter".to_string(), body),
-            (" 시험 후 고르기   ".to_string(), muted),
+            (" Test and select   ".to_string(), muted),
             ("Esc".to_string(), body),
-            (" 닫기".to_string(), muted),
+            (" Close".to_string(), muted),
         ];
         render_span_line_clipped(area.x, footer_y, width, &hint_spans, buf);
     }
@@ -1386,18 +1399,20 @@ pub fn render_settings_tab_content(
             let mut y = text_area.y;
             let end_y = text_area.y.saturating_add(text_area.height);
             if y < end_y {
-                let clipped = truncate_to_width("API 키 바꾸기", width);
+                let clipped = truncate_to_width("Change API key", width);
                 buf.set_stringn(text_area.x, y, &clipped, width, primary_bold);
                 y = y.saturating_add(2);
             }
-            if y < end_y {
-                let desc = truncate_to_width(
-                    "OpenAI · Google Gemini · Anthropic · OpenRouter · Groq · NVIDIA",
-                    width,
-                );
-                buf.set_stringn(text_area.x, y, &desc, width, muted);
-                y = y.saturating_add(2);
+            for wrapped in wrap_text(
+                "OpenAI · Google Gemini · Anthropic · OpenRouter · Groq · NVIDIA",
+                width,
+            ) {
+                if y < end_y {
+                    buf.set_stringn(text_area.x, y, &wrapped, width, muted);
+                    y = y.saturating_add(1);
+                }
             }
+            y = y.saturating_add(1);
             if y < end_y {
                 let rem_h = end_y.saturating_sub(y).saturating_sub(2).max(1);
                 let consumed = render_key_input_rows(
@@ -1413,11 +1428,11 @@ pub fn render_settings_tab_content(
                 let hint_y = end_y.saturating_sub(1);
                 let hints: StyledSpanLine = vec![
                     ("Enter".to_string(), body),
-                    (" 확인   ".to_string(), muted),
+                    (" OK   ".to_string(), muted),
                     ("←→".to_string(), body),
-                    (" 공급자   ".to_string(), muted),
+                    (" Provider   ".to_string(), muted),
                     ("Esc".to_string(), body),
-                    (" 취소".to_string(), muted),
+                    (" Cancel".to_string(), muted),
                 ];
                 render_span_line_clipped(text_area.x, hint_y, width, &hints, buf);
             }
@@ -1481,10 +1496,10 @@ pub fn render_settings_tab_content(
         y = y.saturating_add(1);
     }
 
-    // Row 0: 공급자
+    // Row 0: Provider
     if y < content_end_y {
         let mut spans: StyledSpanLine = vec![
-            ("  공급자      ".to_string(), muted),
+            ("  Provider            ".to_string(), muted),
             (
                 status.provider.label().to_string(),
                 row_val_style(SettingsRow::Provider),
@@ -1497,25 +1512,25 @@ pub fn render_settings_tab_content(
         y = y.saturating_add(1);
     }
 
-    // Row 1: 키
+    // Row 1: Key
     if y < content_end_y {
         let key_style = row_val_style(SettingsRow::Key);
         let spans: StyledSpanLine = match &status.key {
             Some(hint) => {
                 let origin_label = match hint.origin {
-                    KeyOrigin::Stored => "자격 증명 관리자",
-                    KeyOrigin::EnvVar => "환경 변수 OPENAI_API_KEY",
+                    KeyOrigin::Stored => "Credential Manager",
+                    KeyOrigin::EnvVar => "Environment variable OPENAI_API_KEY",
                 };
                 vec![
-                    ("  키          ".to_string(), muted),
+                    ("  Key                 ".to_string(), muted),
                     (format!("…{}", hint.last4), key_style),
                     (format!("   {origin_label}"), muted),
                 ]
             }
             None => vec![
-                ("  키          ".to_string(), muted),
+                ("  Key                 ".to_string(), muted),
                 (
-                    "없음".to_string(),
+                    "None".to_string(),
                     if selected == SettingsRow::Key {
                         primary_bold
                     } else {
@@ -1528,7 +1543,7 @@ pub fn render_settings_tab_content(
         y = y.saturating_add(1);
     }
 
-    // Row 2: 번역 모델
+    // Row 2: Translation model
     let expand_under_translate = matches!(
         &settings_tab.sub_view,
         SettingsSubView::LoadingModels {
@@ -1540,7 +1555,7 @@ pub fn render_settings_tab_content(
     );
     if y < content_end_y {
         let mut spans: StyledSpanLine = vec![
-            ("  번역 모델   ".to_string(), muted),
+            ("  Translation model   ".to_string(), muted),
             (
                 status.translate_model.clone(),
                 row_val_style(SettingsRow::TranslateModel),
@@ -1562,7 +1577,7 @@ pub fn render_settings_tab_content(
                     text_area.x.saturating_add(2),
                     y,
                     width.saturating_sub(2),
-                    "모델 목록을 불러오는 중",
+                    "Loading models…",
                     theme,
                     throbber_state,
                     buf,
@@ -1586,7 +1601,7 @@ pub fn render_settings_tab_content(
         }
     }
 
-    // Row 3: 답변 모델
+    // Row 3: Reply model
     let expand_under_reply = matches!(
         &settings_tab.sub_view,
         SettingsSubView::LoadingModels {
@@ -1598,7 +1613,7 @@ pub fn render_settings_tab_content(
     );
     if y < content_end_y {
         let mut spans: StyledSpanLine = vec![
-            ("  답변 모델   ".to_string(), muted),
+            ("  Reply model         ".to_string(), muted),
             (
                 status.reply_model.clone(),
                 row_val_style(SettingsRow::ReplyModel),
@@ -1620,7 +1635,7 @@ pub fn render_settings_tab_content(
                     text_area.x.saturating_add(2),
                     y,
                     width.saturating_sub(2),
-                    "모델 목록을 불러오는 중",
+                    "Loading models…",
                     theme,
                     throbber_state,
                     buf,
@@ -1644,16 +1659,16 @@ pub fn render_settings_tab_content(
         }
     }
 
-    // Blank spacer before 언어 section
+    // Blank spacer before Language section
     y = y.saturating_add(1);
 
-    // Section: 언어
+    // Section: Language
     if y < content_end_y {
-        buf.set_stringn(text_area.x, y, "언어", width, muted);
+        buf.set_stringn(text_area.x, y, "Language", width, muted);
         y = y.saturating_add(1);
     }
 
-    // Row 4: 듣는 언어
+    // Row 4: Caption language
     if y < content_end_y {
         let editing_caption = matches!(
             settings_tab.sub_view,
@@ -1683,7 +1698,7 @@ pub fn render_settings_tab_content(
             }
         };
 
-        let mut spans: StyledSpanLine = vec![("  듣는 언어   ".to_string(), muted)];
+        let mut spans: StyledSpanLine = vec![("  Caption language    ".to_string(), muted)];
         if editing_caption {
             spans.push(("← ".to_string(), muted));
             spans.push((caption_text, primary_bold));
@@ -1695,7 +1710,7 @@ pub fn render_settings_tab_content(
         y = y.saturating_add(1);
     }
 
-    // Row 5: 번역 언어
+    // Row 5: Translate to
     if y < content_end_y {
         let editing_target = matches!(
             settings_tab.sub_view,
@@ -1715,7 +1730,7 @@ pub fn render_settings_tab_content(
             languages.target.label()
         };
 
-        let mut spans: StyledSpanLine = vec![("  번역 언어   ".to_string(), muted)];
+        let mut spans: StyledSpanLine = vec![("  Translate to        ".to_string(), muted)];
         if editing_target {
             spans.push(("← ".to_string(), muted));
             spans.push((target_label.to_string(), primary_bold));
@@ -1740,12 +1755,17 @@ pub fn render_settings_tab_content(
     ) && languages.installed.len() <= 1
         && y < content_end_y
     {
-        let note = truncate_to_width(
-            "  다른 언어는 Windows에서 그 언어의 음성 언어팩을 받으면 나옵니다",
-            width,
-        );
-        buf.set_stringn(text_area.x, y, &note, width, muted);
-        y = y.saturating_add(1);
+        let wrap_w = width.saturating_sub(2).max(1);
+        for line in wrap_text(
+            "Other languages appear after you install their speech language pack in Windows Settings",
+            wrap_w,
+        ) {
+            if y < content_end_y {
+                let indented = format!("  {line}");
+                buf.set_stringn(text_area.x, y, &indented, width, muted);
+                y = y.saturating_add(1);
+            }
+        }
     }
 
     // Blank spacer + version / install path line: "rtt 0.3.0 · C:\...\rtt.exe"

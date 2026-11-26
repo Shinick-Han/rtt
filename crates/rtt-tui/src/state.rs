@@ -31,7 +31,7 @@ use crate::settings_ui::{
 };
 use crate::theme::Theme;
 
-/// Duration for which `"복사됨"` remains visible after copying a reply (docs/tui-plan.md 3.5).
+/// Duration for which `"Copied"` remains visible after copying a reply (docs/tui-plan.md 3.5).
 pub const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(1);
 
 /// Animation tick interval for the reply-generating spinner (R2-1).
@@ -41,10 +41,10 @@ pub const SPINNER_TICK_INTERVAL: Duration = Duration::from_millis(100);
 pub const TRASH_CONFIRM_DURATION: Duration = Duration::from_secs(3);
 
 /// Display label shown at the end of a copied reply line.
-pub const COPIED_LABEL: &str = "복사됨";
+pub const COPIED_LABEL: &str = "Copied";
 
 /// Muted status bar indicator shown when no API key is configured (`onboard-plan` U-5).
-pub const NO_API_KEY_STATUS_TEXT: &str = "키 없음";
+pub const NO_API_KEY_STATUS_TEXT: &str = "No key";
 
 /// Seek step for plain `←` / `→` in the Player screen (5 seconds, U-6).
 pub const PLAYER_SEEK_STEP_MS: i64 = 5_000;
@@ -67,14 +67,14 @@ pub enum ActiveTab {
 }
 
 impl ActiveTab {
-    /// Korean tab label rendered inside the top frame border.
+    /// English tab label rendered inside the top frame border.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Live => "실시간",
-            Self::Sessions => "세션",
-            Self::Player => "재생",
-            Self::Settings => "설정",
+            Self::Live => "Live",
+            Self::Sessions => "Sessions",
+            Self::Player => "Playback",
+            Self::Settings => "Settings",
         }
     }
 }
@@ -82,23 +82,23 @@ impl ActiveTab {
 /// Displayed work mode label shown on the right of the outer status bar (session-plan.md U-3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DisplayMode {
-    /// Captions + translation (`"번역"`).
+    /// Captions + translation (`"Translate"`).
     #[default]
     Translate,
-    /// Captions only (`"전사"`).
+    /// Captions only (`"Transcribe"`).
     Transcribe,
-    /// Audio recording only (`"녹음만"`).
+    /// Audio recording only (`"Record only"`).
     RecordOnly,
 }
 
 impl DisplayMode {
-    /// Korean mode label shown on the status bar.
+    /// English mode label shown on the status bar.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Translate => "번역",
-            Self::Transcribe => "전사",
-            Self::RecordOnly => "녹음만",
+            Self::Translate => "Translate",
+            Self::Transcribe => "Transcribe",
+            Self::RecordOnly => "Record only",
         }
     }
 }
@@ -116,7 +116,7 @@ impl From<WorkMode> for DisplayMode {
 /// Active recording indicator displayed on the left of the outer status bar (U-3, MU-3).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordingBadge {
-    /// Session display name (e.g. `"회의-1125"`).
+    /// Session display name (e.g. `"Meeting-1125"`).
     pub name: String,
     /// Elapsed recording time in milliseconds (`HH:MM:SS`).
     pub elapsed_ms: u64,
@@ -255,24 +255,6 @@ pub enum TuiAction {
     CommandAndSession(UiCommand, SessionCommand),
     /// Dispatch a [`SettingsCommand`] to [`rtt_session_core::SettingsBackend`] (`onboard-plan` U-4).
     Settings(SettingsCommand),
-}
-
-fn korean_ro(name: &str) -> &'static str {
-    let last = name.trim_end_matches(')').chars().next_back();
-    let Some(ch) = last else {
-        return "로";
-    };
-    let code = ch as u32;
-    if (0xAC00..=0xD7A3).contains(&code) {
-        let jong = (code - 0xAC00) % 28;
-        if jong == 0 || jong == 8 {
-            "로"
-        } else {
-            "으로"
-        }
-    } else {
-        "로"
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -737,13 +719,13 @@ impl TuiState {
         &self.reply_options
     }
 
-    /// Returns the index of the reply option currently showing `"복사됨"`, if any.
+    /// Returns the index of the reply option currently showing `"Copied"`, if any.
     #[must_use]
     pub fn copied_index(&self) -> Option<usize> {
         self.copied_index
     }
 
-    /// Returns the deadline when the `"복사됨"` indicator expires, if active.
+    /// Returns the deadline when the `"Copied"` indicator expires, if active.
     #[must_use]
     pub fn copied_until(&self) -> Option<Instant> {
         self.copied_until
@@ -782,7 +764,7 @@ impl TuiState {
         &mut self.throbber_state
     }
 
-    /// Returns the formatted cost text (`"오늘 $0.05"` or `"요금 미상"`, U-5).
+    /// Returns the formatted cost text (`"Today $0.05"` or `"Cost unknown"`, U-5).
     #[must_use]
     pub fn cost_text(&self) -> String {
         format_cost_line(&self.last_stats)
@@ -947,7 +929,8 @@ impl TuiState {
                 let now_same = self.is_same_language_in_translate();
                 if now_same && !prev_same {
                     self.session_alert = Some(AlertLine {
-                        text: "듣는 언어와 번역 언어가 같아 번역하지 않습니다".to_string(),
+                        text: "Caption language and target language are the same, so nothing is translated"
+                            .to_string(),
                         is_error: false,
                         is_raw: false,
                     });
@@ -1131,9 +1114,8 @@ impl TuiState {
                     CaptionLocaleState::NeedsRestart { to } => {
                         if prev_caption != self.language_status.caption {
                             let name = to.lang().label();
-                            let ro = korean_ro(name);
                             self.session_alert = Some(AlertLine {
-                                text: format!("라이브 캡션을 껐다 켜면 {name}{ro} 바뀝니다"),
+                                text: format!("Restart Live Captions to switch to {name}"),
                                 is_error: false,
                                 is_raw: false,
                             });
@@ -1144,9 +1126,8 @@ impl TuiState {
                     CaptionLocaleState::Failed { to, reason } => {
                         if prev_caption != self.language_status.caption {
                             let name = to.lang().label();
-                            let ro = korean_ro(name);
                             self.session_alert = Some(AlertLine {
-                                text: format!("{name}{ro} 바꾸지 못했습니다: {reason}"),
+                                text: format!("Could not switch to {name}: {reason}"),
                                 is_error: true,
                                 is_raw: false,
                             });
@@ -1158,7 +1139,8 @@ impl TuiState {
                         let now_same = self.is_same_language_in_translate();
                         if now_same && !prev_same {
                             self.session_alert = Some(AlertLine {
-                                text: "듣는 언어와 번역 언어가 같아 번역하지 않습니다".to_string(),
+                                text: "Caption language and target language are the same, so nothing is translated"
+                                    .to_string(),
                                 is_error: false,
                                 is_raw: false,
                             });
@@ -1412,7 +1394,7 @@ impl TuiState {
     }
 
     /// Advances active timers:
-    /// - Expires the 1-second `"복사됨"` feedback indicator when `copied_until` is reached.
+    /// - Expires the 1-second `"Copied"` feedback indicator when `copied_until` is reached.
     /// - Advances the reply spinner every [`SPINNER_TICK_INTERVAL`] **only** while reply
     ///   generation is in progress (`reply_generating == true`).
     /// - Expires the 3-second two-step session trash confirmation when `pending_trash.expires_at`
@@ -1688,7 +1670,7 @@ impl TuiState {
         self.row_meta = next_meta;
     }
 
-    /// Requests a reply suggestion (used by both keyboard `r`/`R`/`ㄱ` and global hotkey).
+    /// Requests a reply suggestion (used by keyboard `r`/`R`/Korean IME alias and global hotkey).
     ///
     /// Returns `Some(UiCommand::RequestReply)` unless a reply is already generating.
     pub fn trigger_reply_request(&self) -> Option<UiCommand> {
@@ -1770,7 +1752,7 @@ impl TuiState {
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
 
-        // Global keys (U-6): Tab / Shift+Tab, F2, F3, F4, q/Q/ㅂ.
+        // Global keys (U-6): Tab / Shift+Tab, F2, F3, F4, q/Q/Korean IME q-key alias.
         match key.code {
             KeyCode::BackTab if no_ctrl_alt => {
                 return (self.cycle_tab(false), TuiAction::None);
@@ -1808,7 +1790,9 @@ impl TuiState {
                 self.lang_alert_active = false;
                 return (false, TuiAction::Session(SessionCommand::CycleMic));
             }
+            // hangul-ok-begin: Korean IME key alias for q (B-3)
             KeyCode::Char('q' | 'Q' | 'ㅂ') if no_ctrl_alt => {
+                // hangul-ok-end
                 return (false, TuiAction::Command(UiCommand::Quit));
             }
             _ => {}
@@ -2076,7 +2060,7 @@ impl TuiState {
                             SettingsRow::TranslateModel | SettingsRow::ReplyModel => {
                                 if self.settings_status.key.is_none() {
                                     self.settings_tab.alert = Some(AlertLine {
-                                        text: "먼저 API 키를 설정해 주세요.".to_string(),
+                                        text: "Set an API key first.".to_string(),
                                         is_error: false,
                                         is_raw: false,
                                     });
@@ -2324,6 +2308,7 @@ impl TuiState {
     ) -> (bool, TuiAction) {
         let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT);
+        // hangul-ok-begin: Korean IME key aliases for Ctrl+L and r (B-3)
         if ctrl_only && matches!(key.code, KeyCode::Char('l' | 'L' | 'ㅣ')) {
             let keep_from = self.clear_live();
             return (true, TuiAction::Command(UiCommand::ClearLive { keep_from }));
@@ -2335,6 +2320,7 @@ impl TuiState {
                 (true, TuiAction::None)
             }
             KeyCode::Enter | KeyCode::Char(' ' | 'r' | 'R' | 'ㄱ') if no_ctrl_alt => {
+                // hangul-ok-end
                 if let Some(cmd) = self.trigger_reply_request() {
                     (false, TuiAction::Command(cmd))
                 } else {
@@ -2744,38 +2730,38 @@ mod tests {
             partial_translation_on: false,
             ..StatsSnapshot::default()
         }));
-        assert_eq!(st.cost_text(), "오늘 $0.12");
+        assert_eq!(st.cost_text(), "Today $0.12");
         assert_eq!(
             st.active_alert().expect("status fallback").text,
-            "중간 번역 꺼짐"
+            "Partial translation off"
         );
 
         // 4. Notice beats status fallback
-        st.apply_update(UiUpdate::Notice("설정 경고".to_string()));
-        assert_eq!(st.active_alert().expect("notice").text, "설정 경고");
+        st.apply_update(UiUpdate::Notice("Settings warning".to_string()));
+        assert_eq!(st.active_alert().expect("notice").text, "Settings warning");
 
         // 5. Source warning beats notice; Source error beats reply error
         st.apply_update(UiUpdate::Source(SourceStatus::Starting));
         assert_eq!(
             st.active_alert().expect("source starting").text,
-            "라이브 캡션 연결 중…"
+            "Connecting to Live Captions…"
         );
         assert!(!st.active_alert().expect("not error").is_error);
 
         // 6. Reply failed beats source warning
         st.apply_update(UiUpdate::Reply(ReplyState::Failed {
-            message: "최근 자막이 없습니다.".to_string(),
+            message: "No recent captions.".to_string(),
         }));
         let reply_err = st.active_alert().expect("reply err");
-        assert_eq!(reply_err.text, "오류: 최근 자막이 없습니다.");
+        assert_eq!(reply_err.text, "Error: No recent captions.");
         assert!(reply_err.is_error);
 
         // Source Unavailable beats reply error
         st.apply_update(UiUpdate::Source(SourceStatus::Unavailable {
-            reason: "없음".to_string(),
+            reason: "missing".to_string(),
         }));
         let src_err = st.active_alert().expect("src err");
-        assert!(src_err.text.contains("라이브 캡션을 사용할 수 없습니다"));
+        assert!(src_err.text.contains("Live Captions unavailable"));
         assert!(src_err.is_error);
     }
 
@@ -2984,7 +2970,7 @@ mod tests {
                 usage: Usage::default(),
             }),
             ReplyState::Failed {
-                message: "실패".to_string(),
+                message: "failed".to_string(),
             },
             ReplyState::Idle,
         ];
@@ -3150,9 +3136,9 @@ mod tests {
             st.handle_key(press(KeyCode::F(6)), t0),
             (true, TuiAction::None)
         );
-        assert_eq!(st.rename_buffer(), Some("주간 제품 회의"));
+        assert_eq!(st.rename_buffer(), Some("Weekly product meeting"));
         // Clear existing text with Backspace then type new name containing 'q'
-        for _ in 0..8 {
+        for _ in 0..22 {
             let _ = st.handle_key(press(KeyCode::Backspace), t0);
         }
         assert_eq!(st.rename_buffer(), Some(""));
@@ -3355,7 +3341,7 @@ mod tests {
         st.set_display_mode(DisplayMode::Translate);
         assert_eq!(
             st.active_alert().map(|a| a.text),
-            Some("중간 번역 꺼짐".to_string())
+            Some("Partial translation off".to_string())
         );
 
         // Transcribe and RecordOnly hide PARTIAL_OFF_TEXT when hotkey is healthy.
@@ -3368,27 +3354,27 @@ mod tests {
             );
         }
 
-        // When hotkey registration failed, non-translate modes show ONLY "단축키 등록 실패".
+        // When hotkey registration failed, non-translate modes show ONLY "Hotkey registration failed".
         st.mark_hotkey_failed();
         st.set_display_mode(DisplayMode::Translate);
         assert_eq!(
             st.active_alert().map(|a| a.text),
-            Some("단축키 등록 실패 · 중간 번역 꺼짐".to_string())
+            Some("Hotkey registration failed · Partial translation off".to_string())
         );
         for mode in [DisplayMode::Transcribe, DisplayMode::RecordOnly] {
             st.set_display_mode(mode);
             assert_eq!(
                 st.active_alert().map(|a| a.text),
-                Some("단축키 등록 실패".to_string())
+                Some("Hotkey registration failed".to_string())
             );
         }
 
         // Notice remains visible in non-translate modes as well.
-        st.apply_update(UiUpdate::Notice("테스트 안내".to_string()));
+        st.apply_update(UiUpdate::Notice("Test notice".to_string()));
         st.set_display_mode(DisplayMode::Transcribe);
         assert_eq!(
             st.active_alert().map(|a| a.text),
-            Some("테스트 안내".to_string())
+            Some("Test notice".to_string())
         );
     }
 
@@ -4073,7 +4059,10 @@ mod tests {
         };
         assert!(st.apply_session_update(SessionUpdate::Languages(same.clone())));
         let alert = st.active_alert().expect("same-language alert");
-        assert_eq!(alert.text, "듣는 언어와 번역 언어가 같아 번역하지 않습니다");
+        assert_eq!(
+            alert.text,
+            "Caption language and target language are the same, so nothing is translated"
+        );
         assert!(!alert.is_error);
 
         // Clear alert manually (e.g. F9) and re-send identical Languages update -> does NOT re-fire.
@@ -4092,7 +4081,7 @@ mod tests {
         };
         assert!(st.apply_session_update(SessionUpdate::Languages(needs_restart.clone())));
         let nr_alert = st.active_alert().expect("needs-restart alert");
-        assert_eq!(nr_alert.text, "라이브 캡션을 껐다 켜면 한국어로 바뀝니다");
+        assert_eq!(nr_alert.text, "Restart Live Captions to switch to Korean");
         assert!(!nr_alert.is_error);
 
         // Duplicate NeedsRestart does not re-fire after clearing.
@@ -4104,7 +4093,7 @@ mod tests {
         let failed = LanguageStatus {
             caption: CaptionLocaleState::Failed {
                 to: CaptionLocale::KoKr,
-                reason: "등록부 쓰기 실패".to_string(),
+                reason: "registry write failed".to_string(),
             },
             installed,
             target: Lang::En,
@@ -4113,7 +4102,7 @@ mod tests {
         let fail_alert = st.active_alert().expect("failed alert");
         assert_eq!(
             fail_alert.text,
-            "한국어로 바꾸지 못했습니다: 등록부 쓰기 실패"
+            "Could not switch to Korean: registry write failed"
         );
         assert!(fail_alert.is_error);
 
