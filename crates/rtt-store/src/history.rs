@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use rtt_core::{EntryState, LogEntry, SentenceId, Speaker, Timestamp};
+use rtt_core::{EntryState, Lang, LogEntry, SentenceId, Speaker, Timestamp};
 use serde::{Deserialize, Serialize};
 use time::{Date, Month, UtcOffset};
 
@@ -27,15 +27,18 @@ pub struct HistoryRecord {
     pub session: Option<String>,
     /// Local RFC 3339 timestamp with millisecond precision (e.g. `2026-11-24T20:45:12.345+09:00`).
     pub at: String,
-    /// Original English sentence text.
+    /// Original caption sentence text.
     pub source: String,
-    /// Korean translation text (may be empty if recorded without translation).
+    /// Translated text (may be empty if recorded without translation).
     pub translation: String,
     /// Model name used to produce `translation`.
     pub model: String,
     /// Optional speaker attribution (`None` when speaker attribution was off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<Speaker>,
+    /// Optional heard language (`None` if unknown or legacy record, E-L6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<Lang>,
 }
 
 /// Result of loading recent caption history from disk.
@@ -175,7 +178,7 @@ pub fn load_recent_history(data_dir: &Path, limit: usize) -> HistoryLoadResult {
                 translation,
                 state: EntryState::Done,
                 speaker: row.speaker,
-                lang: None,
+                lang: row.lang,
             }
         })
         .collect();
@@ -246,6 +249,7 @@ struct ParsedHistoryRow {
     source: String,
     translation: String,
     speaker: Option<Speaker>,
+    lang: Option<Lang>,
 }
 
 fn read_daily_file(
@@ -278,6 +282,7 @@ fn read_daily_file(
             source: record.source,
             translation: record.translation,
             speaker: record.speaker,
+            lang: record.lang,
         };
         if let Some(&idx) = index_by_key.get(&key) {
             rows[idx] = row;

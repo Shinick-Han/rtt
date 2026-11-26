@@ -9,17 +9,25 @@ use rtt_core::{
     CaptionEvent, CaptionLocale, CaptionSink, CaptionSource, Clock, Config, SourceStatus,
     StopToken, SystemClock,
 };
-use rtt_session_core::{CaptionLocaleSwitch, MicCaptionsState, MicCaptionsSwitch};
+use rtt_session_core::{
+    CaptionLocaleState, CaptionLocaleSwitch, MicCaptionsState, MicCaptionsSwitch,
+};
 
 use crate::controller::{ControllerError, LiveCaptionsController};
+pub use crate::locale_reg::{current_caption_locale, installed_caption_locales};
+use crate::locale_reg::{current_caption_locale_with, CaptionRegistry, Win32CaptionRegistry};
 use crate::segmenter::{Segmenter, CLOSE_SETTLE_MS};
 use crate::uia::{UiaCaptionReader, UiaError};
 
 /// Reconnect backoff schedule in seconds after `SourceStatus::Lost` (section 7.1).
 pub const RECONNECT_BACKOFF_SECS: &[u64] = &[2, 5, 10, 30];
 
+/// Maximum wait for Live Captions to restart after switching recognition language (C-L4).
+pub const LOCALE_SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
+
 const STOP_POLL_SLICE: Duration = Duration::from_millis(50);
 const MIC_RETRY_DELAY: Duration = Duration::from_secs(30);
+const LOCALE_RETRY_SLICE: Duration = Duration::from_millis(50);
 
 /// Runtime configuration for [`LiveCaptionsSource`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -377,20 +385,195 @@ impl MicOptionSync {
     }
 }
 
-/// Returns the Live Captions recognition locale configured on this machine (`lang-plan` 3.4/4.4).
-///
-/// M0 stub: returns `Some(CaptionLocale::EnUs)` until M1 implements registry reading.
-#[must_use]
-pub fn current_caption_locale() -> Option<CaptionLocale> {
-    Some(CaptionLocale::EnUs)
+#[derive(Debug, Clone, Copy)]
+struct PendingLocaleSwitch {
+    to: CaptionLocale,
+    deadline: Instant,
 }
 
-/// Returns Live Captions locales with an installed Windows speech pack (`lang-plan` 3.4/4.4).
-///
-/// M0 stub: returns `vec![CaptionLocale::EnUs]` until M1 implements package discovery.
-#[must_use]
-pub fn installed_caption_locales() -> Vec<CaptionLocale> {
-    vec![CaptionLocale::EnUs]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalePollAction {
+    None,
+    RestartForSwitch,
+}
+
+/// Manages Live Captions' recognition locale lifecycle on the source thread (C-L4..C-L7).
+struct LocaleSwitchSync {
+    switch: Arc<CaptionLocaleSwitch>,
+    registry: Arc<dyn CaptionRegistry>,
+    timeout: Duration,
+    active_locale: Option<CaptionLocale>,
+    handled_desired: Option<CaptionLocale>,
+    failed_desired: Option<CaptionLocale>,
+    pending: Option<PendingLocaleSwitch>,
+}
+
+impl LocaleSwitchSync {
+    fn new(
+        switch: Arc<CaptionLocaleSwitch>,
+        registry: Arc<dyn CaptionRegistry>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            switch,
+            registry,
+            timeout,
+            active_locale: None,
+            handled_desired: None,
+            failed_desired: None,
+            pending: None,
+        }
+    }
+
+    fn is_switching(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Checks whether a pending locale-switch restart has exceeded its timeout.
+    ///
+    /// Returns the remaining duration if still within deadline, or `None` if no switch is pending
+    /// (including when it just timed out and transitioned to [`CaptionLocaleState::Failed`]).
+    fn check_pending_remaining(&mut self) -> Option<Duration> {
+        let ps = self.pending?;
+        let remaining = ps.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            self.pending = None;
+            self.failed_desired = Some(ps.to);
+            self.switch.set_state(CaptionLocaleState::Failed {
+                to: ps.to,
+                reason: "라이브 캡션 재시작 시간이 초과되었습니다".to_string(),
+            });
+            None
+        } else {
+            Some(remaining)
+        }
+    }
+
+    fn on_connect_unavailable(&mut self, reason: &str) {
+        if let Some(ps) = self.pending.take() {
+            self.failed_desired = Some(ps.to);
+            self.switch.set_state(CaptionLocaleState::Failed {
+                to: ps.to,
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    /// Called right after `backend.connect(...)` and startup baseline settle succeed (C-L4).
+    fn on_connected(&mut self) {
+        let current = current_caption_locale_with(self.registry.as_ref());
+        self.active_locale = current;
+
+        if let Some(ps) = self.pending.take() {
+            if Instant::now() > ps.deadline {
+                self.failed_desired = Some(ps.to);
+                self.switch.set_state(CaptionLocaleState::Failed {
+                    to: ps.to,
+                    reason: "라이브 캡션 재시작 시간이 초과되었습니다".to_string(),
+                });
+            } else if current == Some(ps.to) {
+                self.failed_desired = None;
+                self.switch.set_state(CaptionLocaleState::Set(ps.to));
+            } else {
+                self.failed_desired = Some(ps.to);
+                self.switch.set_state(CaptionLocaleState::Failed {
+                    to: ps.to,
+                    reason: "변경된 언어가 등록부에 유지되지 않았습니다".to_string(),
+                });
+            }
+            return;
+        }
+
+        if self.failed_desired.is_some() && self.failed_desired == self.switch.desired() {
+            return;
+        }
+        self.failed_desired = None;
+
+        match current {
+            Some(loc) => {
+                self.switch.set_state(CaptionLocaleState::Set(loc));
+                if self.switch.desired() == Some(loc) {
+                    self.handled_desired = Some(loc);
+                }
+            }
+            None => {
+                self.switch.set_state(CaptionLocaleState::Unknown);
+            }
+        }
+    }
+
+    /// Called on each steady-state poll tick to observe desired locale changes (C-L4).
+    fn on_poll(
+        &mut self,
+        launched_by_us: bool,
+        backend: &mut dyn CaptionBackend,
+        mic_sync: &mut Option<MicOptionSync>,
+    ) -> LocalePollAction {
+        let Some(to) = self.switch.desired() else {
+            return LocalePollAction::None;
+        };
+        if self.handled_desired == Some(to) {
+            return LocalePollAction::None;
+        }
+        if self.active_locale == Some(to) {
+            self.handled_desired = Some(to);
+            self.failed_desired = None;
+            self.switch.set_state(CaptionLocaleState::Set(to));
+            return LocalePollAction::None;
+        }
+
+        self.handled_desired = Some(to);
+        if launched_by_us {
+            self.switch.set_state(CaptionLocaleState::Applying { to });
+            if let Some(ref mut sync) = mic_sync {
+                sync.on_disconnected();
+            }
+            // C-L4: Live Captions may rewrite its own value on exit; close BEFORE writing registry.
+            backend.disconnect();
+            match self.registry.write_caption_language(to.tag()) {
+                Ok(()) => {
+                    self.pending = Some(PendingLocaleSwitch {
+                        to,
+                        deadline: Instant::now() + self.timeout,
+                    });
+                    LocalePollAction::RestartForSwitch
+                }
+                Err(err) => {
+                    warn!(
+                        "failed to write CaptionLanguage registry value for {}: {err}",
+                        to.tag()
+                    );
+                    self.failed_desired = Some(to);
+                    self.switch.set_state(CaptionLocaleState::Failed {
+                        to,
+                        reason: format!("등록부 쓰기 실패: {err}"),
+                    });
+                    LocalePollAction::RestartForSwitch
+                }
+            }
+        } else {
+            // User-launched Live Captions: never close it; write registry and report NeedsRestart.
+            match self.registry.write_caption_language(to.tag()) {
+                Ok(()) => {
+                    self.failed_desired = None;
+                    self.switch
+                        .set_state(CaptionLocaleState::NeedsRestart { to });
+                }
+                Err(err) => {
+                    warn!(
+                        "failed to write CaptionLanguage registry value for {}: {err}",
+                        to.tag()
+                    );
+                    self.failed_desired = Some(to);
+                    self.switch.set_state(CaptionLocaleState::Failed {
+                        to,
+                        reason: format!("등록부 쓰기 실패: {err}"),
+                    });
+                }
+            }
+            LocalePollAction::None
+        }
+    }
 }
 
 /// Live Captions [`CaptionSource`] combining window control, UIA reading, and segmentation.
@@ -400,7 +583,9 @@ pub struct LiveCaptionsSource {
     backend_factory: Box<dyn BackendFactory>,
     mic_switch: Option<Arc<MicCaptionsSwitch>>,
     locale_switch: Option<Arc<CaptionLocaleSwitch>>,
+    registry: Arc<dyn CaptionRegistry>,
     mic_retry_interval: Duration,
+    locale_switch_timeout: Duration,
 }
 
 impl LiveCaptionsSource {
@@ -413,7 +598,9 @@ impl LiveCaptionsSource {
             backend_factory: Box::new(Win32BackendFactory),
             mic_switch: None,
             locale_switch: None,
+            registry: Arc::new(Win32CaptionRegistry),
             mic_retry_interval: MIC_RETRY_DELAY,
+            locale_switch_timeout: LOCALE_SWITCH_TIMEOUT,
         }
     }
 
@@ -446,9 +633,22 @@ impl LiveCaptionsSource {
         self
     }
 
+    /// Overrides the [`CaptionRegistry`] backend used for reading/writing `CaptionLanguage` (C-L3).
+    #[must_use]
+    pub fn with_registry(mut self, registry: Arc<dyn CaptionRegistry>) -> Self {
+        self.registry = registry;
+        self
+    }
+
     #[cfg(test)]
     fn with_mic_retry_interval(mut self, retry_interval: Duration) -> Self {
         self.mic_retry_interval = retry_interval;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_locale_switch_timeout(mut self, timeout: Duration) -> Self {
+        self.locale_switch_timeout = timeout;
         self
     }
 
@@ -471,7 +671,9 @@ impl LiveCaptionsSource {
             backend_factory: Box::new(ReadyBackend(backend)),
             mic_switch: None,
             locale_switch: None,
+            registry: Arc::new(Win32CaptionRegistry),
             mic_retry_interval: MIC_RETRY_DELAY,
+            locale_switch_timeout: LOCALE_SWITCH_TIMEOUT,
         }
     }
 }
@@ -483,11 +685,15 @@ impl CaptionSource for LiveCaptionsSource {
             clock,
             backend_factory,
             mic_switch,
-            locale_switch: _locale_switch,
+            locale_switch,
+            registry,
             mic_retry_interval,
+            locale_switch_timeout,
         } = *self;
         let mut backend = backend_factory.create();
         let mut mic_sync = mic_switch.map(|sw| MicOptionSync::new(sw, mic_retry_interval));
+        let mut locale_sync =
+            locale_switch.map(|sw| LocaleSwitchSync::new(sw, registry, locale_switch_timeout));
 
         sink(CaptionEvent::Status(SourceStatus::Starting));
 
@@ -497,7 +703,16 @@ impl CaptionSource for LiveCaptionsSource {
         let poll_interval = Duration::from_millis(config.poll_interval_ms.max(1));
 
         while !stop.is_stopped() {
-            match backend.connect(config.startup_timeout, config.hide_live_captions, &stop) {
+            let connect_timeout = match locale_sync
+                .as_mut()
+                .and_then(LocaleSwitchSync::check_pending_remaining)
+            {
+                Some(rem) => config.startup_timeout.min(rem),
+                None => config.startup_timeout,
+            };
+
+            let mut immediate_reconnect = false;
+            match backend.connect(connect_timeout, config.hide_live_captions, &stop) {
                 Ok(connected) => {
                     backoff_idx = 0;
 
@@ -523,6 +738,11 @@ impl CaptionSource for LiveCaptionsSource {
                         ever_connected = true;
                     }
 
+                    // C-L4: Record applied locale state on connect / locale-switch reconnect.
+                    if let Some(ref mut lsync) = locale_sync {
+                        lsync.on_connected();
+                    }
+
                     info!(
                         "LiveCaptionsSource ready (launched_by_us={}, baseline_len={})",
                         connected.launched_by_us,
@@ -530,7 +750,7 @@ impl CaptionSource for LiveCaptionsSource {
                     );
                     sink(CaptionEvent::Status(SourceStatus::Ready));
 
-                    // CAP-2: Apply requested microphone option right after connect / reconnect.
+                    // CAP-2 / C-L6: Apply requested microphone option right after connect / reconnect.
                     if let Some(ref mut sync) = mic_sync {
                         sync.on_connected(backend.as_mut());
                     }
@@ -538,6 +758,17 @@ impl CaptionSource for LiveCaptionsSource {
                     // Steady-state polling loop.
                     let mut next_tick = Instant::now();
                     while !stop.is_stopped() {
+                        if let Some(ref mut lsync) = locale_sync {
+                            if lsync.on_poll(
+                                connected.launched_by_us,
+                                backend.as_mut(),
+                                &mut mic_sync,
+                            ) == LocalePollAction::RestartForSwitch
+                            {
+                                immediate_reconnect = true;
+                                break;
+                            }
+                        }
                         if let Some(ref mut sync) = mic_sync {
                             sync.on_poll(backend.as_mut());
                         }
@@ -579,6 +810,9 @@ impl CaptionSource for LiveCaptionsSource {
                 }
                 Err(ConnectError::Unavailable(reason)) => {
                     warn!("Live Captions unavailable: {reason}");
+                    if let Some(ref mut lsync) = locale_sync {
+                        lsync.on_connect_unavailable(&reason);
+                    }
                     sink(CaptionEvent::Status(SourceStatus::Unavailable { reason }));
                     break;
                 }
@@ -588,12 +822,28 @@ impl CaptionSource for LiveCaptionsSource {
                 Err(ConnectError::Transient(reason)) => {
                     warn!("Live Captions connection attempt failed: {reason}");
                     backend.disconnect();
-                    sink(CaptionEvent::Status(SourceStatus::Lost { reason }));
+                    let still_switching = locale_sync
+                        .as_mut()
+                        .and_then(LocaleSwitchSync::check_pending_remaining);
+                    if let Some(rem) = still_switching {
+                        sleep_with_stop(LOCALE_RETRY_SLICE.min(rem), &stop);
+                        immediate_reconnect = true;
+                    } else {
+                        sink(CaptionEvent::Status(SourceStatus::Lost { reason }));
+                    }
                 }
             }
 
             if stop.is_stopped() {
                 break;
+            }
+
+            if immediate_reconnect
+                || locale_sync
+                    .as_ref()
+                    .is_some_and(LocaleSwitchSync::is_switching)
+            {
+                continue;
             }
 
             let delay = next_backoff_delay(&config.reconnect_backoff, &mut backoff_idx);
@@ -1377,5 +1627,515 @@ mod tests {
         handle.join().unwrap();
         // Since applied_on is false, shutdown must not attempt restore.
         assert_eq!(*counters.set_mic_calls.lock().unwrap(), vec![true, true]);
+    }
+
+    struct TracingRegistry {
+        current: Mutex<Option<String>>,
+        fail_write: bool,
+        trace: Arc<Mutex<Vec<String>>>,
+        switch: Arc<CaptionLocaleSwitch>,
+    }
+
+    impl CaptionRegistry for TracingRegistry {
+        fn read_caption_language(&self) -> Result<Option<String>, String> {
+            Ok(self.current.lock().unwrap().clone())
+        }
+
+        fn write_caption_language(&self, tag: &str) -> Result<(), String> {
+            let state = self.switch.state();
+            self.trace
+                .lock()
+                .unwrap()
+                .push(format!("write:{tag}:{state:?}"));
+            if self.fail_write {
+                return Err("simulated write error".to_string());
+            }
+            *self.current.lock().unwrap() = Some(tag.to_string());
+            Ok(())
+        }
+
+        fn list_speech_package_keys(&self) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct TracingLocaleBackend {
+        connects: VecDeque<Result<ConnectedSnapshot, ConnectError>>,
+        reads: VecDeque<Result<String, String>>,
+        default_text: String,
+        connect_count: Arc<AtomicUsize>,
+        disconnect_count: Arc<AtomicUsize>,
+        trace: Arc<Mutex<Vec<String>>>,
+        switch: Arc<CaptionLocaleSwitch>,
+        mic_enabled: bool,
+    }
+
+    impl CaptionBackend for TracingLocaleBackend {
+        fn connect(
+            &mut self,
+            _timeout: Duration,
+            _hide: bool,
+            stop: &StopToken,
+        ) -> Result<ConnectedSnapshot, ConnectError> {
+            if stop.is_stopped() {
+                return Err(ConnectError::Stopped);
+            }
+            let n = self.connect_count.fetch_add(1, Ordering::SeqCst) + 1;
+            self.trace.lock().unwrap().push(format!("connect:{n}"));
+            self.connects
+                .pop_front()
+                .unwrap_or_else(|| Err(ConnectError::Transient("no more connects".to_string())))
+        }
+
+        fn read_text(&mut self) -> Result<String, String> {
+            if let Some(next) = self.reads.pop_front() {
+                next
+            } else {
+                Ok(self.default_text.clone())
+            }
+        }
+
+        fn disconnect(&mut self) {
+            self.disconnect_count.fetch_add(1, Ordering::SeqCst);
+            let state = self.switch.state();
+            self.trace
+                .lock()
+                .unwrap()
+                .push(format!("disconnect:{state:?}"));
+        }
+
+        fn include_microphone(&self) -> Result<bool, String> {
+            Ok(self.mic_enabled)
+        }
+
+        fn set_include_microphone(&mut self, on: bool) -> Result<(), String> {
+            self.mic_enabled = on;
+            self.trace.lock().unwrap().push(format!("set_mic:{on}"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn c_t3_rtt_launched_switch_follows_applying_close_write_relaunch_set_and_reapplies_mic() {
+        let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+        let locale_switch = Arc::new(CaptionLocaleSwitch::new(CaptionLocaleState::Unknown));
+        let mic_switch = Arc::new(MicCaptionsSwitch::new());
+        mic_switch.set_desired(true);
+
+        let reg = Arc::new(TracingRegistry {
+            current: Mutex::new(Some("en-US".to_string())),
+            fail_write: false,
+            trace: Arc::clone(&trace),
+            switch: Arc::clone(&locale_switch),
+        });
+        let connect_count = Arc::new(AtomicUsize::new(0));
+        let disconnect_count = Arc::new(AtomicUsize::new(0));
+        let backend = TracingLocaleBackend {
+            connects: VecDeque::from([
+                Ok(ConnectedSnapshot {
+                    initial_text: String::new(),
+                    launched_by_us: true,
+                }),
+                Ok(ConnectedSnapshot {
+                    initial_text: String::new(),
+                    launched_by_us: true,
+                }),
+            ]),
+            reads: VecDeque::new(),
+            default_text: String::new(),
+            connect_count: Arc::clone(&connect_count),
+            disconnect_count: Arc::clone(&disconnect_count),
+            trace: Arc::clone(&trace),
+            switch: Arc::clone(&locale_switch),
+            mic_enabled: false,
+        };
+
+        let cfg = LiveCaptionsConfig {
+            poll_interval_ms: 10,
+            baseline_settle_timeout: Duration::ZERO,
+            reconnect_backoff: vec![Duration::from_secs(30)],
+            ..LiveCaptionsConfig::default()
+        };
+        let source = LiveCaptionsSource::with_backend(cfg, Arc::new(SystemClock), backend)
+            .with_mic_switch(Arc::clone(&mic_switch))
+            .with_locale_switch(Arc::clone(&locale_switch))
+            .with_registry(reg);
+
+        let stop = StopToken::new();
+        let stop_clone = stop.clone();
+        let handle = thread::spawn(move || {
+            Box::new(source).run(Box::new(|_| {}), stop_clone);
+        });
+
+        assert!(wait_for(Duration::from_secs(2), || {
+            locale_switch.state() == CaptionLocaleState::Set(CaptionLocale::EnUs)
+                && mic_switch.state() == MicCaptionsState::On
+        }));
+
+        locale_switch.request(CaptionLocale::KoKr);
+
+        assert!(wait_for(Duration::from_secs(2), || {
+            connect_count.load(Ordering::SeqCst) >= 2
+                && locale_switch.state() == CaptionLocaleState::Set(CaptionLocale::KoKr)
+                && mic_switch.state() == MicCaptionsState::On
+        }));
+
+        stop.stop();
+        handle.join().unwrap();
+
+        let recorded = trace.lock().unwrap().clone();
+        let disc_idx = recorded
+            .iter()
+            .position(|s| s == "disconnect:Applying { to: KoKr }")
+            .expect("disconnect must happen while state is Applying(KoKr)");
+        let write_idx = recorded
+            .iter()
+            .position(|s| s == "write:ko-KR:Applying { to: KoKr }")
+            .expect("registry write must happen while state is Applying(KoKr)");
+        let connect2_idx = recorded
+            .iter()
+            .position(|s| s == "connect:2")
+            .expect("second connect must happen");
+        let mic2_idx = recorded
+            .iter()
+            .enumerate()
+            .skip(connect2_idx + 1)
+            .find_map(|(i, s)| (s == "set_mic:true").then_some(i))
+            .expect("mic option must be re-enabled after reconnect (C-L6)");
+
+        assert!(
+            disc_idx < write_idx,
+            "C-L4 violated: must close BEFORE writing registry: {recorded:?}"
+        );
+        assert!(
+            write_idx < connect2_idx,
+            "C-L4 violated: must write registry BEFORE relaunching: {recorded:?}"
+        );
+        assert!(
+            connect2_idx < mic2_idx,
+            "C-L6 violated: must re-enable mic AFTER relaunch: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn c_t4_user_launched_switch_writes_registry_and_sets_needs_restart_without_closing() {
+        let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+        let locale_switch = Arc::new(CaptionLocaleSwitch::new(CaptionLocaleState::Unknown));
+        let reg = Arc::new(TracingRegistry {
+            current: Mutex::new(Some("en-US".to_string())),
+            fail_write: false,
+            trace: Arc::clone(&trace),
+            switch: Arc::clone(&locale_switch),
+        });
+        let connect_count = Arc::new(AtomicUsize::new(0));
+        let disconnect_count = Arc::new(AtomicUsize::new(0));
+        let backend = TracingLocaleBackend {
+            connects: VecDeque::from([Ok(ConnectedSnapshot {
+                initial_text: String::new(),
+                launched_by_us: false,
+            })]),
+            reads: VecDeque::new(),
+            default_text: "Still reading captions.".to_string(),
+            connect_count: Arc::clone(&connect_count),
+            disconnect_count: Arc::clone(&disconnect_count),
+            trace: Arc::clone(&trace),
+            switch: Arc::clone(&locale_switch),
+            mic_enabled: false,
+        };
+
+        let cfg = LiveCaptionsConfig {
+            poll_interval_ms: 10,
+            baseline_settle_timeout: Duration::ZERO,
+            close_settle_ms: 0,
+            ..LiveCaptionsConfig::default()
+        };
+        let source = LiveCaptionsSource::with_backend(cfg, Arc::new(SystemClock), backend)
+            .with_locale_switch(Arc::clone(&locale_switch))
+            .with_registry(Arc::clone(&reg) as Arc<dyn CaptionRegistry>);
+
+        let sentences = Arc::new(AtomicUsize::new(0));
+        let sentences_sink = Arc::clone(&sentences);
+        let stop = StopToken::new();
+        let stop_clone = stop.clone();
+        let handle = thread::spawn(move || {
+            Box::new(source).run(
+                Box::new(move |ev| {
+                    if matches!(ev, CaptionEvent::Sentence(_)) {
+                        sentences_sink.fetch_add(1, Ordering::SeqCst);
+                    }
+                }),
+                stop_clone,
+            );
+        });
+
+        assert!(wait_for(Duration::from_secs(2), || {
+            locale_switch.state() == CaptionLocaleState::Set(CaptionLocale::EnUs)
+        }));
+
+        locale_switch.request(CaptionLocale::KoKr);
+
+        assert!(wait_for(Duration::from_secs(2), || {
+            locale_switch.state() == CaptionLocaleState::NeedsRestart {
+                to: CaptionLocale::KoKr,
+            }
+        }));
+        assert_eq!(disconnect_count.load(Ordering::SeqCst), 0);
+        assert_eq!(connect_count.load(Ordering::SeqCst), 1);
+        assert_eq!(reg.current.lock().unwrap().as_deref(), Some("ko-KR"));
+        assert!(wait_for(Duration::from_secs(1), || {
+            sentences.load(Ordering::SeqCst) >= 1
+        }));
+
+        stop.stop();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn c_t5_write_failure_and_timeout_transition_to_failed() {
+        // Subcase A: registry write failure sets Failed and preserves it across reconnect.
+        {
+            let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+            let locale_switch = Arc::new(CaptionLocaleSwitch::new(CaptionLocaleState::Unknown));
+            let reg = Arc::new(TracingRegistry {
+                current: Mutex::new(Some("en-US".to_string())),
+                fail_write: true,
+                trace: Arc::clone(&trace),
+                switch: Arc::clone(&locale_switch),
+            });
+            let connect_count = Arc::new(AtomicUsize::new(0));
+            let disconnect_count = Arc::new(AtomicUsize::new(0));
+            let backend = TracingLocaleBackend {
+                connects: VecDeque::from([
+                    Ok(ConnectedSnapshot {
+                        initial_text: String::new(),
+                        launched_by_us: true,
+                    }),
+                    Ok(ConnectedSnapshot {
+                        initial_text: String::new(),
+                        launched_by_us: true,
+                    }),
+                ]),
+                reads: VecDeque::new(),
+                default_text: String::new(),
+                connect_count: Arc::clone(&connect_count),
+                disconnect_count,
+                trace,
+                switch: Arc::clone(&locale_switch),
+                mic_enabled: false,
+            };
+            let cfg = LiveCaptionsConfig {
+                poll_interval_ms: 10,
+                baseline_settle_timeout: Duration::ZERO,
+                ..LiveCaptionsConfig::default()
+            };
+            let source = LiveCaptionsSource::with_backend(cfg, Arc::new(SystemClock), backend)
+                .with_locale_switch(Arc::clone(&locale_switch))
+                .with_registry(reg);
+            let stop = StopToken::new();
+            let stop_clone = stop.clone();
+            let handle = thread::spawn(move || {
+                Box::new(source).run(Box::new(|_| {}), stop_clone);
+            });
+
+            assert!(wait_for(Duration::from_secs(2), || {
+                locale_switch.state() == CaptionLocaleState::Set(CaptionLocale::EnUs)
+            }));
+            locale_switch.request(CaptionLocale::KoKr);
+
+            assert!(wait_for(Duration::from_secs(2), || {
+                connect_count.load(Ordering::SeqCst) >= 2
+                    && matches!(
+                        locale_switch.state(),
+                        CaptionLocaleState::Failed {
+                            to: CaptionLocale::KoKr,
+                            ..
+                        }
+                    )
+            }));
+            stop.stop();
+            handle.join().unwrap();
+        }
+
+        // Subcase B: reconnect timeout (> locale_switch_timeout) sets Failed.
+        {
+            let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+            let locale_switch = Arc::new(CaptionLocaleSwitch::new(CaptionLocaleState::Unknown));
+            let reg = Arc::new(TracingRegistry {
+                current: Mutex::new(Some("en-US".to_string())),
+                fail_write: false,
+                trace: Arc::clone(&trace),
+                switch: Arc::clone(&locale_switch),
+            });
+            let backend = TracingLocaleBackend {
+                connects: VecDeque::from([Ok(ConnectedSnapshot {
+                    initial_text: String::new(),
+                    launched_by_us: true,
+                })]),
+                reads: VecDeque::new(),
+                default_text: String::new(),
+                connect_count: Arc::new(AtomicUsize::new(0)),
+                disconnect_count: Arc::new(AtomicUsize::new(0)),
+                trace,
+                switch: Arc::clone(&locale_switch),
+                mic_enabled: false,
+            };
+            let cfg = LiveCaptionsConfig {
+                poll_interval_ms: 10,
+                baseline_settle_timeout: Duration::ZERO,
+                reconnect_backoff: vec![Duration::from_millis(20)],
+                ..LiveCaptionsConfig::default()
+            };
+            let source = LiveCaptionsSource::with_backend(cfg, Arc::new(SystemClock), backend)
+                .with_locale_switch(Arc::clone(&locale_switch))
+                .with_registry(reg)
+                .with_locale_switch_timeout(Duration::from_millis(80));
+            let stop = StopToken::new();
+            let stop_clone = stop.clone();
+            let handle = thread::spawn(move || {
+                Box::new(source).run(Box::new(|_| {}), stop_clone);
+            });
+
+            assert!(wait_for(Duration::from_secs(2), || {
+                locale_switch.state() == CaptionLocaleState::Set(CaptionLocale::EnUs)
+            }));
+            locale_switch.request(CaptionLocale::KoKr);
+
+            assert!(wait_for(Duration::from_secs(2), || {
+                matches!(
+                    locale_switch.state(),
+                    CaptionLocaleState::Failed {
+                        to: CaptionLocale::KoKr,
+                        ..
+                    }
+                )
+            }));
+            stop.stop();
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn c_t6_restart_baseline_suppresses_leftover_line_after_locale_switch() {
+        struct SwitchBaselineBackend {
+            connects: VecDeque<Result<ConnectedSnapshot, ConnectError>>,
+            phase: usize,
+            reads_by_phase: [VecDeque<String>; 2],
+            connect_count: Arc<AtomicUsize>,
+        }
+
+        impl CaptionBackend for SwitchBaselineBackend {
+            fn connect(
+                &mut self,
+                _timeout: Duration,
+                _hide: bool,
+                stop: &StopToken,
+            ) -> Result<ConnectedSnapshot, ConnectError> {
+                if stop.is_stopped() {
+                    return Err(ConnectError::Stopped);
+                }
+                let n = self.connect_count.fetch_add(1, Ordering::SeqCst);
+                self.phase = n.min(1);
+                self.connects
+                    .pop_front()
+                    .unwrap_or(Err(ConnectError::Stopped))
+            }
+
+            fn read_text(&mut self) -> Result<String, String> {
+                let q = &mut self.reads_by_phase[self.phase];
+                if q.len() > 1 {
+                    Ok(q.pop_front().unwrap())
+                } else {
+                    Ok(q.front().cloned().unwrap_or_default())
+                }
+            }
+
+            fn disconnect(&mut self) {}
+        }
+
+        let locale_switch = Arc::new(CaptionLocaleSwitch::new(CaptionLocaleState::Unknown));
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let reg = Arc::new(TracingRegistry {
+            current: Mutex::new(Some("en-US".to_string())),
+            fail_write: false,
+            trace,
+            switch: Arc::clone(&locale_switch),
+        });
+        let connect_count = Arc::new(AtomicUsize::new(0));
+        let backend = SwitchBaselineBackend {
+            connects: VecDeque::from([
+                Ok(ConnectedSnapshot {
+                    initial_text: String::new(),
+                    launched_by_us: true,
+                }),
+                Ok(ConnectedSnapshot {
+                    initial_text: "Previous line before switch.".to_string(),
+                    launched_by_us: true,
+                }),
+            ]),
+            phase: 0,
+            reads_by_phase: [
+                VecDeque::from(["Previous line before switch.".to_string()]),
+                VecDeque::from([
+                    "Previous line before switch.".to_string(),
+                    "Previous line before switch. Brand new line after switch.".to_string(),
+                ]),
+            ],
+            connect_count: Arc::clone(&connect_count),
+        };
+
+        let cfg = LiveCaptionsConfig {
+            poll_interval_ms: 10,
+            baseline_settle_timeout: Duration::ZERO,
+            close_settle_ms: 0,
+            ..LiveCaptionsConfig::default()
+        };
+        let source = LiveCaptionsSource::with_backend(cfg, Arc::new(ManualClock::from_millis(100)), backend)
+            .with_locale_switch(Arc::clone(&locale_switch))
+            .with_registry(reg);
+
+        let emitted = Arc::new(Mutex::new(Vec::<rtt_core::SentenceUpdate>::new()));
+        let emitted_sink = Arc::clone(&emitted);
+        let stop = StopToken::new();
+        let stop_clone = stop.clone();
+        let handle = thread::spawn(move || {
+            Box::new(source).run(
+                Box::new(move |ev| {
+                    if let CaptionEvent::Sentence(u) = ev {
+                        emitted_sink.lock().unwrap().push(u);
+                    }
+                }),
+                stop_clone,
+            );
+        });
+
+        assert!(wait_for(Duration::from_secs(2), || {
+            emitted.lock().unwrap().len() >= 1
+                && locale_switch.state() == CaptionLocaleState::Set(CaptionLocale::EnUs)
+        }));
+
+        locale_switch.request(CaptionLocale::KoKr);
+
+        assert!(wait_for(Duration::from_secs(2), || {
+            connect_count.load(Ordering::SeqCst) >= 2
+                && locale_switch.state() == CaptionLocaleState::Set(CaptionLocale::KoKr)
+                && emitted.lock().unwrap().len() >= 2
+        }));
+
+        stop.stop();
+        handle.join().unwrap();
+
+        let texts: Vec<String> = emitted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|u| u.text.clone())
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Previous line before switch.".to_string(),
+                "Brand new line after switch.".to_string(),
+            ]
+        );
     }
 }

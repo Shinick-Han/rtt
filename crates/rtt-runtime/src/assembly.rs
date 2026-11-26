@@ -267,13 +267,18 @@ fn run_caption_gate_loop(
                         run_id_offset,
                         Arc::clone(&max_emitted_id),
                     );
+                    if active.is_some() {
+                        gate.set_source_running(true);
+                    }
                 }
             }
             GateAction::Stop => {
                 if let Some(running) = active.take() {
                     let (exit, remaining_open) = running.stop_and_join();
+                    gate.set_source_running(false);
                     if !global_stop.is_stopped() {
                         close_remaining_open_sentences(&shared_caption_sink, remaining_open);
+                        gate.apply_pending_locale_if_offline();
                     }
                     log::info!(
                         target: "rtt_app::captions",
@@ -287,6 +292,7 @@ fn run_caption_gate_loop(
 
     if let Some(running) = active.take() {
         let (exit, _remaining_open) = running.stop_and_join();
+        gate.set_source_running(false);
         log::info!(
             target: "rtt_app::captions",
             "gated caption source joined on shutdown (exit={:?})",

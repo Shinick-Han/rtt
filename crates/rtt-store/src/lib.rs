@@ -12,7 +12,7 @@ pub mod usage;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use rtt_core::{SentenceId, Speaker, Timestamp};
+use rtt_core::{Lang, SentenceId, Speaker, Timestamp};
 use thiserror::Error;
 use time::format_description::well_known::Rfc3339;
 use time::{Date, OffsetDateTime};
@@ -207,6 +207,22 @@ impl DataStore {
         model: impl Into<String>,
         speaker: Option<Speaker>,
     ) -> Result<(), StoreError> {
+        self.append_history_with_meta(id, at, source, translation, model, speaker, None)
+    }
+
+    /// Appends one closed sentence record to `history/YYYY-MM-DD.jsonl` with optional speaker
+    /// and heard language (SP-8, E-L6).
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_history_with_meta(
+        &self,
+        id: SentenceId,
+        at: Timestamp,
+        source: impl Into<String>,
+        translation: impl Into<String>,
+        model: impl Into<String>,
+        speaker: Option<Speaker>,
+        lang: Option<Lang>,
+    ) -> Result<(), StoreError> {
         let record = HistoryRecord {
             id: id.0,
             session: Some(self.session_id.clone()),
@@ -215,6 +231,7 @@ impl DataStore {
             translation: translation.into(),
             model: model.into(),
             speaker,
+            lang,
         };
         append_history(&self.data_dir, &record, at, self.utc_offset)
     }

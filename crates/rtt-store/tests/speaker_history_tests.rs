@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rtt_core::{SentenceId, Speaker};
+use rtt_core::{Lang, SentenceId, Speaker};
 use rtt_store::{load_recent_history, parse_rfc3339_timestamp, DataStore};
 use time::UtcOffset;
 
@@ -100,4 +100,55 @@ fn sp8_history_roundtrips_speaker_and_omits_key_when_none() {
     assert_eq!(loaded.entries[2].speaker, Some(Speaker::Me));
     assert_eq!(loaded.entries[2].translation, None);
     assert_eq!(loaded.entries[3].speaker, Some(Speaker::Unknown));
+}
+
+#[test]
+fn e_t7_store_roundtrips_lang_and_reads_legacy_lines_without_lang() {
+    let dir = TempDir::new("e-t7-lang");
+    let base = parse_rfc3339_timestamp("2026-11-26T11:00:00.000+09:00").expect("ts");
+    let hist_dir = dir.path().join("history");
+    fs::create_dir_all(&hist_dir).expect("mkdir");
+    fs::write(
+        hist_dir.join("2026-11-26.jsonl"),
+        "{\"id\":1,\"session\":\"old\",\"at\":\"2026-11-26T10:59:00.000+09:00\",\"source\":\"Old.\",\"translation\":\"옛날.\",\"model\":\"m\"}\n",
+    )
+    .expect("write legacy");
+
+    let store = DataStore::with_offset(dir.path(), "sess-lang", kst());
+    store
+        .append_history_with_meta(
+            SentenceId(1),
+            base,
+            "No lang.",
+            "언어 없음.",
+            "m",
+            None,
+            None,
+        )
+        .expect("append none");
+    store
+        .append_history_with_meta(
+            SentenceId(2),
+            base.add_ms(1_000),
+            "Simplified Chinese.",
+            "중국어.",
+            "m",
+            Some(Speaker::Them),
+            Some(Lang::ZhHans),
+        )
+        .expect("append zh-Hans");
+
+    let raw = fs::read_to_string(hist_dir.join("2026-11-26.jsonl")).expect("read jsonl");
+    let lines: Vec<&str> = raw.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert!(!lines[1].contains("\"lang\""), "None lang must be omitted");
+    assert!(lines[2].contains("\"lang\":\"zh-Hans\""));
+
+    let loaded = load_recent_history(dir.path(), 10);
+    assert!(loaded.notices.is_empty());
+    assert_eq!(loaded.entries.len(), 3);
+    assert_eq!(loaded.entries[0].lang, None);
+    assert_eq!(loaded.entries[1].lang, None);
+    assert_eq!(loaded.entries[2].lang, Some(Lang::ZhHans));
+    assert_eq!(loaded.entries[2].speaker, Some(Speaker::Them));
 }
