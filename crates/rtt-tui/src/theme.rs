@@ -278,7 +278,7 @@ where
             choice = ThemeChoice::parse(val)?;
         } else if !allow_other_flags {
             return Err(format!(
-                "알 수 없는 인자: {s} (사용법: rtt-tui [--theme auto|dark|light|plain])"
+                "알 수 없는 인자: {s} (사용법: rtt [--theme auto|dark|light|plain])"
             ));
         }
     }

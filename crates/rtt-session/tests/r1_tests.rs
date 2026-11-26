@@ -68,6 +68,7 @@ fn entry_upsert(
         translation: translation.map(ToOwned::to_owned),
         state,
         speaker: None,
+        lang: None,
     })
 }
 
@@ -602,6 +603,7 @@ fn r1_7_unknown_duration_flac_part_followed_by_part_2_keeps_monotonic_position_a
                 source: "Line in part 1".to_string(),
                 translation: None,
                 speaker: None,
+                lang: None,
             },
         )
         .unwrap();
@@ -619,6 +621,7 @@ fn r1_7_unknown_duration_flac_part_followed_by_part_2_keeps_monotonic_position_a
                 source: "Line in part 2".to_string(),
                 translation: None,
                 speaker: None,
+                lang: None,
             },
         )
         .unwrap();
@@ -727,6 +730,7 @@ fn r1_8_jsonl_skips_invalid_utf8_byte_line_and_reads_valid_lines() {
         source: "Before bad utf8".to_string(),
         translation: None,
         speaker: None,
+        lang: None,
     };
     let l2 = TranscriptLine {
         sentence: 2,
@@ -739,6 +743,7 @@ fn r1_8_jsonl_skips_invalid_utf8_byte_line_and_reads_valid_lines() {
         source: "After bad utf8".to_string(),
         translation: Some("손상 뒤 정상 줄".to_string()),
         speaker: None,
+        lang: None,
     };
 
     let mut raw = Vec::new();

@@ -31,5 +31,8 @@ pub use snapshot::{
     format_snapshots_jsonl, load_snapshots_file, parse_snapshots_jsonl, SnapshotIoError,
     SnapshotRecord,
 };
-pub use source::{LiveCaptionsConfig, LiveCaptionsSource, RECONNECT_BACKOFF_SECS};
+pub use source::{
+    current_caption_locale, installed_caption_locales, LiveCaptionsConfig, LiveCaptionsSource,
+    RECONNECT_BACKOFF_SECS,
+};
 pub use uia::{UiaCaptionReader, UiaError, CAPTIONS_AUTOMATION_ID, READY_AUTOMATION_ID};

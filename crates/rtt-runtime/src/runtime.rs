@@ -140,8 +140,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use rtt_core::{
-        CancelToken, Config, EntryState, LlmError, LogEntry, Phase, SentenceId, SentenceUpdate,
-        SourceStatus, Timestamp, TranslateRequest, Translator, UiUpdate,
+        CancelToken, Config, EntryState, Lang, LlmError, LogEntry, Phase, SentenceId,
+        SentenceUpdate, SourceStatus, Timestamp, TranslateRequest, Translator, UiUpdate,
     };
     use rtt_llm::KeySource;
     use rtt_testkit::{FakeTranslator, RecordingUiSink, ReplayMode, ReplayRecord, ReplaySource};
@@ -189,6 +189,8 @@ mod tests {
                             id: update.id,
                             text: update.text.clone(),
                             context: Vec::new(),
+                            source: Some(Lang::En),
+                            target: Lang::Ko,
                         };
                         let translation = translator_worker
                             .translate(&req, &cancel)
@@ -201,6 +203,7 @@ mod tests {
                             translation,
                             state: EntryState::Done,
                             speaker: None,
+                            lang: None,
                         }));
                     }
                 }
@@ -323,6 +326,8 @@ mod tests {
                                     id: update.id,
                                     text: update.text.clone(),
                                     context: Vec::new(),
+                                    source: Some(Lang::En),
+                                    target: Lang::Ko,
                                 },
                                 &cancel,
                             )
@@ -337,6 +342,8 @@ mod tests {
                                     id: update.id,
                                     text: update.text.clone(),
                                     context: Vec::new(),
+                                    source: Some(Lang::En),
+                                    target: Lang::Ko,
                                 },
                                 &cancel,
                             )
@@ -352,6 +359,7 @@ mod tests {
                         translation,
                         state: EntryState::Open,
                         speaker: None,
+                        lang: None,
                     }));
                 }
             }

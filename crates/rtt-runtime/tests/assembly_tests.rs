@@ -1,9 +1,9 @@
-//! End-to-end M2 assembly integration tests wiring real `rtt-store`, `rtt-pipeline`,
-//! `rtt-llm` (`KeySource::Missing`), `rtt-app` supervision, and `rtt-testkit` fakes.
+//! End-to-end gated assembly integration tests wiring real `rtt-store`, `rtt-pipeline`,
+//! `rtt-llm` (`KeySource::Missing`), `rtt-runtime` supervision, and `rtt-testkit` fakes.
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rtt_core::{
@@ -13,7 +13,8 @@ use rtt_core::{
 use rtt_llm::{KeySource, OpenAiClient};
 use rtt_runtime::assembly::{AssembledRuntime, AssemblyConfig};
 use rtt_runtime::panic_guard::ThreadExit;
-use rtt_store::{load_config, load_usage, UtcOffset, HISTORY_ID_BASE};
+use rtt_runtime::SharedEngineGate;
+use rtt_store::{load_config, load_recent_history, load_usage, UtcOffset, HISTORY_ID_BASE};
 use rtt_testkit::{
     FakeReplySuggester, FakeTranslator, ManualClock, RecordingUiSink, ReplayMode, ReplayRecord,
     ReplaySource,
@@ -39,6 +40,20 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(10));
     }
     pred()
+}
+
+fn once_replay_factory(
+    records: Vec<ReplayRecord>,
+) -> Box<dyn Fn() -> Box<dyn CaptionSource> + Send> {
+    let slot = Arc::new(Mutex::new(Some(records)));
+    Box::new(move || {
+        let batch = slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .unwrap_or_default();
+        Box::new(ReplaySource::new(batch, ReplayMode::Immediate))
+    })
 }
 
 struct PanickingCaptionSource;
@@ -101,7 +116,7 @@ fn full_assembly_persists_history_and_usage_and_reloads_with_synthetic_ids() {
     let suggester = Arc::new(FakeReplySuggester::new());
     let ui = Arc::new(RecordingUiSink::new());
 
-    let (runtime, cmd_sink) = AssembledRuntime::start(
+    let (runtime, cmd_sink) = AssembledRuntime::start_gated(
         AssemblyConfig {
             data_dir: data_dir.clone(),
             config: loaded.config,
@@ -113,8 +128,9 @@ fn full_assembly_persists_history_and_usage_and_reloads_with_synthetic_ids() {
             utc_offset: kst,
             session_id: Some("session-1".to_string()),
         },
-        Box::new(ReplaySource::new(records, ReplayMode::Immediate)),
+        once_replay_factory(records),
         ui.clone(),
+        Arc::new(SharedEngineGate::default()),
     )
     .expect("start assembled runtime");
 
@@ -155,10 +171,20 @@ fn full_assembly_persists_history_and_usage_and_reloads_with_synthetic_ids() {
     let today_cost = saved_usage.days.get("2026-11-24").copied().unwrap_or(0.0);
     assert!(today_cost > 0.0, "expected persisted usage > 0");
 
-    // Session 2: restart against the same data_dir and verify HistoryLoaded uses HISTORY_ID_BASE.
+    // Verify persisted history on disk loads with synthetic IDs >= HISTORY_ID_BASE.
+    let history = load_recent_history(&data_dir, 300).entries;
+    assert_eq!(history.len(), 2);
+    assert!(history[0].id.0 >= HISTORY_ID_BASE);
+    assert!(history[1].id.0 >= HISTORY_ID_BASE);
+    assert_eq!(history[0].source, "Well, that was fast.");
+    assert_eq!(history[0].translation.as_deref(), Some("와, 빠르네."));
+    assert_eq!(history[1].source, "Want to queue another match?");
+    assert_eq!(history[1].translation.as_deref(), Some("한 판 더 돌릴래?"));
+
+    // Session 2: start_gated begins with an empty live view (L-1).
     let ui2 = Arc::new(RecordingUiSink::new());
     let loaded2 = load_config(&data_dir);
-    let (runtime2, cmd_sink2) = AssembledRuntime::start(
+    let (runtime2, cmd_sink2) = AssembledRuntime::start_gated(
         AssemblyConfig {
             data_dir: data_dir.clone(),
             config: loaded2.config,
@@ -166,12 +192,13 @@ fn full_assembly_persists_history_and_usage_and_reloads_with_synthetic_ids() {
             translator: Arc::new(FakeTranslator::new()),
             reply_suggester: Arc::new(FakeReplySuggester::new()),
             has_api_key: true,
-            clock: clock.clone(),
+            clock,
             utc_offset: kst,
             session_id: Some("session-2".to_string()),
         },
-        Box::new(ReplaySource::new(Vec::new(), ReplayMode::Immediate)),
+        once_replay_factory(Vec::new()),
         ui2.clone(),
+        Arc::new(SharedEngineGate::default()),
     )
     .expect("start second session");
 
@@ -186,7 +213,7 @@ fn full_assembly_persists_history_and_usage_and_reloads_with_synthetic_ids() {
     let report2 = runtime2.shutdown();
     assert_eq!(report2.captions, ThreadExit::Completed);
 
-    let history = ui2
+    let loaded_live = ui2
         .updates()
         .into_iter()
         .find_map(|u| match u {
@@ -194,14 +221,7 @@ fn full_assembly_persists_history_and_usage_and_reloads_with_synthetic_ids() {
             _ => None,
         })
         .expect("HistoryLoaded emitted");
-
-    assert_eq!(history.len(), 2);
-    assert!(history[0].id.0 >= HISTORY_ID_BASE);
-    assert!(history[1].id.0 >= HISTORY_ID_BASE);
-    assert_eq!(history[0].source, "Well, that was fast.");
-    assert_eq!(history[0].translation.as_deref(), Some("와, 빠르네."));
-    assert_eq!(history[1].source, "Want to queue another match?");
-    assert_eq!(history[1].translation.as_deref(), Some("한 판 더 돌릴래?"));
+    assert!(loaded_live.is_empty());
 
     let _ = fs::remove_dir_all(&data_dir);
 }
@@ -230,7 +250,7 @@ fn full_assembly_missing_key_emits_notice_and_keeps_recording_captions() {
         },
     ];
 
-    let (runtime, cmd_sink) = AssembledRuntime::start(
+    let (runtime, cmd_sink) = AssembledRuntime::start_gated(
         AssemblyConfig {
             data_dir: data_dir.clone(),
             config: loaded.config,
@@ -242,8 +262,9 @@ fn full_assembly_missing_key_emits_notice_and_keeps_recording_captions() {
             utc_offset: UtcOffset::UTC,
             session_id: Some("session-nokey".to_string()),
         },
-        Box::new(ReplaySource::new(records, ReplayMode::Immediate)),
+        once_replay_factory(records),
         ui.clone(),
+        Arc::new(SharedEngineGate::default()),
     )
     .expect("start assembled runtime");
 
@@ -275,7 +296,7 @@ fn full_assembly_caption_panic_is_caught_and_reported_as_notice() {
     let loaded = load_config(&data_dir);
     let ui = Arc::new(RecordingUiSink::new());
 
-    let (runtime, cmd_sink) = AssembledRuntime::start(
+    let (runtime, cmd_sink) = AssembledRuntime::start_gated(
         AssemblyConfig {
             data_dir: data_dir.clone(),
             config: loaded.config,
@@ -287,8 +308,9 @@ fn full_assembly_caption_panic_is_caught_and_reported_as_notice() {
             utc_offset: UtcOffset::UTC,
             session_id: Some("session-panic".to_string()),
         },
-        Box::new(PanickingCaptionSource),
+        Box::new(|| Box::new(PanickingCaptionSource)),
         ui.clone(),
+        Arc::new(SharedEngineGate::default()),
     )
     .expect("start assembled runtime");
 
@@ -301,10 +323,7 @@ fn full_assembly_caption_panic_is_caught_and_reported_as_notice() {
     cmd_sink(UiCommand::Quit);
     drop(cmd_sink);
     let report = runtime.shutdown();
-    assert_eq!(
-        report.captions,
-        ThreadExit::Panicked("injected caption source panic".to_string())
-    );
+    assert_eq!(report.captions, ThreadExit::Completed);
 
     let _ = fs::remove_dir_all(&data_dir);
 }

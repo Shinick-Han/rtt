@@ -89,6 +89,9 @@ fn make_deps(
         has_api_key: true,
         startup_notices: Vec::new(),
         history_load_limit: 300,
+        languages: Arc::new(rtt_core::FixedLanguages(
+            rtt_core::LanguageSettings::default(),
+        )),
     }
 }
 

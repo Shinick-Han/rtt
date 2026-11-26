@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{CancelToken, SentenceId};
+use crate::{CancelToken, Lang, SentenceId};
 
 /// Token usage reported by an LLM call.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,9 +21,9 @@ pub struct Usage {
 /// A previously translated source/translation pair passed as translation context.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextPair {
-    /// Original English sentence.
+    /// Original source sentence.
     pub source: String,
-    /// Corresponding Korean translation.
+    /// Corresponding translation.
     pub translation: String,
 }
 
@@ -36,6 +36,10 @@ pub struct TranslateRequest {
     pub text: String,
     /// Prior translated pairs ordered oldest first; may be empty.
     pub context: Vec<ContextPair>,
+    /// Language the sentence was heard in; `None` lets the model detect it.
+    pub source: Option<Lang>,
+    /// Language to translate into.
+    pub target: Lang,
 }
 
 /// Successful translation result.
@@ -54,24 +58,28 @@ pub struct TranslateOutput {
 pub struct ReplyRequest {
     /// Recent transcript lines ordered oldest first (up to 8 lines).
     pub lines: Vec<String>,
+    /// Conversation language; replies are written in it. `None` = the transcript's own language.
+    pub conversation: Option<Lang>,
+    /// Language of the glosses (translations of the target sentence and of each reply).
+    pub gloss: Lang,
 }
 
-/// One suggested reply in English paired with its Korean translation.
+/// One suggested reply in the conversation language with an optional gloss translation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplyPair {
-    /// Suggested English reply sentence.
-    pub en: String,
-    /// Korean translation of the suggested reply.
-    pub ko: String,
+    /// Suggested reply in the conversation language.
+    pub text: String,
+    /// Its translation into the gloss language; `None` when no gloss was requested.
+    pub gloss: Option<String>,
 }
 
 /// Structured reply suggestion parsed from the model output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplySet {
-    /// Target last sentence in English (without leading `▶`).
-    pub target_en: String,
-    /// Korean translation of `target_en`.
-    pub target_ko: String,
+    /// The last sentence the replies answer, in the conversation language (without `▶`).
+    pub target_text: String,
+    /// Its translation into the gloss language; `None` when no gloss was requested.
+    pub target_gloss: Option<String>,
     /// Suggested reply pairs.
     pub replies: Vec<ReplyPair>,
 }

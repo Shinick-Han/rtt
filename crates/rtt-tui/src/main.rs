@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! RTT terminal executable (`rtt-tui`) sharing the engine and single-instance lock with `rtt`.
+//! RTT terminal executable (`rtt`).
 
 use std::process::ExitCode;
 
@@ -56,7 +56,7 @@ fn main() -> ExitCode {
 
     log::info!(
         target: "rtt_tui",
-        "starting rtt-tui (mode_override={:?}, mic_override={:?}, has_play_file={})",
+        "starting rtt (mode_override={:?}, mic_override={:?}, has_play_file={})",
         cli.mode.map(|m| m.as_str()),
         cli.mic.map(|m| m.as_str()),
         cli.play_file.is_some()
@@ -73,21 +73,22 @@ fn main() -> ExitCode {
         &data_dir,
         KeySource::System,
         launch,
-        |config, clock, mic_switch| {
+        |config, clock, mic_switch, locale_switch| {
             Box::new(
                 LiveCaptionsSource::from_config(config)
                     .with_clock(clock)
-                    .with_mic_switch(mic_switch),
+                    .with_mic_switch(mic_switch)
+                    .with_locale_switch(locale_switch),
             )
         },
     ) {
         Ok(()) => {
-            log::info!(target: "rtt_tui", "rtt-tui exited cleanly");
+            log::info!(target: "rtt_tui", "rtt exited cleanly");
             ExitCode::SUCCESS
         }
         Err(err) => {
-            log::error!(target: "rtt_tui", "rtt-tui exited with error: {err}");
-            eprintln!("rtt-tui 종료 오류: {err}");
+            log::error!(target: "rtt_tui", "rtt exited with error: {err}");
+            eprintln!("rtt 종료 오류: {err}");
             ExitCode::FAILURE
         }
     }

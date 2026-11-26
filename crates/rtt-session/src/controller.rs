@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use rtt_core::{Clock, EntryState, LogEntry, Timestamp, UiUpdate};
+use rtt_core::{CaptionLocale, Clock, EntryState, Lang, LogEntry, Timestamp, UiUpdate};
 use rtt_session_core::{
-    AudioCodec, AudioError, AudioErrorKind, AudioPos, CaptureSource, EngineGate, Level, MediaInfo,
-    MicCaptionsState, MicMode, PartOrigin, Player, PlayerStatus, Recorder, RecorderConfig,
-    RecordingStatus, SessionBackend, SessionCommand, SessionId, SessionSummary, SessionUpdate,
-    TrackSpec, TranscriptLine, WorkMode,
+    AudioCodec, AudioError, AudioErrorKind, AudioPos, CaptureSource, EngineGate, LanguageStatus,
+    Level, MediaInfo, MicCaptionsState, MicMode, PartOrigin, Player, PlayerStatus, Recorder,
+    RecorderConfig, RecordingStatus, SessionBackend, SessionCommand, SessionId, SessionSummary,
+    SessionUpdate, TrackSpec, TranscriptLine, WorkMode,
 };
 use time::UtcOffset;
 
@@ -46,6 +46,10 @@ pub struct SessionControllerConfig {
     pub initial_mic: MicMode,
     /// Local UTC offset used to format `YYYYMMDD-HHMMSS` session directory names.
     pub utc_offset: UtcOffset,
+    /// Caption locales with an installed speech pack, in `CaptionLocale::ALL` order.
+    pub installed_caption_locales: Vec<CaptionLocale>,
+    /// Initial translation and reply-gloss language.
+    pub target_language: Lang,
 }
 
 impl SessionControllerConfig {
@@ -62,6 +66,8 @@ impl SessionControllerConfig {
             initial_mode: WorkMode::Translate,
             initial_mic: MicMode::Off,
             utc_offset: crate::local_utc_offset(),
+            installed_caption_locales: Vec::new(),
+            target_language: Lang::Ko,
         }
     }
 
@@ -84,6 +90,8 @@ impl SessionControllerConfig {
             initial_mode: tui.default_mode,
             initial_mic: tui.default_mic,
             utc_offset,
+            installed_caption_locales: Vec::new(),
+            target_language: tui.target_language,
         }
     }
 }
@@ -1128,6 +1136,7 @@ impl SessionController {
                 source: entry.source,
                 translation,
                 speaker: entry.speaker,
+                lang: None,
             };
             self.commit_transcript_line(&session_id, line, updates);
         }
@@ -1608,6 +1617,7 @@ impl SessionBackend for SessionController {
             SessionCommand::CycleMode => return self.set_mode(self.mode.next()),
             SessionCommand::SetMic(mic) => return self.set_mic(mic),
             SessionCommand::CycleMic => return self.set_mic(self.mic_mode.next()),
+            SessionCommand::SetCaptionLocale(_) | SessionCommand::SetTarget(_) => {}
             SessionCommand::ToggleRecording => {
                 if self.recording.is_some() {
                     self.stop_recording(&mut updates);
@@ -1931,6 +1941,7 @@ impl SessionBackend for SessionController {
                     source: entry.source.clone(),
                     translation,
                     speaker: entry.speaker,
+                    lang: None,
                 };
                 self.commit_transcript_line(&session_id, line, &mut updates);
             }
@@ -2144,6 +2155,11 @@ impl SessionBackend for SessionController {
                 mode: self.mic_mode,
                 captions: self.gate.mic_captions_state(),
             },
+            SessionUpdate::Languages(LanguageStatus {
+                caption: self.gate.caption_locale_state(),
+                installed: self.cfg.installed_caption_locales.clone(),
+                target: self.gate.target_language(),
+            }),
             SessionUpdate::Recording(self.current_recording_status()),
             SessionUpdate::List(self.summaries.clone()),
             SessionUpdate::Player(self.current_player_status()),

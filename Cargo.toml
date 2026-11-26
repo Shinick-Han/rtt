@@ -12,8 +12,6 @@ publish = false
 [workspace.dependencies]
 # Approved external dependencies (implementation-plan.md section 11)
 windows = "0.62.2"
-slint = { version = "1.19.1", default-features = false }
-slint-build = { version = "1.19.1" }
 ureq = "3.5.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -40,12 +38,10 @@ rtt-core = { path = "crates/rtt-core" }
 rtt-testkit = { path = "crates/rtt-testkit" }
 rtt-captions = { path = "crates/rtt-captions" }
 rtt-llm = { path = "crates/rtt-llm" }
-rtt-ui = { path = "crates/rtt-ui" }
 rtt-uicommon = { path = "crates/rtt-uicommon" }
 rtt-store = { path = "crates/rtt-store" }
 rtt-pipeline = { path = "crates/rtt-pipeline" }
 rtt-runtime = { path = "crates/rtt-runtime" }
-rtt-app = { path = "crates/rtt-app" }
 rtt-tui = { path = "crates/rtt-tui" }
 rtt-session = { path = "crates/rtt-session" }
 rtt-session-core = { path = "crates/rtt-session-core" }

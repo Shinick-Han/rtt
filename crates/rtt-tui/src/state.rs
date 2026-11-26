@@ -189,7 +189,7 @@ pub fn format_level_meter(bars: [f32; 3]) -> String {
     out
 }
 
-/// Resolved alert/info line shown directly above the bottom bar (priority matches `rtt-ui`).
+/// Resolved alert/info line shown directly above the bottom bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlertLine {
     /// Text content to render.
@@ -680,7 +680,7 @@ impl TuiState {
     }
 
     /// Resolves the highest-priority alert/status line above the footer on the Live screen,
-    /// matching `rtt-ui` priority plus session notices/errors when present:
+    /// including session notices/errors when present:
     /// 1. Source error -> 2. Reply error -> 3. Session error -> 4. Source warning -> 5. Notice
     ///    -> 6. Session notice -> 7. Raw reply -> 8. Status fallback.
     #[must_use]
@@ -923,6 +923,7 @@ impl TuiState {
                 self.mic_captions_state = captions;
                 changed
             }
+            SessionUpdate::Languages(_) => false,
             SessionUpdate::Error(text) => {
                 let next = if text.is_empty() {
                     None
@@ -954,7 +955,7 @@ impl TuiState {
         changed
     }
 
-    /// Applies one [`UiUpdate`] following the same semantics as `rtt-ui`'s `apply_updates`.
+    /// Applies one [`UiUpdate`] to the live screen state.
     pub fn apply_update(&mut self, update: UiUpdate) {
         match update {
             UiUpdate::HistoryLoaded(entries) => {
@@ -1776,6 +1777,7 @@ mod tests {
             translation: ko.map(str::to_string),
             state,
             speaker: None,
+            lang: None,
         }
     }
 
@@ -1787,20 +1789,20 @@ mod tests {
         ReplyOutput {
             raw: "raw".to_string(),
             parsed: Some(ReplySet {
-                target_en: "Target?".to_string(),
-                target_ko: "대상?".to_string(),
+                target_text: "Target?".to_string(),
+                target_gloss: Some("대상?".to_string()),
                 replies: vec![
                     ReplyPair {
-                        en: "First reply.".to_string(),
-                        ko: "첫 번째 답변.".to_string(),
+                        text: "First reply.".to_string(),
+                        gloss: Some("첫 번째 답변.".to_string()),
                     },
                     ReplyPair {
-                        en: "Second reply.".to_string(),
-                        ko: "두 번째 답변.".to_string(),
+                        text: "Second reply.".to_string(),
+                        gloss: Some("두 번째 답변.".to_string()),
                     },
                     ReplyPair {
-                        en: "Third reply.".to_string(),
-                        ko: "세 번째 답변.".to_string(),
+                        text: "Third reply.".to_string(),
+                        gloss: Some("세 번째 답변.".to_string()),
                     },
                 ],
             }),
@@ -2390,6 +2392,7 @@ mod tests {
             source: src.to_string(),
             translation: ko.map(str::to_string),
             speaker: None,
+            lang: None,
         };
 
         assert!(

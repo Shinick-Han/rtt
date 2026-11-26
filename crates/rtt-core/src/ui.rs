@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ReplyOutput, SentenceId, SourceStatus, Timestamp};
+use crate::{Lang, ReplyOutput, SentenceId, SourceStatus, Timestamp};
 
 /// Display state of a single caption log entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -17,7 +17,7 @@ pub enum EntryState {
     Failed,
 }
 
-/// Who said a caption sentence. Set only when speaker attribution is active (TUI).
+/// Who said a caption sentence. Set only when speaker attribution is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Speaker {
@@ -36,15 +36,19 @@ pub struct LogEntry {
     pub id: SentenceId,
     /// UTC timestamp of the sentence.
     pub at: Timestamp,
-    /// Original English text.
+    /// Original source text.
     pub source: String,
-    /// Korean translation if available.
+    /// Translated text if available.
     pub translation: Option<String>,
     /// Current lifecycle state of this entry.
     pub state: EntryState,
-    /// Speaker attribution; `None` when attribution is off (always `None` in the window app).
+    /// Speaker attribution; `None` when attribution is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<Speaker>,
+    /// Language the sentence was heard in (the `heard` value when the sentence first
+    /// appeared); `None` if unknown. Stored, not displayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<Lang>,
 }
 
 /// State of the reply suggestion panel.

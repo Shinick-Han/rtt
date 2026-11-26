@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rtt_core::{CaptionLocale, Lang};
 use rtt_session_core::{
-    AudioCodec, AudioError, AudioErrorKind, EngineGate, Level, MediaInfo, MicCaptionsState,
-    PartInfo, Player, Recorder, RecorderConfig, TrackSpec,
+    AudioCodec, AudioError, AudioErrorKind, CaptionLocaleState, EngineGate, Level, MediaInfo,
+    MicCaptionsState, PartInfo, Player, Recorder, RecorderConfig, TrackSpec,
 };
 
 use crate::media_probe::probe_audio_file;
@@ -562,6 +563,9 @@ pub struct FakeEngineGate {
     translation: Arc<AtomicBool>,
     mic_captions: Arc<AtomicBool>,
     mic_state: Arc<Mutex<MicCaptionsState>>,
+    caption_locale_state: Arc<Mutex<CaptionLocaleState>>,
+    requested_locales: Arc<Mutex<Vec<CaptionLocale>>>,
+    target_language: Arc<Mutex<Lang>>,
     history: Arc<Mutex<Vec<(bool, bool)>>>,
     mic_history: Arc<Mutex<Vec<bool>>>,
 }
@@ -581,6 +585,11 @@ impl FakeEngineGate {
             translation: Arc::new(AtomicBool::new(true)),
             mic_captions: Arc::new(AtomicBool::new(false)),
             mic_state: Arc::new(Mutex::new(MicCaptionsState::Off)),
+            caption_locale_state: Arc::new(Mutex::new(CaptionLocaleState::Set(
+                CaptionLocale::EnUs,
+            ))),
+            requested_locales: Arc::new(Mutex::new(Vec::new())),
+            target_language: Arc::new(Mutex::new(Lang::Ko)),
             history: Arc::new(Mutex::new(Vec::new())),
             mic_history: Arc::new(Mutex::new(Vec::new())),
         }
@@ -593,6 +602,25 @@ impl FakeEngineGate {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = state;
+    }
+
+    /// Sets the simulated applied [`CaptionLocaleState`] returned by
+    /// [`EngineGate::caption_locale_state`].
+    pub fn set_caption_locale_state(&self, state: CaptionLocaleState) {
+        let mut guard = self
+            .caption_locale_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = state;
+    }
+
+    /// Returns recorded locales requested via [`EngineGate::request_caption_locale`].
+    #[must_use]
+    pub fn requested_caption_locales(&self) -> Vec<CaptionLocale> {
+        self.requested_locales
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Returns recorded `(captions, translation)` pairs after each setter call.
@@ -667,6 +695,34 @@ impl EngineGate for FakeEngineGate {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    fn request_caption_locale(&self, locale: CaptionLocale) {
+        self.requested_locales
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(locale);
+    }
+
+    fn caption_locale_state(&self) -> CaptionLocaleState {
+        self.caption_locale_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_target_language(&self, lang: Lang) {
+        *self
+            .target_language
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = lang;
+    }
+
+    fn target_language(&self) -> Lang {
+        *self
+            .target_language
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

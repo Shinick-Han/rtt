@@ -14,7 +14,7 @@ use rtt_core::{
     UiSink,
 };
 use rtt_llm::{KeySource, OpenAiClient};
-use rtt_pipeline::{spawn_pipeline, spawn_pipeline_with_speaker, PipelineDeps, PipelineHandle};
+use rtt_pipeline::{spawn_pipeline_with_speaker, PipelineDeps, PipelineHandle};
 use rtt_store::{load_config, DataStore, UtcOffset};
 
 use crate::gate::{GateAction, SharedEngineGate, CAPTION_GATE_DEBOUNCE};
@@ -43,8 +43,7 @@ pub struct AssemblyConfig {
 }
 
 /// Loads `config.json` from `data_dir`, builds [`OpenAiClient`] from `key_source`,
-/// determines API key availability, and constructs an [`AssemblyConfig`] shared by
-/// both desktop (`rtt-app`) and terminal (`rtt-tui`) frontends.
+/// determines API key availability, and constructs an [`AssemblyConfig`] for `rtt`.
 #[must_use]
 pub fn prepare_assembly(data_dir: &Path, key_source: KeySource) -> AssemblyConfig {
     let loaded = load_config(data_dir);
@@ -90,7 +89,7 @@ pub struct AssembledShutdownReport {
 /// 3. `PipelineHandle::join()` flushes `usage.json` and joins all LLM worker threads.
 pub struct AssembledRuntime {
     stop: StopToken,
-    gate: Option<Arc<SharedEngineGate>>,
+    gate: Arc<SharedEngineGate>,
     captions_thread: GuardedThread,
     pipeline: PipelineHandle,
 }
@@ -122,72 +121,6 @@ impl ActiveCaptionSource {
 }
 
 impl AssembledRuntime {
-    /// Starts the real `rtt-pipeline` and supervised `CaptionSource` wired to `ui_sink`.
-    pub fn start(
-        cfg: AssemblyConfig,
-        caption_source: Box<dyn CaptionSource>,
-        ui_sink: Arc<dyn UiSink>,
-    ) -> io::Result<(Self, UiCommandSink)> {
-        let stop = StopToken::new();
-        let session_id = cfg.session_id.unwrap_or_else(generate_session_id);
-        let store = DataStore::with_offset(&cfg.data_dir, session_id, cfg.utc_offset);
-
-        let mut deps = PipelineDeps::production(
-            cfg.config,
-            store,
-            cfg.translator,
-            cfg.reply_suggester,
-            Arc::clone(&ui_sink),
-            stop.clone(),
-        )
-        .with_api_key_state(cfg.has_api_key)
-        .with_startup_notices(cfg.startup_notices)
-        .with_utc_offset(cfg.utc_offset);
-        deps.clock = cfg.clock;
-
-        let pipeline = spawn_pipeline(deps)?;
-        let pipeline_caption_sink = pipeline.caption_sink();
-        let pipeline_cmd_sink = pipeline.ui_command_sink();
-
-        // Log SourceStatus transitions at info level without ever logging caption text (C-SEC-4).
-        let logging_caption_sink: CaptionSink = Box::new(move |event: CaptionEvent| {
-            if let CaptionEvent::Status(ref status) = event {
-                log::info!(target: "rtt_app::captions", "SourceStatus::{status:?}");
-            }
-            pipeline_caption_sink(event);
-        });
-
-        let captions_stop = stop.clone();
-        let captions_thread = match spawn_guarded("captions", Arc::clone(&ui_sink), move || {
-            caption_source.run(logging_caption_sink, captions_stop);
-        }) {
-            Ok(handle) => handle,
-            Err(err) => {
-                stop.stop();
-                pipeline.join();
-                return Err(err);
-            }
-        };
-
-        let cmd_stop = stop.clone();
-        let command_sink: UiCommandSink = Box::new(move |cmd: UiCommand| {
-            if cmd == UiCommand::Quit {
-                cmd_stop.stop();
-            }
-            pipeline_cmd_sink(cmd);
-        });
-
-        Ok((
-            Self {
-                stop,
-                gate: None,
-                captions_thread,
-                pipeline,
-            },
-            command_sink,
-        ))
-    }
-
     /// Starts the real `rtt-pipeline` and a gated, supervised [`CaptionSource`] supervisor
     /// controlled by `gate` (G-3 through G-6).
     ///
@@ -216,9 +149,10 @@ impl AssembledRuntime {
         )
         .with_api_key_state(cfg.has_api_key)
         .with_startup_notices(cfg.startup_notices)
-        .with_utc_offset(cfg.utc_offset);
+        .with_utc_offset(cfg.utc_offset)
+        .with_languages(gate.language_view());
         deps.clock = cfg.clock;
-        // L-1: TUI starts with a clean live view (history pruning still runs; window app keeps 300).
+        // L-1: Start with a clean live view while history retention pruning still runs.
         deps.history_load_limit = 0;
 
         gate.reconcile_mic_effect();
@@ -265,7 +199,7 @@ impl AssembledRuntime {
         Ok((
             Self {
                 stop,
-                gate: Some(gate),
+                gate,
                 captions_thread,
                 pipeline,
             },
@@ -282,9 +216,7 @@ impl AssembledRuntime {
     /// Triggers shutdown without blocking.
     pub fn request_stop(&self) {
         self.stop.stop();
-        if let Some(ref gate) = self.gate {
-            gate.wake();
-        }
+        self.gate.wake();
         self.pipeline.stop();
     }
 
@@ -293,10 +225,8 @@ impl AssembledRuntime {
     pub fn shutdown(self) -> AssembledShutdownReport {
         log::info!(target: "rtt_app::assembly", "shutting down assembled runtime");
         self.stop.stop();
-        if let Some(ref gate) = self.gate {
-            gate.shutdown_mic();
-            gate.wake();
-        }
+        self.gate.shutdown_mic();
+        self.gate.wake();
         let captions = self.captions_thread.join();
         self.pipeline.join();
         log::info!(

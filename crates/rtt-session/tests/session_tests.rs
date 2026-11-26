@@ -127,6 +127,7 @@ fn entry_upsert(
         translation: translation.map(ToOwned::to_owned),
         state,
         speaker: None,
+        lang: None,
     })
 }
 
@@ -245,6 +246,7 @@ fn s4_transcript_jsonl_append_dedup_last_wins_and_sort_order() {
             source: "Second draft".to_string(),
             translation: Some("두번째 초안".to_string()),
             speaker: None,
+            lang: None,
         },
         TranscriptLine {
             sentence: 1,
@@ -257,6 +259,7 @@ fn s4_transcript_jsonl_append_dedup_last_wins_and_sort_order() {
             source: "First".to_string(),
             translation: Some("첫번째".to_string()),
             speaker: None,
+            lang: None,
         },
         TranscriptLine {
             sentence: 2,
@@ -269,6 +272,7 @@ fn s4_transcript_jsonl_append_dedup_last_wins_and_sort_order() {
             source: "Second final".to_string(),
             translation: Some("두번째 최종".to_string()),
             speaker: None,
+            lang: None,
         },
         TranscriptLine {
             sentence: 3,
@@ -281,6 +285,7 @@ fn s4_transcript_jsonl_append_dedup_last_wins_and_sort_order() {
             source: "Part two".to_string(),
             translation: None,
             speaker: None,
+            lang: None,
         },
     ];
     for line in &lines {
@@ -350,6 +355,7 @@ fn s5_transcript_txt_format_cumulative_time_and_part_boundary() {
             source: "Good morning.".to_string(),
             translation: Some("좋은 아침입니다.".to_string()),
             speaker: None,
+            lang: None,
         },
         TranscriptLine {
             sentence: 2,
@@ -362,6 +368,7 @@ fn s5_transcript_txt_format_cumulative_time_and_part_boundary() {
             source: "No translation line.".to_string(),
             translation: None,
             speaker: None,
+            lang: None,
         },
         TranscriptLine {
             sentence: 3,
@@ -374,6 +381,7 @@ fn s5_transcript_txt_format_cumulative_time_and_part_boundary() {
             source: "Back in part two.".to_string(),
             translation: Some("파트 2로 돌아왔습니다.".to_string()),
             speaker: None,
+            lang: None,
         },
     ];
 
@@ -540,6 +548,7 @@ fn s8_startup_recovery_probes_wav_and_flac_and_skips_corrupt_with_single_notice(
         source: "Valid".to_string(),
         translation: None,
         speaker: None,
+        lang: None,
     };
     store
         .append_transcript_line(&m_wav.id, &valid_line)
@@ -1108,6 +1117,7 @@ fn c8_current_line_tracking_across_boundaries_and_empty() {
             source: "a".to_string(),
             translation: None,
             speaker: None,
+            lang: None,
         },
         TranscriptLine {
             sentence: 2,
@@ -1120,6 +1130,7 @@ fn c8_current_line_tracking_across_boundaries_and_empty() {
             source: "b".to_string(),
             translation: None,
             speaker: None,
+            lang: None,
         },
         TranscriptLine {
             sentence: 3,
@@ -1132,6 +1143,7 @@ fn c8_current_line_tracking_across_boundaries_and_empty() {
             source: "c".to_string(),
             translation: None,
             speaker: None,
+            lang: None,
         },
     ];
 
@@ -1450,6 +1462,7 @@ fn scenario_08_corrupt_manifest_and_jsonl_still_lists_valid_sessions() {
                 source: "OK".to_string(),
                 translation: None,
                 speaker: None,
+                lang: None,
             },
         )
         .unwrap();

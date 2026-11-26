@@ -2034,6 +2034,7 @@ mod tests {
             translation: ko.map(str::to_string),
             state,
             speaker: None,
+            lang: None,
         }
     }
 
@@ -2041,20 +2042,20 @@ mod tests {
         ReplyOutput {
             raw: "raw".to_string(),
             parsed: Some(ReplySet {
-                target_en: "How are you?".to_string(),
-                target_ko: "어떻게 지내?".to_string(),
+                target_text: "How are you?".to_string(),
+                target_gloss: Some("어떻게 지내?".to_string()),
                 replies: vec![
                     ReplyPair {
-                        en: "Doing great, thanks!".to_string(),
-                        ko: "잘 지내, 고마워!".to_string(),
+                        text: "Doing great, thanks!".to_string(),
+                        gloss: Some("잘 지내, 고마워!".to_string()),
                     },
                     ReplyPair {
-                        en: "Pretty busy this week.".to_string(),
-                        ko: "이번 주는 좀 바빠.".to_string(),
+                        text: "Pretty busy this week.".to_string(),
+                        gloss: Some("이번 주는 좀 바빠.".to_string()),
                     },
                     ReplyPair {
-                        en: "Not bad at all.".to_string(),
-                        ko: "전혀 나쁘지 않아.".to_string(),
+                        text: "Not bad at all.".to_string(),
+                        gloss: Some("전혀 나쁘지 않아.".to_string()),
                     },
                 ],
             }),
@@ -3315,6 +3316,7 @@ mod tests {
                     translation: ko.map(str::to_string),
                     state,
                     speaker,
+                    lang: None,
                 }
             };
 

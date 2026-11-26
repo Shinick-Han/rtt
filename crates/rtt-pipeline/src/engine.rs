@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rtt_core::{
-    CancelToken, CaptionEvent, Clock, Config, ContextPair, EntryState, LlmError, LogEntry, Phase,
-    ReplyOutput, ReplyRequest, ReplyState, SentenceId, SentenceUpdate, Speaker, Timestamp,
-    TranslateOutput, TranslateRequest, UiCommand, UiSink, UiUpdate,
+    CancelToken, CaptionEvent, Clock, Config, ContextPair, EntryState, FixedLanguages, Lang,
+    LanguageSettings, LanguageView, LlmError, LogEntry, Phase, ReplyOutput, ReplyRequest,
+    ReplyState, SentenceId, SentenceUpdate, Speaker, Timestamp, TranslateOutput, TranslateRequest,
+    UiCommand, UiSink, UiUpdate,
 };
 use rtt_session_core::{CaptureSource, MicCaptionsState};
 use rtt_store::{local_date_string, DataStore, UtcOffset};
@@ -195,6 +196,7 @@ impl SentenceState {
             translation: self.translation.clone(),
             state: self.entry_state,
             speaker: self.speaker,
+            lang: None,
         }
     }
 }
@@ -265,6 +267,8 @@ pub struct PipelineEngine {
 
     translation_switch: TranslationSwitch,
     min_valid_translate_job_id: u64,
+    #[allow(dead_code)]
+    languages: Arc<dyn LanguageView>,
 
     speaker_attribution: Option<SpeakerAttribution>,
     meter_failure_notified: bool,
@@ -322,6 +326,7 @@ impl PipelineEngine {
             missing_key_notified: false,
             translation_switch: TranslationSwitch::enabled(),
             min_valid_translate_job_id: 0,
+            languages: Arc::new(FixedLanguages(LanguageSettings::default())),
             speaker_attribution: None,
             meter_failure_notified: false,
             in_flight_reply: None,
@@ -346,6 +351,13 @@ impl PipelineEngine {
     #[must_use]
     pub fn with_translation_switch(mut self, switch: TranslationSwitch) -> Self {
         self.translation_switch = switch;
+        self
+    }
+
+    /// Attaches a [`LanguageView`] providing the current heard/target languages (`lang-plan` 3.4).
+    #[must_use]
+    pub fn with_languages(mut self, languages: Arc<dyn LanguageView>) -> Self {
+        self.languages = languages;
         self
     }
 
@@ -924,7 +936,11 @@ impl PipelineEngine {
 
         actions.push(PipelineAction::StartReply {
             job_id,
-            request: ReplyRequest { lines },
+            request: ReplyRequest {
+                lines,
+                conversation: Some(Lang::En),
+                gloss: Lang::Ko,
+            },
             cancel,
         });
     }
@@ -1434,7 +1450,13 @@ impl PipelineEngine {
             kind: TranslateKind::Closed,
             seq,
             attempt,
-            request: TranslateRequest { id, text, context },
+            request: TranslateRequest {
+                id,
+                text,
+                context,
+                source: Some(Lang::En),
+                target: Lang::Ko,
+            },
             cancel,
         });
     }
@@ -1520,6 +1542,8 @@ impl PipelineEngine {
                 id,
                 text,
                 context: Vec::new(), // P3: no context for partial translations
+                source: Some(Lang::En),
+                target: Lang::Ko,
             },
             cancel,
         });

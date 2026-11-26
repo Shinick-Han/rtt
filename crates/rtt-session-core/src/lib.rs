@@ -11,10 +11,10 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-pub use rtt_core::Speaker;
+pub use rtt_core::{CaptionLocale, Lang, Speaker};
 
 /// Monotonically incremented contract version for `rtt-session-core`.
-pub const SESSION_CONTRACT_VERSION: u32 = 2;
+pub const SESSION_CONTRACT_VERSION: u32 = 3;
 
 // ---- Mode
 
@@ -274,6 +274,100 @@ impl MicCaptionsSwitch {
     }
 }
 
+/// Applied state of the Live Captions recognition language.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptionLocaleState {
+    /// Not read yet.
+    Unknown,
+    /// Live Captions uses (or will use on its next start) this language.
+    Set(CaptionLocale),
+    /// Restarting Live Captions to switch to `to`.
+    Applying {
+        /// Target caption locale being applied.
+        to: CaptionLocale,
+    },
+    /// Saved, but the running Live Captions was not started by RTT; applies when the user restarts it.
+    NeedsRestart {
+        /// Target caption locale waiting for a manual Live Captions restart.
+        to: CaptionLocale,
+    },
+    /// Switching failed; `reason` is user-facing Korean.
+    Failed {
+        /// Target caption locale that failed to apply.
+        to: CaptionLocale,
+        /// User-facing Korean error reason.
+        reason: String,
+    },
+}
+
+/// Shared desired/applied caption language, used like [`MicCaptionsSwitch`]:
+/// the gate writes `desired`, the caption source writes `state`.
+#[derive(Debug)]
+pub struct CaptionLocaleSwitch {
+    desired: Mutex<Option<CaptionLocale>>,
+    state: Mutex<CaptionLocaleState>,
+}
+
+impl CaptionLocaleSwitch {
+    /// Creates a new [`CaptionLocaleSwitch`] with `desired = None` and the given `initial` state.
+    #[must_use]
+    pub fn new(initial: CaptionLocaleState) -> Self {
+        Self {
+            desired: Mutex::new(None),
+            state: Mutex::new(initial),
+        }
+    }
+
+    /// Requests switching Live Captions to `locale`, written by the gate.
+    pub fn request(&self, locale: CaptionLocale) {
+        let mut guard = self
+            .desired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(locale);
+    }
+
+    /// Returns the most recently requested caption locale, if any.
+    #[must_use]
+    pub fn desired(&self) -> Option<CaptionLocale> {
+        let guard = self
+            .desired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard
+    }
+
+    /// Sets the applied caption locale state, written by the caption source.
+    pub fn set_state(&self, state: CaptionLocaleState) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = state;
+    }
+
+    /// Returns the most recently reported applied state.
+    #[must_use]
+    pub fn state(&self) -> CaptionLocaleState {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clone()
+    }
+}
+
+/// Language status pushed to the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanguageStatus {
+    /// Applied state of the Live Captions recognition language.
+    pub caption: CaptionLocaleState,
+    /// Caption locales with an installed speech pack, in `CaptionLocale::ALL` order.
+    pub installed: Vec<CaptionLocale>,
+    /// Translation and reply-gloss language.
+    pub target: Lang,
+}
+
 // ---- Audio common
 
 /// Position within a multi-part session recording.
@@ -494,6 +588,18 @@ pub trait EngineGate: Send + Sync {
 
     /// Applied state of the Live Captions microphone option.
     fn mic_captions_state(&self) -> MicCaptionsState;
+
+    /// Requests switching the Live Captions recognition locale.
+    fn request_caption_locale(&self, locale: CaptionLocale);
+
+    /// Returns the applied state of the Live Captions recognition language.
+    fn caption_locale_state(&self) -> CaptionLocaleState;
+
+    /// Sets the translation and reply-gloss language.
+    fn set_target_language(&self, lang: Lang);
+
+    /// Returns the currently selected translation and reply-gloss language.
+    fn target_language(&self) -> Lang;
 }
 
 // ---- Session
@@ -556,13 +662,16 @@ pub struct TranscriptLine {
     pub end_ms: Option<u64>,
     /// UTC wall-clock timestamp associated with the sentence.
     pub at: rtt_core::Timestamp,
-    /// Original English caption text.
+    /// Original caption text.
     pub source: String,
     /// Translated text, if translation was enabled and succeeded.
     pub translation: Option<String>,
     /// Speaker copied from `LogEntry.speaker`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<Speaker>,
+    /// Language copied from `LogEntry.lang`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<Lang>,
 }
 
 /// User commands processed by a [`SessionBackend`].
@@ -576,6 +685,10 @@ pub enum SessionCommand {
     SetMic(MicMode),
     /// Cycles to the next microphone mode.
     CycleMic,
+    /// Requests switching the Live Captions recognition locale.
+    SetCaptionLocale(CaptionLocale),
+    /// Sets the translation and reply-gloss language.
+    SetTarget(Lang),
     /// Starts or stops recording.
     ToggleRecording,
     /// Starts a new session (continuing recording immediately if currently recording).
@@ -671,6 +784,8 @@ pub enum SessionUpdate {
         /// Applied state (`Off` unless microphone captioning is requested).
         captions: MicCaptionsState,
     },
+    /// Caption recognition language and translation target language status.
+    Languages(LanguageStatus),
     /// Recording status changed.
     Recording(RecordingStatus),
     /// Full session list sorted newest-first.
@@ -701,7 +816,7 @@ pub trait SessionBackend {
     /// Returns `true` only while recording or while the player is open and playing.
     fn wants_tick(&self) -> bool;
 
-    /// Returns an initial snapshot of `Mode`, `Mic`, `Recording`, `List`, and `Player`.
+    /// Returns an initial snapshot of `Mode`, `Mic`, `Languages`, `Recording`, `List`, and `Player`.
     fn snapshot(&self) -> Vec<SessionUpdate>;
 
     /// Gracefully stops any active recording or playback and flushes outputs.
@@ -798,9 +913,11 @@ mod tests {
             source: "hi".to_string(),
             translation: None,
             speaker: None,
+            lang: None,
         };
         let json_none = serde_json::to_string(&line_none).unwrap();
         assert!(!json_none.contains("speaker"));
+        assert!(!json_none.contains("lang"));
         assert_eq!(
             serde_json::from_str::<TranscriptLine>(&json_none).unwrap(),
             line_none
@@ -816,6 +933,48 @@ mod tests {
             serde_json::from_str::<TranscriptLine>(&json_them).unwrap(),
             line_them
         );
+    }
+
+    #[test]
+    fn k2_transcript_line_reads_legacy_json_without_lang_and_roundtrips_with_lang() {
+        let legacy_json = r#"{"sentence":1,"pos":{"part":1,"offset_ms":500},"end_ms":1000,"at":42,"source":"hi","translation":"안녕"}"#;
+        let parsed: TranscriptLine = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.lang, None);
+        assert_eq!(parsed.speaker, None);
+
+        let with_lang = TranscriptLine {
+            lang: Some(Lang::Ja),
+            ..parsed
+        };
+        let json = serde_json::to_string(&with_lang).unwrap();
+        assert!(json.contains("\"lang\":\"ja\""));
+        assert_eq!(
+            serde_json::from_str::<TranscriptLine>(&json).unwrap(),
+            with_lang
+        );
+    }
+
+    #[test]
+    fn caption_locale_switch_roundtrip() {
+        let sw = CaptionLocaleSwitch::new(CaptionLocaleState::Unknown);
+        assert_eq!(sw.desired(), None);
+        assert_eq!(sw.state(), CaptionLocaleState::Unknown);
+
+        sw.request(CaptionLocale::KoKr);
+        assert_eq!(sw.desired(), Some(CaptionLocale::KoKr));
+
+        sw.set_state(CaptionLocaleState::Applying {
+            to: CaptionLocale::KoKr,
+        });
+        assert_eq!(
+            sw.state(),
+            CaptionLocaleState::Applying {
+                to: CaptionLocale::KoKr
+            }
+        );
+
+        sw.set_state(CaptionLocaleState::Set(CaptionLocale::KoKr));
+        assert_eq!(sw.state(), CaptionLocaleState::Set(CaptionLocale::KoKr));
     }
 
     #[test]
@@ -952,7 +1111,7 @@ mod tests {
 
     #[test]
     fn defaults_match_contract() {
-        assert_eq!(SESSION_CONTRACT_VERSION, 2);
+        assert_eq!(SESSION_CONTRACT_VERSION, 3);
         assert_eq!(WorkMode::default(), WorkMode::Translate);
         assert_eq!(MicMode::default(), MicMode::Off);
         assert_eq!(MicCaptionsState::default(), MicCaptionsState::Off);

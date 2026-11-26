@@ -1,7 +1,7 @@
 #![warn(missing_docs)]
 
 //! Headless RTT runtime assembly, single-instance guard, rotating file logging,
-//! thread panic supervision, and startup wiring shared by `rtt-app` and `rtt-tui`.
+//! thread panic supervision, and startup wiring for `rtt`.
 
 pub mod assembly;
 pub mod gate;

@@ -15,7 +15,7 @@ use ratatui::crossterm::terminal::{
 };
 use ratatui::Terminal;
 
-/// Window title applied to the terminal while `rtt-tui` is running (docs/tui-plan.md 3.6).
+/// Window title applied to the terminal while `rtt` is running (docs/tui-plan.md 3.6).
 pub const TERMINAL_TITLE: &str = "RTT";
 
 /// Returns `true` if standard output is attached to an interactive terminal (TTY).

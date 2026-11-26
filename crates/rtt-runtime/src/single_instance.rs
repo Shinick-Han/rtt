@@ -1,6 +1,6 @@
 //! Single-instance enforcement using a Windows named mutex (T0.8).
 //!
-//! Only this module uses `unsafe` in `rtt-app` (per C-RT-6).
+//! Only this module uses `unsafe` in `rtt-runtime` (per C-RT-6).
 
 use std::ffi::OsStr;
 use std::io;
@@ -9,15 +9,9 @@ use std::os::windows::ffi::OsStrExt;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
-};
 
 /// Default named mutex identifier for the RTT application.
 pub const DEFAULT_MUTEX_NAME: &str = "Local\\RTT_SingleInstance_Mutex_v1";
-
-/// Default main window title used to locate and focus an existing RTT instance.
-pub const DEFAULT_WINDOW_TITLE: &str = "RTT";
 
 /// Outcome of attempting to acquire the single-instance mutex.
 #[derive(Debug)]
@@ -70,32 +64,6 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-/// Brings an existing top-level window with exact title `window_title` to the foreground.
-///
-/// Returns `true` if a matching window was found, or `false` otherwise.
-#[must_use]
-pub fn focus_existing_window(window_title: &str) -> bool {
-    let wide = to_wide_null(window_title);
-    // SAFETY: `wide` is a valid NUL-terminated UTF-16 string and `PCWSTR::null()` searches all classes.
-    let Ok(hwnd) = (unsafe { FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr())) }) else {
-        return false;
-    };
-    if hwnd.is_invalid() {
-        return false;
-    }
-
-    // SAFETY: `hwnd` is a window handle returned by `FindWindowW`; Win32 validates stale handles safely.
-    unsafe {
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-        }
-        let _ = SetForegroundWindow(hwnd);
-    }
-    true
-}
-
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
@@ -131,11 +99,5 @@ mod tests {
 
         let third = SingleInstanceGuard::acquire(&name).expect("third acquire after drop");
         assert!(matches!(third, InstanceAcquire::Acquired(_)));
-    }
-
-    #[test]
-    fn focus_existing_window_returns_false_for_unknown_title() {
-        let missing = unique_mutex_name("nonexistent_window_title");
-        assert!(!focus_existing_window(&missing));
     }
 }

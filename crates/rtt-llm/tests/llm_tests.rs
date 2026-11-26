@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rtt_core::{
-    CancelToken, Config, ContextPair, LlmError, PriceTable, ReplyRequest, ReplySuggester,
+    CancelToken, Config, ContextPair, Lang, LlmError, PriceTable, ReplyRequest, ReplySuggester,
     SentenceId, TranslateRequest, Translator,
 };
 use rtt_llm::{
@@ -279,6 +279,8 @@ fn a2_1_translate_success_and_context_body_shape() {
                 translation: "가자!".to_string(),
             },
         ],
+        source: Some(Lang::En),
+        target: Lang::Ko,
     };
 
     let out = client
@@ -351,6 +353,8 @@ fn a2_1_rate_limited_429_and_server_error_500() {
         id: SentenceId(1),
         text: "Hello".to_string(),
         context: vec![],
+        source: Some(Lang::En),
+        target: Lang::Ko,
     };
 
     let err_429 = client
@@ -399,6 +403,8 @@ fn a2_1_timeout_and_broken_json_and_missing_key() {
         id: SentenceId(2),
         text: "Wait for it".to_string(),
         context: vec![],
+        source: Some(Lang::En),
+        target: Lang::Ko,
     };
 
     let slow_client = test_client(slow_server.base_url(), "sk-fake-timeout", fast_timeouts);
@@ -438,6 +444,8 @@ fn a2_1_timeout_and_broken_json_and_missing_key() {
         rp.suggest(
             &ReplyRequest {
                 lines: vec!["hi".to_string()],
+                conversation: Some(Lang::En),
+                gloss: Lang::Ko,
             },
             &mut |_| {},
             &CancelToken::new()
@@ -470,6 +478,8 @@ fn a2_1_and_u5_cancel_in_flight_translate_within_2s() {
         id: SentenceId(3),
         text: "Cancel me while waiting".to_string(),
         context: vec![],
+        source: Some(Lang::En),
+        target: Lang::Ko,
     };
 
     let started = Instant::now();
@@ -516,6 +526,8 @@ fn t2_1_keep_alive_reuses_connection_and_reconnects_once_on_stale_close() {
         id: SentenceId(1),
         text: "ping".to_string(),
         context: vec![],
+        source: Some(Lang::En),
+        target: Lang::Ko,
     };
 
     let r1 = client.translate(&req, &CancelToken::new()).expect("req 1");
@@ -606,6 +618,8 @@ fn a2_2_sse_streaming_mid_line_mid_utf8_usage_and_done() {
             "That last game was close.".to_string(),
             "Ready for the next round?".to_string(),
         ],
+        conversation: Some(Lang::En),
+        gloss: Lang::Ko,
     };
 
     let mut snapshots: Vec<String> = Vec::new();
@@ -647,13 +661,16 @@ fn a2_2_sse_streaming_mid_line_mid_utf8_usage_and_done() {
 
     // Verify parsed ReplySet
     let parsed = out.parsed.expect("8-line reply should parse");
-    assert_eq!(parsed.target_en, "Ready for the next round?");
-    assert_eq!(parsed.target_ko, "다음 라운드 준비됐어?");
+    assert_eq!(parsed.target_text, "Ready for the next round?");
+    assert_eq!(
+        parsed.target_gloss.as_deref(),
+        Some("다음 라운드 준비됐어?")
+    );
     assert_eq!(parsed.replies.len(), 3);
-    assert_eq!(parsed.replies[0].en, "Yeah, let's queue up.");
-    assert_eq!(parsed.replies[0].ko, "응, 큐 돌리자.");
-    assert_eq!(parsed.replies[2].en, "I'm good to go!");
-    assert_eq!(parsed.replies[2].ko, "나 준비 끝!");
+    assert_eq!(parsed.replies[0].text, "Yeah, let's queue up.");
+    assert_eq!(parsed.replies[0].gloss.as_deref(), Some("응, 큐 돌리자."));
+    assert_eq!(parsed.replies[2].text, "I'm good to go!");
+    assert_eq!(parsed.replies[2].gloss.as_deref(), Some("나 준비 끝!"));
 }
 
 #[test]
@@ -680,6 +697,8 @@ fn u5_sse_mid_stream_cancellation_completes_within_2s() {
 
     let req = ReplyRequest {
         lines: vec!["Still talking...".to_string()],
+        conversation: Some(Lang::En),
+        gloss: Lang::Ko,
     };
 
     let mut saw_first_chunk = false;
@@ -728,6 +747,8 @@ fn a2_2_sse_broken_json_returns_bad_response() {
     );
     let req = ReplyRequest {
         lines: vec!["Hello".to_string()],
+        conversation: Some(Lang::En),
+        gloss: Lang::Ko,
     };
     let err = client
         .suggest(&req, &mut |_| {}, &CancelToken::new())
@@ -802,6 +823,8 @@ fn a2_4_key_never_leaks_in_any_error_debug_or_log() {
         id: SentenceId(99),
         text: "Private sentence should not leak to logs".to_string(),
         context: vec![],
+        source: Some(Lang::En),
+        target: Lang::Ko,
     };
 
     // 401, 500, broken JSON, 429 on translate
@@ -816,6 +839,8 @@ fn a2_4_key_never_leaks_in_any_error_debug_or_log() {
     // 500 and broken SSE JSON on suggest
     let reply_req = ReplyRequest {
         lines: vec!["Private reply line should not leak".to_string()],
+        conversation: Some(Lang::En),
+        gloss: Lang::Ko,
     };
     errors.push(
         client
@@ -883,7 +908,7 @@ fn t2_5_prompts_are_non_empty_and_well_formed() {
     // Verify parse_reply on a minimal valid output matching prompt template
     let sample = "▶ Hey!\n안녕!\nHi there!\n안녕!\n";
     let parsed = parse_reply(sample).expect("minimal sample");
-    assert_eq!(parsed.target_en, "Hey!");
+    assert_eq!(parsed.target_text, "Hey!");
     assert_eq!(parsed.replies.len(), 1);
 }
 
@@ -912,6 +937,8 @@ fn a2_5_live_openai_smoke_test() {
         id: SentenceId(1),
         text: "Well, that was fast.".to_string(),
         context: vec![],
+        source: Some(Lang::En),
+        target: Lang::Ko,
     };
     let tx_out = client
         .translate(&tx_req, &CancelToken::new())
@@ -930,6 +957,8 @@ fn a2_5_live_openai_smoke_test() {
             "We just finished the boss fight.".to_string(),
             "Do you want to run one more match before calling it a night?".to_string(),
         ],
+        conversation: Some(Lang::En),
+        gloss: Lang::Ko,
     };
     let mut delta_count = 0usize;
     let reply_out = client

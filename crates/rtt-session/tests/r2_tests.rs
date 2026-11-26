@@ -60,6 +60,7 @@ fn entry_upsert(
         translation: translation.map(ToOwned::to_owned),
         state,
         speaker: None,
+        lang: None,
     })
 }
 

@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-//! Terminal UI (`rtt-tui`) for RTT built with `ratatui`.
+//! Terminal UI (`rtt`) for RTT built with `ratatui`.
 //!
-//! Shares engine assembly (`rtt-runtime`) and UI-toolkit-independent formatting, history,
-//! global hotkey, and clipboard helpers (`rtt-uicommon`) with the desktop Slint version.
+//! Connects engine assembly (`rtt-runtime`) with formatting, history,
+//! global hotkey, and clipboard helpers (`rtt-uicommon`).
 
 pub mod cli;
 pub mod current_renderer;

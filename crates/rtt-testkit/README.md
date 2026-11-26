@@ -1,6 +1,6 @@
 # `rtt-testkit`
 
-Test doubles, deterministic replay fixtures, and time control for RTT workspace crates (`rtt-captions`, `rtt-llm`, `rtt-ui`, `rtt-store`, `rtt-pipeline`).
+Test doubles, deterministic replay fixtures, and time control for RTT workspace crates (`rtt-captions`, `rtt-llm`, `rtt-store`, `rtt-pipeline`, `rtt-tui`).
 
 ## Caption Replay JSONL Format
 

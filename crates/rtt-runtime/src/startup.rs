@@ -47,7 +47,7 @@ pub fn build_llm_services(
 
 #[cfg(test)]
 mod tests {
-    use rtt_core::{CancelToken, LlmError, ReplyRequest, SentenceId, TranslateRequest};
+    use rtt_core::{CancelToken, Lang, LlmError, ReplyRequest, SentenceId, TranslateRequest};
     use rtt_llm::ApiKey;
     use rtt_testkit::RecordingUiSink;
 
@@ -69,6 +69,8 @@ mod tests {
                     id: SentenceId(1),
                     text: "Hello.".to_string(),
                     context: Vec::new(),
+                    source: Some(Lang::En),
+                    target: Lang::Ko,
                 },
                 &cancel,
             )
@@ -80,6 +82,8 @@ mod tests {
             .suggest(
                 &ReplyRequest {
                     lines: vec!["Hello.".to_string()],
+                    conversation: Some(Lang::En),
+                    gloss: Lang::Ko,
                 },
                 &mut |_| {},
                 &cancel,

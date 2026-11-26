@@ -5,6 +5,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rtt_core::Lang;
 use rtt_session_core::{CaptureSource, MicMode, SpeakerParams, WorkMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -43,6 +44,9 @@ pub struct TuiConfig {
     /// Most recently opened external file directory for the file browser.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_open_dir: Option<PathBuf>,
+    /// Preferred translation and reply-gloss language (defaults to Korean).
+    #[serde(default = "default_target_language")]
+    pub target_language: Lang,
 }
 
 const fn default_record_channels() -> u16 {
@@ -51,6 +55,10 @@ const fn default_record_channels() -> u16 {
 
 const fn default_caption_latency_ms() -> u64 {
     DEFAULT_CAPTION_LATENCY_MS
+}
+
+const fn default_target_language() -> Lang {
+    Lang::Ko
 }
 
 impl Default for TuiConfig {
@@ -64,6 +72,7 @@ impl Default for TuiConfig {
             default_mic: MicMode::Off,
             speaker: SpeakerParams::default(),
             last_open_dir: None,
+            target_language: Lang::Ko,
         }
     }
 }
@@ -175,6 +184,12 @@ pub fn parse_tui_config_str(raw: &str) -> TuiConfigLoadResult {
     parse_mic_mode(obj, "default_mic", &mut cfg.default_mic, &mut notices);
     parse_speaker_params(obj, &mut cfg.speaker, &mut notices);
     parse_optional_path(obj, "last_open_dir", &mut cfg.last_open_dir, &mut notices);
+    parse_target_language(
+        obj,
+        "target_language",
+        &mut cfg.target_language,
+        &mut notices,
+    );
 
     TuiConfigLoadResult {
         config: cfg,
@@ -363,6 +378,24 @@ fn parse_mic_mode(
     if let Some(s) = val.as_str() {
         if let Some(mode) = MicMode::parse(s) {
             *target = mode;
+            return;
+        }
+    }
+    push_invalid_field_notice(notices, key);
+}
+
+fn parse_target_language(
+    obj: &Map<String, Value>,
+    key: &str,
+    target: &mut Lang,
+    notices: &mut Vec<String>,
+) {
+    let Some(val) = obj.get(key) else {
+        return;
+    };
+    if let Some(s) = val.as_str() {
+        if let Some(lang) = Lang::from_code(s.trim()) {
+            *target = lang;
             return;
         }
     }

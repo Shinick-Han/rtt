@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use rtt_core::StopToken;
+use rtt_core::{CaptionLocale, FixedLanguages, Lang, LanguageSettings, LanguageView, StopToken};
 use rtt_pipeline::{SpeakerAttribution, TranslationSwitch};
 use rtt_session_core::{
-    ActivityMeter, EngineGate, MicCaptionsState, MicCaptionsSwitch, SpeakerParams, WorkMode,
+    ActivityMeter, CaptionLocaleState, CaptionLocaleSwitch, EngineGate, MicCaptionsState,
+    MicCaptionsSwitch, SpeakerParams, WorkMode,
 };
 
 /// Debounce window applied to consecutive caption-gate transitions (G-6).
@@ -67,6 +68,8 @@ pub struct SharedEngineGate {
     translation: TranslationSwitch,
     mic_captions_flag: AtomicBool,
     mic_switch: Arc<MicCaptionsSwitch>,
+    locale_switch: Arc<CaptionLocaleSwitch>,
+    target_language: Mutex<Lang>,
     speaker: Option<SpeakerGateBinding>,
     meter_state: Mutex<MeterGateState>,
 }
@@ -85,6 +88,10 @@ impl SharedEngineGate {
             translation: TranslationSwitch::new(translation),
             mic_captions_flag: AtomicBool::new(false),
             mic_switch: Arc::new(MicCaptionsSwitch::new()),
+            locale_switch: Arc::new(CaptionLocaleSwitch::new(CaptionLocaleState::Set(
+                CaptionLocale::EnUs,
+            ))),
+            target_language: Mutex::new(Lang::Ko),
             speaker: None,
             meter_state: Mutex::new(MeterGateState::default()),
         }
@@ -113,6 +120,20 @@ impl SharedEngineGate {
     #[must_use]
     pub fn mic_switch(&self) -> Arc<MicCaptionsSwitch> {
         Arc::clone(&self.mic_switch)
+    }
+
+    /// Returns a cloned handle to the shared [`CaptionLocaleSwitch`] (`lang-plan` 3.4).
+    #[must_use]
+    pub fn locale_switch(&self) -> Arc<CaptionLocaleSwitch> {
+        Arc::clone(&self.locale_switch)
+    }
+
+    /// Returns a read-only [`LanguageView`] for `rtt-pipeline` (`lang-plan` 3.4).
+    ///
+    /// M0 stub: returns fixed English -> Korean settings until M1 wires live language state.
+    #[must_use]
+    pub fn language_view(&self) -> Arc<dyn LanguageView> {
+        Arc::new(FixedLanguages(LanguageSettings::default()))
     }
 
     /// Builds [`SpeakerAttribution`] for `rtt-pipeline` when a meter was attached via
@@ -316,6 +337,29 @@ impl EngineGate for SharedEngineGate {
         }
         // 4. Otherwise -> switch.state()
         self.mic_switch.state()
+    }
+
+    fn request_caption_locale(&self, locale: CaptionLocale) {
+        self.locale_switch.request(locale);
+    }
+
+    fn caption_locale_state(&self) -> CaptionLocaleState {
+        self.locale_switch.state()
+    }
+
+    fn set_target_language(&self, lang: Lang) {
+        let mut guard = self
+            .target_language
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = lang;
+    }
+
+    fn target_language(&self) -> Lang {
+        *self
+            .target_language
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
