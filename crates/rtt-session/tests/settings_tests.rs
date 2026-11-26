@@ -9,8 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rtt_core::{
-    Config, KeyOrigin, Lang, LlmAvailability, ModelInfo, ModelKind, ModelPurpose, Price, Provider,
-    SecretText,
+    Config, KeyOrigin, Lang, LlmAvailability, ModelInfo, ModelKind, ModelPurpose, Price,
+    PriceTable, Provider, SecretText, SharedPriceTable,
 };
 use rtt_llm::catalog::{CatalogError, ModelCatalog, Probe};
 use rtt_llm::{
@@ -582,4 +582,569 @@ fn c_t5_and_sc5_undetectable_key_sends_no_requests_and_same_provider_preserves_m
     assert_eq!(chat[0].id, "gpt-4.1");
     assert!(chat[0].suggested);
     assert!(!chat[1].suggested);
+}
+
+struct PriceFakeCatalogOps {
+    catalog: Mutex<ModelCatalog>,
+    public_prices: Mutex<Result<PriceTable, CatalogError>>,
+    public_fetch_calls: AtomicUsize,
+}
+
+impl PriceFakeCatalogOps {
+    fn new(chat: Vec<ModelInfo>, public_prices: Result<PriceTable, CatalogError>) -> Self {
+        Self {
+            catalog: Mutex::new(ModelCatalog {
+                chat,
+                speech: Vec::new(),
+                other_count: 0,
+            }),
+            public_prices: Mutex::new(public_prices),
+            public_fetch_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn set_public_prices(&self, res: Result<PriceTable, CatalogError>) {
+        *self.public_prices.lock().unwrap() = res;
+    }
+
+    fn public_fetch_count(&self) -> usize {
+        self.public_fetch_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl CatalogOps for PriceFakeCatalogOps {
+    fn list_models(
+        &self,
+        _provider: Provider,
+        _base: &str,
+        _key: &ApiKey,
+    ) -> Result<ModelCatalog, CatalogError> {
+        Ok(self.catalog.lock().unwrap().clone())
+    }
+
+    fn probe_model(
+        &self,
+        _provider: Provider,
+        _base: &str,
+        _key: &ApiKey,
+        _model: &str,
+        _purpose: ModelPurpose,
+        _target: Lang,
+    ) -> Result<Probe, CatalogError> {
+        Ok(Probe {
+            latency_ms: 150,
+            extra: BTreeMap::new(),
+        })
+    }
+
+    fn fetch_public_prices(&self) -> Result<PriceTable, CatalogError> {
+        self.public_fetch_calls.fetch_add(1, Ordering::SeqCst);
+        self.public_prices.lock().unwrap().clone()
+    }
+}
+
+#[test]
+fn pt4_price_priority_order_and_public_cache_retry_semantics() {
+    let dir = TempDir::new("pt4-priority");
+    let store = Arc::new(MemoryKeyStore::new());
+    let switch = LlmSwitch::new(None);
+
+    let cfg_mini_price = Price {
+        input: 0.15,
+        cached_input: 0.075,
+        output: 0.60,
+    };
+    let pub_mini_price = Price {
+        input: 0.20,
+        cached_input: 0.10,
+        output: 0.80,
+    };
+    let pub_4o_price = Price {
+        input: 2.50,
+        cached_input: 1.25,
+        output: 10.00,
+    };
+
+    let mut cfg = Config::default();
+    cfg.prices.insert("gpt-4o-mini", cfg_mini_price);
+
+    let mut pub_table = PriceTable::new();
+    pub_table.insert("openai/gpt-4o-mini", pub_mini_price);
+    pub_table.insert("openai/gpt-4o", pub_4o_price);
+
+    // Start with failing public fetch to verify P-4: list still opens without notice, and retries next time.
+    let ops = Arc::new(PriceFakeCatalogOps::new(
+        vec![
+            ModelInfo {
+                id: "gpt-5.4-mini".to_string(),
+                kind: ModelKind::Chat,
+                price: Some(Price {
+                    input: 0.75,
+                    cached_input: 0.075,
+                    output: 4.5,
+                }),
+                suggested: true,
+            },
+            ModelInfo {
+                id: "gpt-4o-mini".to_string(),
+                kind: ModelKind::Chat,
+                price: None,
+                suggested: false,
+            },
+            ModelInfo {
+                id: "gpt-4o".to_string(),
+                kind: ModelKind::Chat,
+                price: None,
+                suggested: false,
+            },
+            ModelInfo {
+                id: "unlisted-model".to_string(),
+                kind: ModelKind::Chat,
+                price: None,
+                suggested: false,
+            },
+        ],
+        Err(CatalogError::Network("offline".to_string())),
+    ));
+
+    let mut ctrl = SettingsController::with_catalog_ops(
+        dir.path(),
+        cfg,
+        store as Arc<dyn KeyStore>,
+        KeySource::Missing,
+        switch,
+        None,
+        Arc::clone(&ops) as Arc<dyn CatalogOps>,
+    );
+
+    // First list: public fetch fails -> list still succeeds with config/default prices, no Failed event.
+    ctrl.send(SettingsCommand::SubmitKey {
+        key: SecretText::new("sk-openai-test-key-1111").unwrap(),
+        provider: Some(Provider::OpenAi),
+        base_url: None,
+    });
+    let first_updates = poll_until(&mut ctrl, Duration::from_secs(2), |u| {
+        u.iter().any(|x| matches!(x, SettingsUpdate::Models { .. }))
+    });
+    assert!(!first_updates
+        .iter()
+        .any(|u| matches!(u, SettingsUpdate::Failed { .. })));
+    assert_eq!(ops.public_fetch_count(), 1);
+    let first_chat = first_updates
+        .into_iter()
+        .find_map(|u| match u {
+            SettingsUpdate::Models { chat, .. } => Some(chat),
+            _ => None,
+        })
+        .expect("first models");
+    assert_eq!(
+        first_chat
+            .iter()
+            .find(|m| m.id == "gpt-4o-mini")
+            .unwrap()
+            .price,
+        Some(cfg_mini_price)
+    );
+    assert_eq!(
+        first_chat.iter().find(|m| m.id == "gpt-4o").unwrap().price,
+        None
+    );
+
+    // Second list after public fetch recovers: retries once and caches result.
+    ops.set_public_prices(Ok(pub_table));
+    ctrl.send(SettingsCommand::SubmitKey {
+        key: SecretText::new("sk-openai-test-key-2222").unwrap(),
+        provider: Some(Provider::OpenAi),
+        base_url: None,
+    });
+    let second_updates = poll_until(&mut ctrl, Duration::from_secs(2), |u| {
+        u.iter().any(|x| matches!(x, SettingsUpdate::Models { .. }))
+    });
+    assert_eq!(ops.public_fetch_count(), 2);
+    let second_chat = second_updates
+        .into_iter()
+        .find_map(|u| match u {
+            SettingsUpdate::Models { chat, .. } => Some(chat),
+            _ => None,
+        })
+        .expect("second models");
+    // Step 2 (config.json) beats step 4 (public) for gpt-4o-mini.
+    assert_eq!(
+        second_chat
+            .iter()
+            .find(|m| m.id == "gpt-4o-mini")
+            .unwrap()
+            .price,
+        Some(cfg_mini_price)
+    );
+    // Step 3 (built-in default) for gpt-5.4-mini.
+    assert_eq!(
+        second_chat
+            .iter()
+            .find(|m| m.id == "gpt-5.4-mini")
+            .unwrap()
+            .price,
+        Some(Price {
+            input: 0.75,
+            cached_input: 0.075,
+            output: 4.5,
+        })
+    );
+    // Step 4 (public catalog) for gpt-4o.
+    assert_eq!(
+        second_chat.iter().find(|m| m.id == "gpt-4o").unwrap().price,
+        Some(pub_4o_price)
+    );
+    // Step 5 (none) for unlisted-model.
+    assert_eq!(
+        second_chat
+            .iter()
+            .find(|m| m.id == "unlisted-model")
+            .unwrap()
+            .price,
+        None
+    );
+
+    // Third list: cached public prices reused (no additional fetch!).
+    ctrl.send(SettingsCommand::SubmitKey {
+        key: SecretText::new("sk-openai-test-key-3333").unwrap(),
+        provider: Some(Provider::OpenAi),
+        base_url: None,
+    });
+    let _ = poll_until(&mut ctrl, Duration::from_secs(2), |u| {
+        u.iter().any(|x| matches!(x, SettingsUpdate::Models { .. }))
+    });
+    assert_eq!(ops.public_fetch_count(), 2);
+
+    // Groq does not use public prices even if cache is populated.
+    let groq_ops = Arc::new(PriceFakeCatalogOps::new(
+        vec![ModelInfo {
+            id: "llama-3.1-8b-instant".to_string(),
+            kind: ModelKind::Chat,
+            price: None,
+            suggested: true,
+        }],
+        Ok(PriceTable::new()),
+    ));
+    let mut groq_ctrl = SettingsController::with_catalog_ops(
+        dir.path(),
+        Config::default(),
+        Arc::new(MemoryKeyStore::new()) as Arc<dyn KeyStore>,
+        KeySource::Missing,
+        LlmSwitch::new(None),
+        None,
+        Arc::clone(&groq_ops) as Arc<dyn CatalogOps>,
+    );
+    groq_ctrl.send(SettingsCommand::SubmitKey {
+        key: SecretText::new("gsk_groq_key_123456").unwrap(),
+        provider: None,
+        base_url: None,
+    });
+    let groq_updates = poll_until(&mut groq_ctrl, Duration::from_secs(2), |u| {
+        u.iter().any(|x| matches!(x, SettingsUpdate::Models { .. }))
+    });
+    assert_eq!(groq_ops.public_fetch_count(), 0);
+    let groq_chat = groq_updates
+        .into_iter()
+        .find_map(|u| match u {
+            SettingsUpdate::Models { chat, .. } => Some(chat),
+            _ => None,
+        })
+        .expect("groq models");
+    assert_eq!(groq_chat[0].price, None);
+}
+
+#[test]
+fn pt5_apply_persists_missing_prices_only_preserves_existing_and_openrouter() {
+    let dir = TempDir::new("pt5-apply-prices");
+    let existing_custom_price = Price {
+        input: 9.99,
+        cached_input: 1.11,
+        output: 19.99,
+    };
+    let pub_mini_price = Price {
+        input: 0.15,
+        cached_input: 0.075,
+        output: 0.60,
+    };
+    let pub_4o_price = Price {
+        input: 2.50,
+        cached_input: 1.25,
+        output: 10.00,
+    };
+
+    // Pre-seed config.json with an explicit user price for gpt-4o only.
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{
+            "provider": "openai",
+            "prices": {
+                "gpt-4o": {"input": 9.99, "cached_input": 1.11, "output": 19.99}
+            }
+        }"#,
+    )
+    .expect("write initial config");
+
+    let loaded_initial = load_config(&dir.path());
+    let shared_prices = SharedPriceTable::new(loaded_initial.config.prices.clone());
+    let mut pub_table = PriceTable::new();
+    pub_table.insert("openai/gpt-4o-mini", pub_mini_price);
+    pub_table.insert("openai/gpt-4o", pub_4o_price);
+
+    let ops = Arc::new(PriceFakeCatalogOps::new(
+        vec![
+            ModelInfo {
+                id: "gpt-4o-mini".to_string(),
+                kind: ModelKind::Chat,
+                price: None,
+                suggested: true,
+            },
+            ModelInfo {
+                id: "gpt-4o".to_string(),
+                kind: ModelKind::Chat,
+                price: None,
+                suggested: false,
+            },
+        ],
+        Ok(pub_table),
+    ));
+
+    let store = Arc::new(MemoryKeyStore::new());
+    let switch = LlmSwitch::new(None);
+    let mut ctrl = SettingsController::with_catalog_ops(
+        dir.path(),
+        loaded_initial.config,
+        store as Arc<dyn KeyStore>,
+        KeySource::Missing,
+        switch,
+        None,
+        ops,
+    )
+    .with_shared_prices(shared_prices.clone());
+
+    let openai_key = "sk-proj-never-write-me-8888";
+    ctrl.send(SettingsCommand::SubmitKey {
+        key: SecretText::new(openai_key).unwrap(),
+        provider: Some(Provider::OpenAi),
+        base_url: None,
+    });
+    let _ = poll_until(&mut ctrl, Duration::from_secs(2), |u| {
+        u.iter().any(|x| matches!(x, SettingsUpdate::Models { .. }))
+    });
+
+    ctrl.send(SettingsCommand::Choose {
+        purpose: ModelPurpose::Translate,
+        model: "gpt-4o-mini".to_string(),
+    });
+    ctrl.send(SettingsCommand::Choose {
+        purpose: ModelPurpose::Reply,
+        model: "gpt-4o".to_string(),
+    });
+    let _ = poll_until(&mut ctrl, Duration::from_secs(2), |u| {
+        u.iter()
+            .filter(|x| matches!(x, SettingsUpdate::Probed { .. }))
+            .count()
+            == 2
+    });
+
+    ctrl.send(SettingsCommand::Apply);
+    let applied = ctrl.poll();
+    assert!(applied
+        .iter()
+        .any(|u| matches!(u, SettingsUpdate::Applied(_))));
+
+    // Verify config.json: missing gpt-4o-mini written, existing gpt-4o untouched, no API key!
+    let raw_saved = fs::read_to_string(dir.path().join("config.json")).expect("read saved config");
+    assert!(!raw_saved.contains(openai_key));
+    let reloaded = load_config(&dir.path()).config;
+    assert_eq!(reloaded.prices.get("gpt-4o-mini"), Some(&pub_mini_price));
+    assert_eq!(reloaded.prices.get("gpt-4o"), Some(&existing_custom_price));
+    // P-8: SharedPriceTable updated immediately.
+    assert_eq!(shared_prices.get("gpt-4o-mini"), Some(pub_mini_price));
+    assert_eq!(shared_prices.get("gpt-4o"), Some(existing_custom_price));
+
+    // OpenRouter keeps existing behavior: overwrites prices.<id> from provider catalog.
+    let dir_or = TempDir::new("pt5-openrouter");
+    fs::write(
+        dir_or.path().join("config.json"),
+        r#"{
+            "provider": "openrouter",
+            "prices": {
+                "openai/gpt-4o-mini": {"input": 9.99, "cached_input": 9.99, "output": 9.99}
+            }
+        }"#,
+    )
+    .expect("write or config");
+    let or_price = Price {
+        input: 0.15,
+        cached_input: 0.075,
+        output: 0.60,
+    };
+    let or_ops = Arc::new(PriceFakeCatalogOps::new(
+        vec![ModelInfo {
+            id: "openai/gpt-4o-mini".to_string(),
+            kind: ModelKind::Chat,
+            price: Some(or_price),
+            suggested: true,
+        }],
+        Ok(PriceTable::new()),
+    ));
+    let mut or_ctrl = SettingsController::with_catalog_ops(
+        dir_or.path(),
+        load_config(&dir_or.path()).config,
+        Arc::new(MemoryKeyStore::new()) as Arc<dyn KeyStore>,
+        KeySource::Missing,
+        LlmSwitch::new(None),
+        None,
+        or_ops,
+    );
+    let or_key = "sk-or-v1-never-write-or-7777";
+    or_ctrl.send(SettingsCommand::SubmitKey {
+        key: SecretText::new(or_key).unwrap(),
+        provider: None,
+        base_url: None,
+    });
+    let _ = poll_until(&mut or_ctrl, Duration::from_secs(2), |u| {
+        u.iter().any(|x| matches!(x, SettingsUpdate::Models { .. }))
+    });
+    or_ctrl.send(SettingsCommand::Choose {
+        purpose: ModelPurpose::Translate,
+        model: "openai/gpt-4o-mini".to_string(),
+    });
+    let _ = poll_until(&mut or_ctrl, Duration::from_secs(2), |u| {
+        u.iter().any(|x| matches!(x, SettingsUpdate::Probed { .. }))
+    });
+    or_ctrl.send(SettingsCommand::Apply);
+    let _ = or_ctrl.poll();
+
+    let raw_or = fs::read_to_string(dir_or.path().join("config.json")).expect("read or config");
+    assert!(!raw_or.contains(or_key));
+    let reloaded_or = load_config(&dir_or.path()).config;
+    assert_eq!(
+        reloaded_or.prices.get("openai/gpt-4o-mini"),
+        Some(&or_price)
+    );
+}
+
+#[test]
+fn pt6_startup_backfill_runs_once_updates_live_prices_and_saves_nothing_on_failure() {
+    // Case A: Successful startup backfill runs once, saves to config.json, updates SharedPriceTable,
+    // and populates the cache so subsequent listing does not re-fetch.
+    let dir_ok = TempDir::new("pt6-backfill-ok");
+    let pub_mini = Price {
+        input: 0.15,
+        cached_input: 0.075,
+        output: 0.60,
+    };
+    let mut pub_table = PriceTable::new();
+    pub_table.insert("openai/gpt-4o-mini", pub_mini);
+
+    let cfg = Config {
+        provider: Provider::OpenAi,
+        translate_model: "gpt-4o-mini".to_string(),
+        reply_model: "gpt-4o-mini".to_string(),
+        ..Config::default()
+    };
+    let shared_prices = SharedPriceTable::new(cfg.prices.clone());
+    assert_eq!(shared_prices.get("gpt-4o-mini"), None);
+
+    let ops_ok = Arc::new(PriceFakeCatalogOps::new(
+        vec![ModelInfo {
+            id: "gpt-4o-mini".to_string(),
+            kind: ModelKind::Chat,
+            price: None,
+            suggested: true,
+        }],
+        Ok(pub_table),
+    ));
+    let key = ApiKey::new("sk-backfill-secret-1234").unwrap();
+    let store = Arc::new(MemoryKeyStore::with_key(StoredKey {
+        provider: Provider::OpenAi,
+        key: key.clone(),
+    }));
+
+    let mut ctrl = SettingsController::with_catalog_ops(
+        dir_ok.path(),
+        cfg,
+        store as Arc<dyn KeyStore>,
+        KeySource::Missing,
+        LlmSwitch::new(None),
+        Some(KeyHint {
+            provider: Provider::OpenAi,
+            last4: key.last4(),
+            origin: KeyOrigin::Stored,
+        }),
+        Arc::clone(&ops_ok) as Arc<dyn CatalogOps>,
+    )
+    .with_shared_prices(shared_prices.clone());
+
+    ctrl.start_price_backfill();
+    ctrl.start_price_backfill(); // Second call is a no-op.
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && shared_prices.get("gpt-4o-mini").is_none() {
+        let updates = ctrl.poll();
+        assert!(
+            updates.is_empty(),
+            "backfill must not emit UI notices/errors"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(ops_ok.public_fetch_count(), 1);
+    assert_eq!(shared_prices.get("gpt-4o-mini"), Some(pub_mini));
+    let raw_ok = fs::read_to_string(dir_ok.path().join("config.json")).expect("saved config.json");
+    assert!(!raw_ok.contains("sk-backfill-secret-1234"));
+    assert_eq!(
+        load_config(&dir_ok.path()).config.prices.get("gpt-4o-mini"),
+        Some(&pub_mini)
+    );
+
+    // Subsequent Refresh reuses cached public prices (fetch count remains 1).
+    ctrl.send(SettingsCommand::Refresh);
+    let _ = poll_until(&mut ctrl, Duration::from_secs(2), |u| {
+        u.iter().any(|x| matches!(x, SettingsUpdate::Models { .. }))
+    });
+    assert_eq!(ops_ok.public_fetch_count(), 1);
+
+    // Case B: Failed startup backfill saves nothing and emits no errors.
+    let dir_fail = TempDir::new("pt6-backfill-fail");
+    let cfg_fail = Config {
+        provider: Provider::OpenAi,
+        translate_model: "gpt-4o-mini".to_string(),
+        reply_model: "gpt-4o-mini".to_string(),
+        ..Config::default()
+    };
+    let shared_fail = SharedPriceTable::new(cfg_fail.prices.clone());
+    let ops_fail = Arc::new(PriceFakeCatalogOps::new(
+        Vec::new(),
+        Err(CatalogError::Network("offline".to_string())),
+    ));
+    let mut ctrl_fail = SettingsController::with_catalog_ops(
+        dir_fail.path(),
+        cfg_fail,
+        Arc::new(MemoryKeyStore::new()) as Arc<dyn KeyStore>,
+        KeySource::Static(key),
+        LlmSwitch::new(None),
+        Some(KeyHint {
+            provider: Provider::OpenAi,
+            last4: "1234".to_string(),
+            origin: KeyOrigin::EnvVar,
+        }),
+        Arc::clone(&ops_fail) as Arc<dyn CatalogOps>,
+    )
+    .with_shared_prices(shared_fail.clone());
+
+    ctrl_fail.start_price_backfill();
+    let deadline_fail = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline_fail && ops_fail.public_fetch_count() == 0 {
+        let updates = ctrl_fail.poll();
+        assert!(updates.is_empty());
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(30));
+    assert!(ctrl_fail.poll().is_empty());
+    assert_eq!(ops_fail.public_fetch_count(), 1);
+    assert!(!dir_fail.path().join("config.json").exists());
+    assert_eq!(shared_fail.get("gpt-4o-mini"), None);
 }

@@ -474,3 +474,62 @@ fn history_prunes_files_older_than_retention_days() {
     assert!(history_dir.join("2026-11-24.jsonl").exists());
     assert!(history_dir.join("notes.txt").exists());
 }
+
+#[test]
+fn pt3_config_prices_merge_over_defaults_and_override_matching_id() {
+    // 1. Having only gpt-4o in config.json keeps the built-in gpt-5.4-mini default.
+    let dir_merge = TempDir::new("pt3-merge");
+    fs::write(
+        dir_merge.path().join("config.json"),
+        r#"{
+            "prices": {
+                "gpt-4o": {"input": 2.5, "cached_input": 1.25, "output": 10.0}
+            }
+        }"#,
+    )
+    .expect("write merge config");
+
+    let loaded = load_config(dir_merge.path());
+    assert!(loaded.notices.is_empty());
+    assert_eq!(
+        loaded.config.prices.get("gpt-4o"),
+        Some(&Price {
+            input: 2.5,
+            cached_input: 1.25,
+            output: 10.0,
+        })
+    );
+    assert_eq!(
+        loaded.config.prices.get("gpt-5.4-mini"),
+        Some(&Price {
+            input: 0.75,
+            cached_input: 0.075,
+            output: 4.5,
+        })
+    );
+
+    // 2. Same model ID in config.json overrides the built-in default; invalid entry is skipped with notice.
+    let dir_override = TempDir::new("pt3-override");
+    fs::write(
+        dir_override.path().join("config.json"),
+        r#"{
+            "prices": {
+                "gpt-5.4-mini": {"input": 1.25, "cached_input": 0.25, "output": 5.0},
+                "broken-model": {"input": -1.0, "cached_input": 0.0, "output": 1.0}
+            }
+        }"#,
+    )
+    .expect("write override config");
+
+    let loaded_override = load_config(dir_override.path());
+    assert_eq!(
+        loaded_override.config.prices.get("gpt-5.4-mini"),
+        Some(&Price {
+            input: 1.25,
+            cached_input: 0.25,
+            output: 5.0,
+        })
+    );
+    assert_eq!(loaded_override.config.prices.get("broken-model"), None);
+    assert_eq!(loaded_override.notices.len(), 1);
+}

@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use rtt_core::{
     CaptionEvent, CaptionSink, Clock, Config, FixedAvailability, FixedLanguages, LanguageSettings,
-    LanguageView, LlmAvailability, ReplySuggester, StopToken, SystemClock, Translator, UiCommand,
-    UiCommandSink, UiSink,
+    LanguageView, LlmAvailability, ReplySuggester, SharedPriceTable, StopToken, SystemClock,
+    Translator, UiCommand, UiCommandSink, UiSink,
 };
 use rtt_store::{local_utc_offset, DataStore, UtcOffset};
 
@@ -381,6 +381,18 @@ pub fn spawn_pipeline_with_speaker(
     translation_switch: TranslationSwitch,
     speaker_attribution: Option<SpeakerAttribution>,
 ) -> std::io::Result<PipelineHandle> {
+    let shared_prices = SharedPriceTable::new(deps.config.prices.clone());
+    spawn_pipeline_with_prices(deps, translation_switch, speaker_attribution, shared_prices)
+}
+
+/// Spawns the single-threaded pipeline loop with a shared [`TranslationSwitch`], optional
+/// [`SpeakerAttribution`], and a live [`SharedPriceTable`] (`price-plan` P-8).
+pub fn spawn_pipeline_with_prices(
+    deps: PipelineDeps,
+    translation_switch: TranslationSwitch,
+    speaker_attribution: Option<SpeakerAttribution>,
+    shared_prices: SharedPriceTable,
+) -> std::io::Result<PipelineHandle> {
     let (tx, rx) = mpsc::channel::<PipelineInput>();
     let spawner = Arc::new(ThreadSpawner::new());
     let stop = deps.stop.clone();
@@ -403,7 +415,8 @@ pub fn spawn_pipeline_with_speaker(
     .with_llm_available(deps.llm_available)
     .with_history_load_limit(deps.history_load_limit)
     .with_translation_switch(translation_switch)
-    .with_languages(deps.languages);
+    .with_languages(deps.languages)
+    .with_shared_prices(shared_prices);
     if let Some(attr) = speaker_attribution {
         engine = engine.with_speaker_attribution(attr);
     }
@@ -487,6 +500,25 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
         translation_switch: TranslationSwitch,
         speaker_attribution: Option<SpeakerAttribution>,
     ) -> Self {
+        let shared_prices = SharedPriceTable::new(deps.config.prices.clone());
+        Self::new_with_prices(
+            deps,
+            spawner,
+            translation_switch,
+            speaker_attribution,
+            shared_prices,
+        )
+    }
+
+    /// Creates a synchronous driver wired to a live [`SharedPriceTable`] (`price-plan` P-8).
+    #[must_use]
+    pub fn new_with_prices(
+        deps: PipelineDeps,
+        spawner: Arc<S>,
+        translation_switch: TranslationSwitch,
+        speaker_attribution: Option<SpeakerAttribution>,
+        shared_prices: SharedPriceTable,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let mut engine = PipelineEngine::new(
             deps.config,
@@ -500,7 +532,8 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
         .with_llm_available(deps.llm_available)
         .with_history_load_limit(deps.history_load_limit)
         .with_translation_switch(translation_switch)
-        .with_languages(deps.languages);
+        .with_languages(deps.languages)
+        .with_shared_prices(shared_prices);
         if let Some(attr) = speaker_attribution {
             engine = engine.with_speaker_attribution(attr);
         }

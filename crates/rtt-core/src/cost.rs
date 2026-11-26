@@ -1,6 +1,7 @@
 //! Pure cost calculation from token usage and per-model pricing (section 6.4).
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -80,6 +81,75 @@ impl PriceTable {
             + (usage.output_tokens as f64) * price.output)
             / 1_000_000.0;
         Some(cost)
+    }
+}
+
+/// Thread-safe, hot-swappable [`PriceTable`] shared between settings/backfill writers
+/// and the pipeline's cost meter (`price-plan` P-8).
+#[derive(Debug, Clone)]
+pub struct SharedPriceTable {
+    inner: Arc<RwLock<PriceTable>>,
+}
+
+impl SharedPriceTable {
+    /// Creates a new shared price table initialized with `prices`.
+    #[must_use]
+    pub fn new(prices: PriceTable) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(prices)),
+        }
+    }
+
+    /// Returns a cloned snapshot of the current [`PriceTable`].
+    #[must_use]
+    pub fn snapshot(&self) -> PriceTable {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces the entire active [`PriceTable`].
+    pub fn replace(&self, prices: PriceTable) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = prices;
+    }
+
+    /// Inserts or updates the price entry for `model`.
+    pub fn insert(&self, model: impl Into<String>, price: Price) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(model, price);
+    }
+
+    /// Looks up the current configured price for `model`.
+    #[must_use]
+    pub fn get(&self, model: &str) -> Option<Price> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(model)
+            .copied()
+    }
+
+    /// Computes USD cost for `usage` against the current price table.
+    #[must_use]
+    pub fn cost_usd(&self, usage: &Usage) -> Option<f64> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cost_usd(usage)
+    }
+}
+
+impl Default for SharedPriceTable {
+    fn default() -> Self {
+        Self::new(PriceTable::new())
     }
 }
 

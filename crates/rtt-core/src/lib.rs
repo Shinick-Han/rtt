@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 pub use captions::{CaptionEvent, CaptionSink, CaptionSource, Phase, SentenceUpdate, SourceStatus};
 pub use clock::{Clock, SystemClock};
 pub use config::Config;
-pub use cost::{Price, PriceTable};
+pub use cost::{Price, PriceTable, SharedPriceTable};
 pub use lang::{CaptionLocale, FixedLanguages, Lang, LanguageSettings, LanguageView};
 pub use llm::{
     ContextPair, LlmError, ReplyOutput, ReplyPair, ReplyRequest, ReplySet, ReplySuggester,

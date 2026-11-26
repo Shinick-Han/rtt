@@ -18,8 +18,8 @@ pub use engine::{
     MISSING_KEY_REPLY_MESSAGE, NO_CAPTIONS_MESSAGE,
 };
 pub use runtime::{
-    spawn_pipeline, spawn_pipeline_gated, spawn_pipeline_with_speaker, InlineSpawner,
-    ManualSpawner, PipelineDeps, PipelineDriver, PipelineHandle, ThreadSpawner, WorkerKind,
-    WorkerSpawner,
+    spawn_pipeline, spawn_pipeline_gated, spawn_pipeline_with_prices, spawn_pipeline_with_speaker,
+    InlineSpawner, ManualSpawner, PipelineDeps, PipelineDriver, PipelineHandle, ThreadSpawner,
+    WorkerKind, WorkerSpawner,
 };
 pub use speaker::SpeakerAttribution;
