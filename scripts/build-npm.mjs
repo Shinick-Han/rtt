@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// Copy the Cargo release binary into the npm platform package after verifying PE imports.
-// Ported from @bitefoundry/notion (scripts/build-npm.mjs) and scoped to x86_64-pc-windows-msvc.
+// Copy the Cargo release binary into repo-root bin/rtt.exe after verifying PE imports (S-3).
 //
 // Usage:
 //   node scripts/build-npm.mjs                     # host target (x86_64-pc-windows-msvc)
@@ -14,12 +13,11 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-/** Supported Rust targets mapped to npm platform packages. */
+/** Supported Rust targets mapped to the single-package binary output path. */
 export const TARGETS = {
   'x86_64-pc-windows-msvc': {
-    package: 'rtt-win32-x64',
     source: 'rtt.exe',
-    binary: 'rtt.exe',
+    destination: 'bin/rtt.exe',
   },
 };
 
@@ -111,9 +109,11 @@ function verifyImports(exePath) {
   }
 
   for (const shell of ['pwsh', 'powershell']) {
-    const res = spawnSync(shell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', checkScript, exePath], {
-      encoding: 'utf8',
-    });
+    const res = spawnSync(
+      shell,
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', checkScript, exePath],
+      { encoding: 'utf8' },
+    );
     if (res.error && res.error.code === 'ENOENT') {
       continue;
     }
@@ -128,14 +128,6 @@ function verifyImports(exePath) {
   }
 
   throw new Error('neither pwsh nor powershell is available to run scripts/check-imports.ps1');
-}
-
-function copyBinary(source, packageDir, binary) {
-  const binDir = path.join(packageDir, 'bin');
-  const destination = path.join(binDir, binary);
-  fs.mkdirSync(binDir, { recursive: true });
-  fs.copyFileSync(source, destination);
-  return destination;
 }
 
 function build(triple) {
@@ -156,7 +148,7 @@ function build(triple) {
     };
   }
 
-  // N-4: verify crt-static PE imports before staging into the npm platform package.
+  // Verify crt-static PE imports before copying into root bin/rtt.exe.
   const importCheck = verifyImports(source);
   if (!importCheck.ok) {
     return {
@@ -166,20 +158,20 @@ function build(triple) {
     };
   }
 
-  const packageDir = path.join(ROOT, 'npm', mapping.package);
-  const packageJson = path.join(packageDir, 'package.json');
-  if (!fs.existsSync(packageJson)) {
-    return { triple: normalized, ok: false, reason: `missing package manifest: ${packageJson}` };
+  const licensePath = path.join(ROOT, 'LICENSE');
+  if (!fs.existsSync(licensePath)) {
+    return { triple: normalized, ok: false, reason: `missing LICENSE file: ${licensePath}` };
   }
 
-  fs.copyFileSync(path.join(ROOT, 'LICENSE'), path.join(packageDir, 'LICENSE'));
-  const destination = copyBinary(source, packageDir, mapping.binary);
+  const destination = path.join(ROOT, mapping.destination);
+  fs.mkdirSync(path.dirname(destination), { recursive: true });
+  fs.copyFileSync(source, destination);
   return {
     triple: normalized,
     ok: true,
-    package: mapping.package,
     source,
     destination,
+    relativeDestination: mapping.destination,
     bytes: fs.statSync(destination).size,
   };
 }
@@ -191,7 +183,7 @@ function main() {
     console.log(`Usage: node scripts/build-npm.mjs [--target <triple>]... [--all]
 
 Supported targets:
-${Object.keys(TARGETS).map((t) => `  ${t} -> ${TARGETS[t].package}`).join('\n')}`);
+${Object.keys(TARGETS).map((t) => `  ${t} -> ${TARGETS[t].destination}`).join('\n')}`);
     return;
   }
 
@@ -213,8 +205,7 @@ ${Object.keys(TARGETS).map((t) => `  ${t} -> ${TARGETS[t].package}`).join('\n')}
   for (const result of results) {
     if (result.ok) {
       console.log(
-        `[build-npm] ${result.triple} -> npm/${result.package}/bin ` +
-          `(${result.bytes} bytes)`,
+        `[build-npm] ${result.triple} -> ${result.relativeDestination} (${result.bytes} bytes)`,
       );
     } else {
       console.error(`[build-npm] ${result.triple}: ${result.reason}`);

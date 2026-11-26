@@ -6,5 +6,4 @@ __pycache__/
 *.log
 *.pdb
 *.tgz
-npm/rtt-win32-x64/bin/
-npm/rtt-win32-x64/LICENSE
+bin/rtt.exe

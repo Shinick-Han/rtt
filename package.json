@@ -1,6 +1,6 @@
 {
   "name": "@bitefoundry/rtt",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Real-time captions, translation and reply suggestions for Windows Live Captions (terminal app)",
   "license": "MIT",
   "os": [
@@ -10,11 +10,10 @@
     "x64"
   ],
   "bin": {
-    "rtt": "bin/rtt.js"
+    "rtt": "bin/rtt.exe"
   },
   "files": [
-    "bin/rtt.js",
-    "scripts/postinstall.mjs",
+    "bin/rtt.exe",
     "README.md",
     "LICENSE"
   ],
@@ -22,11 +21,7 @@
     "node": ">=18"
   },
   "scripts": {
-    "postinstall": "node scripts/postinstall.mjs",
     "sync-version": "node scripts/sync-version.mjs",
     "build:npm": "node scripts/build-npm.mjs"
-  },
-  "optionalDependencies": {
-    "@bitefoundry/rtt-win32-x64": "0.3.0"
   }
 }
