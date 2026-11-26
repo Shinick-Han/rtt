@@ -262,4 +262,25 @@ mod tests {
         assert!(parse_cli_args(["play", "a.wav", "play", "b.wav"]).is_err());
         assert!(parse_cli_args(["--unknown"]).is_err());
     }
+
+    #[test]
+    fn onboard_t6_parses_version_flag_and_rejects_unknown_options_with_usage() {
+        let v = parse_cli_args(["--version"]).expect("--version should parse");
+        assert!(v.version);
+        assert_eq!(v.theme, ThemeChoice::Auto);
+        assert_eq!(v.mode, None);
+
+        let v_with_theme = parse_cli_args(["--theme", "dark", "--version"])
+            .expect("--version alongside valid flags");
+        assert!(v_with_theme.version);
+        assert_eq!(v_with_theme.theme, ThemeChoice::Dark);
+
+        for bad in ["--ver", "--version=1", "-v", "--bogus"] {
+            let err = parse_cli_args([bad]).expect_err("unknown option must fail");
+            assert!(
+                err.contains("--version"),
+                "usage message should advertise --version, got: {err}"
+            );
+        }
+    }
 }

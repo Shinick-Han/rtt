@@ -7,6 +7,7 @@ use ratatui::style::Style;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
 use ratatui::Frame;
 use rtt_core::{CaptionLocale, Speaker};
+use rtt_runtime::APP_VERSION;
 use rtt_session_core::{
     CaptionLocaleState, LanguageStatus, MicCaptionsState, MicMode, PlayerStatus,
 };
@@ -14,6 +15,7 @@ use rtt_uicommon::format::{FormattedRow, RowStateKind};
 use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 
 use crate::current_renderer::{CurrentSentenceInput, CurrentSentenceRenderer};
+use crate::settings_ui::render_settings_tab_content;
 use crate::state::{
     format_duration_compact, format_elapsed_hms, format_level_meter, format_session_datetime,
     ActiveTab, AlertLine, DisplayMode, LangPanelRow, LangPanelState, RecordingBadge, TuiState,
@@ -93,7 +95,7 @@ fn render_framed<R: CurrentSentenceRenderer>(
         buf.set_stringn(right_x, y, "│", 1, rule);
     }
 
-    // 3. Bottom border with right-aligned key hints (U-1, R4-4, U-L3).
+    // 3. Bottom border with right-aligned key hints (U-1, R4-4, U-L3, onboard U-4).
     let active_tab = state.active_tab();
     let mode = state.display_mode();
     let lang_panel_open = state.is_lang_panel_open();
@@ -101,6 +103,7 @@ fn render_framed<R: CurrentSentenceRenderer>(
     let reply_generating = state.is_reply_generating();
     let rename_active = state.rename_buffer().is_some();
     let explorer_open = state.is_explorer_open();
+    let settings_subview_open = state.settings_tab().captures_all_keys();
     render_bottom_border_hints(
         Rect::new(left_x, bottom_border_y, area.width, 1),
         active_tab,
@@ -110,13 +113,14 @@ fn render_framed<R: CurrentSentenceRenderer>(
         reply_generating,
         rename_active,
         explorer_open,
+        settings_subview_open,
         theme,
         state.throbber_state_mut(),
         buf,
     );
 
-    // 4. Outer status bar below the frame (U-3, MU-2, MU-3, U-L2, 1-cell outer left/right padding).
-    let cost_text = state.cost_text();
+    // 4. Outer status bar below the frame (U-3, MU-2, MU-3, U-L2, onboard U-5).
+    let cost_text = state.status_bar_cost_text();
     let mic_mode = state.mic_mode();
     let mic_captions = state.mic_captions_state().clone();
     let languages = state.language_status().clone();
@@ -171,6 +175,24 @@ fn render_framed<R: CurrentSentenceRenderer>(
                 buf,
             );
         }
+        ActiveTab::Settings => {
+            let status = state.settings_status().clone();
+            let exe_path = state.exe_path_display().to_string();
+            let mut settings_tab = state.settings_tab().clone();
+            render_settings_tab_content(
+                Rect::new(content_x, content_y, content_w, content_h),
+                Rect::new(sb_x, content_y, 1, content_h),
+                &mut settings_tab,
+                &status,
+                &languages,
+                APP_VERSION,
+                &exe_path,
+                theme,
+                state.throbber_state_mut(),
+                buf,
+            );
+            *state.settings_tab_mut() = settings_tab;
+        }
     }
 }
 
@@ -198,7 +220,7 @@ fn render_frameless_live<R: CurrentSentenceRenderer>(
 
     let footer_h: u16 = 1;
     let footer_y = area.y.saturating_add(area.height.saturating_sub(footer_h));
-    let cost_text = state.cost_text();
+    let cost_text = state.status_bar_cost_text();
     let mode = state.display_mode();
     let lang_panel_open = state.is_lang_panel_open();
     let reply_open = state.is_reply_open();
@@ -392,6 +414,7 @@ fn render_bottom_border_hints(
     reply_generating: bool,
     rename_active: bool,
     explorer_open: bool,
+    settings_subview_open: bool,
     theme: Theme,
     throbber_state: &mut ThrobberState,
     buf: &mut Buffer,
@@ -429,8 +452,10 @@ fn render_bottom_border_hints(
         return;
     }
 
-    if active_tab == ActiveTab::Live && lang_panel_open {
-        // The F10 language panel displays its own key hints directly above the bottom border (U-L1).
+    if (active_tab == ActiveTab::Live && lang_panel_open)
+        || (active_tab == ActiveTab::Settings && settings_subview_open)
+    {
+        // F10 language panel and Settings sub-views display their own key hints inside the pane.
         return;
     }
 
@@ -666,6 +691,27 @@ fn render_bottom_border_hints(
                 (" 닫기", false),
             ],
             &[("Space", true), (" · ", false), ("Esc", true)],
+        ],
+        ActiveTab::Settings => &[
+            &[
+                ("↑↓", true),
+                (" 줄 · ", false),
+                ("Enter", true),
+                (" 바꾸기 · ", false),
+                ("Del", true),
+                (" 키 지우기 · ", false),
+                ("Tab", true),
+                (" 화면", false),
+            ],
+            &[
+                ("↑↓", true),
+                (" 줄 · ", false),
+                ("Enter", true),
+                (" 바꾸기 · ", false),
+                ("Tab", true),
+                (" 화면", false),
+            ],
+            &[("Enter", true), (" · ", false), ("Tab", true)],
         ],
     };
 

@@ -9,6 +9,7 @@ use std::thread::{self, ThreadId};
 
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::{Hide, Show};
+use ratatui::crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle,
@@ -41,7 +42,7 @@ impl CrosstermOps {
     /// Restores stdout from raw mode and alternate screen (safe to call from panic hook).
     pub fn restore_stdout() {
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, Show, LeaveAlternateScreen);
+        let _ = execute!(stdout, DisableBracketedPaste, Show, LeaveAlternateScreen);
         let _ = disable_raw_mode();
     }
 }
@@ -50,7 +51,13 @@ impl TerminalOps for CrosstermOps {
     fn enter(&mut self) -> io::Result<()> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen, Hide, SetTitle(TERMINAL_TITLE)) {
+        if let Err(err) = execute!(
+            stdout,
+            EnterAlternateScreen,
+            Hide,
+            SetTitle(TERMINAL_TITLE),
+            EnableBracketedPaste
+        ) {
             let _ = disable_raw_mode();
             return Err(err);
         }
@@ -59,7 +66,7 @@ impl TerminalOps for CrosstermOps {
 
     fn leave(&mut self) -> io::Result<()> {
         let mut stdout = io::stdout();
-        let exec_res = execute!(stdout, Show, LeaveAlternateScreen);
+        let exec_res = execute!(stdout, DisableBracketedPaste, Show, LeaveAlternateScreen);
         let raw_res = disable_raw_mode();
         exec_res.and(raw_res)
     }

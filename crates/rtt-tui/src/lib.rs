@@ -10,8 +10,10 @@ pub mod cli;
 pub mod current_renderer;
 pub mod explorer;
 pub mod fake_backend;
+pub mod onboarding;
 pub mod render;
 pub mod runner;
+pub mod settings_ui;
 pub mod state;
 pub mod terminal;
 pub mod theme;
@@ -22,7 +24,15 @@ pub use current_renderer::{BoldCurrentRenderer, CurrentSentenceInput, CurrentSen
 pub use explorer::{
     enumerate_drives, AudioFileExplorer, ExplorerAction, DEFAULT_SUPPORTED_EXTENSIONS,
 };
-pub use fake_backend::{FakeSessionBackend, FAKE_TICK_STEP_MS};
+pub use fake_backend::{
+    FakeConsentSession, FakeFirstRunCaptions, FakeSessionBackend, FakeSettingsBackend,
+    FAKE_TICK_STEP_MS,
+};
+pub use onboarding::{
+    format_consent_elapsed, render_onboarding, render_onboarding_in_buffer, ConsentSession,
+    FirstRunCaptions, FirstRunOutcome, OnboardingAction, OnboardingState, OnboardingStep,
+    SystemFirstRunCaptions, CONSENT_POLL_INTERVAL, MISSING_LIVE_CAPTIONS_NOTICE,
+};
 pub use render::{
     render_tui, MIN_FRAMED_HEIGHT, MIN_FRAMED_WIDTH, MIN_HEIGHT_FOR_FOOTER_SPACER,
     SCROLLBAR_THUMB_SYMBOL,
@@ -34,11 +44,17 @@ pub use runner::{
     SessionTickScheduler, TuiError, TuiLaunchConfig, TuiOptions, TuiSessionDeps,
     TuiSessionOverrides, TuiSink, SESSION_TICK_INTERVAL,
 };
+pub use settings_ui::{
+    format_model_price, format_probe_seconds, render_key_input_rows, render_model_picker,
+    render_settings_tab_content, KeyInputAction, KeyInputFocus, KeyInputState, ModelPickerAction,
+    ModelPickerState, ModelPickerUpdateResult, SettingsRow, SettingsSubView, SettingsTabState,
+    ALL_PROVIDERS, KEY_REMOVE_CONFIRM_TEXT, NON_ASCII_KEY_HINT,
+};
 pub use state::{
     format_duration_compact, format_elapsed_hms, format_level_meter, format_session_datetime,
     ActiveTab, AlertLine, DisplayMode, LangPanelRow, LangPanelState, RecordingBadge, TuiAction,
-    TuiState, COPIED_LABEL, COPY_FEEDBACK_DURATION, PLAYER_SEEK_BIG_STEP_MS, PLAYER_SEEK_STEP_MS,
-    SPINNER_TICK_INTERVAL, TRASH_CONFIRM_DURATION,
+    TuiState, COPIED_LABEL, COPY_FEEDBACK_DURATION, NO_API_KEY_STATUS_TEXT,
+    PLAYER_SEEK_BIG_STEP_MS, PLAYER_SEEK_STEP_MS, SPINNER_TICK_INTERVAL, TRASH_CONFIRM_DURATION,
 };
 pub use terminal::{
     dispatch_panic_hook, install_panic_restore_hook, is_stdout_terminal, CrosstermOps,

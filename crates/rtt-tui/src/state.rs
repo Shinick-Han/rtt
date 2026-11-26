@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rtt_core::{
-    CaptionLocale, EntryState, Lang, ReplyState, SentenceId, StatsSnapshot, Timestamp, UiCommand,
-    UiUpdate,
+    CaptionLocale, Config, EntryState, Lang, ModelPurpose, Provider, ReplyState, SentenceId,
+    StatsSnapshot, Timestamp, UiCommand, UiUpdate,
 };
 use rtt_session_core::{
     CaptionLocaleState, LanguageStatus, Level, MicCaptionsState, MicMode, PlayerStatus,
-    RecordingStatus, SessionCommand, SessionId, SessionSummary, SessionUpdate, TranscriptLine,
-    WorkMode,
+    RecordingStatus, SessionCommand, SessionId, SessionSummary, SessionUpdate, SettingsCommand,
+    SettingsStatus, SettingsTask, SettingsUpdate, TranscriptLine, WorkMode,
 };
 use rtt_uicommon::format::{
     format_cost_line, format_entry, format_reply_state, format_source_banner, format_status_line,
@@ -25,6 +25,10 @@ use throbber_widgets_tui::ThrobberState;
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::explorer::{AudioFileExplorer, ExplorerAction, DEFAULT_SUPPORTED_EXTENSIONS};
+use crate::settings_ui::{
+    KeyInputAction, KeyInputState, ModelPickerAction, ModelPickerState, ModelPickerUpdateResult,
+    SettingsRow, SettingsSubView, SettingsTabState,
+};
 use crate::theme::Theme;
 
 /// Duration for which `"복사됨"` remains visible after copying a reply (docs/tui-plan.md 3.5).
@@ -39,13 +43,16 @@ pub const TRASH_CONFIRM_DURATION: Duration = Duration::from_secs(3);
 /// Display label shown at the end of a copied reply line.
 pub const COPIED_LABEL: &str = "복사됨";
 
+/// Muted status bar indicator shown when no API key is configured (`onboard-plan` U-5).
+pub const NO_API_KEY_STATUS_TEXT: &str = "키 없음";
+
 /// Seek step for plain `←` / `→` in the Player screen (5 seconds, U-6).
 pub const PLAYER_SEEK_STEP_MS: i64 = 5_000;
 
 /// Seek step for `Shift+←` / `Shift+→` in the Player screen (30 seconds, U-6).
 pub const PLAYER_SEEK_BIG_STEP_MS: i64 = 30_000;
 
-/// Top-level tab shown in the top border of the framed TUI (session-plan.md U-1, U-2).
+/// Top-level tab shown in the top border of the framed TUI (`session-plan` U-1/U-2, `onboard-plan` U-4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveTab {
     /// Real-time caption, translation, and reply screen.
@@ -55,6 +62,8 @@ pub enum ActiveTab {
     Sessions,
     /// Audio/transcript player screen (visible only while a player session is open).
     Player,
+    /// API provider/key/model and language settings screen (`onboard-plan` U-4).
+    Settings,
 }
 
 impl ActiveTab {
@@ -65,6 +74,7 @@ impl ActiveTab {
             Self::Live => "실시간",
             Self::Sessions => "세션",
             Self::Player => "재생",
+            Self::Settings => "설정",
         }
     }
 }
@@ -229,7 +239,7 @@ pub struct LangPanelState {
 }
 
 /// Side effect produced by [`TuiState::handle_key`] for the outer runner to execute.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TuiAction {
     /// No external action needed.
     None,
@@ -243,6 +253,8 @@ pub enum TuiAction {
     Sessions(Vec<SessionCommand>),
     /// Dispatch a [`UiCommand`] first and then a [`SessionCommand`] (used by F4, L-3).
     CommandAndSession(UiCommand, SessionCommand),
+    /// Dispatch a [`SettingsCommand`] to [`rtt_session_core::SettingsBackend`] (`onboard-plan` U-4).
+    Settings(SettingsCommand),
 }
 
 fn korean_ro(name: &str) -> &'static str {
@@ -341,6 +353,12 @@ pub struct TuiState {
     player_scroll_top: usize,
 
     session_alert: Option<AlertLine>,
+
+    // ---- ONBOARD M1 settings tab and status-bar key state (U-4, U-5)
+    settings_status: SettingsStatus,
+    key_state_known: bool,
+    settings_tab: SettingsTabState,
+    exe_path_display: String,
 }
 
 impl TuiState {
@@ -419,6 +437,19 @@ impl TuiState {
             player_selected: 0,
             player_scroll_top: 0,
             session_alert: None,
+            settings_status: {
+                let cfg = Config::default();
+                SettingsStatus {
+                    provider: Provider::OpenAi,
+                    base_url: cfg.effective_api_base(),
+                    key: None,
+                    translate_model: cfg.translate_model,
+                    reply_model: cfg.reply_model,
+                }
+            },
+            key_state_known: false,
+            settings_tab: SettingsTabState::new(),
+            exe_path_display: String::new(),
         }
     }
 
@@ -494,13 +525,19 @@ impl TuiState {
         }
     }
 
-    /// Returns the ordered list of currently visible tabs (omitting `Player` when closed, U-2).
+    /// Returns the ordered list of currently visible tabs (omitting `Player` when closed,
+    /// `session-plan` U-2, `onboard-plan` U-4).
     #[must_use]
     pub fn visible_tabs(&self) -> &'static [ActiveTab] {
         if self.player_open {
-            &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Player]
+            &[
+                ActiveTab::Live,
+                ActiveTab::Sessions,
+                ActiveTab::Player,
+                ActiveTab::Settings,
+            ]
         } else {
-            &[ActiveTab::Live, ActiveTab::Sessions]
+            &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Settings]
         }
     }
 
@@ -517,6 +554,7 @@ impl TuiState {
         if target != self.active_tab {
             self.active_tab = target;
             self.pending_trash = None;
+            self.settings_tab.pending_key_remove = None;
             true
         } else {
             false
@@ -711,8 +749,8 @@ impl TuiState {
         self.copied_until
     }
 
-    /// Returns the earliest active timer deadline (copy feedback expiry, reply spinner tick,
-    /// or 3-second trash confirmation expiry), or `None` when no timer is active.
+    /// Returns the earliest active timer deadline (copy feedback expiry, reply/settings spinner tick,
+    /// or 3-second trash/key-delete confirmation expiry), or `None` when no timer is active.
     #[must_use]
     pub fn next_timer_deadline(&self) -> Option<Instant> {
         let mut earliest: Option<Instant> = None;
@@ -720,6 +758,7 @@ impl TuiState {
             self.copied_until,
             self.next_spinner_tick,
             self.pending_trash.as_ref().map(|p| p.expires_at),
+            self.settings_tab.pending_key_remove,
         ]
         .into_iter()
         .flatten()
@@ -743,10 +782,64 @@ impl TuiState {
         &mut self.throbber_state
     }
 
-    /// Returns the formatted cost text for the bottom-left footer (`"오늘 $0.05"`).
+    /// Returns the formatted cost text (`"오늘 $0.05"` or `"요금 미상"`, U-5).
     #[must_use]
     pub fn cost_text(&self) -> String {
         format_cost_line(&self.last_stats)
+    }
+
+    /// Returns the formatted cost / key-missing label for the status bar (U-5).
+    #[must_use]
+    pub fn status_bar_cost_text(&self) -> String {
+        if !self.has_api_key() {
+            if self.last_stats.unpriced_model_seen {
+                format!("{NO_API_KEY_STATUS_TEXT} · {}", self.cost_text())
+            } else {
+                NO_API_KEY_STATUS_TEXT.to_string()
+            }
+        } else {
+            self.cost_text()
+        }
+    }
+
+    /// Returns the latest known [`SettingsStatus`] snapshot.
+    #[must_use]
+    pub fn settings_status(&self) -> &SettingsStatus {
+        &self.settings_status
+    }
+
+    /// Updates the displayed [`SettingsStatus`] snapshot (marking API key presence as known).
+    pub fn set_settings_status(&mut self, status: SettingsStatus) {
+        self.settings_status = status;
+        self.key_state_known = true;
+    }
+
+    /// Returns `true` unless a [`SettingsStatus`] with `key: None` has been applied (U-5).
+    #[must_use]
+    pub fn has_api_key(&self) -> bool {
+        !self.key_state_known || self.settings_status.key.is_some()
+    }
+
+    /// Returns the Settings tab UI state (U-4).
+    #[must_use]
+    pub fn settings_tab(&self) -> &SettingsTabState {
+        &self.settings_tab
+    }
+
+    /// Returns a mutable reference to the Settings tab UI state (U-4).
+    pub fn settings_tab_mut(&mut self) -> &mut SettingsTabState {
+        &mut self.settings_tab
+    }
+
+    /// Returns the executable path string displayed at the bottom of the Settings tab (U-4).
+    #[must_use]
+    pub fn exe_path_display(&self) -> &str {
+        &self.exe_path_display
+    }
+
+    /// Sets the executable path string displayed at the bottom of the Settings tab (U-4).
+    pub fn set_exe_path_display(&mut self, path: impl Into<String>) {
+        self.exe_path_display = path.into();
     }
 
     /// Returns whether global hotkey registration failed.
@@ -1341,7 +1434,10 @@ impl TuiState {
                 changed = true;
             }
         }
-        if self.reply_generating {
+        if self.settings_tab.expire_timers(now) {
+            changed = true;
+        }
+        if self.reply_generating || self.settings_tab.is_busy() {
             if let Some(deadline) = self.next_spinner_tick {
                 if now >= deadline {
                     self.throbber_state.calc_next();
@@ -1351,8 +1447,180 @@ impl TuiState {
             } else {
                 self.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
             }
+        } else {
+            self.next_spinner_tick = None;
         }
         changed
+    }
+
+    /// Applies one [`SettingsUpdate`] from [`rtt_session_core::SettingsBackend`] (U-2, U-3, U-4).
+    ///
+    /// Returns `(changed, follow_up_command)` where `follow_up_command` (e.g. second probe or
+    /// `SettingsCommand::Apply`) should be dispatched back to the settings backend.
+    pub fn apply_settings_update(
+        &mut self,
+        update: SettingsUpdate,
+    ) -> (bool, Option<SettingsCommand>) {
+        match update {
+            SettingsUpdate::Status(status) => {
+                let changed = !self.key_state_known || self.settings_status != status;
+                self.settings_status = status;
+                self.key_state_known = true;
+                (changed, None)
+            }
+            SettingsUpdate::Applied(status) => {
+                self.settings_status = status;
+                self.key_state_known = true;
+                self.settings_tab.sub_view = SettingsSubView::Overview;
+                self.settings_tab.alert = None;
+                self.settings_tab.pending_key_remove = None;
+                if !self.reply_generating {
+                    self.next_spinner_tick = None;
+                }
+                (true, None)
+            }
+            SettingsUpdate::Busy(task) => {
+                if let SettingsSubView::KeyInput(ref mut input) = self.settings_tab.sub_view {
+                    if task == SettingsTask::Listing {
+                        input.set_busy(true);
+                    }
+                } else if let SettingsSubView::ModelPicker(ref mut picker) =
+                    self.settings_tab.sub_view
+                {
+                    let _ = picker.apply_settings_update(&SettingsUpdate::Busy(task));
+                }
+                self.next_spinner_tick = Some(Instant::now() + SPINNER_TICK_INTERVAL);
+                (true, None)
+            }
+            SettingsUpdate::Models {
+                pending,
+                chat,
+                speech,
+                ..
+            } => {
+                let speech_count = speech.len();
+                match self.settings_tab.sub_view {
+                    SettingsSubView::KeyInput(_) => {
+                        let picker = ModelPickerState::new(
+                            ModelPurpose::Translate,
+                            pending,
+                            chat,
+                            speech_count,
+                            None,
+                        );
+                        self.settings_tab.sub_view = SettingsSubView::ModelPicker(picker);
+                        if !self.reply_generating {
+                            self.next_spinner_tick = None;
+                        }
+                        (true, None)
+                    }
+                    SettingsSubView::LoadingModels { purpose } => {
+                        let initial = match purpose {
+                            ModelPurpose::Translate => {
+                                self.settings_status.translate_model.as_str()
+                            }
+                            ModelPurpose::Reply => self.settings_status.reply_model.as_str(),
+                        };
+                        let picker = ModelPickerState::new(
+                            purpose,
+                            false,
+                            chat,
+                            speech_count,
+                            Some(initial),
+                        );
+                        self.settings_tab.sub_view = SettingsSubView::ModelPicker(picker);
+                        if !self.reply_generating {
+                            self.next_spinner_tick = None;
+                        }
+                        (true, None)
+                    }
+                    _ => (false, None),
+                }
+            }
+            SettingsUpdate::Probed {
+                purpose,
+                model,
+                latency_ms,
+            } => {
+                match purpose {
+                    ModelPurpose::Translate => {
+                        self.settings_tab.translate_probe = Some((model.clone(), latency_ms));
+                    }
+                    ModelPurpose::Reply => {
+                        self.settings_tab.reply_probe = Some((model.clone(), latency_ms));
+                    }
+                }
+                if let SettingsSubView::ModelPicker(ref mut picker) = self.settings_tab.sub_view {
+                    let update_ref = SettingsUpdate::Probed {
+                        purpose,
+                        model,
+                        latency_ms,
+                    };
+                    let (changed, result) = picker.apply_settings_update(&update_ref);
+                    return match result {
+                        ModelPickerUpdateResult::None => (changed, None),
+                        ModelPickerUpdateResult::SendNext(cmd) => {
+                            self.next_spinner_tick = Some(Instant::now() + SPINNER_TICK_INTERVAL);
+                            (true, Some(cmd))
+                        }
+                        ModelPickerUpdateResult::Applied(status) => {
+                            self.settings_status = status;
+                            self.key_state_known = true;
+                            self.settings_tab.sub_view = SettingsSubView::Overview;
+                            (true, None)
+                        }
+                    };
+                }
+                (true, None)
+            }
+            SettingsUpdate::Failed { task, reason } => {
+                if !self.reply_generating {
+                    self.next_spinner_tick = None;
+                }
+                match &mut self.settings_tab.sub_view {
+                    SettingsSubView::KeyInput(input) if task == SettingsTask::Listing => {
+                        input.set_error(reason);
+                        (true, None)
+                    }
+                    SettingsSubView::LoadingModels { .. } if task == SettingsTask::Listing => {
+                        self.settings_tab.sub_view = SettingsSubView::Overview;
+                        self.settings_tab.alert = Some(AlertLine {
+                            text: reason,
+                            is_error: true,
+                            is_raw: false,
+                        });
+                        (true, None)
+                    }
+                    SettingsSubView::ModelPicker(picker)
+                        if matches!(task, SettingsTask::Probing(_) | SettingsTask::Applying) =>
+                    {
+                        let _ =
+                            picker.apply_settings_update(&SettingsUpdate::Failed { task, reason });
+                        (true, None)
+                    }
+                    _ => {
+                        self.settings_tab.alert = Some(AlertLine {
+                            text: reason,
+                            is_error: true,
+                            is_raw: false,
+                        });
+                        (true, None)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Handles a bracketed paste (`Event::Paste`) event for the active screen (U-2, U-3).
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        if self.active_tab == ActiveTab::Settings {
+            return match &mut self.settings_tab.sub_view {
+                SettingsSubView::KeyInput(input) => input.handle_paste(text),
+                SettingsSubView::ModelPicker(picker) => picker.handle_paste(text),
+                _ => false,
+            };
+        }
+        false
     }
 
     /// Returns the monotonic live-view floor (`SentenceId` below which incoming upserts are dropped).
@@ -1477,6 +1745,27 @@ impl TuiState {
             return self.handle_lang_panel_key(key);
         }
 
+        // Settings tab (U-4, U-7): Ctrl+C already handled above; sub-views capture all keys,
+        // and overview ignores unrelated shortcuts (F2..F10, q) while allowing Tab/Shift+Tab.
+        if self.active_tab == ActiveTab::Settings {
+            if self.settings_tab.captures_all_keys() {
+                return self.handle_settings_key(key, now);
+            }
+            let no_ctrl_alt = !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            match key.code {
+                KeyCode::BackTab if no_ctrl_alt => {
+                    return (self.cycle_tab(false), TuiAction::None);
+                }
+                KeyCode::Tab if no_ctrl_alt => {
+                    let forward = !key.modifiers.contains(KeyModifiers::SHIFT);
+                    return (self.cycle_tab(forward), TuiAction::None);
+                }
+                _ => return self.handle_settings_key(key, now),
+            }
+        }
+
         let no_ctrl_alt = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -1529,6 +1818,309 @@ impl TuiState {
             ActiveTab::Live => self.handle_live_key(key, no_ctrl_alt, now),
             ActiveTab::Sessions => self.handle_sessions_key(key, no_ctrl_alt, now),
             ActiveTab::Player => self.handle_player_key(key, no_ctrl_alt),
+            ActiveTab::Settings => self.handle_settings_key(key, now),
+        }
+    }
+
+    fn current_caption_locale(&self) -> Option<CaptionLocale> {
+        let current = match &self.language_status.caption {
+            CaptionLocaleState::Set(loc) => Some(*loc),
+            CaptionLocaleState::Applying { to }
+            | CaptionLocaleState::NeedsRestart { to }
+            | CaptionLocaleState::Failed { to, .. } => Some(*to),
+            CaptionLocaleState::Unknown => None,
+        };
+        match current {
+            Some(loc) if self.language_status.installed.contains(&loc) => Some(loc),
+            Some(loc) if self.language_status.installed.is_empty() => Some(loc),
+            _ => self.language_status.installed.first().copied(),
+        }
+    }
+
+    fn handle_settings_key(&mut self, key: KeyEvent, now: Instant) -> (bool, TuiAction) {
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+        match &mut self.settings_tab.sub_view {
+            SettingsSubView::KeyInput(input) => {
+                let was_busy = input.is_busy();
+                let (changed, action) = input.handle_key(key);
+                match action {
+                    KeyInputAction::None => (changed, TuiAction::None),
+                    KeyInputAction::Submit(cmd) => {
+                        self.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
+                        (true, TuiAction::Settings(cmd))
+                    }
+                    KeyInputAction::Cancel => {
+                        self.settings_tab.sub_view = SettingsSubView::Overview;
+                        if !self.reply_generating {
+                            self.next_spinner_tick = None;
+                        }
+                        let act = if was_busy {
+                            TuiAction::Settings(SettingsCommand::Cancel)
+                        } else {
+                            TuiAction::None
+                        };
+                        (true, act)
+                    }
+                }
+            }
+            SettingsSubView::LoadingModels { .. } => {
+                if key.code == KeyCode::Esc {
+                    self.settings_tab.sub_view = SettingsSubView::Overview;
+                    if !self.reply_generating {
+                        self.next_spinner_tick = None;
+                    }
+                    return (true, TuiAction::Settings(SettingsCommand::Cancel));
+                }
+                (false, TuiAction::None)
+            }
+            SettingsSubView::ModelPicker(picker) => {
+                let (changed, action) = picker.handle_key(key);
+                match action {
+                    ModelPickerAction::None => (changed, TuiAction::None),
+                    ModelPickerAction::Send(cmd) => {
+                        self.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
+                        (true, TuiAction::Settings(cmd))
+                    }
+                    ModelPickerAction::Cancel => {
+                        self.settings_tab.sub_view = SettingsSubView::Overview;
+                        if !self.reply_generating {
+                            self.next_spinner_tick = None;
+                        }
+                        (true, TuiAction::Settings(SettingsCommand::Cancel))
+                    }
+                }
+            }
+            SettingsSubView::LangEdit {
+                row,
+                selected_caption,
+                original_caption,
+                selected_target,
+                original_target,
+            } => match key.code {
+                KeyCode::Esc => {
+                    self.settings_tab.sub_view = SettingsSubView::Overview;
+                    (true, TuiAction::None)
+                }
+                KeyCode::Left if no_ctrl_alt => match *row {
+                    LangPanelRow::Caption => {
+                        let installed = &self.language_status.installed;
+                        if installed.len() <= 1 {
+                            return (false, TuiAction::None);
+                        }
+                        let cur = selected_caption
+                            .and_then(|loc| installed.iter().position(|&c| c == loc))
+                            .unwrap_or(0);
+                        let next = (cur + installed.len() - 1) % installed.len();
+                        let next_loc = installed[next];
+                        let changed = *selected_caption != Some(next_loc);
+                        *selected_caption = Some(next_loc);
+                        (changed, TuiAction::None)
+                    }
+                    LangPanelRow::Target => {
+                        let cur = Lang::ALL
+                            .iter()
+                            .position(|&l| l == *selected_target)
+                            .unwrap_or(0);
+                        let next = (cur + Lang::ALL.len() - 1) % Lang::ALL.len();
+                        let next_lang = Lang::ALL[next];
+                        let changed = *selected_target != next_lang;
+                        *selected_target = next_lang;
+                        (changed, TuiAction::None)
+                    }
+                },
+                KeyCode::Right if no_ctrl_alt => match *row {
+                    LangPanelRow::Caption => {
+                        let installed = &self.language_status.installed;
+                        if installed.len() <= 1 {
+                            return (false, TuiAction::None);
+                        }
+                        let cur = selected_caption
+                            .and_then(|loc| installed.iter().position(|&c| c == loc))
+                            .unwrap_or(0);
+                        let next = (cur + 1) % installed.len();
+                        let next_loc = installed[next];
+                        let changed = *selected_caption != Some(next_loc);
+                        *selected_caption = Some(next_loc);
+                        (changed, TuiAction::None)
+                    }
+                    LangPanelRow::Target => {
+                        let cur = Lang::ALL
+                            .iter()
+                            .position(|&l| l == *selected_target)
+                            .unwrap_or(0);
+                        let next = (cur + 1) % Lang::ALL.len();
+                        let next_lang = Lang::ALL[next];
+                        let changed = *selected_target != next_lang;
+                        *selected_target = next_lang;
+                        (changed, TuiAction::None)
+                    }
+                },
+                KeyCode::Enter if no_ctrl_alt => {
+                    let action = match *row {
+                        LangPanelRow::Caption => match *selected_caption {
+                            Some(loc) if *original_caption != Some(loc) => {
+                                TuiAction::Session(SessionCommand::SetCaptionLocale(loc))
+                            }
+                            _ => TuiAction::None,
+                        },
+                        LangPanelRow::Target => {
+                            if *selected_target != *original_target {
+                                TuiAction::Session(SessionCommand::SetTarget(*selected_target))
+                            } else {
+                                TuiAction::None
+                            }
+                        }
+                    };
+                    self.settings_tab.sub_view = SettingsSubView::Overview;
+                    (true, action)
+                }
+                _ => (false, TuiAction::None),
+            },
+            SettingsSubView::Overview => {
+                if !no_ctrl_alt {
+                    return (false, TuiAction::None);
+                }
+                match key.code {
+                    KeyCode::Up => {
+                        let next = self.settings_tab.selected_row.step(-1);
+                        let cleared = self.settings_tab.pending_key_remove.take().is_some();
+                        let moved = next != self.settings_tab.selected_row;
+                        self.settings_tab.selected_row = next;
+                        if moved {
+                            self.settings_tab.alert = None;
+                        }
+                        (moved || cleared, TuiAction::None)
+                    }
+                    KeyCode::Down => {
+                        let next = self.settings_tab.selected_row.step(1);
+                        let cleared = self.settings_tab.pending_key_remove.take().is_some();
+                        let moved = next != self.settings_tab.selected_row;
+                        self.settings_tab.selected_row = next;
+                        if moved {
+                            self.settings_tab.alert = None;
+                        }
+                        (moved || cleared, TuiAction::None)
+                    }
+                    KeyCode::Esc => {
+                        let c1 = self.settings_tab.pending_key_remove.take().is_some();
+                        let c2 = self.settings_tab.alert.take().is_some();
+                        (c1 || c2, TuiAction::None)
+                    }
+                    KeyCode::Delete => {
+                        let has_key = self.settings_status.key.is_some();
+                        let (changed, cmd) = self.settings_tab.press_delete_key(has_key, now);
+                        match cmd {
+                            Some(c) => (changed, TuiAction::Settings(c)),
+                            None => (changed, TuiAction::None),
+                        }
+                    }
+                    KeyCode::Left | KeyCode::Right
+                        if matches!(
+                            self.settings_tab.selected_row,
+                            SettingsRow::CaptionLocale | SettingsRow::TargetLang
+                        ) =>
+                    {
+                        let forward = key.code == KeyCode::Right;
+                        match self.settings_tab.selected_row {
+                            SettingsRow::CaptionLocale => {
+                                let installed = &self.language_status.installed;
+                                if installed.len() <= 1 {
+                                    return (false, TuiAction::None);
+                                }
+                                let cur = self
+                                    .current_caption_locale()
+                                    .and_then(|loc| installed.iter().position(|&c| c == loc))
+                                    .unwrap_or(0);
+                                let next = if forward {
+                                    (cur + 1) % installed.len()
+                                } else {
+                                    (cur + installed.len() - 1) % installed.len()
+                                };
+                                (
+                                    true,
+                                    TuiAction::Session(SessionCommand::SetCaptionLocale(
+                                        installed[next],
+                                    )),
+                                )
+                            }
+                            SettingsRow::TargetLang => {
+                                let cur = Lang::ALL
+                                    .iter()
+                                    .position(|&l| l == self.language_status.target)
+                                    .unwrap_or(0);
+                                let next = if forward {
+                                    (cur + 1) % Lang::ALL.len()
+                                } else {
+                                    (cur + Lang::ALL.len() - 1) % Lang::ALL.len()
+                                };
+                                (
+                                    true,
+                                    TuiAction::Session(SessionCommand::SetTarget(Lang::ALL[next])),
+                                )
+                            }
+                            _ => (false, TuiAction::None),
+                        }
+                    }
+                    KeyCode::Enter => {
+                        self.settings_tab.pending_key_remove = None;
+                        self.settings_tab.alert = None;
+                        match self.settings_tab.selected_row {
+                            SettingsRow::Provider | SettingsRow::Key => {
+                                self.settings_tab.sub_view =
+                                    SettingsSubView::KeyInput(KeyInputState::new());
+                                (true, TuiAction::None)
+                            }
+                            SettingsRow::TranslateModel | SettingsRow::ReplyModel => {
+                                if self.settings_status.key.is_none() {
+                                    self.settings_tab.alert = Some(AlertLine {
+                                        text: "먼저 API 키를 설정해 주세요.".to_string(),
+                                        is_error: false,
+                                        is_raw: false,
+                                    });
+                                    return (true, TuiAction::None);
+                                }
+                                let purpose = if self.settings_tab.selected_row
+                                    == SettingsRow::TranslateModel
+                                {
+                                    ModelPurpose::Translate
+                                } else {
+                                    ModelPurpose::Reply
+                                };
+                                self.settings_tab.sub_view =
+                                    SettingsSubView::LoadingModels { purpose };
+                                self.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
+                                (true, TuiAction::Settings(SettingsCommand::Refresh))
+                            }
+                            SettingsRow::CaptionLocale => {
+                                let cur = self.current_caption_locale();
+                                self.settings_tab.sub_view = SettingsSubView::LangEdit {
+                                    row: LangPanelRow::Caption,
+                                    selected_caption: cur,
+                                    original_caption: cur,
+                                    selected_target: self.language_status.target,
+                                    original_target: self.language_status.target,
+                                };
+                                (true, TuiAction::None)
+                            }
+                            SettingsRow::TargetLang => {
+                                let cur = self.current_caption_locale();
+                                self.settings_tab.sub_view = SettingsSubView::LangEdit {
+                                    row: LangPanelRow::Target,
+                                    selected_caption: cur,
+                                    original_caption: cur,
+                                    selected_target: self.language_status.target,
+                                    original_target: self.language_status.target,
+                                };
+                                (true, TuiAction::None)
+                            }
+                        }
+                    }
+                    _ => (false, TuiAction::None),
+                }
+            }
         }
     }
 
@@ -2409,9 +3001,12 @@ mod tests {
         let now = Instant::now();
 
         assert_eq!(st.active_tab(), ActiveTab::Live);
-        assert_eq!(st.visible_tabs(), &[ActiveTab::Live, ActiveTab::Sessions]);
+        assert_eq!(
+            st.visible_tabs(),
+            &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Settings]
+        );
 
-        // Tab cycles Live -> Sessions -> Live when player is closed
+        // Tab cycles Live -> Sessions -> Settings -> Live when player is closed
         assert_eq!(
             st.handle_key(press(KeyCode::Tab), now),
             (true, TuiAction::None)
@@ -2431,16 +3026,31 @@ mod tests {
             st.handle_key(press(KeyCode::Tab), now),
             (true, TuiAction::None)
         );
+        assert_eq!(st.active_tab(), ActiveTab::Settings);
+        assert_eq!(
+            st.handle_key(press(KeyCode::Tab), now),
+            (true, TuiAction::None)
+        );
         assert_eq!(st.active_tab(), ActiveTab::Live);
 
-        // Open player -> 3 tabs visible; Shift+Tab (BackTab) moves backward Live -> Player -> Sessions
+        // Open player -> 4 tabs visible; Shift+Tab (BackTab) moves backward Live -> Settings -> Player -> Sessions
         st.set_player_open(true);
         assert_eq!(
             st.visible_tabs(),
-            &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Player]
+            &[
+                ActiveTab::Live,
+                ActiveTab::Sessions,
+                ActiveTab::Player,
+                ActiveTab::Settings,
+            ]
         );
         assert_eq!(
             st.handle_key(press(KeyCode::BackTab), now),
+            (true, TuiAction::None)
+        );
+        assert_eq!(st.active_tab(), ActiveTab::Settings);
+        assert_eq!(
+            st.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT), now),
             (true, TuiAction::None)
         );
         assert_eq!(st.active_tab(), ActiveTab::Player);
