@@ -7,10 +7,13 @@
 //! HTTP (`ureq` 3.x) with keep-alive connection reuse, cooperative cancellation, and
 //! isolated API key handling.
 
+pub mod catalog;
 mod client;
 mod key;
+mod keystore;
 mod parse;
 mod prompts;
+mod switch;
 mod transport;
 
 pub use client::{
@@ -18,8 +21,13 @@ pub use client::{
     DEFAULT_TRANSLATE_TIMEOUT,
 };
 pub use key::{ApiKey, KeySource};
+pub use keystore::{
+    resolve_key, KeyStore, KeyStoreError, MemoryKeyStore, ResolvedKey, StoredKey,
+    PROVIDER_MISMATCH_NOTICE,
+};
 pub use parse::parse_reply;
 pub use prompts::{reply_system_prompt, translate_system_prompt};
+pub use switch::LlmSwitch;
 
 /// Legacy static translation prompt kept for reference (`prompts/translate_system.txt`).
 pub const TRANSLATE_SYSTEM_PROMPT: &str = include_str!("../prompts/translate_system.txt");

@@ -77,7 +77,7 @@ fn make_deps(
         clock: Arc::new(clock),
         utc_offset: kst(),
         stop: StopToken::new(),
-        has_api_key: true,
+        llm_available: Arc::new(rtt_core::FixedAvailability(true)),
         startup_notices: Vec::new(),
         history_load_limit,
         languages: Arc::new(rtt_core::FixedLanguages(

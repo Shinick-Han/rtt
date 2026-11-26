@@ -12,17 +12,20 @@ use ratatui::crossterm::event::{self, Event};
 use rtt_audio::{RodioPlayer, WasapiActivityMeter, WasapiRecorder};
 use rtt_captions::installed_caption_locales;
 use rtt_core::{
-    CaptionLocale, CaptionSource, Clock, Config, Lang, StopToken, SystemClock, UiCommand,
+    CaptionLocale, CaptionSource, Clock, Config, Lang, Provider, StopToken, SystemClock, UiCommand,
     UiCommandSink, UiSink, UiUpdate,
 };
-use rtt_llm::KeySource;
+use rtt_llm::{KeySource, KeyStore};
 use rtt_runtime::assembly::{prepare_assembly, AssembledRuntime};
 use rtt_runtime::SharedEngineGate;
-use rtt_session::{load_tui_config, SessionController, SessionControllerConfig};
+use rtt_session::{
+    load_tui_config, SessionController, SessionControllerConfig, SettingsController,
+};
 use rtt_session_core::{
     ActivityMeter, CaptionLocaleState, CaptionLocaleSwitch, EngineGate, LanguageStatus,
     MicCaptionsSwitch, MicMode, Player, PlayerStatus, Recorder, RecordingStatus, SessionBackend,
-    SessionCommand, SessionUpdate, SpeakerParams, WorkMode,
+    SessionCommand, SessionUpdate, SettingsBackend, SettingsCommand, SettingsStatus,
+    SettingsUpdate, SpeakerParams, WorkMode,
 };
 use rtt_uicommon::clipboard::copy_text_to_clipboard;
 use rtt_uicommon::format::current_local_offset;
@@ -85,6 +88,29 @@ impl SessionBackend for NoopSessionBackend {
 
     fn shutdown(&mut self) -> Vec<SessionUpdate> {
         Vec::new()
+    }
+}
+
+/// No-op [`SettingsBackend`] used when running without an attached [`SettingsController`].
+#[derive(Debug, Default)]
+pub struct NoopSettingsBackend;
+
+impl SettingsBackend for NoopSettingsBackend {
+    fn send(&mut self, _cmd: SettingsCommand) {}
+
+    fn poll(&mut self) -> Vec<SettingsUpdate> {
+        Vec::new()
+    }
+
+    fn status(&self) -> SettingsStatus {
+        let cfg = Config::default();
+        SettingsStatus {
+            provider: Provider::OpenAi,
+            base_url: cfg.effective_api_base(),
+            key: None,
+            translate_model: cfg.translate_model,
+            reply_model: cfg.reply_model,
+        }
     }
 }
 
@@ -459,8 +485,27 @@ pub fn run_tui_loop_with_backend(
     options: TuiOptions,
     updates_rx: Receiver<UiUpdate>,
     on_command: UiCommandSink,
-    mut backend: Box<dyn SessionBackend>,
+    backend: Box<dyn SessionBackend>,
 ) -> Result<(), TuiError> {
+    run_tui_loop_with_backends(
+        options,
+        updates_rx,
+        on_command,
+        backend,
+        Box::new(NoopSettingsBackend),
+    )
+}
+
+/// Runs the interactive terminal event loop with both a [`SessionBackend`] and a
+/// [`SettingsBackend`] (`onboard-plan` section 3.4).
+pub fn run_tui_loop_with_backends(
+    options: TuiOptions,
+    updates_rx: Receiver<UiUpdate>,
+    on_command: UiCommandSink,
+    mut backend: Box<dyn SessionBackend>,
+    mut settings_backend: Box<dyn SettingsBackend>,
+) -> Result<(), TuiError> {
+    let _ = settings_backend.poll();
     let mut live = LiveTerminal::enter()?;
     let mut state = TuiState::with_theme(current_local_offset(), options.theme);
     if !options.sessions_dir_display.is_empty() {
@@ -687,6 +732,7 @@ pub fn run_tui_loop_with_backend(
 ///    joins pipeline, flushes `usage.json`).
 pub fn run_tui_app(
     data_dir: &Path,
+    key_store: Arc<dyn KeyStore>,
     key_source: KeySource,
     launch: TuiLaunchConfig,
     make_caption_source: impl Fn(
@@ -699,8 +745,20 @@ pub fn run_tui_app(
         + 'static,
 ) -> Result<(), TuiError> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let mut assembly_cfg = prepare_assembly(data_dir, key_source);
+    let prepared_asm = prepare_assembly(data_dir, key_store.as_ref(), key_source.clone());
+    let mut assembly_cfg = prepared_asm.assembly;
     assembly_cfg.clock = Arc::clone(&clock);
+
+    // 3.4 wiring: construct SettingsController BEFORE starting the runtime so first-run steps
+    // can configure API keys and models prior to launching live captions and the pipeline.
+    let settings_controller = SettingsController::new(
+        data_dir.to_path_buf(),
+        assembly_cfg.config.clone(),
+        Arc::clone(&key_store),
+        key_source,
+        Arc::clone(&prepared_asm.llm_switch),
+        prepared_asm.initial_key,
+    );
 
     let prepared = prepare_tui_session_with_overrides(
         data_dir,
@@ -769,13 +827,14 @@ pub fn run_tui_app(
         *guard = Some(command_sink);
     }
 
-    // `run_tui_loop_with_backend` calls `backend.shutdown()` BEFORE `on_command(UiCommand::Quit)`
+    // `run_tui_loop_with_backends` calls `backend.shutdown()` BEFORE `on_command(UiCommand::Quit)`
     // and BEFORE we reach `runtime.shutdown()` below.
-    let tui_result = run_tui_loop_with_backend(
+    let tui_result = run_tui_loop_with_backends(
         tui_options,
         updates_rx,
         on_command,
         Box::new(prepared.controller),
+        Box::new(settings_controller),
     );
 
     if let Ok(mut guard) = cmd_slot.lock() {

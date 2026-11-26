@@ -14,14 +14,15 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Push-Location -LiteralPath $repoRoot
 try {
     $steps = @(
-        @{ Name = 'cargo fmt --check'; Args = @('fmt', '--check') },
-        @{ Name = 'cargo clippy --workspace --all-targets -- -D warnings'; Args = @('clippy', '--workspace', '--all-targets', '--', '-D', 'warnings') },
-        @{ Name = 'cargo test --workspace'; Args = @('test', '--workspace') }
+        @{ Name = 'cargo fmt --check'; Cmd = 'cargo'; Args = @('fmt', '--check') },
+        @{ Name = 'cargo clippy --workspace --all-targets -- -D warnings'; Cmd = 'cargo'; Args = @('clippy', '--workspace', '--all-targets', '--', '-D', 'warnings') },
+        @{ Name = 'cargo test --workspace'; Cmd = 'cargo'; Args = @('test', '--workspace') },
+        @{ Name = 'node scripts/sync-version.mjs --check'; Cmd = 'node'; Args = @('scripts/sync-version.mjs', '--check') }
     )
 
     foreach ($step in $steps) {
         Write-Host "==> $($step.Name)" -ForegroundColor Cyan
-        & cargo @($step.Args)
+        & $step.Cmd @($step.Args)
         if ($LASTEXITCODE -ne 0) {
             Write-Error "FAILED ($LASTEXITCODE): $($step.Name)"
             exit $LASTEXITCODE

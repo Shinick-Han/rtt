@@ -8,7 +8,9 @@ publish.workspace = true
 [dependencies]
 log.workspace = true
 rtt-core.workspace = true
+rtt-llm.workspace = true
 rtt-session-core.workspace = true
+rtt-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

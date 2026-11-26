@@ -112,7 +112,7 @@ fn make_cfg(
         startup_notices: Vec::new(),
         translator,
         reply_suggester: Arc::new(FakeReplySuggester::new()),
-        has_api_key: true,
+        llm_available: Arc::new(rtt_core::FixedAvailability(true)),
         clock: Arc::new(ManualClock::from_millis(1_795_650_000_000)),
         utc_offset: UtcOffset::UTC,
         session_id: Some("r1-test".to_string()),

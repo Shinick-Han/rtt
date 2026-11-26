@@ -111,7 +111,7 @@ fn replay_source_and_fake_translator_through_assembled_runtime_render_expected_t
             startup_notices: Vec::new(),
             translator: translator.clone(),
             reply_suggester: suggester.clone(),
-            has_api_key: true,
+            llm_available: Arc::new(rtt_core::FixedAvailability(true)),
             clock,
             utc_offset: UtcOffset::UTC,
             session_id: Some("tui-s2-6".to_string()),
@@ -298,7 +298,7 @@ fn s4_record_only_mode_never_starts_captions_and_makes_zero_translation_calls() 
             startup_notices: prepared.config_notices,
             translator: translator.clone(),
             reply_suggester: suggester,
-            has_api_key: true,
+            llm_available: Arc::new(rtt_core::FixedAvailability(true)),
             clock,
             utc_offset: UtcOffset::UTC,
             session_id: Some("s4-record-only".to_string()),
@@ -397,7 +397,7 @@ fn s4_transcribe_mode_play_file_and_shutdown_order_session_before_engine() {
             startup_notices: prepared.config_notices,
             translator: translator.clone(),
             reply_suggester: suggester,
-            has_api_key: true,
+            llm_available: Arc::new(rtt_core::FixedAvailability(true)),
             clock: clock.clone(),
             utc_offset: UtcOffset::UTC,
             session_id: Some("s4-transcribe".to_string()),
@@ -529,7 +529,7 @@ fn s4_measure_real_recording_session_25s() {
             startup_notices: prepared.config_notices,
             translator: Arc::new(FakeTranslator::new()),
             reply_suggester: Arc::new(FakeReplySuggester::new()),
-            has_api_key: false,
+            llm_available: Arc::new(rtt_core::FixedAvailability(false)),
             clock: Arc::new(SystemClock),
             utc_offset: UtcOffset::UTC,
             session_id: Some("s4-bench-record".to_string()),
@@ -759,7 +759,7 @@ fn mu7_mic_off_default_starts_zero_meter_zero_mic_recorder_and_zero_mic_switch_a
             startup_notices: prepared.config_notices,
             translator: translator.clone(),
             reply_suggester: suggester,
-            has_api_key: true,
+            llm_available: Arc::new(rtt_core::FixedAvailability(true)),
             clock: Arc::clone(&clock),
             utc_offset: UtcOffset::UTC,
             session_id: Some("mu7-mic-off".to_string()),
@@ -1054,7 +1054,7 @@ fn mu7_transcribe_mode_starts_meter_attributes_speakers_and_renders_dialogue() {
             startup_notices: prepared.config_notices,
             translator: translator.clone(),
             reply_suggester: suggester,
-            has_api_key: true,
+            llm_available: Arc::new(rtt_core::FixedAvailability(true)),
             clock: Arc::clone(&clock),
             utc_offset: UtcOffset::UTC,
             session_id: Some("mu7-transcribe".to_string()),
@@ -1191,7 +1191,7 @@ fn mu7_cap1_unavailable_surfaces_mic_captions_failed_without_hiding() {
             startup_notices: prepared.config_notices,
             translator: Arc::new(FakeTranslator::new()),
             reply_suggester: Arc::new(FakeReplySuggester::new()),
-            has_api_key: false,
+            llm_available: Arc::new(rtt_core::FixedAvailability(false)),
             clock: Arc::clone(&clock),
             utc_offset: UtcOffset::UTC,
             session_id: Some("mu7-cap1-failed".to_string()),
@@ -1301,7 +1301,7 @@ fn a1_start_gated_loads_zero_history_while_start_loads_existing_history() {
             startup_notices: Vec::new(),
             translator: Arc::new(FakeTranslator::new()),
             reply_suggester: Arc::new(FakeReplySuggester::new()),
-            has_api_key: true,
+            llm_available: Arc::new(rtt_core::FixedAvailability(true)),
             clock: Arc::new(ManualClock::new(now)),
             utc_offset: UtcOffset::UTC,
             session_id: Some("a1-tui".to_string()),
@@ -1433,4 +1433,22 @@ fn lang_t7_cli_to_and_from_exit_codes_and_to_does_not_write_tui_json() {
     );
 
     let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn b2_version_flag_prints_version_and_exits_zero_without_tty() {
+    let bin = env!("CARGO_BIN_EXE_rtt");
+    let output = Command::new(bin)
+        .arg("--version")
+        .output()
+        .expect("spawn rtt --version");
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.trim(), format!("rtt {}", rtt_runtime::APP_VERSION));
+    assert_eq!(stdout.lines().count(), 1);
+    assert!(
+        output.stderr.is_empty(),
+        "expected empty stderr, got: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

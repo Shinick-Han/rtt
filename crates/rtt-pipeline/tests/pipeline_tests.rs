@@ -91,7 +91,7 @@ fn make_deps(
         clock: Arc::new(clock),
         utc_offset: kst(),
         stop: StopToken::new(),
-        has_api_key: true,
+        llm_available: Arc::new(rtt_core::FixedAvailability(true)),
         startup_notices: Vec::new(),
         history_load_limit: 300,
         languages: Arc::new(rtt_core::FixedLanguages(
@@ -809,7 +809,7 @@ fn p11_missing_key_skips_llm_calls_and_continues_caption_recording() {
         Arc::clone(&ui),
         Some(store),
     );
-    deps.has_api_key = false;
+    deps.llm_available = Arc::new(rtt_core::FixedAvailability(false));
 
     let mut driver = PipelineDriver::new(deps, Arc::new(InlineSpawner));
     assert_eq!(ui.notices().len(), 1);
@@ -1097,7 +1097,7 @@ fn r4_reply_deltas_throttled_to_at_most_once_per_100ms() {
         clock: Arc::new(clock.clone()),
         utc_offset: kst(),
         stop: StopToken::new(),
-        has_api_key: true,
+        llm_available: Arc::new(rtt_core::FixedAvailability(true)),
         startup_notices: Vec::new(),
         history_load_limit: 300,
         languages: Arc::new(rtt_core::FixedLanguages(
@@ -1197,7 +1197,7 @@ fn r5_reply_runs_on_separate_thread_without_blocking_translation() {
         clock: Arc::new(ManualClock::new(base)),
         utc_offset: kst(),
         stop: StopToken::new(),
-        has_api_key: true,
+        llm_available: Arc::new(rtt_core::FixedAvailability(true)),
         startup_notices: Vec::new(),
         history_load_limit: 300,
         languages: Arc::new(rtt_core::FixedLanguages(

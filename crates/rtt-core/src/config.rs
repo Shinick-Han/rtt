@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::PriceTable;
+use crate::{PriceTable, Provider};
 
 /// Application configuration loaded from `%LOCALAPPDATA%\RTT\config.json`.
 ///
@@ -14,7 +14,9 @@ use crate::PriceTable;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Base URL for the OpenAI-compatible API endpoint.
+    /// Active LLM API provider. Default [`Provider::OpenAi`].
+    pub provider: Provider,
+    /// Base URL for the OpenAI-compatible API endpoint (used when `provider == Provider::Custom`).
     pub api_base: String,
     /// Model name used for sentence translation.
     pub translate_model: String,
@@ -63,6 +65,7 @@ impl Default for Config {
         );
 
         Self {
+            provider: Provider::OpenAi,
             api_base: "https://api.openai.com/v1".to_string(),
             translate_model: "gpt-5.4-mini".to_string(),
             translate_extra: extra.clone(),
@@ -86,10 +89,35 @@ impl Default for Config {
     }
 }
 
+impl Config {
+    /// Returns `provider.base_url()`, or `api_base` when `provider == Provider::Custom`.
+    #[must_use]
+    pub fn effective_api_base(&self) -> String {
+        match self.provider.base_url() {
+            Some(url) => url.to_string(),
+            None => self.api_base.clone(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Price;
+
+    #[test]
+    fn k3_effective_api_base_uses_preset_or_custom_api_base() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.provider, Provider::OpenAi);
+        assert_eq!(cfg.effective_api_base(), "https://api.openai.com/v1");
+
+        cfg.provider = Provider::Groq;
+        cfg.api_base = "https://ignored.example.com/v1".to_string();
+        assert_eq!(cfg.effective_api_base(), "https://api.groq.com/openai/v1");
+
+        cfg.provider = Provider::Custom;
+        assert_eq!(cfg.effective_api_base(), "https://ignored.example.com/v1");
+    }
 
     #[test]
     fn config_defaults_match_section_6_7() {

@@ -5,7 +5,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use rtt_core::{Config, Price, PriceTable};
+use rtt_core::{Config, Price, PriceTable, Provider};
 use serde_json::{Map, Value};
 
 /// Result of loading `config.json`.
@@ -75,6 +75,17 @@ pub fn parse_config_str(raw: &str) -> ConfigLoadResult {
     let mut cfg = Config::default();
 
     parse_non_empty_string(obj, "api_base", &mut cfg.api_base, &mut notices);
+    if let Some(val) = obj.get("provider") {
+        if let Some(provider) = val.as_str().and_then(Provider::from_code) {
+            cfg.provider = provider;
+        } else {
+            push_field_notice(&mut notices, "provider", "지원 공급자 코드");
+        }
+    } else if let Some(openai_default) = Provider::OpenAi.base_url() {
+        if cfg.api_base.trim_end_matches('/') != openai_default {
+            cfg.provider = Provider::Custom;
+        }
+    }
     parse_non_empty_string(
         obj,
         "translate_model",

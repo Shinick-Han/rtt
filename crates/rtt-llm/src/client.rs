@@ -104,7 +104,8 @@ impl OpenAiClient {
     /// Creates a new [`OpenAiClient`] with custom [`ClientTimeouts`].
     #[must_use]
     pub fn with_timeouts(config: &Config, key_source: KeySource, timeouts: ClientTimeouts) -> Self {
-        let endpoint = format!("{}/chat/completions", config.api_base.trim_end_matches('/'));
+        let effective_base = config.effective_api_base();
+        let endpoint = format!("{}/chat/completions", effective_base.trim_end_matches('/'));
         let active_calls = ActiveCalls::default();
         let agent = build_agent(active_calls.clone(), timeouts.connect);
         let api_key = key_source.resolve();

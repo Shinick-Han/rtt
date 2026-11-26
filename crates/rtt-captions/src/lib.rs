@@ -11,6 +11,7 @@
 //! - [`LiveCaptionsSource`]: [`rtt_core::CaptionSource`] wiring the above components together.
 
 pub mod controller;
+pub mod first_run;
 pub mod locale_reg;
 mod mic_menu;
 pub mod preprocess;
@@ -22,6 +23,9 @@ pub mod uia;
 pub use controller::{
     find_live_captions_window, ControllerError, LiveCaptionsController, LIVE_CAPTIONS_EXE,
     LIVE_CAPTIONS_WINDOW_CLASS,
+};
+pub use first_run::{
+    live_captions_availability, ConsentHelper, ConsentProgress, LiveCaptionsAvailability,
 };
 pub use locale_reg::{
     current_caption_locale, current_caption_locale_with, installed_caption_locales,

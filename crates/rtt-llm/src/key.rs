@@ -5,7 +5,9 @@
 
 use std::fmt;
 
-/// Wrapper for an OpenAI API key whose [`fmt::Debug`] output is always redacted.
+use rtt_core::SecretText;
+
+/// Wrapper for an OpenAI-compatible API key whose [`fmt::Debug`] output is always redacted.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApiKey {
     secret: String,
@@ -20,6 +22,25 @@ impl ApiKey {
             None
         } else {
             Some(Self { secret: trimmed })
+        }
+    }
+
+    /// Creates an [`ApiKey`] from a validated [`SecretText`].
+    #[must_use]
+    pub fn from_secret(s: &SecretText) -> ApiKey {
+        Self {
+            secret: s.expose().to_string(),
+        }
+    }
+
+    /// Returns the last 4 characters, or `"****"` when shorter than 8 characters.
+    #[must_use]
+    pub fn last4(&self) -> String {
+        let chars: Vec<char> = self.secret.chars().collect();
+        if chars.len() < 8 {
+            "****".to_string()
+        } else {
+            chars[chars.len() - 4..].iter().collect()
         }
     }
 
