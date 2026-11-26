@@ -11,6 +11,7 @@
 //! - [`LiveCaptionsSource`]: [`rtt_core::CaptionSource`] wiring the above components together.
 
 pub mod controller;
+pub mod locale_reg;
 mod mic_menu;
 pub mod preprocess;
 pub mod segmenter;
@@ -22,6 +23,12 @@ pub use controller::{
     find_live_captions_window, ControllerError, LiveCaptionsController, LIVE_CAPTIONS_EXE,
     LIVE_CAPTIONS_WINDOW_CLASS,
 };
+pub use locale_reg::{
+    current_caption_locale, current_caption_locale_with, installed_caption_locales,
+    installed_caption_locales_with, parse_speech_package_locale, CaptionRegistry,
+    Win32CaptionRegistry, CAPTION_LANGUAGE_VALUE, LIVE_CAPTIONS_UI_SUBKEY, SPEECH_PACKAGES_SUBKEY,
+    SPEECH_PACKAGE_PREFIX,
+};
 pub use preprocess::{
     is_cj_char, is_idle_guidance_text, is_same_sentence, levenshtein_distance, preprocess_caption,
     replace_newlines, similarity, MEDIUM_THRESHOLD, SIM_THRESHOLD,
@@ -32,7 +39,6 @@ pub use snapshot::{
     SnapshotRecord,
 };
 pub use source::{
-    current_caption_locale, installed_caption_locales, LiveCaptionsConfig, LiveCaptionsSource,
-    RECONNECT_BACKOFF_SECS,
+    LiveCaptionsConfig, LiveCaptionsSource, LOCALE_SWITCH_TIMEOUT, RECONNECT_BACKOFF_SECS,
 };
 pub use uia::{UiaCaptionReader, UiaError, CAPTIONS_AUTOMATION_ID, READY_AUTOMATION_ID};

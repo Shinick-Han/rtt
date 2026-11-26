@@ -68,6 +68,7 @@ pub struct Segmenter {
     last_anchor_start_h: usize,
     saw_empty_gap: bool,
     filter_initial_guidance: bool,
+    awaiting_first_after_connect: bool,
     close_settle_ms: u64,
     pending_close: Option<PendingClose>,
 }
@@ -92,6 +93,7 @@ impl Segmenter {
             last_anchor_start_h: 0,
             saw_empty_gap: false,
             filter_initial_guidance: true,
+            awaiting_first_after_connect: true,
             close_settle_ms: CLOSE_SETTLE_MS,
             pending_close: None,
         }
@@ -149,6 +151,7 @@ impl Segmenter {
         self.history.clear();
         self.last_anchor_start_h = 0;
         self.pending_close = None;
+        self.awaiting_first_after_connect = true;
         self.seed_baseline(initial_raw);
     }
 
@@ -168,7 +171,7 @@ impl Segmenter {
         }
 
         if self.history.is_empty()
-            && self.max_emitted_id == 0
+            && self.awaiting_first_after_connect
             && self.filter_initial_guidance
             && is_idle_guidance_text(raw)
         {
@@ -627,6 +630,7 @@ impl Segmenter {
     }
 
     fn emit_new(&mut self, text: String, phase: Phase, at: Timestamp) -> SentenceUpdate {
+        self.awaiting_first_after_connect = false;
         let id = SentenceId(self.next_id);
         self.next_id = self.next_id.saturating_add(1);
         self.max_emitted_id = self.max_emitted_id.max(id.0);

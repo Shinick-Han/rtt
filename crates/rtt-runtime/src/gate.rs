@@ -5,12 +5,93 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use rtt_core::{CaptionLocale, FixedLanguages, Lang, LanguageSettings, LanguageView, StopToken};
+use rtt_core::{CaptionLocale, Lang, LanguageSettings, LanguageView, StopToken};
 use rtt_pipeline::{SpeakerAttribution, TranslationSwitch};
 use rtt_session_core::{
     ActivityMeter, CaptionLocaleState, CaptionLocaleSwitch, EngineGate, MicCaptionsState,
     MicCaptionsSwitch, SpeakerParams, WorkMode,
 };
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+    REG_OPTION_NON_VOLATILE, REG_SZ,
+};
+
+/// Registry writer used by [`SharedEngineGate`] when captions are turned off (C-L8, C-L3).
+pub trait CaptionLocaleStore: Send + Sync {
+    /// Persists `locale` into `HKCU\Software\Microsoft\LiveCaptions\UI\CaptionLanguage`.
+    fn write_caption_locale(&self, locale: CaptionLocale) -> Result<(), String>;
+}
+
+/// Real Windows Registry writer for [`CaptionLocaleStore`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Win32CaptionLocaleStore;
+
+impl CaptionLocaleStore for Win32CaptionLocaleStore {
+    fn write_caption_locale(&self, locale: CaptionLocale) -> Result<(), String> {
+        let mut hkey = HKEY::default();
+        // SAFETY: Creating/opening HKCU subkey with KEY_SET_VALUE.
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\LiveCaptions\\UI"),
+                Some(0),
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!("RegCreateKeyExW failed: {status:?}"));
+        }
+
+        let wide: Vec<u16> = locale
+            .tag()
+            .encode_utf16()
+            .chain(std::iter::once(0u16))
+            .collect();
+        let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
+        // SAFETY: `hkey` is open for KEY_SET_VALUE and `bytes` is a null-terminated UTF-16LE buffer.
+        let set_status =
+            unsafe { RegSetValueExW(hkey, w!("CaptionLanguage"), Some(0), REG_SZ, Some(&bytes)) };
+        // SAFETY: Closing the handle opened above.
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+
+        if set_status != ERROR_SUCCESS {
+            return Err(format!("RegSetValueExW failed: {set_status:?}"));
+        }
+        Ok(())
+    }
+}
+
+struct GateLanguageView {
+    locale_switch: Arc<CaptionLocaleSwitch>,
+    target_language: Arc<Mutex<Lang>>,
+}
+
+impl LanguageView for GateLanguageView {
+    fn current(&self) -> LanguageSettings {
+        // G-L1: `heard` is `Some(loc.lang())` ONLY when state is `Set(loc)`, `None` otherwise.
+        let heard = match self.locale_switch.state() {
+            CaptionLocaleState::Set(loc) => Some(loc.lang()),
+            CaptionLocaleState::Unknown
+            | CaptionLocaleState::Applying { .. }
+            | CaptionLocaleState::NeedsRestart { .. }
+            | CaptionLocaleState::Failed { .. } => None,
+        };
+        let target = *self
+            .target_language
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        LanguageSettings { heard, target }
+    }
+}
 
 /// Debounce window applied to consecutive caption-gate transitions (G-6).
 pub const CAPTION_GATE_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -60,18 +141,32 @@ pub(crate) enum GateAction {
 /// Caption state wakes the gated caption supervisor with a 200ms trailing debounce (G-6).
 /// Microphone captioning and speaker attribution are coordinated via [`MicCaptionsSwitch`] and
 /// an optional [`ActivityMeter`] (RT-1).
-#[derive(Debug)]
 pub struct SharedEngineGate {
     captions_flag: AtomicBool,
+    source_running: AtomicBool,
     captions_state: Mutex<CaptionsGateState>,
     captions_cv: Condvar,
     translation: TranslationSwitch,
     mic_captions_flag: AtomicBool,
     mic_switch: Arc<MicCaptionsSwitch>,
     locale_switch: Arc<CaptionLocaleSwitch>,
-    target_language: Mutex<Lang>,
+    locale_store: Arc<dyn CaptionLocaleStore>,
+    pending_offline_locale: Mutex<Option<CaptionLocale>>,
+    target_language: Arc<Mutex<Lang>>,
     speaker: Option<SpeakerGateBinding>,
     meter_state: Mutex<MeterGateState>,
+}
+
+impl std::fmt::Debug for SharedEngineGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedEngineGate")
+            .field("captions", &self.captions())
+            .field("translation", &self.translation())
+            .field("mic_captions", &self.mic_captions())
+            .field("locale_state", &self.locale_switch.state())
+            .field("target_language", &self.target_language())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SharedEngineGate {
@@ -80,6 +175,7 @@ impl SharedEngineGate {
     pub fn new(captions: bool, translation: bool) -> Self {
         Self {
             captions_flag: AtomicBool::new(captions),
+            source_running: AtomicBool::new(false),
             captions_state: Mutex::new(CaptionsGateState {
                 desired: captions,
                 last_changed_at: None,
@@ -88,10 +184,10 @@ impl SharedEngineGate {
             translation: TranslationSwitch::new(translation),
             mic_captions_flag: AtomicBool::new(false),
             mic_switch: Arc::new(MicCaptionsSwitch::new()),
-            locale_switch: Arc::new(CaptionLocaleSwitch::new(CaptionLocaleState::Set(
-                CaptionLocale::EnUs,
-            ))),
-            target_language: Mutex::new(Lang::Ko),
+            locale_switch: Arc::new(CaptionLocaleSwitch::new(CaptionLocaleState::Unknown)),
+            locale_store: Arc::new(Win32CaptionLocaleStore),
+            pending_offline_locale: Mutex::new(None),
+            target_language: Arc::new(Mutex::new(Lang::Ko)),
             speaker: None,
             meter_state: Mutex::new(MeterGateState::default()),
         }
@@ -107,6 +203,13 @@ impl SharedEngineGate {
     #[must_use]
     pub fn with_speaker(mut self, meter: Arc<dyn ActivityMeter>, params: SpeakerParams) -> Self {
         self.speaker = Some(SpeakerGateBinding { meter, params });
+        self
+    }
+
+    /// Replaces the [`CaptionLocaleStore`] used when captions are turned off (C-L3, C-L8).
+    #[must_use]
+    pub fn with_locale_store(mut self, store: Arc<dyn CaptionLocaleStore>) -> Self {
+        self.locale_store = store;
         self
     }
 
@@ -128,12 +231,59 @@ impl SharedEngineGate {
         Arc::clone(&self.locale_switch)
     }
 
-    /// Returns a read-only [`LanguageView`] for `rtt-pipeline` (`lang-plan` 3.4).
-    ///
-    /// M0 stub: returns fixed English -> Korean settings until M1 wires live language state.
+    /// Returns a live read-only [`LanguageView`] for `rtt-pipeline` (`lang-plan` 3.4, G-L1).
     #[must_use]
     pub fn language_view(&self) -> Arc<dyn LanguageView> {
-        Arc::new(FixedLanguages(LanguageSettings::default()))
+        Arc::new(GateLanguageView {
+            locale_switch: Arc::clone(&self.locale_switch),
+            target_language: Arc::clone(&self.target_language),
+        })
+    }
+
+    /// Records whether a gated caption source thread is currently active in `AssembledRuntime`.
+    pub(crate) fn set_source_running(&self, running: bool) {
+        self.source_running.store(running, Ordering::Release);
+    }
+
+    /// Applies any pending offline caption locale request directly to the registry once captions
+    /// are off and no caption source thread is running (C-L8).
+    ///
+    /// Leaves already-settled states such as `NeedsRestart` or `Failed` untouched unless a new
+    /// offline request was queued while stopping or an `Applying` switch was interrupted by stop.
+    pub(crate) fn apply_pending_locale_if_offline(&self) {
+        if self.captions() || self.source_running.load(Ordering::Acquire) {
+            return;
+        }
+        let queued = self
+            .pending_offline_locale
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(to) = queued {
+            self.write_offline_locale(to);
+            return;
+        }
+        if let CaptionLocaleState::Applying { to } = self.locale_switch.state() {
+            self.write_offline_locale(to);
+        }
+    }
+
+    fn write_offline_locale(&self, locale: CaptionLocale) {
+        match self.locale_store.write_caption_locale(locale) {
+            Ok(()) => {
+                self.locale_switch
+                    .set_state(CaptionLocaleState::Set(locale));
+            }
+            Err(err) => {
+                log::warn!(
+                    "failed to write CaptionLanguage registry while captions are off: {err}"
+                );
+                self.locale_switch.set_state(CaptionLocaleState::Failed {
+                    to: locale,
+                    reason: format!("등록부 쓰기 실패: {err}"),
+                });
+            }
+        }
     }
 
     /// Builds [`SpeakerAttribution`] for `rtt-pipeline` when a meter was attached via
@@ -341,6 +491,28 @@ impl EngineGate for SharedEngineGate {
 
     fn request_caption_locale(&self, locale: CaptionLocale) {
         self.locale_switch.request(locale);
+        // C-L8: When captions are off and no caption source is active, write registry directly
+        // and immediately report Set(locale). If captions were just turned off while the source
+        // is still stopping, queue it for `apply_pending_locale_if_offline`.
+        if !self.captions() {
+            if !self.source_running.load(Ordering::Acquire) {
+                *self
+                    .pending_offline_locale
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                self.write_offline_locale(locale);
+            } else {
+                *self
+                    .pending_offline_locale
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(locale);
+            }
+        } else {
+            *self
+                .pending_offline_locale
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
     }
 
     fn caption_locale_state(&self) -> CaptionLocaleState {
@@ -489,6 +661,169 @@ mod tests {
         assert_eq!(
             gate_fail.mic_captions_state(),
             MicCaptionsState::Failed(METER_UNAVAILABLE_REASON.to_string())
+        );
+    }
+
+    struct FakeLocaleStore {
+        written: Mutex<Vec<CaptionLocale>>,
+        fail: AtomicBool,
+    }
+
+    impl FakeLocaleStore {
+        fn new(fail: bool) -> Self {
+            Self {
+                written: Mutex::new(Vec::new()),
+                fail: AtomicBool::new(fail),
+            }
+        }
+    }
+
+    impl CaptionLocaleStore for FakeLocaleStore {
+        fn write_caption_locale(&self, locale: CaptionLocale) -> Result<(), String> {
+            self.written.lock().unwrap().push(locale);
+            if self.fail.load(Ordering::SeqCst) {
+                Err("simulated registry failure".to_string())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn g_t1_language_view_returns_heard_only_when_set_and_tracks_target() {
+        let gate = SharedEngineGate::new(true, true);
+        let view = gate.language_view();
+        let sw = gate.locale_switch();
+
+        // Unknown -> heard = None, target = Ko (default).
+        assert_eq!(
+            view.current(),
+            LanguageSettings {
+                heard: None,
+                target: Lang::Ko,
+            }
+        );
+
+        // Set(EnUs) -> heard = Some(En).
+        sw.set_state(CaptionLocaleState::Set(CaptionLocale::EnUs));
+        assert_eq!(
+            view.current(),
+            LanguageSettings {
+                heard: Some(Lang::En),
+                target: Lang::Ko,
+            }
+        );
+
+        // Set(ZhCn) + target changed to Ja -> heard = Some(ZhHans), target = Ja.
+        sw.set_state(CaptionLocaleState::Set(CaptionLocale::ZhCn));
+        gate.set_target_language(Lang::Ja);
+        assert_eq!(
+            view.current(),
+            LanguageSettings {
+                heard: Some(Lang::ZhHans),
+                target: Lang::Ja,
+            }
+        );
+
+        // Applying -> heard = None.
+        sw.set_state(CaptionLocaleState::Applying {
+            to: CaptionLocale::KoKr,
+        });
+        assert_eq!(view.current().heard, None);
+        assert_eq!(view.current().target, Lang::Ja);
+
+        // NeedsRestart -> heard = None.
+        sw.set_state(CaptionLocaleState::NeedsRestart {
+            to: CaptionLocale::KoKr,
+        });
+        assert_eq!(view.current().heard, None);
+
+        // Failed -> heard = None.
+        sw.set_state(CaptionLocaleState::Failed {
+            to: CaptionLocale::KoKr,
+            reason: "실패".to_string(),
+        });
+        assert_eq!(view.current().heard, None);
+
+        // Set(KoKr) with target Ko -> same_language() is true.
+        sw.set_state(CaptionLocaleState::Set(CaptionLocale::KoKr));
+        gate.set_target_language(Lang::Ko);
+        assert!(view.current().same_language());
+    }
+
+    #[test]
+    fn c_t7_offline_caption_locale_request_writes_registry_and_sets_state() {
+        let store = Arc::new(FakeLocaleStore::new(false));
+        let gate = SharedEngineGate::new(false, false)
+            .with_locale_store(Arc::clone(&store) as Arc<dyn CaptionLocaleStore>);
+        let view = gate.language_view();
+
+        gate.request_caption_locale(CaptionLocale::KoKr);
+        assert_eq!(
+            gate.caption_locale_state(),
+            CaptionLocaleState::Set(CaptionLocale::KoKr)
+        );
+        assert_eq!(*store.written.lock().unwrap(), vec![CaptionLocale::KoKr]);
+        assert_eq!(view.current().heard, Some(Lang::Ko));
+
+        // Write failure while offline transitions to Failed and clears heard.
+        store.fail.store(true, Ordering::SeqCst);
+        gate.request_caption_locale(CaptionLocale::JaJp);
+        assert!(matches!(
+            gate.caption_locale_state(),
+            CaptionLocaleState::Failed {
+                to: CaptionLocale::JaJp,
+                ..
+            }
+        ));
+        assert_eq!(view.current().heard, None);
+
+        // When captions are ON, gate only records desired and does NOT write directly.
+        let online_store = Arc::new(FakeLocaleStore::new(false));
+        let online_gate = SharedEngineGate::new(true, true)
+            .with_locale_store(Arc::clone(&online_store) as Arc<dyn CaptionLocaleStore>);
+        online_gate.request_caption_locale(CaptionLocale::KoKr);
+        assert!(online_store.written.lock().unwrap().is_empty());
+        assert_eq!(
+            online_gate.locale_switch().desired(),
+            Some(CaptionLocale::KoKr)
+        );
+        assert_eq!(
+            online_gate.caption_locale_state(),
+            CaptionLocaleState::Unknown
+        );
+
+        // If source stopped while NeedsRestart was already reported, offline flush must NOT overwrite it.
+        online_gate
+            .locale_switch()
+            .set_state(CaptionLocaleState::NeedsRestart {
+                to: CaptionLocale::KoKr,
+            });
+        online_gate.set_captions(false);
+        online_gate.set_source_running(false);
+        online_gate.apply_pending_locale_if_offline();
+        assert!(online_store.written.lock().unwrap().is_empty());
+        assert_eq!(
+            online_gate.caption_locale_state(),
+            CaptionLocaleState::NeedsRestart {
+                to: CaptionLocale::KoKr
+            }
+        );
+
+        // If a request arrives while captions are off but the source thread is still stopping,
+        // it queues and flushes once `set_source_running(false)` + `apply_pending_locale_if_offline` runs.
+        online_gate.set_source_running(true);
+        online_gate.request_caption_locale(CaptionLocale::EnUs);
+        assert!(online_store.written.lock().unwrap().is_empty());
+        online_gate.set_source_running(false);
+        online_gate.apply_pending_locale_if_offline();
+        assert_eq!(
+            *online_store.written.lock().unwrap(),
+            vec![CaptionLocale::EnUs]
+        );
+        assert_eq!(
+            online_gate.caption_locale_state(),
+            CaptionLocaleState::Set(CaptionLocale::EnUs)
         );
     }
 }

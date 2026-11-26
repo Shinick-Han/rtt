@@ -236,6 +236,28 @@ impl UiaCaptionReader {
         }
     }
 
+    /// Reads the `Name` property of `ReadyToCaptionTextBlock` if present in `hwnd`.
+    ///
+    /// Used by diagnostic probes (such as P-L1) to inspect Live Captions' startup language
+    /// guidance banner without logging spoken captions.
+    pub fn read_ready_guidance(&self, hwnd: HWND) -> Result<Option<String>, UiaError> {
+        if !is_hwnd_alive(hwnd) {
+            return Err(UiaError::WindowLost);
+        }
+        // SAFETY: `self.automation` is valid and `hwnd` is alive.
+        let root = unsafe { self.automation.ElementFromHandle(hwnd) }
+            .map_err(|e| UiaError::ElementNotFound(format!("ElementFromHandle: {e}")))?;
+
+        // SAFETY: `root` and `self.ready_condition` are valid UIA COM objects.
+        match unsafe { root.FindFirst(TreeScope_Descendants, &self.ready_condition) } {
+            Ok(elem) => read_element_name(&elem).map(Some),
+            Err(err) if err.code().0 == 0 => Ok(None),
+            Err(err) => Err(UiaError::ElementNotFound(format!(
+                "FindFirst(ready): {err}"
+            ))),
+        }
+    }
+
     /// Drops the cached `IUIAutomationElement`, forcing re-acquisition on the next read.
     pub fn invalidate_cache(&mut self) {
         self.cached_element = None;

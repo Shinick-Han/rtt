@@ -180,6 +180,7 @@ struct SentenceState {
     last_closed_translated_seq: u64,
     entry_state: EntryState,
     speaker: Option<Speaker>,
+    lang: Option<Lang>,
     last_partial_req_at: Option<Timestamp>,
     last_partial_req_text: Option<String>,
     persisted_seq: u64,
@@ -196,7 +197,7 @@ impl SentenceState {
             translation: self.translation.clone(),
             state: self.entry_state,
             speaker: self.speaker,
-            lang: None,
+            lang: self.lang,
         }
     }
 }
@@ -207,7 +208,17 @@ struct InFlightTranslate {
     sentence_id: SentenceId,
     seq: u64,
     source_text: String,
+    source_lang: Option<Lang>,
+    target_lang: Lang,
     cancel: CancelToken,
+}
+
+#[derive(Debug, Clone)]
+struct CompletedContext {
+    id: SentenceId,
+    source_lang: Option<Lang>,
+    target_lang: Lang,
+    pair: ContextPair,
 }
 
 fn strip_trailing_punct_and_space(text: &str) -> &str {
@@ -256,7 +267,7 @@ pub struct PipelineEngine {
     pending_closed_retry: Option<PendingClosedRetry>,
 
     in_flight_partial: Option<InFlightTranslate>,
-    completed_closed_context: Vec<(SentenceId, ContextPair)>,
+    completed_closed_context: Vec<CompletedContext>,
 
     partial_paused_by_backlog: bool,
     partial_paused_by_budget: bool,
@@ -267,7 +278,6 @@ pub struct PipelineEngine {
 
     translation_switch: TranslationSwitch,
     min_valid_translate_job_id: u64,
-    #[allow(dead_code)]
     languages: Arc<dyn LanguageView>,
 
     speaker_attribution: Option<SpeakerAttribution>,
@@ -505,7 +515,7 @@ impl PipelineEngine {
         }
     }
 
-    /// Returns whether partial translation is currently active (respecting config, P9, P10, P11, G-1).
+    /// Returns whether partial translation is currently active (respecting config, P9, P10, P11, G-1, E-L2).
     #[must_use]
     pub fn is_partial_translation_active(&self) -> bool {
         self.config.partial_translation
@@ -513,6 +523,7 @@ impl PipelineEngine {
             && !self.partial_paused_by_budget
             && !self.missing_key
             && self.is_translation_enabled()
+            && !self.languages.current().same_language()
     }
 
     /// Returns the number of closed sentences currently waiting in the FIFO queue.
@@ -566,8 +577,10 @@ impl PipelineEngine {
         let text_len = update.text.chars().count();
         log::debug!("sentence update id={id} phase={phase:?} len={text_len} seq={seq}");
 
+        let langs = self.languages.current();
+        let same_language = langs.same_language();
         let translation_enabled = self.is_translation_enabled();
-        let translation_off = self.missing_key || !translation_enabled;
+        let translation_off = self.missing_key || !translation_enabled || same_language;
 
         let is_new = !self.sentences.contains_key(&id);
         let prev_snapshot = self.sentences.get(&id).map(|s| {
@@ -603,10 +616,13 @@ impl PipelineEngine {
                     last_closed_translated_seq: 0,
                     entry_state: initial_state,
                     speaker: None,
+                    // E-L4: Capture `heard` once when the sentence first appears; never mutate later.
+                    lang: langs.heard,
                     last_partial_req_at: None,
                     last_partial_req_text: None,
                     persisted_seq: 0,
-                    completed_without_translation: !translation_enabled && phase == Phase::Closed,
+                    completed_without_translation: (!translation_enabled || same_language)
+                        && phase == Phase::Closed,
                     min_valid_translate_job_id: 0,
                 },
             );
@@ -625,7 +641,7 @@ impl PipelineEngine {
                     EntryState::Open
                 };
                 state.completed_without_translation = false;
-            } else if !translation_enabled {
+            } else if !translation_enabled || same_language {
                 if phase == Phase::Closed {
                     state.translation = None;
                     state.entry_state = EntryState::Done;
@@ -887,7 +903,7 @@ impl PipelineEngine {
         let floor = self.reply_floor;
 
         // C-3: Drop pre-clear pairs from closed translation context.
-        self.completed_closed_context.retain(|(id, _)| *id >= floor);
+        self.completed_closed_context.retain(|c| c.id >= floor);
 
         // C-4: Cancel any in-flight reply and emit ReplyState::Idle; late deltas/results
         // from the cancelled worker are ignored by job_id matching.
@@ -934,12 +950,13 @@ impl PipelineEngine {
             text: String::new(),
         }));
 
+        let langs = self.languages.current();
         actions.push(PipelineAction::StartReply {
             job_id,
             request: ReplyRequest {
                 lines,
-                conversation: Some(Lang::En),
-                gloss: Lang::Ko,
+                conversation: langs.heard,
+                gloss: langs.target,
             },
             cancel,
         });
@@ -1084,6 +1101,7 @@ impl PipelineEngine {
     ) {
         let now = self.clock.now();
 
+        let mut finished_langs: Option<(Option<Lang>, Lang)> = None;
         match kind {
             TranslateKind::Closed => {
                 if self
@@ -1091,7 +1109,9 @@ impl PipelineEngine {
                     .as_ref()
                     .is_some_and(|c| c.job_id == job_id)
                 {
-                    self.in_flight_closed = None;
+                    if let Some(c) = self.in_flight_closed.take() {
+                        finished_langs = Some((c.source_lang, c.target_lang));
+                    }
                 }
             }
             TranslateKind::Partial => {
@@ -1100,7 +1120,9 @@ impl PipelineEngine {
                     .as_ref()
                     .is_some_and(|p| p.job_id == job_id)
                 {
-                    self.in_flight_partial = None;
+                    if let Some(p) = self.in_flight_partial.take() {
+                        finished_langs = Some((p.source_lang, p.target_lang));
+                    }
                 }
             }
         }
@@ -1141,7 +1163,19 @@ impl PipelineEngine {
                     self.persist_day_cost(&prev_day, prev_usd);
                 }
                 self.evaluate_budget_guard(now);
-                self.apply_translation_success(sentence_id, seq, kind, source_text, output);
+                let (source_lang, target_lang) = finished_langs.unwrap_or_else(|| {
+                    let cur = self.languages.current();
+                    (cur.heard, cur.target)
+                });
+                self.apply_translation_success(
+                    sentence_id,
+                    seq,
+                    kind,
+                    source_text,
+                    source_lang,
+                    target_lang,
+                    output,
+                );
             }
             Err(LlmError::Cancelled) => {
                 log::debug!("translation cancelled id={sentence_id} kind={kind:?} seq={seq}");
@@ -1170,12 +1204,15 @@ impl PipelineEngine {
         self.evict_old_sentences();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_translation_success(
         &mut self,
         sentence_id: SentenceId,
         seq: u64,
         kind: TranslateKind,
         source_text: String,
+        source_lang: Option<Lang>,
+        target_lang: Lang,
         output: TranslateOutput,
     ) {
         let Some(state) = self.sentences.get_mut(&sentence_id) else {
@@ -1246,6 +1283,8 @@ impl PipelineEngine {
             );
             self.upsert_closed_context(
                 sentence_id,
+                source_lang,
+                target_lang,
                 ContextPair {
                     source: source_text,
                     translation: output.text,
@@ -1377,6 +1416,7 @@ impl PipelineEngine {
         }
 
         let now = self.clock.now();
+        let langs = self.languages.current();
 
         // P8: Honor an active closed retry before advancing to later queued sentences.
         if let Some(ref retry) = self.pending_closed_retry {
@@ -1390,8 +1430,17 @@ impl PipelineEngine {
                     .get(&retry.sentence_id)
                     .is_some_and(|s| s.phase == Phase::Closed && s.latest_seq == retry.seq);
                 if valid {
-                    self.dispatch_closed_sentence(retry.sentence_id, retry.attempt, actions);
-                    return;
+                    if langs.same_language() {
+                        self.complete_closed_without_translation(retry.sentence_id);
+                    } else {
+                        self.dispatch_closed_sentence(
+                            retry.sentence_id,
+                            retry.attempt,
+                            langs,
+                            actions,
+                        );
+                        return;
+                    }
                 }
             }
         }
@@ -1403,9 +1452,32 @@ impl PipelineEngine {
                 s.phase == Phase::Closed && !Self::is_closed_translation_up_to_date(s)
             });
             if needs_translate {
-                self.dispatch_closed_sentence(id, 0, actions);
-                return;
+                if langs.same_language() {
+                    self.complete_closed_without_translation(id);
+                } else {
+                    self.dispatch_closed_sentence(id, 0, langs, actions);
+                    return;
+                }
             }
+        }
+    }
+
+    fn complete_closed_without_translation(&mut self, id: SentenceId) {
+        if let Some((seq, source, entry)) = self.sentences.get_mut(&id).and_then(|s| {
+            if s.phase == Phase::Closed
+                && !Self::is_closed_translation_up_to_date(s)
+                && !s.completed_without_translation
+            {
+                s.translation = None;
+                s.entry_state = EntryState::Done;
+                s.completed_without_translation = true;
+                Some((s.latest_seq, s.latest_text.clone(), s.to_log_entry()))
+            } else {
+                None
+            }
+        }) {
+            self.ui.send(UiUpdate::EntryUpsert(entry));
+            self.persist_closed_sentence(id, seq, &source, "", "");
         }
     }
 
@@ -1423,9 +1495,10 @@ impl PipelineEngine {
         &mut self,
         id: SentenceId,
         attempt: u8,
+        langs: LanguageSettings,
         actions: &mut Vec<PipelineAction>,
     ) {
-        let context = self.build_closed_context(id);
+        let context = self.build_closed_context(id, langs.heard, langs.target);
         let Some((seq, text, entry)) = self.sentences.get_mut(&id).map(|s| {
             s.entry_state = EntryState::Translating;
             (s.latest_seq, s.latest_text.clone(), s.to_log_entry())
@@ -1442,6 +1515,8 @@ impl PipelineEngine {
             sentence_id: id,
             seq,
             source_text: text.clone(),
+            source_lang: langs.heard,
+            target_lang: langs.target,
             cancel: cancel.clone(),
         });
 
@@ -1454,21 +1529,32 @@ impl PipelineEngine {
                 id,
                 text,
                 context,
-                source: Some(Lang::En),
-                target: Lang::Ko,
+                source: langs.heard,
+                target: langs.target,
             },
             cancel,
         });
     }
 
     fn maybe_dispatch_partial(&mut self, actions: &mut Vec<PipelineAction>) {
-        // P3, P4, P9, P10, P11
+        // P3, P4, P9, P10, P11, E-L2, E-L5
         if !self.is_partial_translation_active()
             || self.in_flight_partial.is_some()
             || self.open_sentences.is_empty()
         {
             return;
         }
+
+        let langs = self.languages.current();
+        if langs.same_language() {
+            return;
+        }
+        // E-L5: Dense scripts (CJK/Hangul) use ceil(partial_min_chars / 2).
+        let min_chars = if langs.heard.is_some_and(Lang::dense) {
+            self.config.partial_min_chars.div_ceil(2)
+        } else {
+            self.config.partial_min_chars
+        };
 
         let now = self.clock.now();
 
@@ -1477,7 +1563,7 @@ impl PipelineEngine {
             self.sentences.get(id).is_some_and(|s| {
                 if s.phase != Phase::Open
                     || self.should_skip_translation_for_speaker(s.speaker)
-                    || s.latest_text.chars().count() < self.config.partial_min_chars
+                    || s.latest_text.chars().count() < min_chars
                     || s.last_partial_req_text.as_deref() == Some(s.latest_text.as_str())
                     || !s.last_partial_req_at.is_none_or(|prev| {
                         now.saturating_elapsed_ms(prev) >= self.config.partial_interval_ms
@@ -1530,6 +1616,8 @@ impl PipelineEngine {
             sentence_id: id,
             seq,
             source_text: text.clone(),
+            source_lang: langs.heard,
+            target_lang: langs.target,
             cancel: cancel.clone(),
         });
 
@@ -1542,14 +1630,19 @@ impl PipelineEngine {
                 id,
                 text,
                 context: Vec::new(), // P3: no context for partial translations
-                source: Some(Lang::En),
-                target: Lang::Ko,
+                source: langs.heard,
+                target: langs.target,
             },
             cancel,
         });
     }
 
-    fn build_closed_context(&self, target_id: SentenceId) -> Vec<ContextPair> {
+    fn build_closed_context(
+        &self,
+        target_id: SentenceId,
+        source_lang: Option<Lang>,
+        target_lang: Lang,
+    ) -> Vec<ContextPair> {
         let limit = self.config.context_pairs;
         if limit == 0 {
             return Vec::new();
@@ -1558,26 +1651,44 @@ impl PipelineEngine {
             .completed_closed_context
             .iter()
             .rev()
-            .filter(|(id, _)| *id != target_id && *id >= self.reply_floor)
+            .filter(|c| {
+                c.id != target_id
+                    && c.id >= self.reply_floor
+                    && c.source_lang == source_lang
+                    && c.target_lang == target_lang
+            })
             .take(limit)
-            .map(|(_, pair)| pair.clone())
+            .map(|c| c.pair.clone())
             .collect();
         pairs.reverse();
         pairs
     }
 
-    fn upsert_closed_context(&mut self, id: SentenceId, pair: ContextPair) {
+    fn upsert_closed_context(
+        &mut self,
+        id: SentenceId,
+        source_lang: Option<Lang>,
+        target_lang: Lang,
+        pair: ContextPair,
+    ) {
         if id < self.reply_floor {
             return;
         }
-        if let Some((_, existing)) = self
+        if let Some(existing) = self
             .completed_closed_context
             .iter_mut()
-            .find(|(existing_id, _)| *existing_id == id)
+            .find(|c| c.id == id)
         {
-            *existing = pair;
+            existing.source_lang = source_lang;
+            existing.target_lang = target_lang;
+            existing.pair = pair;
         } else {
-            self.completed_closed_context.push((id, pair));
+            self.completed_closed_context.push(CompletedContext {
+                id,
+                source_lang,
+                target_lang,
+                pair,
+            });
             let keep = self.config.context_pairs.saturating_add(4).max(8);
             if self.completed_closed_context.len() > keep {
                 let drop_count = self.completed_closed_context.len() - keep;
@@ -1775,10 +1886,10 @@ impl PipelineEngine {
         let Some(ref store) = self.store else {
             return;
         };
-        let Some((at, speaker, already_persisted)) = self
+        let Some((at, speaker, lang, already_persisted)) = self
             .sentences
             .get(&id)
-            .map(|s| (s.at, s.speaker, s.persisted_seq >= seq))
+            .map(|s| (s.at, s.speaker, s.lang, s.persisted_seq >= seq))
         else {
             return;
         };
@@ -1786,7 +1897,7 @@ impl PipelineEngine {
             return;
         }
 
-        match store.append_history_with_speaker(id, at, source, translation, model, speaker) {
+        match store.append_history_with_meta(id, at, source, translation, model, speaker, lang) {
             Ok(()) => {
                 if let Some(s) = self.sentences.get_mut(&id) {
                     s.persisted_seq = seq;
