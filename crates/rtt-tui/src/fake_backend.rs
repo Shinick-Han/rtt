@@ -3,14 +3,24 @@
 //!
 //! Performs zero disk I/O, zero audio device access, and zero network calls.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
-use rtt_core::{CaptionLocale, EntryState, Lang, Speaker, Timestamp, UiUpdate};
+use rtt_captions::first_run::{ConsentProgress, LiveCaptionsAvailability};
+use rtt_core::{
+    CaptionLocale, Config, EntryState, KeyOrigin, Lang, ModelInfo, ModelKind, ModelPurpose, Price,
+    Provider, Speaker, Timestamp, UiUpdate,
+};
 use rtt_session_core::{
-    AudioPos, CaptionLocaleState, LanguageStatus, Level, MicCaptionsState, MicMode, PlayerStatus,
-    RecordingStatus, SessionBackend, SessionCommand, SessionId, SessionSummary, SessionUpdate,
+    AudioPos, CaptionLocaleState, KeyHint, LanguageStatus, Level, MicCaptionsState, MicMode,
+    PlayerStatus, RecordingStatus, SessionBackend, SessionCommand, SessionId, SessionSummary,
+    SessionUpdate, SettingsBackend, SettingsCommand, SettingsStatus, SettingsTask, SettingsUpdate,
     TranscriptLine, WorkMode,
 };
+
+use crate::onboarding::{ConsentSession, FirstRunCaptions};
 
 /// Default simulated time step advanced on each [`SessionBackend::tick`] call (4 Hz = 250ms).
 pub const FAKE_TICK_STEP_MS: u64 = 250;
@@ -978,6 +988,387 @@ fn synthetic_mic_level(phase: u64) -> Level {
 
 fn compute_current_line(lines: &[TranscriptLine], position_ms: u64) -> Option<usize> {
     lines.iter().rposition(|l| l.pos.offset_ms <= position_ms)
+}
+
+/// Synthetic in-memory [`SettingsBackend`] for deterministic T-1..T-5 tests and offline demos
+/// (`W6-onboard.md`). Never performs network, disk, or credential-store I/O.
+#[derive(Debug)]
+pub struct FakeSettingsBackend {
+    status: SettingsStatus,
+    chat_models: Vec<ModelInfo>,
+    speech_models: Vec<ModelInfo>,
+    probe_latency_ms: u64,
+    list_error: Option<String>,
+    probe_error: Option<String>,
+    apply_error: Option<String>,
+    env_fallback_key: Option<KeyHint>,
+    pending_provider: Option<Provider>,
+    pending_base_url: Option<String>,
+    pending_last4: Option<String>,
+    pending_translate: Option<String>,
+    pending_reply: Option<String>,
+    commands: Vec<SettingsCommand>,
+    queue: Vec<SettingsUpdate>,
+}
+
+impl FakeSettingsBackend {
+    /// Creates a synthetic settings backend with a default sample OpenAI model catalog.
+    #[must_use]
+    pub fn with_status(status: SettingsStatus) -> Self {
+        let chat_models = vec![
+            ModelInfo {
+                id: "gpt-5.4-mini".to_string(),
+                kind: ModelKind::Chat,
+                price: Some(Price {
+                    input: 0.75,
+                    cached_input: 0.075,
+                    output: 4.50,
+                }),
+                suggested: true,
+            },
+            ModelInfo {
+                id: "gpt-5.4-nano".to_string(),
+                kind: ModelKind::Chat,
+                price: None,
+                suggested: false,
+            },
+            ModelInfo {
+                id: "gpt-5-mini".to_string(),
+                kind: ModelKind::Chat,
+                price: None,
+                suggested: false,
+            },
+            ModelInfo {
+                id: "gpt-4.1-mini".to_string(),
+                kind: ModelKind::Chat,
+                price: None,
+                suggested: false,
+            },
+        ];
+        let speech_models = vec![ModelInfo {
+            id: "whisper-1".to_string(),
+            kind: ModelKind::Speech,
+            price: None,
+            suggested: false,
+        }];
+        Self {
+            status,
+            chat_models,
+            speech_models,
+            probe_latency_ms: 800,
+            list_error: None,
+            probe_error: None,
+            apply_error: None,
+            env_fallback_key: None,
+            pending_provider: None,
+            pending_base_url: None,
+            pending_last4: None,
+            pending_translate: None,
+            pending_reply: None,
+            commands: Vec::new(),
+            queue: Vec::new(),
+        }
+    }
+
+    /// Creates a synthetic settings backend with no configured key (triggers Step 2 in first-run).
+    #[must_use]
+    pub fn without_key() -> Self {
+        let cfg = Config::default();
+        Self::with_status(SettingsStatus {
+            provider: Provider::OpenAi,
+            base_url: cfg.effective_api_base(),
+            key: None,
+            translate_model: cfg.translate_model,
+            reply_model: cfg.reply_model,
+        })
+    }
+
+    /// Creates a synthetic settings backend with a stored OpenAI key (`…f2a9`).
+    #[must_use]
+    pub fn with_stored_key() -> Self {
+        let cfg = Config::default();
+        Self::with_status(SettingsStatus {
+            provider: Provider::OpenAi,
+            base_url: cfg.effective_api_base(),
+            key: Some(KeyHint {
+                provider: Provider::OpenAi,
+                last4: "f2a9".to_string(),
+                origin: KeyOrigin::Stored,
+            }),
+            translate_model: cfg.translate_model,
+            reply_model: cfg.reply_model,
+        })
+    }
+
+    /// Overrides the chat and speech model lists returned on `SubmitKey` / `Refresh`.
+    #[must_use]
+    pub fn with_models(mut self, chat: Vec<ModelInfo>, speech: Vec<ModelInfo>) -> Self {
+        self.chat_models = chat;
+        self.speech_models = speech;
+        self
+    }
+
+    /// Overrides the simulated probe latency in milliseconds.
+    #[must_use]
+    pub fn with_probe_latency_ms(mut self, ms: u64) -> Self {
+        self.probe_latency_ms = ms;
+        self
+    }
+
+    /// Forces `SubmitKey` / `Refresh` to fail with `reason`.
+    pub fn set_list_error(&mut self, reason: Option<String>) {
+        self.list_error = reason;
+    }
+
+    /// Forces `Choose` probes to fail with `reason`.
+    pub fn set_probe_error(&mut self, reason: Option<String>) {
+        self.probe_error = reason;
+    }
+
+    /// Forces `Apply` to fail with `reason`.
+    pub fn set_apply_error(&mut self, reason: Option<String>) {
+        self.apply_error = reason;
+    }
+
+    /// Configures an environment-variable key fallback used after `RemoveKey`.
+    pub fn set_env_fallback_key(&mut self, fallback: Option<KeyHint>) {
+        self.env_fallback_key = fallback;
+    }
+
+    /// Returns all [`SettingsCommand`]s received so far.
+    #[must_use]
+    pub fn commands(&self) -> &[SettingsCommand] {
+        &self.commands
+    }
+}
+
+impl SettingsBackend for FakeSettingsBackend {
+    fn send(&mut self, cmd: SettingsCommand) {
+        self.commands.push(cmd.clone());
+        match cmd {
+            SettingsCommand::SubmitKey {
+                key,
+                provider,
+                base_url,
+            } => {
+                self.queue.push(SettingsUpdate::Busy(SettingsTask::Listing));
+                if let Some(ref reason) = self.list_error {
+                    self.queue.push(SettingsUpdate::Failed {
+                        task: SettingsTask::Listing,
+                        reason: reason.clone(),
+                    });
+                    return;
+                }
+                let resolved = provider
+                    .or_else(|| Provider::detect(key.expose()))
+                    .unwrap_or(Provider::OpenAi);
+                let resolved_base = if resolved == Provider::Custom {
+                    base_url.unwrap_or_default()
+                } else {
+                    resolved.base_url().unwrap_or_default().to_string()
+                };
+                let last4 = key.last4();
+                self.pending_provider = Some(resolved);
+                self.pending_base_url = Some(resolved_base);
+                self.pending_last4 = Some(last4.clone());
+                self.pending_translate = None;
+                self.pending_reply = None;
+                self.queue.push(SettingsUpdate::Models {
+                    provider: resolved,
+                    last4,
+                    pending: true,
+                    chat: self.chat_models.clone(),
+                    speech: self.speech_models.clone(),
+                });
+            }
+            SettingsCommand::Refresh => {
+                self.queue.push(SettingsUpdate::Busy(SettingsTask::Listing));
+                if let Some(ref reason) = self.list_error {
+                    self.queue.push(SettingsUpdate::Failed {
+                        task: SettingsTask::Listing,
+                        reason: reason.clone(),
+                    });
+                    return;
+                }
+                let last4 = self
+                    .status
+                    .key
+                    .as_ref()
+                    .map(|k| k.last4.clone())
+                    .unwrap_or_else(|| "****".to_string());
+                self.queue.push(SettingsUpdate::Models {
+                    provider: self.status.provider,
+                    last4,
+                    pending: false,
+                    chat: self.chat_models.clone(),
+                    speech: self.speech_models.clone(),
+                });
+            }
+            SettingsCommand::Choose { purpose, model } => {
+                self.queue
+                    .push(SettingsUpdate::Busy(SettingsTask::Probing(purpose)));
+                if let Some(ref reason) = self.probe_error {
+                    self.queue.push(SettingsUpdate::Failed {
+                        task: SettingsTask::Probing(purpose),
+                        reason: reason.clone(),
+                    });
+                    return;
+                }
+                match purpose {
+                    ModelPurpose::Translate => self.pending_translate = Some(model.clone()),
+                    ModelPurpose::Reply => self.pending_reply = Some(model.clone()),
+                }
+                self.queue.push(SettingsUpdate::Probed {
+                    purpose,
+                    model,
+                    latency_ms: self.probe_latency_ms,
+                });
+            }
+            SettingsCommand::Apply => {
+                self.queue
+                    .push(SettingsUpdate::Busy(SettingsTask::Applying));
+                if let Some(ref reason) = self.apply_error {
+                    self.queue.push(SettingsUpdate::Failed {
+                        task: SettingsTask::Applying,
+                        reason: reason.clone(),
+                    });
+                    return;
+                }
+                if let Some(p) = self.pending_provider.take() {
+                    self.status.provider = p;
+                }
+                if let Some(b) = self.pending_base_url.take() {
+                    self.status.base_url = b;
+                }
+                if let Some(l4) = self.pending_last4.take() {
+                    self.status.key = Some(KeyHint {
+                        provider: self.status.provider,
+                        last4: l4,
+                        origin: KeyOrigin::Stored,
+                    });
+                }
+                if let Some(tm) = self.pending_translate.take() {
+                    self.status.translate_model = tm;
+                }
+                if let Some(rm) = self.pending_reply.take() {
+                    self.status.reply_model = rm;
+                }
+                self.queue
+                    .push(SettingsUpdate::Applied(self.status.clone()));
+            }
+            SettingsCommand::Cancel => {
+                self.pending_provider = None;
+                self.pending_base_url = None;
+                self.pending_last4 = None;
+                self.pending_translate = None;
+                self.pending_reply = None;
+            }
+            SettingsCommand::RemoveKey => {
+                self.queue
+                    .push(SettingsUpdate::Busy(SettingsTask::Removing));
+                self.status.key = self.env_fallback_key.clone();
+                self.queue.push(SettingsUpdate::Status(self.status.clone()));
+            }
+        }
+    }
+
+    fn poll(&mut self) -> Vec<SettingsUpdate> {
+        std::mem::take(&mut self.queue)
+    }
+
+    fn status(&self) -> SettingsStatus {
+        self.status.clone()
+    }
+}
+
+/// Synthetic [`ConsentSession`] returning scripted [`ConsentProgress`] values for tests.
+#[derive(Debug)]
+pub struct FakeConsentSession {
+    steps: VecDeque<ConsentProgress>,
+    last: ConsentProgress,
+    finish_count: Arc<AtomicUsize>,
+}
+
+impl ConsentSession for FakeConsentSession {
+    fn poll(&mut self) -> ConsentProgress {
+        if let Some(next) = self.steps.pop_front() {
+            self.last = next;
+        }
+        self.last
+    }
+
+    fn finish(self: Box<Self>) {
+        self.finish_count.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Injectable synthetic [`FirstRunCaptions`] allowing tests to simulate all three
+/// [`LiveCaptionsAvailability`] states without touching Windows Live Captions (`W6-onboard.md`).
+#[derive(Debug)]
+pub struct FakeFirstRunCaptions {
+    availability: LiveCaptionsAvailability,
+    consent_steps: Vec<ConsentProgress>,
+    start_error: Option<String>,
+    start_count: Arc<AtomicUsize>,
+    finish_count: Arc<AtomicUsize>,
+}
+
+impl FakeFirstRunCaptions {
+    /// Creates a fake first-run captions provider returning `availability`.
+    #[must_use]
+    pub fn new(availability: LiveCaptionsAvailability) -> Self {
+        Self {
+            availability,
+            consent_steps: vec![ConsentProgress::Ready],
+            start_error: None,
+            start_count: Arc::new(AtomicUsize::new(0)),
+            finish_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Configures the sequence of [`ConsentProgress`] values returned by [`ConsentSession::poll`].
+    #[must_use]
+    pub fn with_consent_steps(mut self, steps: Vec<ConsentProgress>) -> Self {
+        self.consent_steps = steps;
+        self
+    }
+
+    /// Configures `start_consent` to fail with `reason`.
+    #[must_use]
+    pub fn with_start_error(mut self, reason: impl Into<String>) -> Self {
+        self.start_error = Some(reason.into());
+        self
+    }
+
+    /// Returns a shared counter incremented whenever `start_consent` is called.
+    #[must_use]
+    pub fn start_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.start_count)
+    }
+
+    /// Returns a shared counter incremented whenever `ConsentSession::finish` is called.
+    #[must_use]
+    pub fn finish_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.finish_count)
+    }
+}
+
+impl FirstRunCaptions for FakeFirstRunCaptions {
+    fn availability(&mut self) -> LiveCaptionsAvailability {
+        self.availability
+    }
+
+    fn start_consent(&mut self) -> Result<Box<dyn ConsentSession>, String> {
+        self.start_count.fetch_add(1, Ordering::SeqCst);
+        if let Some(ref err) = self.start_error {
+            return Err(err.clone());
+        }
+        Ok(Box::new(FakeConsentSession {
+            steps: VecDeque::from(self.consent_steps.clone()),
+            last: ConsentProgress::Ready,
+            finish_count: Arc::clone(&self.finish_count),
+        }))
+    }
 }
 
 #[cfg(test)]

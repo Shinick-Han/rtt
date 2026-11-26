@@ -12,6 +12,9 @@ pub const HOTKEY_FAILED_TEXT: &str = "단축키 등록 실패";
 /// Single-line fallback alert when partial translation is paused due to hourly cap.
 pub const PARTIAL_OFF_TEXT: &str = "중간 번역 꺼짐";
 
+/// Cost label displayed when an unpriced model has been used (`onboard-plan` U-5).
+pub const UNKNOWN_PRICE_TEXT: &str = "요금 미상";
+
 /// Visual state category for a history row's translation line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowStateKind {
@@ -112,10 +115,15 @@ pub fn format_entry(entry: &LogEntry, offset: UtcOffset) -> FormattedRow {
     }
 }
 
-/// Formats today's cost in the bottom-left format (e.g. `"오늘 $0.05"`).
+/// Formats today's cost in the status bar format (e.g. `"오늘 $0.05"`), or `"요금 미상"` when
+/// an unpriced model has been used (`onboard-plan` U-5).
 #[must_use]
 pub fn format_cost_line(stats: &StatsSnapshot) -> String {
-    format!("오늘 ${:.2}", stats.today_usd)
+    if stats.unpriced_model_seen {
+        UNKNOWN_PRICE_TEXT.to_string()
+    } else {
+        format!("오늘 ${:.2}", stats.today_usd)
+    }
 }
 
 /// Formats lowest-priority muted status notices (`hotkey_failed` or paused partial translation).
@@ -252,7 +260,7 @@ mod tests {
         stats.unpriced_model_seen = true;
         stats.errors = 2;
         stats.partial_translation_on = false;
-        assert_eq!(format_cost_line(&stats), "오늘 $0.05");
+        assert_eq!(format_cost_line(&stats), UNKNOWN_PRICE_TEXT);
         assert_eq!(
             format_status_line(&stats, true),
             "단축키 등록 실패 · 중간 번역 꺼짐"

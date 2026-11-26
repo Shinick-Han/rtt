@@ -32,6 +32,10 @@ use rtt_uicommon::format::current_local_offset;
 use rtt_uicommon::hotkey::HotkeyHandle;
 
 use crate::current_renderer::BoldCurrentRenderer;
+use crate::onboarding::{
+    render_onboarding, ConsentSession, FirstRunCaptions, FirstRunOutcome, OnboardingAction,
+    OnboardingState, SystemFirstRunCaptions,
+};
 use crate::render::render_tui;
 use crate::state::{TuiAction, TuiState};
 use crate::terminal::LiveTerminal;
@@ -502,12 +506,168 @@ pub fn run_tui_loop_with_backends(
     options: TuiOptions,
     updates_rx: Receiver<UiUpdate>,
     on_command: UiCommandSink,
+    backend: Box<dyn SessionBackend>,
+    settings_backend: Box<dyn SettingsBackend>,
+) -> Result<(), TuiError> {
+    let live = LiveTerminal::enter()?;
+    run_tui_loop_on_terminal(
+        live,
+        options,
+        updates_rx,
+        on_command,
+        backend,
+        settings_backend,
+    )
+}
+
+fn run_onboarding_on_terminal(
+    live: &mut LiveTerminal,
+    first_run: &mut dyn FirstRunCaptions,
+    settings_backend: &mut dyn SettingsBackend,
+    state: &mut OnboardingState,
+) -> Result<FirstRunOutcome, TuiError> {
+    let mut consent_session: Option<Box<dyn ConsentSession>> = None;
+    if state.wants_initial_consent_start() {
+        match first_run.start_consent() {
+            Ok(session) => consent_session = Some(session),
+            Err(err) => state.on_consent_start_error(err),
+        }
+    }
+
+    let mut dirty = true;
+    loop {
+        if let Some(outcome) = state.outcome().cloned() {
+            if let Some(session) = consent_session.take() {
+                session.finish();
+            }
+            return Ok(outcome);
+        }
+
+        // 1. Drain async SettingsUpdates (listing, probing, applying).
+        let now = Instant::now();
+        for update in settings_backend.poll() {
+            let (changed, action) = state.apply_settings_update(&update, now);
+            if changed {
+                dirty = true;
+            }
+            if let OnboardingAction::Settings(cmd) = action {
+                settings_backend.send(cmd);
+            }
+        }
+
+        // 2. Advance spinner and 500ms ConsentHelper polling.
+        let (tick_changed, should_poll_consent) = state.tick(now);
+        if tick_changed {
+            dirty = true;
+        }
+        if should_poll_consent {
+            if let Some(ref mut session) = consent_session {
+                let progress = session.poll();
+                let (changed, action) = state.on_consent_progress(progress, now);
+                if changed {
+                    dirty = true;
+                }
+                if action == OnboardingAction::FinishConsent {
+                    if let Some(done_session) = consent_session.take() {
+                        done_session.finish();
+                    }
+                }
+            }
+        }
+
+        if let Some(outcome) = state.outcome().cloned() {
+            if let Some(session) = consent_session.take() {
+                session.finish();
+            }
+            return Ok(outcome);
+        }
+
+        // 3. Draw only when dirty.
+        if dirty {
+            live.terminal_mut()
+                .draw(|frame| render_onboarding(frame, state))?;
+            dirty = false;
+        }
+
+        // 4. Poll terminal events up to earliest deadline or IDLE_POLL_INTERVAL.
+        let wait = match state.next_deadline() {
+            Some(deadline) => deadline
+                .saturating_duration_since(Instant::now())
+                .min(IDLE_POLL_INTERVAL),
+            None => IDLE_POLL_INTERVAL,
+        };
+
+        if event::poll(wait)? {
+            loop {
+                match event::read()? {
+                    Event::Key(key) => {
+                        let (changed, action) = state.handle_key(key, Instant::now());
+                        if changed {
+                            dirty = true;
+                        }
+                        match action {
+                            OnboardingAction::None => {}
+                            OnboardingAction::StartConsent => {
+                                if let Some(old) = consent_session.take() {
+                                    old.finish();
+                                }
+                                match first_run.start_consent() {
+                                    Ok(session) => consent_session = Some(session),
+                                    Err(err) => state.on_consent_start_error(err),
+                                }
+                            }
+                            OnboardingAction::FinishConsent => {
+                                if let Some(session) = consent_session.take() {
+                                    session.finish();
+                                }
+                            }
+                            OnboardingAction::Settings(cmd) => {
+                                settings_backend.send(cmd);
+                            }
+                            OnboardingAction::Quit => {
+                                if let Some(session) = consent_session.take() {
+                                    session.finish();
+                                }
+                                settings_backend.send(SettingsCommand::Cancel);
+                                return Ok(FirstRunOutcome::Quit);
+                            }
+                        }
+                    }
+                    Event::Paste(text) => {
+                        if state.handle_paste(&text) {
+                            dirty = true;
+                        }
+                    }
+                    Event::Resize(_, _) => {
+                        dirty = true;
+                    }
+                    _ => {}
+                }
+
+                if state.outcome().is_some() {
+                    break;
+                }
+                if !event::poll(Duration::ZERO)? {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn run_tui_loop_on_terminal(
+    mut live: LiveTerminal,
+    options: TuiOptions,
+    updates_rx: Receiver<UiUpdate>,
+    on_command: UiCommandSink,
     mut backend: Box<dyn SessionBackend>,
     mut settings_backend: Box<dyn SettingsBackend>,
 ) -> Result<(), TuiError> {
-    let _ = settings_backend.poll();
-    let mut live = LiveTerminal::enter()?;
     let mut state = TuiState::with_theme(current_local_offset(), options.theme);
+    state.set_settings_status(settings_backend.status());
+    if let Ok(exe_path) = std::env::current_exe() {
+        state.set_exe_path_display(exe_path.to_string_lossy().into_owned());
+    }
     if !options.sessions_dir_display.is_empty() {
         state.set_sessions_dir_display(options.sessions_dir_display);
     }
@@ -561,6 +721,17 @@ pub fn run_tui_loop_with_backends(
             state.apply_update(update);
             let _ = state.apply_session_updates(session_updates);
             dirty = true;
+        }
+
+        // 1b. Drain async SettingsUpdates and forward any chained commands (Probed -> Apply).
+        for settings_update in settings_backend.poll() {
+            let (changed, follow_up) = state.apply_settings_update(settings_update);
+            if changed {
+                dirty = true;
+            }
+            if let Some(next_cmd) = follow_up {
+                settings_backend.send(next_cmd);
+            }
         }
 
         // 2. Drain global hotkey events.
@@ -660,6 +831,14 @@ pub fn run_tui_loop_with_backends(
                                         dirty = true;
                                     }
                                 }
+                                TuiAction::Settings(cmd) => {
+                                    settings_backend.send(cmd);
+                                }
+                            }
+                        }
+                        Ok(Event::Paste(text)) => {
+                            if state.handle_paste(&text) {
+                                dirty = true;
                             }
                         }
                         Ok(Event::Resize(_, _)) => {
@@ -751,7 +930,7 @@ pub fn run_tui_app(
 
     // 3.4 wiring: construct SettingsController BEFORE starting the runtime so first-run steps
     // can configure API keys and models prior to launching live captions and the pipeline.
-    let settings_controller = SettingsController::new(
+    let mut settings_controller = SettingsController::new(
         data_dir.to_path_buf(),
         assembly_cfg.config.clone(),
         Arc::clone(&key_store),
@@ -760,10 +939,50 @@ pub fn run_tui_app(
         prepared_asm.initial_key,
     );
 
+    // 2.2 / U-1: run only needed first-run steps BEFORE starting AssembledRuntime so Live Captions
+    // consent runs visibly prior to hidden caption capture, and Ctrl+C exits cleanly.
+    let mut first_run = SystemFirstRunCaptions;
+    let availability = first_run.availability();
+    let has_key = settings_controller.status().key.is_some();
+    let mut onboarding = OnboardingState::new(availability, has_key, launch.theme, Instant::now());
+
+    let mut effective_mode_override = launch.mode_override;
+    let live_terminal = if onboarding.needs_ui() {
+        let mut live = LiveTerminal::enter()?;
+        match run_onboarding_on_terminal(
+            &mut live,
+            &mut first_run,
+            &mut settings_controller,
+            &mut onboarding,
+        ) {
+            Ok(FirstRunOutcome::Quit) => {
+                live.restore()?;
+                return Ok(());
+            }
+            Ok(FirstRunOutcome::Proceed {
+                record_only,
+                startup_notices,
+            }) => {
+                if record_only {
+                    // L-5: one-shot RecordOnly for this run; never persisted to tui.json.
+                    effective_mode_override = Some(WorkMode::RecordOnly);
+                }
+                assembly_cfg.startup_notices.extend(startup_notices);
+                live
+            }
+            Err(err) => {
+                let _ = live.restore();
+                return Err(err);
+            }
+        }
+    } else {
+        LiveTerminal::enter()?
+    };
+
     let prepared = prepare_tui_session_with_overrides(
         data_dir,
         TuiSessionOverrides {
-            mode: launch.mode_override,
+            mode: effective_mode_override,
             mic: launch.mic_override,
             to: launch.to_override,
             from: launch.from_override,
@@ -817,19 +1036,26 @@ pub fn run_tui_app(
     let (tui_sink, updates_rx) = TuiSink::channel();
     let shared_ui_sink: Arc<dyn UiSink> = Arc::new(tui_sink);
 
-    let (runtime, command_sink) = AssembledRuntime::start_gated(
+    let (runtime, command_sink) = match AssembledRuntime::start_gated(
         assembly_cfg,
         source_factory,
         shared_ui_sink,
         Arc::clone(&prepared.gate),
-    )?;
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = live_terminal.restore();
+            return Err(TuiError::Io(err));
+        }
+    };
     if let Ok(mut guard) = cmd_slot.lock() {
         *guard = Some(command_sink);
     }
 
-    // `run_tui_loop_with_backends` calls `backend.shutdown()` BEFORE `on_command(UiCommand::Quit)`
+    // `run_tui_loop_on_terminal` calls `backend.shutdown()` BEFORE `on_command(UiCommand::Quit)`
     // and BEFORE we reach `runtime.shutdown()` below.
-    let tui_result = run_tui_loop_with_backends(
+    let tui_result = run_tui_loop_on_terminal(
+        live_terminal,
         tui_options,
         updates_rx,
         on_command,

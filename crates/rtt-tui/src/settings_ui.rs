@@ -1,0 +1,1769 @@
+//! Pure state machines and render helpers for API key input (U-2),
+//! model list selection & probing (U-3), and the Settings tab (U-4) (`onboard-plan` 4.8).
+
+use std::fmt;
+use std::time::Instant;
+
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
+use rtt_core::{CaptionLocale, Lang, ModelInfo, ModelPurpose, Price, Provider, SecretText};
+use rtt_session_core::{
+    CaptionLocaleState, KeyOrigin, LanguageStatus, SettingsCommand, SettingsStatus, SettingsTask,
+    SettingsUpdate,
+};
+use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
+
+use crate::render::SCROLLBAR_THUMB_SYMBOL;
+use crate::state::{AlertLine, LangPanelRow, TRASH_CONFIRM_DURATION};
+use crate::theme::Theme;
+use crate::wrap::{display_width, middle_truncate_path, truncate_to_width};
+
+/// All providers selectable with `←`/`→` in the key input provider picker (`onboard-plan` U-2).
+pub const ALL_PROVIDERS: [Provider; 7] = [
+    Provider::OpenAi,
+    Provider::Gemini,
+    Provider::Anthropic,
+    Provider::OpenRouter,
+    Provider::Groq,
+    Provider::Nvidia,
+    Provider::Custom,
+];
+
+/// Hint shown in muted style when non-ASCII characters are entered or pasted into the API key field.
+pub const NON_ASCII_KEY_HINT: &str = "영문 입력 상태에서 붙여 넣어 주세요.";
+
+/// Confirmation prompt shown after pressing `Delete` once on the API key row in Settings (U-4).
+pub const KEY_REMOVE_CONFIRM_TEXT: &str = "한 번 더 Delete를 누르면 저장된 키를 지웁니다";
+
+/// Currently focused input field inside [`KeyInputState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyInputFocus {
+    /// Masked API key input line.
+    Key,
+    /// Provider selector (`← OpenAI →`).
+    Provider,
+    /// Custom API base URL input line (visible only when [`Provider::Custom`] is selected).
+    BaseUrl,
+}
+
+/// Side effect returned by [`KeyInputState::handle_key`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyInputAction {
+    /// No external command required.
+    None,
+    /// Send [`SettingsCommand::SubmitKey`] to the settings backend.
+    Submit(SettingsCommand),
+    /// User pressed `Esc` to cancel or skip key entry.
+    Cancel,
+}
+
+/// Pure state for API key paste/typing, prefix provider detection, manual provider override,
+/// and custom endpoint URL entry (`onboard-plan` U-2).
+///
+/// Hand-written [`fmt::Debug`] never prints the raw secret key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KeyInputState {
+    raw_key: String,
+    detected_provider: Option<Provider>,
+    selected_provider: Option<Provider>,
+    provider_picker_open: bool,
+    base_url: String,
+    focus: KeyInputFocus,
+    non_ascii_hint: bool,
+    busy: bool,
+    error: Option<String>,
+}
+
+impl fmt::Debug for KeyInputState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyInputState")
+            .field("raw_key", &"[REDACTED]")
+            .field("raw_key_len", &self.raw_key.chars().count())
+            .field("detected_provider", &self.detected_provider)
+            .field("selected_provider", &self.selected_provider)
+            .field("provider_picker_open", &self.provider_picker_open)
+            .field("base_url", &self.base_url)
+            .field("focus", &self.focus)
+            .field("non_ascii_hint", &self.non_ascii_hint)
+            .field("busy", &self.busy)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+impl Default for KeyInputState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KeyInputState {
+    /// Creates an empty API key input state focused on the key line.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            raw_key: String::new(),
+            detected_provider: None,
+            selected_provider: None,
+            provider_picker_open: false,
+            base_url: String::new(),
+            focus: KeyInputFocus::Key,
+            non_ascii_hint: false,
+            busy: false,
+            error: None,
+        }
+    }
+
+    /// Returns the number of characters currently in the key buffer.
+    #[must_use]
+    pub fn key_len(&self) -> usize {
+        self.raw_key.chars().count()
+    }
+
+    /// Returns the currently focused field.
+    #[must_use]
+    pub fn focus(&self) -> KeyInputFocus {
+        self.focus
+    }
+
+    /// Returns the prefix-detected provider, if any.
+    #[must_use]
+    pub fn detected_provider(&self) -> Option<Provider> {
+        self.detected_provider
+    }
+
+    /// Returns the explicitly selected provider, or the auto-detected provider.
+    #[must_use]
+    pub fn effective_provider(&self) -> Option<Provider> {
+        self.selected_provider.or(self.detected_provider)
+    }
+
+    /// Returns `true` when the `← provider →` selector row is visible.
+    #[must_use]
+    pub fn is_provider_picker_open(&self) -> bool {
+        self.provider_picker_open
+    }
+
+    /// Returns the entered custom base URL (trimmed on submit).
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Returns `true` when the non-ASCII input hint should be displayed.
+    #[must_use]
+    pub fn non_ascii_hint(&self) -> bool {
+        self.non_ascii_hint
+    }
+
+    /// Returns `true` while waiting for model listing (`SettingsTask::Listing`).
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    /// Returns the latest error message from listing or local validation, if any.
+    #[must_use]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Marks the input as busy (`SettingsTask::Listing`).
+    pub fn set_busy(&mut self, busy: bool) {
+        self.busy = busy;
+    }
+
+    /// Clears busy state and displays an error line.
+    pub fn set_error(&mut self, reason: String) {
+        self.busy = false;
+        self.error = Some(reason);
+    }
+
+    /// Formats the masked key display: only `●` and (when length >= 8) `…` + last 4 chars (U-2).
+    #[must_use]
+    pub fn masked_key_display(&self) -> String {
+        let chars: Vec<char> = self.raw_key.chars().collect();
+        let len = chars.len();
+        if len == 0 {
+            return String::new();
+        }
+        if len < 8 {
+            return "●".repeat(len);
+        }
+        let dots = (len - 4).min(12);
+        let last4: String = chars[len - 4..].iter().collect();
+        format!("{}…{last4}", "●".repeat(dots))
+    }
+
+    /// Handles a bracketed paste (`Event::Paste`) string, dropping non-ASCII and control chars.
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        if self.busy {
+            return false;
+        }
+        let mut saw_non_ascii = false;
+        let mut accepted = String::new();
+        for ch in text.chars() {
+            if !ch.is_ascii() {
+                saw_non_ascii = true;
+            } else if !ch.is_ascii_control() {
+                accepted.push(ch);
+            }
+        }
+
+        let mut changed = false;
+        if saw_non_ascii {
+            if !self.non_ascii_hint {
+                self.non_ascii_hint = true;
+                changed = true;
+            }
+        } else if !accepted.is_empty() && self.non_ascii_hint {
+            self.non_ascii_hint = false;
+            changed = true;
+        }
+
+        if !accepted.is_empty() {
+            self.error = None;
+            if self.focus == KeyInputFocus::BaseUrl {
+                self.base_url.push_str(&accepted);
+            } else {
+                self.focus = KeyInputFocus::Key;
+                self.raw_key.push_str(&accepted);
+                self.detected_provider = Provider::detect(&self.raw_key);
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    /// Handles one key press inside the API key input UI (U-2).
+    pub fn handle_key(&mut self, key: KeyEvent) -> (bool, KeyInputAction) {
+        let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT);
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+        if key.code == KeyCode::Esc {
+            self.busy = false;
+            return (true, KeyInputAction::Cancel);
+        }
+
+        if self.busy {
+            return (false, KeyInputAction::None);
+        }
+
+        // Ctrl+U clears the active input field (U-2).
+        if ctrl_only && matches!(key.code, KeyCode::Char('u' | 'U')) {
+            if self.focus == KeyInputFocus::BaseUrl {
+                let changed = !self.base_url.is_empty() || self.error.is_some();
+                self.base_url.clear();
+                self.error = None;
+                return (changed, KeyInputAction::None);
+            }
+            let changed = !self.raw_key.is_empty()
+                || self.selected_provider.is_some()
+                || self.provider_picker_open
+                || self.non_ascii_hint
+                || self.error.is_some();
+            self.raw_key.clear();
+            self.detected_provider = None;
+            self.selected_provider = None;
+            self.provider_picker_open = false;
+            self.base_url.clear();
+            self.focus = KeyInputFocus::Key;
+            self.non_ascii_hint = false;
+            self.error = None;
+            return (changed, KeyInputAction::None);
+        }
+
+        match key.code {
+            KeyCode::Backspace if no_ctrl_alt => {
+                if self.focus == KeyInputFocus::BaseUrl {
+                    let popped = self.base_url.pop().is_some();
+                    if popped {
+                        self.error = None;
+                    }
+                    return (popped, KeyInputAction::None);
+                }
+                self.focus = KeyInputFocus::Key;
+                let popped = self.raw_key.pop().is_some();
+                if popped {
+                    self.detected_provider = Provider::detect(&self.raw_key);
+                    self.error = None;
+                    if self.raw_key.is_empty() {
+                        self.selected_provider = None;
+                        self.provider_picker_open = false;
+                    }
+                }
+                (popped, KeyInputAction::None)
+            }
+            KeyCode::Left if no_ctrl_alt && self.focus != KeyInputFocus::BaseUrl => {
+                self.cycle_provider(false);
+                (true, KeyInputAction::None)
+            }
+            KeyCode::Right if no_ctrl_alt && self.focus != KeyInputFocus::BaseUrl => {
+                self.cycle_provider(true);
+                (true, KeyInputAction::None)
+            }
+            KeyCode::Down if no_ctrl_alt => {
+                let prev = self.focus;
+                if self.focus == KeyInputFocus::Key && self.provider_picker_open {
+                    self.focus = KeyInputFocus::Provider;
+                } else if matches!(self.focus, KeyInputFocus::Key | KeyInputFocus::Provider)
+                    && self.effective_provider() == Some(Provider::Custom)
+                {
+                    self.focus = KeyInputFocus::BaseUrl;
+                }
+                (self.focus != prev, KeyInputAction::None)
+            }
+            KeyCode::Up if no_ctrl_alt => {
+                let prev = self.focus;
+                if self.focus == KeyInputFocus::BaseUrl {
+                    self.focus = if self.provider_picker_open {
+                        KeyInputFocus::Provider
+                    } else {
+                        KeyInputFocus::Key
+                    };
+                } else if self.focus == KeyInputFocus::Provider {
+                    self.focus = KeyInputFocus::Key;
+                }
+                (self.focus != prev, KeyInputAction::None)
+            }
+            KeyCode::Enter if no_ctrl_alt => self.handle_enter(),
+            KeyCode::Char(ch) if no_ctrl_alt => {
+                if !ch.is_ascii() {
+                    let changed = !self.non_ascii_hint;
+                    self.non_ascii_hint = true;
+                    return (changed, KeyInputAction::None);
+                }
+                if ch.is_ascii_control() {
+                    return (false, KeyInputAction::None);
+                }
+                self.non_ascii_hint = false;
+                self.error = None;
+                if self.focus == KeyInputFocus::BaseUrl {
+                    self.base_url.push(ch);
+                } else {
+                    self.focus = KeyInputFocus::Key;
+                    self.raw_key.push(ch);
+                    self.detected_provider = Provider::detect(&self.raw_key);
+                }
+                (true, KeyInputAction::None)
+            }
+            _ => (false, KeyInputAction::None),
+        }
+    }
+
+    fn cycle_provider(&mut self, forward: bool) {
+        let len = ALL_PROVIDERS.len();
+        let next_idx = match self.effective_provider() {
+            Some(cur) => {
+                let idx = ALL_PROVIDERS.iter().position(|&p| p == cur).unwrap_or(0);
+                if forward {
+                    (idx + 1) % len
+                } else {
+                    (idx + len - 1) % len
+                }
+            }
+            None => {
+                if forward {
+                    0
+                } else {
+                    len - 1
+                }
+            }
+        };
+        self.selected_provider = Some(ALL_PROVIDERS[next_idx]);
+        self.provider_picker_open = true;
+        self.error = None;
+    }
+
+    fn handle_enter(&mut self) -> (bool, KeyInputAction) {
+        let Some(secret) = SecretText::new(self.raw_key.clone()) else {
+            self.error = Some("API 키를 붙여 넣어 주세요.".to_string());
+            return (true, KeyInputAction::None);
+        };
+
+        let Some(provider) = self.effective_provider() else {
+            // Provider::detect returned None: open provider selector without sending any request (C-7, U-2).
+            self.provider_picker_open = true;
+            self.selected_provider = Some(Provider::OpenAi);
+            self.focus = KeyInputFocus::Provider;
+            self.error = None;
+            return (true, KeyInputAction::None);
+        };
+
+        if provider == Provider::Custom {
+            let trimmed_url = self.base_url.trim().to_string();
+            if trimmed_url.is_empty() {
+                if self.focus != KeyInputFocus::BaseUrl {
+                    self.focus = KeyInputFocus::BaseUrl;
+                    self.error = None;
+                } else {
+                    self.error = Some("API 주소를 입력해 주세요.".to_string());
+                }
+                return (true, KeyInputAction::None);
+            }
+            self.busy = true;
+            self.error = None;
+            return (
+                true,
+                KeyInputAction::Submit(SettingsCommand::SubmitKey {
+                    key: secret,
+                    provider: Some(Provider::Custom),
+                    base_url: Some(trimmed_url),
+                }),
+            );
+        }
+
+        self.busy = true;
+        self.error = None;
+        (
+            true,
+            KeyInputAction::Submit(SettingsCommand::SubmitKey {
+                key: secret,
+                provider: self.selected_provider,
+                base_url: None,
+            }),
+        )
+    }
+}
+
+/// Side effect returned by [`ModelPickerState::handle_key`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModelPickerAction {
+    /// No backend command needed.
+    None,
+    /// Send a [`SettingsCommand`] (e.g. `Choose`).
+    Send(SettingsCommand),
+    /// User pressed `Esc` to close the picker.
+    Cancel,
+}
+
+/// Outcome returned by [`ModelPickerState::apply_settings_update`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModelPickerUpdateResult {
+    /// No follow-up command needed.
+    None,
+    /// Send a chained [`SettingsCommand`] (e.g. second probe `Reply` or `Apply`).
+    SendNext(SettingsCommand),
+    /// Model selection was persisted and applied.
+    Applied(SettingsStatus),
+}
+
+/// Pure state for the U-3 filterable, scrollable model list with inline probe status.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelPickerState {
+    purpose: ModelPurpose,
+    probe_both_then_apply: bool,
+    chat: Vec<ModelInfo>,
+    speech_count: usize,
+    filter: String,
+    selected: usize,
+    scroll_top: usize,
+    viewport_height: usize,
+    probing: Option<(ModelPurpose, String)>,
+    last_probed: Option<(String, u64)>,
+    applying: bool,
+    error: Option<String>,
+}
+
+impl ModelPickerState {
+    /// Creates a new model picker from a [`SettingsUpdate::Models`] payload.
+    #[must_use]
+    pub fn new(
+        purpose: ModelPurpose,
+        probe_both_then_apply: bool,
+        chat: Vec<ModelInfo>,
+        speech_count: usize,
+        initial_model: Option<&str>,
+    ) -> Self {
+        let selected = initial_model
+            .and_then(|target| chat.iter().position(|m| m.id == target))
+            .or_else(|| chat.iter().position(|m| m.suggested))
+            .unwrap_or(0);
+        Self {
+            purpose,
+            probe_both_then_apply,
+            chat,
+            speech_count,
+            filter: String::new(),
+            selected,
+            scroll_top: 0,
+            viewport_height: 0,
+            probing: None,
+            last_probed: None,
+            applying: false,
+            error: None,
+        }
+    }
+
+    /// Returns the model purpose (`Translate` or `Reply`).
+    #[must_use]
+    pub fn purpose(&self) -> ModelPurpose {
+        self.purpose
+    }
+
+    /// Returns whether this picker probes both `Translate` and `Reply` before applying.
+    #[must_use]
+    pub fn probe_both_then_apply(&self) -> bool {
+        self.probe_both_then_apply
+    }
+
+    /// Returns the Korean label for this picker's purpose (`"번역 모델"` or `"답변 모델"`).
+    #[must_use]
+    pub const fn purpose_label(&self) -> &'static str {
+        match self.purpose {
+            ModelPurpose::Translate => "번역 모델",
+            ModelPurpose::Reply => "답변 모델",
+        }
+    }
+
+    /// Returns the current filter query string.
+    #[must_use]
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    /// Returns the currently highlighted index within [`Self::filtered_models`].
+    #[must_use]
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    /// Returns the total chat model count before filtering.
+    #[must_use]
+    pub fn total_chat_count(&self) -> usize {
+        self.chat.len()
+    }
+
+    /// Returns the speech model count returned by the provider.
+    #[must_use]
+    pub fn speech_count(&self) -> usize {
+        self.speech_count
+    }
+
+    /// Returns `true` while a probe or apply command is in flight.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.probing.is_some() || self.applying
+    }
+
+    /// Returns the currently probing `(purpose, model_id)`, if any.
+    #[must_use]
+    pub fn probing(&self) -> Option<(ModelPurpose, &str)> {
+        self.probing.as_ref().map(|(p, m)| (*p, m.as_str()))
+    }
+
+    /// Returns the last successfully probed `(model_id, latency_ms)`, if any.
+    #[must_use]
+    pub fn last_probed(&self) -> Option<(&str, u64)> {
+        self.last_probed.as_ref().map(|(m, ms)| (m.as_str(), *ms))
+    }
+
+    /// Returns the latest probe/apply error message, if any.
+    #[must_use]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Returns chat models matching `self.filter` (case-insensitive substring match, U-3).
+    #[must_use]
+    pub fn filtered_models(&self) -> Vec<&ModelInfo> {
+        if self.filter.is_empty() {
+            return self.chat.iter().collect();
+        }
+        let needle = self.filter.to_ascii_lowercase();
+        self.chat
+            .iter()
+            .filter(|m| m.id.to_ascii_lowercase().contains(&needle))
+            .collect()
+    }
+
+    /// Returns the currently highlighted model, if the filtered list is non-empty.
+    #[must_use]
+    pub fn selected_model(&self) -> Option<&ModelInfo> {
+        let filtered = self.filtered_models();
+        filtered.get(self.selected).copied()
+    }
+
+    /// Synchronizes scroll offset so `self.selected` stays inside `viewport_height`.
+    pub fn sync_scroll(&mut self, viewport_height: usize, total: usize) -> usize {
+        self.viewport_height = viewport_height;
+        if viewport_height == 0 || total == 0 {
+            self.scroll_top = 0;
+            return 0;
+        }
+        if self.selected >= total {
+            self.selected = total - 1;
+        }
+        let max_scroll = total.saturating_sub(viewport_height);
+        if self.selected < self.scroll_top {
+            self.scroll_top = self.selected;
+        } else if self.selected >= self.scroll_top.saturating_add(viewport_height) {
+            self.scroll_top = self
+                .selected
+                .saturating_add(1)
+                .saturating_sub(viewport_height);
+        }
+        self.scroll_top = self.scroll_top.min(max_scroll);
+        self.scroll_top
+    }
+
+    /// Appends pasted non-control text into the filter query.
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        if self.is_busy() {
+            return false;
+        }
+        let cleaned: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        if cleaned.is_empty() {
+            return false;
+        }
+        self.filter.push_str(&cleaned);
+        self.selected = 0;
+        self.scroll_top = 0;
+        self.error = None;
+        true
+    }
+
+    /// Handles a key press inside the model picker (U-3).
+    pub fn handle_key(&mut self, key: KeyEvent) -> (bool, ModelPickerAction) {
+        let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT);
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+        if key.code == KeyCode::Esc {
+            self.probing = None;
+            self.applying = false;
+            return (true, ModelPickerAction::Cancel);
+        }
+
+        if self.is_busy() {
+            return (false, ModelPickerAction::None);
+        }
+
+        if ctrl_only && matches!(key.code, KeyCode::Char('u' | 'U')) {
+            if self.filter.is_empty() {
+                return (false, ModelPickerAction::None);
+            }
+            self.filter.clear();
+            self.selected = 0;
+            self.scroll_top = 0;
+            self.error = None;
+            return (true, ModelPickerAction::None);
+        }
+
+        let filtered_len = self.filtered_models().len();
+
+        match key.code {
+            KeyCode::Up if no_ctrl_alt => {
+                if filtered_len == 0 || self.selected == 0 {
+                    return (false, ModelPickerAction::None);
+                }
+                self.selected -= 1;
+                self.error = None;
+                (true, ModelPickerAction::None)
+            }
+            KeyCode::Down if no_ctrl_alt => {
+                if filtered_len == 0 || self.selected + 1 >= filtered_len {
+                    return (false, ModelPickerAction::None);
+                }
+                self.selected += 1;
+                self.error = None;
+                (true, ModelPickerAction::None)
+            }
+            KeyCode::PageUp if no_ctrl_alt => {
+                if filtered_len == 0 || self.selected == 0 {
+                    return (false, ModelPickerAction::None);
+                }
+                let step = self.viewport_height.saturating_sub(1).max(1);
+                self.selected = self.selected.saturating_sub(step);
+                self.error = None;
+                (true, ModelPickerAction::None)
+            }
+            KeyCode::PageDown if no_ctrl_alt => {
+                if filtered_len == 0 {
+                    return (false, ModelPickerAction::None);
+                }
+                let step = self.viewport_height.saturating_sub(1).max(1);
+                let next = self.selected.saturating_add(step).min(filtered_len - 1);
+                let changed = next != self.selected;
+                self.selected = next;
+                if changed {
+                    self.error = None;
+                }
+                (changed, ModelPickerAction::None)
+            }
+            KeyCode::Home if no_ctrl_alt => {
+                if self.selected == 0 {
+                    return (false, ModelPickerAction::None);
+                }
+                self.selected = 0;
+                self.error = None;
+                (true, ModelPickerAction::None)
+            }
+            KeyCode::End if no_ctrl_alt => {
+                if filtered_len == 0 {
+                    return (false, ModelPickerAction::None);
+                }
+                let last = filtered_len - 1;
+                if self.selected == last {
+                    return (false, ModelPickerAction::None);
+                }
+                self.selected = last;
+                self.error = None;
+                (true, ModelPickerAction::None)
+            }
+            KeyCode::Backspace if no_ctrl_alt => {
+                let popped = self.filter.pop().is_some();
+                if popped {
+                    self.selected = 0;
+                    self.scroll_top = 0;
+                    self.error = None;
+                }
+                (popped, ModelPickerAction::None)
+            }
+            KeyCode::Enter if no_ctrl_alt => {
+                let Some(model) = self.selected_model() else {
+                    return (false, ModelPickerAction::None);
+                };
+                let model_id = model.id.clone();
+                self.probing = Some((self.purpose, model_id.clone()));
+                self.last_probed = None;
+                self.error = None;
+                (
+                    true,
+                    ModelPickerAction::Send(SettingsCommand::Choose {
+                        purpose: self.purpose,
+                        model: model_id,
+                    }),
+                )
+            }
+            KeyCode::Char(ch) if no_ctrl_alt && !ch.is_control() => {
+                self.filter.push(ch);
+                self.selected = 0;
+                self.scroll_top = 0;
+                self.error = None;
+                (true, ModelPickerAction::None)
+            }
+            _ => (false, ModelPickerAction::None),
+        }
+    }
+
+    /// Applies an incoming [`SettingsUpdate`] while this picker is active.
+    pub fn apply_settings_update(
+        &mut self,
+        update: &SettingsUpdate,
+    ) -> (bool, ModelPickerUpdateResult) {
+        match update {
+            SettingsUpdate::Busy(SettingsTask::Probing(purpose)) => {
+                if let Some((ref mut cur_p, _)) = self.probing {
+                    *cur_p = *purpose;
+                }
+                (true, ModelPickerUpdateResult::None)
+            }
+            SettingsUpdate::Busy(SettingsTask::Applying) => {
+                self.applying = true;
+                (true, ModelPickerUpdateResult::None)
+            }
+            SettingsUpdate::Probed {
+                purpose,
+                model,
+                latency_ms,
+            } => {
+                self.last_probed = Some((model.clone(), *latency_ms));
+                if self.probe_both_then_apply && *purpose == ModelPurpose::Translate {
+                    self.probing = Some((ModelPurpose::Reply, model.clone()));
+                    (
+                        true,
+                        ModelPickerUpdateResult::SendNext(SettingsCommand::Choose {
+                            purpose: ModelPurpose::Reply,
+                            model: model.clone(),
+                        }),
+                    )
+                } else {
+                    self.probing = None;
+                    self.applying = true;
+                    (
+                        true,
+                        ModelPickerUpdateResult::SendNext(SettingsCommand::Apply),
+                    )
+                }
+            }
+            SettingsUpdate::Applied(status) => {
+                self.probing = None;
+                self.applying = false;
+                self.error = None;
+                (true, ModelPickerUpdateResult::Applied(status.clone()))
+            }
+            SettingsUpdate::Failed {
+                task: SettingsTask::Probing(_) | SettingsTask::Applying,
+                reason,
+            } => {
+                self.probing = None;
+                self.applying = false;
+                self.error = Some(reason.clone());
+                (true, ModelPickerUpdateResult::None)
+            }
+            _ => (false, ModelPickerUpdateResult::None),
+        }
+    }
+}
+
+/// Formats model token pricing in USD per 1M tokens (`"$0.75 / $4.50"`, U-3).
+#[must_use]
+pub fn format_model_price(price: &Price) -> String {
+    format!("${:.2} / ${:.2}", price.input, price.output)
+}
+
+/// Formats a model probe duration as `"시험 0.8초"` (U-3, U-4).
+#[must_use]
+pub fn format_probe_seconds(latency_ms: u64) -> String {
+    format!("시험 {:.1}초", (latency_ms as f64) / 1_000.0)
+}
+
+/// Focusable row inside the Settings tab (`onboard-plan` U-4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsRow {
+    /// API provider (`공급자`).
+    Provider,
+    /// API key hint (`키`).
+    Key,
+    /// Translation model (`번역 모델`).
+    TranslateModel,
+    /// Reply suggestion model (`답변 모델`).
+    ReplyModel,
+    /// Live Captions recognition language (`듣는 언어`).
+    CaptionLocale,
+    /// Translation and reply-gloss language (`번역 언어`).
+    TargetLang,
+}
+
+impl SettingsRow {
+    /// All six selectable rows in display order.
+    pub const ALL: [SettingsRow; 6] = [
+        Self::Provider,
+        Self::Key,
+        Self::TranslateModel,
+        Self::ReplyModel,
+        Self::CaptionLocale,
+        Self::TargetLang,
+    ];
+
+    /// Moves to the next or previous row (clamped at top/bottom).
+    #[must_use]
+    pub fn step(self, delta: isize) -> Self {
+        let idx = Self::ALL.iter().position(|&r| r == self).unwrap_or(0);
+        let next = if delta >= 0 {
+            idx.saturating_add(delta as usize)
+                .min(Self::ALL.len().saturating_sub(1))
+        } else {
+            idx.saturating_sub(delta.unsigned_abs())
+        };
+        Self::ALL[next]
+    }
+}
+
+/// Active inline editor inside the Settings tab.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SettingsSubView {
+    /// Top-level overview of API, language, and version rows.
+    Overview,
+    /// U-2 API key input (opened by `Enter` on `Provider` or `Key`).
+    KeyInput(KeyInputState),
+    /// Waiting for `SettingsUpdate::Models` after `Enter` on a model row.
+    LoadingModels {
+        /// Purpose whose model list is being fetched.
+        purpose: ModelPurpose,
+    },
+    /// U-3 model picker expanded under the selected model row (or after a new key).
+    ModelPicker(ModelPickerState),
+    /// Inline language selector on the `듣는 언어` or `번역 언어` row.
+    LangEdit {
+        /// Which language row is being edited.
+        row: LangPanelRow,
+        /// Currently highlighted caption recognition locale.
+        selected_caption: Option<CaptionLocale>,
+        /// Original caption locale when edit opened.
+        original_caption: Option<CaptionLocale>,
+        /// Currently highlighted translation target language.
+        selected_target: Lang,
+        /// Original target language when edit opened.
+        original_target: Lang,
+    },
+}
+
+/// State owned by [`crate::TuiState`] for the Settings tab (`onboard-plan` U-4).
+#[derive(Debug, Clone)]
+pub struct SettingsTabState {
+    /// Currently selected top-level settings row.
+    pub selected_row: SettingsRow,
+    /// Active sub-view (`Overview`, `KeyInput`, `LoadingModels`, `ModelPicker`, or `LangEdit`).
+    pub sub_view: SettingsSubView,
+    /// Two-step `Delete` confirmation expiry on the `Key` row.
+    pub pending_key_remove: Option<Instant>,
+    /// Last successful probe result for the translation model (`(model_id, latency_ms)`).
+    pub translate_probe: Option<(String, u64)>,
+    /// Last successful probe result for the reply model (`(model_id, latency_ms)`).
+    pub reply_probe: Option<(String, u64)>,
+    /// Transient notice or error displayed on the Settings tab.
+    pub alert: Option<AlertLine>,
+}
+
+impl Default for SettingsTabState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SettingsTabState {
+    /// Creates the default Settings tab state focused on the `Provider` row.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            selected_row: SettingsRow::Provider,
+            sub_view: SettingsSubView::Overview,
+            pending_key_remove: None,
+            translate_probe: None,
+            reply_probe: None,
+            alert: None,
+        }
+    }
+
+    /// Returns `true` when an async operation (listing, probing, applying) requires spinner ticks.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        match &self.sub_view {
+            SettingsSubView::Overview | SettingsSubView::LangEdit { .. } => false,
+            SettingsSubView::KeyInput(input) => input.is_busy(),
+            SettingsSubView::LoadingModels { .. } => true,
+            SettingsSubView::ModelPicker(picker) => picker.is_busy(),
+        }
+    }
+
+    /// Returns `true` when a sub-view captures all keyboard input (including `Tab` and `q`).
+    #[must_use]
+    pub fn captures_all_keys(&self) -> bool {
+        !matches!(self.sub_view, SettingsSubView::Overview)
+    }
+
+    /// Arms or confirms the two-step key deletion timer (U-4).
+    pub fn press_delete_key(
+        &mut self,
+        has_key: bool,
+        now: Instant,
+    ) -> (bool, Option<SettingsCommand>) {
+        if !has_key || self.selected_row != SettingsRow::Key {
+            return (false, None);
+        }
+        let confirmed = self.pending_key_remove.is_some_and(|expires| now < expires);
+        if confirmed {
+            self.pending_key_remove = None;
+            self.alert = None;
+            (true, Some(SettingsCommand::RemoveKey))
+        } else {
+            self.pending_key_remove = Some(now + TRASH_CONFIRM_DURATION);
+            self.alert = None;
+            (true, None)
+        }
+    }
+
+    /// Expires pending two-step key deletion when `now` passes its deadline.
+    pub fn expire_timers(&mut self, now: Instant) -> bool {
+        if let Some(expires) = self.pending_key_remove {
+            if now >= expires {
+                self.pending_key_remove = None;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+// ---- Shared rendering helpers (U-2, U-3, U-4) ----
+
+type StyledSpanLine = Vec<(String, Style)>;
+
+fn render_span_line_clipped(
+    x: u16,
+    y: u16,
+    max_width: usize,
+    spans: &[(String, Style)],
+    buf: &mut Buffer,
+) {
+    let mut cursor = 0usize;
+    for (text, style) in spans {
+        if cursor >= max_width {
+            break;
+        }
+        let rem = max_width.saturating_sub(cursor);
+        let clipped = truncate_to_width(text, rem);
+        let w = display_width(&clipped);
+        if w > 0 {
+            buf.set_stringn(x.saturating_add(cursor as u16), y, &clipped, w, *style);
+            cursor = cursor.saturating_add(w);
+        }
+    }
+}
+
+fn render_spinner_line(
+    x: u16,
+    y: u16,
+    max_width: usize,
+    label: &str,
+    theme: Theme,
+    throbber_state: &mut ThrobberState,
+    buf: &mut Buffer,
+) {
+    if max_width == 0 {
+        return;
+    }
+    let muted = theme.muted();
+    let throbber = Throbber::default()
+        .style(muted)
+        .throbber_style(muted)
+        .throbber_set(BRAILLE_SIX)
+        .use_type(WhichUse::Spin);
+    let spin_w = max_width.min(2) as u16;
+    StatefulWidget::render(throbber, Rect::new(x, y, spin_w, 1), buf, throbber_state);
+    if max_width > 2 {
+        let clipped = truncate_to_width(label, max_width - 2);
+        buf.set_stringn(x.saturating_add(2), y, &clipped, max_width - 2, muted);
+    }
+}
+
+/// Renders the interactive rows of [`KeyInputState`] (masked key, detected provider / selector,
+/// custom URL row, non-ASCII hint, busy spinner, error) starting at `area.y` and returns the
+/// number of rows consumed.
+pub fn render_key_input_rows(
+    area: Rect,
+    input: &KeyInputState,
+    theme: Theme,
+    throbber_state: &mut ThrobberState,
+    buf: &mut Buffer,
+) -> u16 {
+    if area.width == 0 || area.height == 0 {
+        return 0;
+    }
+    let width = usize::from(area.width);
+    let primary_bold = theme.primary_bold();
+    let body = theme.body();
+    let muted = theme.muted();
+    let danger = theme.danger();
+
+    let mut y = area.y;
+    let end_y = area.y.saturating_add(area.height);
+
+    // 1. Key line: "키  ●●●●●●●●●●●●…f2a9   OpenAI 키로 보입니다"
+    if y < end_y {
+        let masked = input.masked_key_display();
+        let key_style = if input.focus() == KeyInputFocus::Key {
+            primary_bold
+        } else {
+            body
+        };
+        let mut spans: StyledSpanLine = vec![("키  ".to_string(), muted)];
+        if masked.is_empty() {
+            spans.push(("_".to_string(), key_style));
+        } else {
+            spans.push((masked, key_style));
+        }
+        if !input.is_provider_picker_open() {
+            if let Some(detected) = input.detected_provider() {
+                spans.push((format!("   {} 키로 보입니다", detected.label()), muted));
+            }
+        }
+        render_span_line_clipped(area.x, y, width, &spans, buf);
+        y = y.saturating_add(1);
+    }
+
+    // 2. Optional provider selector row (shown when Provider::detect == None + Enter, or after ←→).
+    if input.is_provider_picker_open() && y < end_y {
+        let provider = input.effective_provider().unwrap_or(Provider::OpenAi);
+        let val_style = if input.focus() == KeyInputFocus::Provider {
+            primary_bold
+        } else {
+            body
+        };
+        let spans: StyledSpanLine = vec![
+            ("공급자  ".to_string(), muted),
+            ("← ".to_string(), muted),
+            (provider.label().to_string(), val_style),
+            (" →".to_string(), muted),
+        ];
+        render_span_line_clipped(area.x, y, width, &spans, buf);
+        y = y.saturating_add(1);
+    }
+
+    // 3. Optional Custom base URL input line.
+    if input.effective_provider() == Some(Provider::Custom) && y < end_y {
+        let url_focused = input.focus() == KeyInputFocus::BaseUrl;
+        let url_style = if url_focused { primary_bold } else { body };
+        let mut spans: StyledSpanLine = vec![("주소  ".to_string(), muted)];
+        if input.base_url().is_empty() {
+            if url_focused {
+                spans.push(("_".to_string(), url_style));
+            } else {
+                spans.push(("https://...".to_string(), muted));
+            }
+        } else if url_focused {
+            spans.push((format!("{}_", input.base_url()), url_style));
+        } else {
+            spans.push((input.base_url().to_string(), url_style));
+        }
+        render_span_line_clipped(area.x, y, width, &spans, buf);
+        y = y.saturating_add(1);
+    }
+
+    // 4. Optional non-ASCII warning in muted style (U-2).
+    if input.non_ascii_hint() && y < end_y {
+        let clipped = truncate_to_width(NON_ASCII_KEY_HINT, width);
+        buf.set_stringn(area.x, y, &clipped, width, muted);
+        y = y.saturating_add(1);
+    }
+
+    // 5. Optional busy spinner while listing models.
+    if input.is_busy() && y < end_y {
+        render_spinner_line(
+            area.x,
+            y,
+            width,
+            "모델 목록을 불러오는 중",
+            theme,
+            throbber_state,
+            buf,
+        );
+        y = y.saturating_add(1);
+    }
+
+    // 6. Optional red error line.
+    if let Some(err) = input.error() {
+        if y < end_y {
+            let clipped = truncate_to_width(err, width);
+            buf.set_stringn(area.x, y, &clipped, width, danger);
+            y = y.saturating_add(1);
+        }
+    }
+
+    y.saturating_sub(area.y)
+}
+
+/// Renders the U-3 model picker into `area`, with optional vertical scrollbar in `sb_area`.
+///
+/// When `show_bottom_hints` is `true`, renders the U-3 key hint line directly below the summary
+/// line (used in the Settings tab inline expansion; first-run renders hints on the screen footer).
+pub fn render_model_picker(
+    area: Rect,
+    sb_area: Option<Rect>,
+    picker: &mut ModelPickerState,
+    show_bottom_hints: bool,
+    theme: Theme,
+    throbber_state: &mut ThrobberState,
+    buf: &mut Buffer,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let width = usize::from(area.width);
+    let primary_bold = theme.primary_bold();
+    let body = theme.body();
+    let muted = theme.muted();
+    let danger = theme.danger();
+
+    // Row 0: "<목적>  <filter>_                 입력해서 거르기"
+    let header_y = area.y;
+    let label = picker.purpose_label();
+    let left_prefix = format!("{label}  ");
+    let filter_disp = format!("{}_", picker.filter());
+    let left_w = display_width(&left_prefix).saturating_add(display_width(&filter_disp));
+    let right_hint = "입력해서 거르기";
+    let right_w = display_width(right_hint);
+
+    let left_spans: StyledSpanLine = vec![(left_prefix, muted), (filter_disp, primary_bold)];
+    render_span_line_clipped(area.x, header_y, width, &left_spans, buf);
+    if left_w.saturating_add(2).saturating_add(right_w) <= width {
+        let rx = area.x.saturating_add(width.saturating_sub(right_w) as u16);
+        buf.set_stringn(rx, header_y, right_hint, right_w, muted);
+    }
+
+    let rem_after_header = area.height.saturating_sub(1);
+    if rem_after_header == 0 {
+        return;
+    }
+
+    // Reserve footer rows at the bottom of the picker block: error (0..1) + summary (1) + hints (0..1).
+    let has_error = picker.error().is_some();
+    let error_rows = u16::from(has_error);
+    let hint_rows = u16::from(show_bottom_hints);
+    let summary_rows = 1u16;
+    let reserved = error_rows
+        .saturating_add(summary_rows)
+        .saturating_add(hint_rows);
+
+    let list_h_u16 = rem_after_header.saturating_sub(reserved);
+    let list_y = header_y.saturating_add(1);
+
+    // Build filtered view and sync scroll.
+    let filtered_ids: Vec<(String, bool, Option<Price>)> = picker
+        .filtered_models()
+        .into_iter()
+        .map(|m| (m.id.clone(), m.suggested, m.price))
+        .collect();
+    let total = filtered_ids.len();
+    let list_h = usize::from(list_h_u16);
+    let scroll_top = picker.sync_scroll(list_h, total);
+    let selected = picker.selected();
+    let probing_id = picker.probing().map(|(_, m)| m.to_string());
+    let last_probed = picker.last_probed().map(|(m, ms)| (m.to_string(), ms));
+
+    if list_h > 0 {
+        if total == 0 {
+            let empty_msg = truncate_to_width("  일치하는 모델이 없습니다", width);
+            buf.set_stringn(area.x, list_y, &empty_msg, width, muted);
+        } else {
+            let visible = &filtered_ids[scroll_top..total.min(scroll_top.saturating_add(list_h))];
+            let max_id_w = visible
+                .iter()
+                .map(|(id, _, _)| display_width(id))
+                .max()
+                .unwrap_or(12)
+                .clamp(16, width.saturating_sub(6).max(16));
+
+            for (row_offset, (id, suggested, price)) in visible.iter().enumerate() {
+                let idx = scroll_top + row_offset;
+                let y = list_y.saturating_add(row_offset as u16);
+                let is_selected = idx == selected;
+                let id_style = if is_selected { primary_bold } else { body };
+
+                let is_probing_this = probing_id.as_deref() == Some(id.as_str());
+                let probed_ms = last_probed
+                    .as_ref()
+                    .filter(|(m, _)| m == id)
+                    .map(|(_, ms)| *ms);
+
+                let id_w = display_width(id);
+                let pad_after_id = max_id_w.saturating_sub(id_w).saturating_add(4);
+
+                let mut spans: StyledSpanLine =
+                    vec![("  ".to_string(), muted), (id.clone(), id_style)];
+
+                let mut meta_parts: Vec<String> = Vec::new();
+                if *suggested {
+                    meta_parts.push("기본".to_string());
+                }
+                if let Some(p) = price {
+                    meta_parts.push(format_model_price(p));
+                }
+
+                if is_probing_this {
+                    // Render id first, then inline spinner + "시험 중"
+                    let prefix_w = 2usize.saturating_add(id_w);
+                    render_span_line_clipped(area.x, y, width, &spans, buf);
+                    let spin_offset = prefix_w.saturating_add(3);
+                    if spin_offset < width {
+                        render_spinner_line(
+                            area.x.saturating_add(spin_offset as u16),
+                            y,
+                            width.saturating_sub(spin_offset),
+                            "시험 중",
+                            theme,
+                            throbber_state,
+                            buf,
+                        );
+                    }
+                } else {
+                    if let Some(ms) = probed_ms {
+                        meta_parts.push(format_probe_seconds(ms));
+                    }
+                    if !meta_parts.is_empty() {
+                        spans.push((" ".repeat(pad_after_id), muted));
+                        spans.push((meta_parts.join("      "), muted));
+                    }
+                    render_span_line_clipped(area.x, y, width, &spans, buf);
+                }
+            }
+
+            if total > list_h {
+                if let Some(sb) = sb_area {
+                    let max_scroll = total.saturating_sub(list_h);
+                    let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
+                        .viewport_content_length(list_h)
+                        .position(scroll_top.min(max_scroll));
+                    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                        .begin_symbol(None)
+                        .end_symbol(None)
+                        .track_symbol(None)
+                        .thumb_symbol(SCROLLBAR_THUMB_SYMBOL)
+                        .thumb_style(theme.rule());
+                    StatefulWidget::render(
+                        scrollbar,
+                        Rect::new(sb.x, list_y, 1, list_h_u16),
+                        buf,
+                        &mut sb_state,
+                    );
+                }
+            }
+        }
+    }
+
+    // Place error, summary, and hints right after the rendered rows (or at bottom when full).
+    let rows_used = if total == 0 {
+        1u16.min(list_h_u16)
+    } else {
+        (total.min(list_h)) as u16
+    };
+    let mut footer_y = list_y.saturating_add(rows_used);
+    let max_y = area.y.saturating_add(area.height);
+
+    if let Some(err) = picker.error() {
+        if footer_y < max_y {
+            let clipped = truncate_to_width(err, width);
+            buf.set_stringn(area.x, footer_y, &clipped, width, danger);
+            footer_y = footer_y.saturating_add(1);
+        }
+    }
+
+    if footer_y < max_y {
+        let summary = if picker.speech_count() > 0 {
+            format!(
+                "대화 모델 {}개 · 음성 인식 모델 {}개는 다국어 2단계에서 씁니다",
+                picker.total_chat_count(),
+                picker.speech_count()
+            )
+        } else {
+            format!("대화 모델 {}개", picker.total_chat_count())
+        };
+        let clipped = truncate_to_width(&summary, width);
+        buf.set_stringn(area.x, footer_y, &clipped, width, muted);
+        footer_y = footer_y.saturating_add(1);
+    }
+
+    if show_bottom_hints && footer_y < max_y {
+        let hint_spans: StyledSpanLine = vec![
+            ("↑↓".to_string(), body),
+            (" 고르기   ".to_string(), muted),
+            ("Enter".to_string(), body),
+            (" 시험 후 고르기   ".to_string(), muted),
+            ("Esc".to_string(), body),
+            (" 닫기".to_string(), muted),
+        ];
+        render_span_line_clipped(area.x, footer_y, width, &hint_spans, buf);
+    }
+}
+
+/// Renders the Settings tab content (`onboard-plan` U-4) inside the frame content area.
+#[allow(clippy::too_many_arguments)]
+pub fn render_settings_tab_content(
+    text_area: Rect,
+    sb_area: Rect,
+    settings_tab: &mut SettingsTabState,
+    status: &SettingsStatus,
+    languages: &LanguageStatus,
+    app_version: &str,
+    exe_path_display: &str,
+    theme: Theme,
+    throbber_state: &mut ThrobberState,
+    buf: &mut Buffer,
+) {
+    if text_area.width == 0 || text_area.height == 0 {
+        return;
+    }
+
+    let width = usize::from(text_area.width);
+    let primary_bold = theme.primary_bold();
+    let body = theme.body();
+    let muted = theme.muted();
+    let danger = theme.danger();
+
+    // If changing API key (U-2) or choosing models for a new pending key, show that sub-view cleanly.
+    match &mut settings_tab.sub_view {
+        SettingsSubView::KeyInput(input) => {
+            let mut y = text_area.y;
+            let end_y = text_area.y.saturating_add(text_area.height);
+            if y < end_y {
+                let clipped = truncate_to_width("API 키 바꾸기", width);
+                buf.set_stringn(text_area.x, y, &clipped, width, primary_bold);
+                y = y.saturating_add(2);
+            }
+            if y < end_y {
+                let desc = truncate_to_width(
+                    "OpenAI · Google Gemini · Anthropic · OpenRouter · Groq · NVIDIA",
+                    width,
+                );
+                buf.set_stringn(text_area.x, y, &desc, width, muted);
+                y = y.saturating_add(2);
+            }
+            if y < end_y {
+                let rem_h = end_y.saturating_sub(y).saturating_sub(2).max(1);
+                let consumed = render_key_input_rows(
+                    Rect::new(text_area.x, y, text_area.width, rem_h),
+                    input,
+                    theme,
+                    throbber_state,
+                    buf,
+                );
+                y = y.saturating_add(consumed).saturating_add(1);
+            }
+            if y < end_y {
+                let hint_y = end_y.saturating_sub(1);
+                let hints: StyledSpanLine = vec![
+                    ("Enter".to_string(), body),
+                    (" 확인   ".to_string(), muted),
+                    ("←→".to_string(), body),
+                    (" 공급자   ".to_string(), muted),
+                    ("Esc".to_string(), body),
+                    (" 취소".to_string(), muted),
+                ];
+                render_span_line_clipped(text_area.x, hint_y, width, &hints, buf);
+            }
+            return;
+        }
+        SettingsSubView::ModelPicker(picker) if picker.probe_both_then_apply() => {
+            render_model_picker(
+                text_area,
+                Some(sb_area),
+                picker,
+                true,
+                theme,
+                throbber_state,
+                buf,
+            );
+            return;
+        }
+        _ => {}
+    }
+
+    let selected = settings_tab.selected_row;
+    let end_y = text_area.y.saturating_add(text_area.height);
+    let mut y = text_area.y;
+
+    // Reserve 1 bottom row for alert / delete confirm if present (plus optional spacer).
+    let bottom_notice: Option<(String, Style)> = if settings_tab.pending_key_remove.is_some() {
+        Some((KEY_REMOVE_CONFIRM_TEXT.to_string(), muted))
+    } else {
+        settings_tab.alert.as_ref().map(|alert| {
+            (
+                alert.text.clone(),
+                if alert.is_error { danger } else { muted },
+            )
+        })
+    };
+
+    let content_end_y = if let Some((ref msg, style)) = bottom_notice {
+        if end_y > text_area.y {
+            let notice_y = end_y.saturating_sub(1);
+            let clipped = truncate_to_width(msg, width);
+            buf.set_stringn(text_area.x, notice_y, &clipped, width, style);
+            notice_y
+        } else {
+            end_y
+        }
+    } else {
+        end_y
+    };
+
+    let row_val_style = |row: SettingsRow| -> Style {
+        if row == selected {
+            primary_bold
+        } else {
+            body
+        }
+    };
+
+    // Section: API
+    if y < content_end_y {
+        buf.set_stringn(text_area.x, y, "API", width, muted);
+        y = y.saturating_add(1);
+    }
+
+    // Row 0: 공급자
+    if y < content_end_y {
+        let mut spans: StyledSpanLine = vec![
+            ("  공급자      ".to_string(), muted),
+            (
+                status.provider.label().to_string(),
+                row_val_style(SettingsRow::Provider),
+            ),
+        ];
+        if status.provider == Provider::Custom && !status.base_url.is_empty() {
+            spans.push((format!("   {}", status.base_url), muted));
+        }
+        render_span_line_clipped(text_area.x, y, width, &spans, buf);
+        y = y.saturating_add(1);
+    }
+
+    // Row 1: 키
+    if y < content_end_y {
+        let key_style = row_val_style(SettingsRow::Key);
+        let spans: StyledSpanLine = match &status.key {
+            Some(hint) => {
+                let origin_label = match hint.origin {
+                    KeyOrigin::Stored => "자격 증명 관리자",
+                    KeyOrigin::EnvVar => "환경 변수 OPENAI_API_KEY",
+                };
+                vec![
+                    ("  키          ".to_string(), muted),
+                    (format!("…{}", hint.last4), key_style),
+                    (format!("   {origin_label}"), muted),
+                ]
+            }
+            None => vec![
+                ("  키          ".to_string(), muted),
+                (
+                    "없음".to_string(),
+                    if selected == SettingsRow::Key {
+                        primary_bold
+                    } else {
+                        muted
+                    },
+                ),
+            ],
+        };
+        render_span_line_clipped(text_area.x, y, width, &spans, buf);
+        y = y.saturating_add(1);
+    }
+
+    // Row 2: 번역 모델
+    let expand_under_translate = matches!(
+        &settings_tab.sub_view,
+        SettingsSubView::LoadingModels {
+            purpose: ModelPurpose::Translate
+        } | SettingsSubView::ModelPicker(ModelPickerState {
+            purpose: ModelPurpose::Translate,
+            ..
+        })
+    );
+    if y < content_end_y {
+        let mut spans: StyledSpanLine = vec![
+            ("  번역 모델   ".to_string(), muted),
+            (
+                status.translate_model.clone(),
+                row_val_style(SettingsRow::TranslateModel),
+            ),
+        ];
+        if let Some((ref model, ms)) = settings_tab.translate_probe {
+            if model == &status.translate_model {
+                spans.push((format!("   {}", format_probe_seconds(ms)), muted));
+            }
+        }
+        render_span_line_clipped(text_area.x, y, width, &spans, buf);
+        y = y.saturating_add(1);
+    }
+
+    if expand_under_translate && y < content_end_y {
+        match &mut settings_tab.sub_view {
+            SettingsSubView::LoadingModels { .. } => {
+                render_spinner_line(
+                    text_area.x.saturating_add(2),
+                    y,
+                    width.saturating_sub(2),
+                    "모델 목록을 불러오는 중",
+                    theme,
+                    throbber_state,
+                    buf,
+                );
+                return;
+            }
+            SettingsSubView::ModelPicker(picker) => {
+                let rem_h = content_end_y.saturating_sub(y);
+                render_model_picker(
+                    Rect::new(text_area.x, y, text_area.width, rem_h),
+                    Some(sb_area),
+                    picker,
+                    true,
+                    theme,
+                    throbber_state,
+                    buf,
+                );
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    // Row 3: 답변 모델
+    let expand_under_reply = matches!(
+        &settings_tab.sub_view,
+        SettingsSubView::LoadingModels {
+            purpose: ModelPurpose::Reply
+        } | SettingsSubView::ModelPicker(ModelPickerState {
+            purpose: ModelPurpose::Reply,
+            ..
+        })
+    );
+    if y < content_end_y {
+        let mut spans: StyledSpanLine = vec![
+            ("  답변 모델   ".to_string(), muted),
+            (
+                status.reply_model.clone(),
+                row_val_style(SettingsRow::ReplyModel),
+            ),
+        ];
+        if let Some((ref model, ms)) = settings_tab.reply_probe {
+            if model == &status.reply_model {
+                spans.push((format!("   {}", format_probe_seconds(ms)), muted));
+            }
+        }
+        render_span_line_clipped(text_area.x, y, width, &spans, buf);
+        y = y.saturating_add(1);
+    }
+
+    if expand_under_reply && y < content_end_y {
+        match &mut settings_tab.sub_view {
+            SettingsSubView::LoadingModels { .. } => {
+                render_spinner_line(
+                    text_area.x.saturating_add(2),
+                    y,
+                    width.saturating_sub(2),
+                    "모델 목록을 불러오는 중",
+                    theme,
+                    throbber_state,
+                    buf,
+                );
+                return;
+            }
+            SettingsSubView::ModelPicker(picker) => {
+                let rem_h = content_end_y.saturating_sub(y);
+                render_model_picker(
+                    Rect::new(text_area.x, y, text_area.width, rem_h),
+                    Some(sb_area),
+                    picker,
+                    true,
+                    theme,
+                    throbber_state,
+                    buf,
+                );
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    // Blank spacer before 언어 section
+    y = y.saturating_add(1);
+
+    // Section: 언어
+    if y < content_end_y {
+        buf.set_stringn(text_area.x, y, "언어", width, muted);
+        y = y.saturating_add(1);
+    }
+
+    // Row 4: 듣는 언어
+    if y < content_end_y {
+        let editing_caption = matches!(
+            settings_tab.sub_view,
+            SettingsSubView::LangEdit {
+                row: LangPanelRow::Caption,
+                ..
+            }
+        );
+        let caption_text = if let SettingsSubView::LangEdit {
+            row: LangPanelRow::Caption,
+            selected_caption,
+            ..
+        } = settings_tab.sub_view
+        {
+            selected_caption
+                .map(CaptionLocale::label)
+                .unwrap_or("-")
+                .to_string()
+        } else {
+            match &languages.caption {
+                CaptionLocaleState::Set(loc) => loc.label().to_string(),
+                CaptionLocaleState::Applying { to } => format!("{}…", to.label()),
+                CaptionLocaleState::NeedsRestart { to } | CaptionLocaleState::Failed { to, .. } => {
+                    to.label().to_string()
+                }
+                CaptionLocaleState::Unknown => "-".to_string(),
+            }
+        };
+
+        let mut spans: StyledSpanLine = vec![("  듣는 언어   ".to_string(), muted)];
+        if editing_caption {
+            spans.push(("← ".to_string(), muted));
+            spans.push((caption_text, primary_bold));
+            spans.push((" →".to_string(), muted));
+        } else {
+            spans.push((caption_text, row_val_style(SettingsRow::CaptionLocale)));
+        }
+        render_span_line_clipped(text_area.x, y, width, &spans, buf);
+        y = y.saturating_add(1);
+    }
+
+    // Row 5: 번역 언어
+    if y < content_end_y {
+        let editing_target = matches!(
+            settings_tab.sub_view,
+            SettingsSubView::LangEdit {
+                row: LangPanelRow::Target,
+                ..
+            }
+        );
+        let target_label = if let SettingsSubView::LangEdit {
+            row: LangPanelRow::Target,
+            selected_target,
+            ..
+        } = settings_tab.sub_view
+        {
+            selected_target.label()
+        } else {
+            languages.target.label()
+        };
+
+        let mut spans: StyledSpanLine = vec![("  번역 언어   ".to_string(), muted)];
+        if editing_target {
+            spans.push(("← ".to_string(), muted));
+            spans.push((target_label.to_string(), primary_bold));
+            spans.push((" →".to_string(), muted));
+        } else {
+            spans.push((
+                target_label.to_string(),
+                row_val_style(SettingsRow::TargetLang),
+            ));
+        }
+        render_span_line_clipped(text_area.x, y, width, &spans, buf);
+        y = y.saturating_add(1);
+    }
+
+    // Optional speech-pack note when editing caption locale with <= 1 installed packs
+    if matches!(
+        settings_tab.sub_view,
+        SettingsSubView::LangEdit {
+            row: LangPanelRow::Caption,
+            ..
+        }
+    ) && languages.installed.len() <= 1
+        && y < content_end_y
+    {
+        let note = truncate_to_width(
+            "  다른 언어는 Windows에서 그 언어의 음성 언어팩을 받으면 나옵니다",
+            width,
+        );
+        buf.set_stringn(text_area.x, y, &note, width, muted);
+        y = y.saturating_add(1);
+    }
+
+    // Blank spacer + version / install path line: "rtt 0.3.0 · C:\...\rtt.exe"
+    y = y.saturating_add(1);
+    if y < content_end_y {
+        let prefix = format!("rtt {app_version}");
+        let version_line = if exe_path_display.is_empty() {
+            prefix
+        } else {
+            let prefix_sep = format!("{prefix} · ");
+            let prefix_w = display_width(&prefix_sep);
+            if width > prefix_w {
+                let clipped_path = middle_truncate_path(exe_path_display, width - prefix_w);
+                format!("{prefix_sep}{clipped_path}")
+            } else {
+                truncate_to_width(&prefix, width)
+            }
+        };
+        buf.set_stringn(text_area.x, y, &version_line, width, muted);
+    }
+}
