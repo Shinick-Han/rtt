@@ -10,6 +10,7 @@
 mod client;
 mod key;
 mod parse;
+mod prompts;
 mod transport;
 
 pub use client::{
@@ -18,9 +19,10 @@ pub use client::{
 };
 pub use key::{ApiKey, KeySource};
 pub use parse::parse_reply;
+pub use prompts::{reply_system_prompt, translate_system_prompt};
 
-/// System prompt sent for sentence translation, loaded verbatim from `prompts/translate_system.txt`.
+/// Legacy static translation prompt kept for reference (`prompts/translate_system.txt`).
 pub const TRANSLATE_SYSTEM_PROMPT: &str = include_str!("../prompts/translate_system.txt");
 
-/// System prompt sent for reply suggestions, loaded verbatim from `prompts/reply_system.txt`.
+/// Legacy static reply prompt kept for reference (`prompts/reply_system.txt`).
 pub const REPLY_SYSTEM_PROMPT: &str = include_str!("../prompts/reply_system.txt");
