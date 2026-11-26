@@ -17,8 +17,8 @@ use rtt_core::{
     SentenceId, TranslateRequest, Translator,
 };
 use rtt_llm::{
-    parse_reply, ApiKey, ClientTimeouts, KeySource, OpenAiClient, REPLY_SYSTEM_PROMPT,
-    TRANSLATE_SYSTEM_PROMPT,
+    parse_reply, reply_system_prompt, translate_system_prompt, ApiKey, ClientTimeouts, KeySource,
+    OpenAiClient, REPLY_SYSTEM_PROMPT, TRANSLATE_SYSTEM_PROMPT,
 };
 use serde_json::Value;
 
@@ -313,7 +313,10 @@ fn a2_1_translate_success_and_context_body_shape() {
     let msgs = obj["messages"].as_array().expect("messages array");
     assert_eq!(msgs.len(), 6);
     assert_eq!(msgs[0]["role"], "system");
-    assert_eq!(msgs[0]["content"], TRANSLATE_SYSTEM_PROMPT);
+    assert_eq!(
+        msgs[0]["content"],
+        translate_system_prompt(Some(Lang::En), Lang::Ko)
+    );
     assert_eq!(msgs[1]["role"], "user");
     assert_eq!(msgs[1]["content"], "🔤 Ready? 🔤");
     assert_eq!(msgs[2]["role"], "assistant");
@@ -640,7 +643,10 @@ fn a2_2_sse_streaming_mid_line_mid_utf8_usage_and_done() {
     assert_eq!(body["stream_options"]["include_usage"], true);
     assert_eq!(body["reasoning_effort"], "none");
     assert_eq!(body["messages"][0]["role"], "system");
-    assert_eq!(body["messages"][0]["content"], REPLY_SYSTEM_PROMPT);
+    assert_eq!(
+        body["messages"][0]["content"],
+        reply_system_prompt(Some(Lang::En), Lang::Ko)
+    );
     assert_eq!(body["messages"][1]["role"], "user");
     assert_eq!(
         body["messages"][1]["content"],
@@ -907,9 +913,305 @@ fn t2_5_prompts_are_non_empty_and_well_formed() {
 
     // Verify parse_reply on a minimal valid output matching prompt template
     let sample = "▶ Hey!\n안녕!\nHi there!\n안녕!\n";
-    let parsed = parse_reply(sample).expect("minimal sample");
+    let parsed = parse_reply(sample, true).expect("minimal sample");
     assert_eq!(parsed.target_text, "Hey!");
+    assert_eq!(parsed.target_gloss.as_deref(), Some("안녕!"));
     assert_eq!(parsed.replies.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// L-T5: Dynamic system prompts in HTTP requests for requested languages
+// ---------------------------------------------------------------------------
+
+#[test]
+fn l_t5_requests_use_dynamic_system_prompts_for_requested_languages() {
+    let server = MockServer::spawn(4, |_req, stream, conn_idx| {
+        match conn_idx {
+            0 => {
+                // ja -> ko translate
+                let resp = r#"{"choices":[{"message":{"content":"잠깐만, 마이크 음소거였을지도 몰라."}}],"usage":{"prompt_tokens":90,"completion_tokens":14}}"#;
+                write_json_response(stream, "200 OK", &[], resp, false);
+            }
+            1 => {
+                // None -> en translate
+                let resp = r#"{"choices":[{"message":{"content":"Want to run one more match tonight?"}}],"usage":{"prompt_tokens":85,"completion_tokens":10}}"#;
+                write_json_response(stream, "200 OK", &[], resp, false);
+            }
+            2 => {
+                // ja / en glossed reply (8 lines)
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes());
+                let full_reply = concat!(
+                    "▶ もう一戦行く？\n",
+                    "Going for one more match?\n",
+                    "うん、行こう！\n",
+                    "Yeah, let's go!\n",
+                    "ちょっと水取ってくる。\n",
+                    "Let me grab some water.\n",
+                    "今日はここまでにする。\n",
+                    "I'm calling it a night."
+                );
+                let sse = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":{}}}}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":180,\"completion_tokens\":60}}}}\n\ndata: [DONE]\n\n",
+                    serde_json::to_string(full_reply).unwrap()
+                );
+                write_http_chunk(stream, sse.as_bytes());
+                let _ = stream.write_all(b"0\r\n\r\n");
+                let _ = stream.flush();
+            }
+            _ => {
+                // ko / ko unglossed reply (4 lines)
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes());
+                let full_reply = concat!(
+                    "▶ 한 판만 더 돌리고 잘래?\n",
+                    "응, 딱 한 판만 더 하자.\n",
+                    "난 이제 너무 졸려서 먼저 갈게.\n",
+                    "물 좀 떠 올게 잠깐만."
+                );
+                let sse = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":{}}}}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":160,\"completion_tokens\":45}}}}\n\ndata: [DONE]\n\n",
+                    serde_json::to_string(full_reply).unwrap()
+                );
+                write_http_chunk(stream, sse.as_bytes());
+                let _ = stream.write_all(b"0\r\n\r\n");
+                let _ = stream.flush();
+            }
+        }
+        false
+    });
+
+    let client = test_client(server.base_url(), "sk-fake-lt5", ClientTimeouts::default());
+
+    // 1. ja -> ko translation
+    let tx_ja_ko = TranslateRequest {
+        id: SentenceId(10),
+        text: "ちょっと待って、マイクミュートだったかも。".to_string(),
+        context: vec![],
+        source: Some(Lang::Ja),
+        target: Lang::Ko,
+    };
+    let out1 = client
+        .translate(&tx_ja_ko, &CancelToken::new())
+        .expect("ja->ko translate");
+    assert_eq!(out1.text, "잠깐만, 마이크 음소거였을지도 몰라.");
+
+    // 2. None -> en translation
+    let tx_none_en = TranslateRequest {
+        id: SentenceId(11),
+        text: "오늘 저녁에 한 판 더 돌릴래?".to_string(),
+        context: vec![],
+        source: None,
+        target: Lang::En,
+    };
+    let out2 = client
+        .translate(&tx_none_en, &CancelToken::new())
+        .expect("None->en translate");
+    assert_eq!(out2.text, "Want to run one more match tonight?");
+
+    // 3. ja / en glossed reply
+    let rp_ja_en = ReplyRequest {
+        lines: vec!["もう一戦行く？".to_string()],
+        conversation: Some(Lang::Ja),
+        gloss: Lang::En,
+    };
+    let out3 = client
+        .suggest(&rp_ja_en, &mut |_| {}, &CancelToken::new())
+        .expect("ja/en reply");
+    let parsed3 = out3.parsed.expect("ja/en 8-line parsed");
+    assert_eq!(parsed3.target_text, "もう一戦行く？");
+    assert_eq!(
+        parsed3.target_gloss.as_deref(),
+        Some("Going for one more match?")
+    );
+    assert_eq!(parsed3.replies.len(), 3);
+    assert_eq!(parsed3.replies[0].gloss.as_deref(), Some("Yeah, let's go!"));
+
+    // 4. ko / ko unglossed reply
+    let rp_ko_ko = ReplyRequest {
+        lines: vec!["한 판만 더 돌리고 잘래?".to_string()],
+        conversation: Some(Lang::Ko),
+        gloss: Lang::Ko,
+    };
+    let out4 = client
+        .suggest(&rp_ko_ko, &mut |_| {}, &CancelToken::new())
+        .expect("ko/ko reply");
+    let parsed4 = out4.parsed.expect("ko/ko 4-line parsed");
+    assert_eq!(parsed4.target_text, "한 판만 더 돌리고 잘래?");
+    assert_eq!(parsed4.target_gloss, None);
+    assert_eq!(parsed4.replies.len(), 3);
+    assert!(parsed4.replies.iter().all(|r| r.gloss.is_none()));
+    assert_eq!(parsed4.replies[0].text, "응, 딱 한 판만 더 하자.");
+
+    // Verify all 4 recorded system prompts match their requested languages
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 4);
+    assert_eq!(
+        recorded[0].body_json()["messages"][0]["content"],
+        translate_system_prompt(Some(Lang::Ja), Lang::Ko)
+    );
+    assert_eq!(
+        recorded[1].body_json()["messages"][0]["content"],
+        translate_system_prompt(None, Lang::En)
+    );
+    assert_eq!(
+        recorded[2].body_json()["messages"][0]["content"],
+        reply_system_prompt(Some(Lang::Ja), Lang::En)
+    );
+    assert_eq!(
+        recorded[3].body_json()["messages"][0]["content"],
+        reply_system_prompt(Some(Lang::Ko), Lang::Ko)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// L-5: Live OpenAI multi-language verification (6 synthetic calls <= 8 limit)
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "Live OpenAI L-5 multi-language verification (6 synthetic calls); run once with RTT_LIVE_TEST=1"]
+fn l_5_live_multilang_verification() {
+    if std::env::var("RTT_LIVE_TEST").as_deref() != Ok("1") {
+        panic!("Set RTT_LIVE_TEST=1 to run L-5 live verification");
+    }
+
+    let cfg = Config::default();
+    let client = OpenAiClient::new(&cfg, KeySource::System);
+    assert!(
+        client.has_key(),
+        "OPENAI_API_KEY must be available in env or HKCU\\Environment"
+    );
+
+    let prices = PriceTable::with_defaults();
+    let mut total_cost = 0.0_f64;
+
+    eprintln!("=== RENDERED PROMPT: translate(Some(En), Ko) ===");
+    eprintln!("{}", translate_system_prompt(Some(Lang::En), Lang::Ko));
+    eprintln!("=== RENDERED PROMPT: reply(Some(En), Ko) ===");
+    eprintln!("{}", reply_system_prompt(Some(Lang::En), Lang::Ko));
+    eprintln!("=== RENDERED PROMPT: reply(Some(Ko), Ko) ===");
+    eprintln!("{}", reply_system_prompt(Some(Lang::Ko), Lang::Ko));
+    eprintln!("=== L-5 LIVE CALLS (6 total <= 8) ===");
+
+    let tx_cases = [
+        (
+            "1. translate en->ko",
+            Some(Lang::En),
+            Lang::Ko,
+            "Wait, did the server just crash right before the boss died?",
+        ),
+        (
+            "2. translate ja->ko",
+            Some(Lang::Ja),
+            Lang::Ko,
+            "あ、ちょっと待って、マイクミュートになってたかも。",
+        ),
+        (
+            "3. translate None->en",
+            None,
+            Lang::En,
+            "오늘 저녁에 한 판 더 돌릴래?",
+        ),
+        (
+            "4. translate en->ja",
+            Some(Lang::En),
+            Lang::Ja,
+            "I'll be right back, just grabbing some water.",
+        ),
+    ];
+
+    for (idx, (label, source, target, text)) in tx_cases.iter().enumerate() {
+        let req = TranslateRequest {
+            id: SentenceId((idx + 1) as u64),
+            text: (*text).to_string(),
+            context: vec![],
+            source: *source,
+            target: *target,
+        };
+        let out = client
+            .translate(&req, &CancelToken::new())
+            .expect("live translate call should succeed");
+        assert!(!out.text.is_empty());
+        assert!(!out.text.contains('🔤'));
+        let cost = prices.cost_usd(&out.usage).unwrap_or(0.0);
+        total_cost += cost;
+        eprintln!(
+            "[{label}] input={text:?} | output={:?} | tokens=in:{}(cached:{})/out:{} | latency={}ms | cost=${cost:.6}",
+            out.text,
+            out.usage.input_tokens,
+            out.usage.cached_input_tokens,
+            out.usage.output_tokens,
+            out.latency_ms,
+        );
+    }
+
+    // 5. reply en / ko (8-line glossed)
+    let rp_en_ko = ReplyRequest {
+        lines: vec![
+            "That boss fight took forever.".to_string(),
+            "Are we queuing one more match before calling it a night?".to_string(),
+        ],
+        conversation: Some(Lang::En),
+        gloss: Lang::Ko,
+    };
+    let t5 = Instant::now();
+    let out5 = client
+        .suggest(&rp_en_ko, &mut |_| {}, &CancelToken::new())
+        .expect("live en/ko reply should succeed");
+    let latency5_ms = t5.elapsed().as_millis();
+    let cost5 = prices.cost_usd(&out5.usage).unwrap_or(0.0);
+    total_cost += cost5;
+    let parsed5 = out5.parsed.as_ref().expect("en/ko reply should parse");
+    assert!(parsed5.target_gloss.is_some());
+    assert!(parsed5.replies.iter().all(|r| r.gloss.is_some()));
+    eprintln!(
+        "[5. reply en/ko] input={:?} | parsed_replies={} | target_gloss_some={} | tokens=in:{}(cached:{})/out:{} | latency={}ms | cost=${cost5:.6}\nRAW:\n{}",
+        rp_en_ko.lines,
+        parsed5.replies.len(),
+        parsed5.target_gloss.is_some(),
+        out5.usage.input_tokens,
+        out5.usage.cached_input_tokens,
+        out5.usage.output_tokens,
+        latency5_ms,
+        out5.raw,
+    );
+
+    // 6. reply ko / ko (4-line unglossed)
+    let rp_ko_ko = ReplyRequest {
+        lines: vec![
+            "방금 판 진짜 아슬아슬했다.".to_string(),
+            "한 판만 더 돌리고 잘래?".to_string(),
+        ],
+        conversation: Some(Lang::Ko),
+        gloss: Lang::Ko,
+    };
+    let t6 = Instant::now();
+    let out6 = client
+        .suggest(&rp_ko_ko, &mut |_| {}, &CancelToken::new())
+        .expect("live ko/ko reply should succeed");
+    let latency6_ms = t6.elapsed().as_millis();
+    let cost6 = prices.cost_usd(&out6.usage).unwrap_or(0.0);
+    total_cost += cost6;
+    let parsed6 = out6.parsed.as_ref().expect("ko/ko reply should parse");
+    assert!(parsed6.target_gloss.is_none());
+    assert!(parsed6.replies.iter().all(|r| r.gloss.is_none()));
+    eprintln!(
+        "[6. reply ko/ko] input={:?} | parsed_replies={} | target_gloss_none={} | tokens=in:{}(cached:{})/out:{} | latency={}ms | cost=${cost6:.6}\nRAW:\n{}",
+        rp_ko_ko.lines,
+        parsed6.replies.len(),
+        parsed6.target_gloss.is_none(),
+        out6.usage.input_tokens,
+        out6.usage.cached_input_tokens,
+        out6.usage.output_tokens,
+        latency6_ms,
+        out6.raw,
+    );
+
+    eprintln!("=== TOTAL L-5 COST (6 calls): ${total_cost:.6} ===");
+    assert!(
+        total_cost < 0.05,
+        "L-5 verification cost unexpectedly high: ${total_cost:.6}"
+    );
 }
 
 // ---------------------------------------------------------------------------

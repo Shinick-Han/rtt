@@ -333,43 +333,83 @@ fn default_reply_action(req: &ReplyRequest, delay: Duration) -> FakeReplyAction 
         .last()
         .cloned()
         .unwrap_or_else(|| "Hello.".to_string());
-    let target_gloss = format!("[ko] {target}");
-    let replies = vec![
-        ReplyPair {
-            text: "Sounds good!".to_string(),
-            gloss: Some("좋아!".to_string()),
-        },
-        ReplyPair {
-            text: "Yeah, totally.".to_string(),
-            gloss: Some("응, 완전.".to_string()),
-        },
-        ReplyPair {
-            text: "Wait, really?".to_string(),
-            gloss: Some("잠깐, 진짜?".to_string()),
-        },
-    ];
-    let chunks = vec![
-        format!("▶ {target}\n{target_gloss}\n"),
-        "Sounds good!\n좋아!\n".to_string(),
-        "Yeah, totally.\n응, 완전.\n".to_string(),
-        "Wait, really?\n잠깐, 진짜?".to_string(),
-    ];
-    let parsed = ReplySet {
-        target_text: target,
-        target_gloss: Some(target_gloss),
-        replies,
-    };
-    FakeReplyAction::ok_chunks(
-        chunks,
-        Some(parsed),
-        Usage {
-            model: "gpt-5.4-mini".to_string(),
-            input_tokens: 180,
-            cached_input_tokens: 0,
-            output_tokens: 80,
-        },
-    )
-    .with_chunk_delay(delay)
+    let glossed = req.conversation != Some(req.gloss);
+    if glossed {
+        let target_gloss = format!("[{}] {target}", req.gloss.code());
+        let replies = vec![
+            ReplyPair {
+                text: "Sounds good!".to_string(),
+                gloss: Some("좋아!".to_string()),
+            },
+            ReplyPair {
+                text: "Yeah, totally.".to_string(),
+                gloss: Some("응, 완전.".to_string()),
+            },
+            ReplyPair {
+                text: "Wait, really?".to_string(),
+                gloss: Some("잠깐, 진짜?".to_string()),
+            },
+        ];
+        let chunks = vec![
+            format!("▶ {target}\n{target_gloss}\n"),
+            "Sounds good!\n좋아!\n".to_string(),
+            "Yeah, totally.\n응, 완전.\n".to_string(),
+            "Wait, really?\n잠깐, 진짜?".to_string(),
+        ];
+        let parsed = ReplySet {
+            target_text: target,
+            target_gloss: Some(target_gloss),
+            replies,
+        };
+        FakeReplyAction::ok_chunks(
+            chunks,
+            Some(parsed),
+            Usage {
+                model: "gpt-5.4-mini".to_string(),
+                input_tokens: 180,
+                cached_input_tokens: 0,
+                output_tokens: 80,
+            },
+        )
+        .with_chunk_delay(delay)
+    } else {
+        let replies = vec![
+            ReplyPair {
+                text: "Sounds good!".to_string(),
+                gloss: None,
+            },
+            ReplyPair {
+                text: "Yeah, totally.".to_string(),
+                gloss: None,
+            },
+            ReplyPair {
+                text: "Wait, really?".to_string(),
+                gloss: None,
+            },
+        ];
+        let chunks = vec![
+            format!("▶ {target}\n"),
+            "Sounds good!\n".to_string(),
+            "Yeah, totally.\n".to_string(),
+            "Wait, really?".to_string(),
+        ];
+        let parsed = ReplySet {
+            target_text: target,
+            target_gloss: None,
+            replies,
+        };
+        FakeReplyAction::ok_chunks(
+            chunks,
+            Some(parsed),
+            Usage {
+                model: "gpt-5.4-mini".to_string(),
+                input_tokens: 160,
+                cached_input_tokens: 0,
+                output_tokens: 45,
+            },
+        )
+        .with_chunk_delay(delay)
+    }
 }
 
 impl ReplySuggester for FakeReplySuggester {

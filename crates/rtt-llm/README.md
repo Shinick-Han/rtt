@@ -39,10 +39,12 @@ let (translator, suggester): (Box<dyn Translator>, Box<dyn ReplySuggester>) =
   - `ApiKey::new(raw: impl Into<String>) -> Option<Self>` — trims and rejects empty keys; `Debug` always prints `ApiKey([REDACTED])`.
 - `ClientTimeouts`:
   - Defaults: `connect = 5s`, `translate = 10s`, `reply = 30s`.
-- `parse_reply(raw: &str) -> Option<ReplySet>`:
-  - Strips blank lines, leading `line|reply|option N[:.)-]` labels, and leading `▶`, then pairs subsequent lines into `ReplyPair` entries.
+- `parse_reply(raw: &str, glossed: bool) -> Option<ReplySet>`:
+  - Strips blank lines, leading `line|reply|option N[:.)-]` labels, and leading `▶`. When `glossed` is `true`, parses target gloss + `(text, gloss)` pairs; when `glossed` is `false`, parses unglossed reply lines with `target_gloss: None` and `gloss: None`.
+- `translate_system_prompt(source: Option<Lang>, target: Lang) -> String`, `reply_system_prompt(conversation: Option<Lang>, gloss: Lang) -> String`:
+  - Dynamic language-aware system prompt builders (`lang-plan` 4.2 L-1, L-2).
 - `TRANSLATE_SYSTEM_PROMPT`, `REPLY_SYSTEM_PROMPT`:
-  - Verbatim prompts embedded via `include_str!` from `prompts/`.
+  - Original static en→ko prompts embedded via `include_str!` from `prompts/` (kept for reference).
 
 ## Running tests
 
