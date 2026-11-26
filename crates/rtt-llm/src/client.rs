@@ -17,8 +17,8 @@ use ureq::{Agent, Body};
 
 use crate::key::{sanitize_message, ApiKey, KeySource};
 use crate::parse::{clean_translation, parse_reply, TRANSLATE_MARKER};
+use crate::prompts::{reply_system_prompt, translate_system_prompt};
 use crate::transport::{build_agent, is_cancelled_io_error, is_cancelled_ureq_error, ActiveCalls};
-use crate::{REPLY_SYSTEM_PROMPT, TRANSLATE_SYSTEM_PROMPT};
 
 /// Default TCP/TLS connection timeout (implementation plan section 7.2).
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -143,8 +143,9 @@ impl OpenAiClient {
     }
 
     fn build_translate_body(&self, req: &TranslateRequest) -> Result<Vec<u8>, LlmError> {
+        let system_prompt = translate_system_prompt(req.source, req.target);
         let mut messages = Vec::with_capacity(2 + req.context.len() * 2);
-        messages.push(json_message("system", TRANSLATE_SYSTEM_PROMPT));
+        messages.push(json_message("system", &system_prompt));
         for pair in &req.context {
             messages.push(json_message(
                 "user",
@@ -180,8 +181,9 @@ impl OpenAiClient {
             user.push_str(line);
         }
 
+        let system_prompt = reply_system_prompt(req.conversation, req.gloss);
         let messages = vec![
-            json_message("system", REPLY_SYSTEM_PROMPT),
+            json_message("system", &system_prompt),
             json_message("user", &user),
         ];
 
@@ -469,7 +471,8 @@ impl ReplySuggester for OpenAiClient {
         }
 
         let usage = build_usage(&self.inner.reply_model, last_usage);
-        let parsed = parse_reply(&accumulated);
+        let glossed = req.conversation != Some(req.gloss);
+        let parsed = parse_reply(&accumulated, glossed);
         let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
 
         log::debug!(
