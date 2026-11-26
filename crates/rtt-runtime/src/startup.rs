@@ -3,9 +3,9 @@
 use rtt_core::{Config, ReplySuggester, Translator, UiSink, UiUpdate};
 use rtt_llm::{KeySource, OpenAiClient};
 
-/// User-facing notice shown when `OPENAI_API_KEY` is unavailable (T0.10 / P11).
+/// User-facing notice shown when no API key is configured (T0.10 / P11 / I-2 / E-2).
 pub const MISSING_KEY_NOTICE: &str =
-    "OPENAI_API_KEY가 없습니다. 번역과 답변 추천이 비활성화되며 자막 기록만 계속됩니다.";
+    "API 키가 없습니다. 설정 탭에서 키를 넣으면 번역과 답변 추천을 씁니다. 지금은 받아 적기만 합니다.";
 
 /// Constructed LLM services and key availability status.
 pub struct LlmBootstrap {
@@ -32,7 +32,7 @@ pub fn build_llm_services(
     if !has_key {
         log::warn!(
             target: "rtt_app::startup",
-            "OPENAI_API_KEY is not configured; translation and reply suggestions disabled"
+            "API key is not configured; translation and reply suggestions disabled"
         );
         ui_sink.send(UiUpdate::Notice(MISSING_KEY_NOTICE.to_string()));
     }
