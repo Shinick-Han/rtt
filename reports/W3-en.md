@@ -75,3 +75,54 @@
 - **미검증**: 실제 `rtt.exe` 바이너리로 비터미널 실행·중복 실행·잘못된 인자 실행을 직접 띄우는 종단 검증(A-5, E3 오케스트레이터 단계 범위; 단 `rtt-tui` 통합 테스트 `non_tty_stdout_exits_with_code_one_without_entering_tui`, `invalid_theme_flag_exits_with_code_one_and_error_line`, `u10_invalid_mode_and_missing_play_file_exit_with_code_one`는 `cargo test --workspace`에서 통과함).
 - **미검증**: 실제 `LiveCaptions.exe` 실행 실패/재시작 타임아웃/등록부 쓰기 실패 경로 및 실제 공급자 HTTP 오류 응답(창·실제 LLM 호출 금지 규칙에 따라 오프라인 mock 서버 및 단위 테스트로만 검증).
 - **미검증**: W1·W2 변경 병합 후 전체 기본 대상에 대한 `node scripts/check-hangul.mjs` 통과 및 3단계(L-6: `README.md`, `crates/rtt-tui/README.md`, `scripts/check.ps1`, 0.4.0 버전 올림)는 E2 지시 대기.
+
+---
+
+## E2 (3단계: L-6 — README 영문화·`check.ps1` 한글 검사 편입·0.4.0 버전 올림)
+
+### E2-1. 구현 요약
+- **기준 커밋**: `252f37c` (`git merge main` fast-forward, 충돌 없음)
+- **커밋**: `7d7c144` — `w3: rewrite READMEs in English, add Hangul guard to check.ps1, and bump to 0.4.0 (EN)`
+- **바꾼 파일 목록** (6개, 모두 계획서 2장 L-6 W3 소유 경로 내):
+  - `README.md`: 실제 화면 캡처(`reports/W1-en-captures.md`) 및 4.1 용어표(`Live` / `Sessions` / `Playback` / `Settings`, `Translate` / `Transcribe` / `Record only`, `Mic off` / `Mic record` / `Mic transcribe`, `Caption language` / `Translate to`, `Custom`) 기준으로 npm 패키지용 영문 README 작성. 한 줄 소개, 요구 사항(Windows 11 22H2 이상, Live Captions), `npm i -g @bitefoundry/rtt` 설치, 업데이트(실행 중인 `rtt` 먼저 종료), 첫 실행 흐름(Live Captions setup → API key → Select model), 지원 공급자 표, 언어(`F10` 변경 및 기본 대상 언어 `Korean`), 주요 키 표, 데이터 저장 위치(`%LOCALAPPDATA%\RTT`, `Documents\RTT`, Windows Credential Manager `RTT/api-key`), 삭제 방법, License `MIT` 포함. 개인 정보 및 한글 미포함.
+  - `crates/rtt-tui/README.md`: 실제 영문 CLI 사용법·단일 실행/비터미널 오류 문구·키 조작·화면 구성을 기준으로 영문화(한글 0건).
+  - `crates/rtt-testkit/README.md`: E1(`3c7bf4a`)에서 이미 영문화 및 B-6 T-10 표시 완료, 추가 변경 불필요 확인.
+  - `scripts/check.ps1`: `node scripts/check-hangul.mjs`(인자 없이 전체 기본 대상) 단계 추가.
+  - `Cargo.toml`: `[workspace.package] version`을 `0.3.1` → `0.4.0`으로 변경.
+  - `Cargo.lock`: 워크스페이스 12개 크레이트의 `version = "0.3.1"` → `"0.4.0"` 줄만 변경(외부 의존성 변경 0건).
+  - `package.json`: `node scripts/sync-version.mjs`로 `"0.3.1"` → `"0.4.0"` 동기화.
+
+### E2-2. 전체 한글 검사에서 다른 작업자 파일 잔여 한글 여부
+- `main`(`252f37c`) 병합 직후 전체 검사(`node scripts/check-hangul.mjs`) 결과: 72건 모두 `README.md` 및 `crates/rtt-tui/README.md`에서만 발생했고, **다른 작업자(W1·W2) 파일의 잔여 한글은 0건**이었다.
+- README 영문화 후 전체 검사 결과: `[check-hangul] no Hangul in 106 files` (위반 0건).
+
+### E2-3. 실제로 돌린 검증과 결과
+- **빌드 출력 경로**: `C:\Users\user\source\RTT\.worktrees\w3\target`
+- `pwsh -NoProfile -File scripts/check.ps1`: **통과**
+  - `cargo fmt --check`: 통과
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 통과 (경고 0)
+  - `cargo test --workspace`: 통과 (**451 passed, 0 failed, 12 ignored**, 총 463; W1 `en_ui_tests` 포함)
+  - `node scripts/sync-version.mjs --check`: 통과 (`package.json version is 0.4.0`)
+  - `node scripts/check-hangul.mjs`: 통과 (`[check-hangul] no Hangul in 106 files`)
+- `node --test "tests/*.test.mjs"`: **통과** (11 passed, 0 failed)
+- `git diff main -- crates/rtt-llm/prompts`: 비어 있음 (통과)
+- `npm pack --dry-run` 파일 목록 (`@bitefoundry/rtt@0.4.0`, release 빌드 전이므로 `bin/rtt.exe`는 E3 `build-npm.mjs` 단계에서 배치됨):
+
+```text
+npm notice package: @bitefoundry/rtt@0.4.0
+npm notice Tarball Contents
+npm notice 1.1kB LICENSE
+npm notice 3.8kB README.md
+npm notice 510B package.json
+npm notice Tarball Details
+npm notice name: @bitefoundry/rtt
+npm notice version: 0.4.0
+npm notice filename: bitefoundry-rtt-0.4.0.tgz
+npm notice package size: 2.7 kB
+npm notice unpacked size: 5.4 kB
+npm notice shasum: 6ab49c83cf9bc7dd85ca4d208235a8d16f0c3d77
+npm notice total files: 3
+```
+
+### E2-4. 미검증 항목
+- **미검증**: release `bin/rtt.exe`를 포함한 최종 `npm pack` / `npm-smoke.ps1` / `check-imports.ps1` 및 `rtt.exe --version` (`rtt 0.4.0`) 실실행 검증(E3 오케스트레이터 단계 범위).

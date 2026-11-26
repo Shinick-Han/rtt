@@ -17,7 +17,8 @@ try {
         @{ Name = 'cargo fmt --check'; Cmd = 'cargo'; Args = @('fmt', '--check') },
         @{ Name = 'cargo clippy --workspace --all-targets -- -D warnings'; Cmd = 'cargo'; Args = @('clippy', '--workspace', '--all-targets', '--', '-D', 'warnings') },
         @{ Name = 'cargo test --workspace'; Cmd = 'cargo'; Args = @('test', '--workspace') },
-        @{ Name = 'node scripts/sync-version.mjs --check'; Cmd = 'node'; Args = @('scripts/sync-version.mjs', '--check') }
+        @{ Name = 'node scripts/sync-version.mjs --check'; Cmd = 'node'; Args = @('scripts/sync-version.mjs', '--check') },
+        @{ Name = 'node scripts/check-hangul.mjs'; Cmd = 'node'; Args = @('scripts/check-hangul.mjs') }
     )
 
     foreach ($step in $steps) {
