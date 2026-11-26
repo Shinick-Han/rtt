@@ -1,5 +1,5 @@
 //! Main-thread event loop, non-blocking [`TuiSink`], single-threaded [`SessionBackend`]
-//! integration (session-plan.md 2.2), global hotkey wiring, and runtime assembly for `rtt-tui`.
+//! integration (session-plan.md 2.2), global hotkey wiring, and runtime assembly for `rtt`.
 
 use std::fmt;
 use std::io;
@@ -10,17 +10,19 @@ use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event};
 use rtt_audio::{RodioPlayer, WasapiActivityMeter, WasapiRecorder};
+use rtt_captions::installed_caption_locales;
 use rtt_core::{
-    CaptionSource, Clock, Config, StopToken, SystemClock, UiCommand, UiCommandSink, UiSink,
-    UiUpdate,
+    CaptionLocale, CaptionSource, Clock, Config, Lang, StopToken, SystemClock, UiCommand,
+    UiCommandSink, UiSink, UiUpdate,
 };
 use rtt_llm::KeySource;
 use rtt_runtime::assembly::{prepare_assembly, AssembledRuntime};
 use rtt_runtime::SharedEngineGate;
 use rtt_session::{load_tui_config, SessionController, SessionControllerConfig};
 use rtt_session_core::{
-    ActivityMeter, EngineGate, MicCaptionsSwitch, MicMode, Player, PlayerStatus, Recorder,
-    RecordingStatus, SessionBackend, SessionCommand, SessionUpdate, SpeakerParams, WorkMode,
+    ActivityMeter, CaptionLocaleState, CaptionLocaleSwitch, EngineGate, LanguageStatus,
+    MicCaptionsSwitch, MicMode, Player, PlayerStatus, Recorder, RecordingStatus, SessionBackend,
+    SessionCommand, SessionUpdate, SpeakerParams, WorkMode,
 };
 use rtt_uicommon::clipboard::copy_text_to_clipboard;
 use rtt_uicommon::format::current_local_offset;
@@ -70,6 +72,11 @@ impl SessionBackend for NoopSessionBackend {
                 mode: MicMode::Off,
                 captions: rtt_session_core::MicCaptionsState::Off,
             },
+            SessionUpdate::Languages(LanguageStatus {
+                caption: CaptionLocaleState::Set(CaptionLocale::EnUs),
+                installed: vec![CaptionLocale::EnUs],
+                target: Lang::Ko,
+            }),
             SessionUpdate::Recording(RecordingStatus::Idle),
             SessionUpdate::List(Vec::new()),
             SessionUpdate::Player(PlayerStatus::Closed),
@@ -257,6 +264,7 @@ pub fn prepare_tui_session_with_deps(
     );
     ctrl_cfg.initial_mode = initial_mode;
     ctrl_cfg.initial_mic = initial_mic;
+    ctrl_cfg.installed_caption_locales = installed_caption_locales();
     let sessions_dir_display = ctrl_cfg.sessions_dir.to_string_lossy().into_owned();
 
     let mut gate = SharedEngineGate::from_mode(initial_mode);
@@ -625,7 +633,12 @@ pub fn run_tui_app(
     data_dir: &Path,
     key_source: KeySource,
     launch: TuiLaunchConfig,
-    make_caption_source: impl Fn(&Config, Arc<dyn Clock>, Arc<MicCaptionsSwitch>) -> Box<dyn CaptionSource>
+    make_caption_source: impl Fn(
+            &Config,
+            Arc<dyn Clock>,
+            Arc<MicCaptionsSwitch>,
+            Arc<CaptionLocaleSwitch>,
+        ) -> Box<dyn CaptionSource>
         + Send
         + 'static,
 ) -> Result<(), TuiError> {
@@ -653,11 +666,13 @@ pub fn run_tui_app(
     let caption_cfg = assembly_cfg.config.clone();
     let caption_clock = Arc::clone(&clock);
     let mic_switch = prepared.gate.mic_switch();
+    let locale_switch = prepared.gate.locale_switch();
     let source_factory: Box<dyn Fn() -> Box<dyn CaptionSource> + Send> = Box::new(move || {
         make_caption_source(
             &caption_cfg,
             Arc::clone(&caption_clock),
             Arc::clone(&mic_switch),
+            Arc::clone(&locale_switch),
         )
     });
 

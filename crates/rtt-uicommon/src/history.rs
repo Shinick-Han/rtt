@@ -141,6 +141,7 @@ mod tests {
             translation: Some(format!("문장 {id}")),
             state: EntryState::Done,
             speaker: None,
+            lang: None,
         }
     }
 

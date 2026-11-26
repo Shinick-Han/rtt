@@ -26,8 +26,8 @@ fn label_regex() -> Option<&'static Regex> {
 /// 1. Discard blank lines.
 /// 2. Strip leading labels matching `^(?:line|reply|option)\s*\d+\s*[:.)-]\s*`
 ///    (case-insensitive).
-/// 3. Strip leading `▶` from the first non-empty line to produce `target_en`.
-/// 4. Use the second line as `target_ko`.
+/// 3. Strip leading `▶` from the first non-empty line to produce `target_text`.
+/// 4. Use the second line as `target_gloss`.
 /// 5. Group subsequent pairs of lines into [`ReplyPair`] entries.
 /// 6. Return `None` if fewer than one reply pair is produced.
 #[must_use]
@@ -54,22 +54,22 @@ pub fn parse_reply(raw: &str) -> Option<ReplySet> {
         return None;
     }
 
-    let target_en = lines[0]
+    let target_text = lines[0]
         .strip_prefix('▶')
         .unwrap_or(&lines[0])
         .trim()
         .to_string();
-    if target_en.is_empty() {
+    if target_text.is_empty() {
         return None;
     }
 
-    let target_ko = lines[1].clone();
+    let target_gloss = lines[1].clone();
     let mut replies = Vec::new();
     let (pairs, _remainder) = lines[2..].as_chunks::<2>();
-    for [en, ko] in pairs {
+    for [text, gloss] in pairs {
         replies.push(ReplyPair {
-            en: en.clone(),
-            ko: ko.clone(),
+            text: text.clone(),
+            gloss: Some(gloss.clone()),
         });
     }
 
@@ -78,8 +78,8 @@ pub fn parse_reply(raw: &str) -> Option<ReplySet> {
     }
 
     Some(ReplySet {
-        target_en,
-        target_ko,
+        target_text,
+        target_gloss: Some(target_gloss),
         replies,
     })
 }
@@ -108,22 +108,28 @@ I gotta head out after this one.
 난 이번 판 끝나고 가야 해.";
 
         let parsed = parse_reply(raw).expect("valid 8-line reply");
-        assert_eq!(parsed.target_en, "Are we queuing another match right now?");
-        assert_eq!(parsed.target_ko, "우리 지금 한 판 더 돌리는 거야?");
+        assert_eq!(
+            parsed.target_text,
+            "Are we queuing another match right now?"
+        );
+        assert_eq!(
+            parsed.target_gloss.as_deref(),
+            Some("우리 지금 한 판 더 돌리는 거야?")
+        );
         assert_eq!(
             parsed.replies,
             vec![
                 ReplyPair {
-                    en: "Yeah, I'm down for one more.".to_string(),
-                    ko: "응, 나 한 판 더 할래.".to_string(),
+                    text: "Yeah, I'm down for one more.".to_string(),
+                    gloss: Some("응, 나 한 판 더 할래.".to_string()),
                 },
                 ReplyPair {
-                    en: "Give me two minutes to grab water.".to_string(),
-                    ko: "물 좀 떠 오게 2분만 줘.".to_string(),
+                    text: "Give me two minutes to grab water.".to_string(),
+                    gloss: Some("물 좀 떠 오게 2분만 줘.".to_string()),
                 },
                 ReplyPair {
-                    en: "I gotta head out after this one.".to_string(),
-                    ko: "난 이번 판 끝나고 가야 해.".to_string(),
+                    text: "I gotta head out after this one.".to_string(),
+                    gloss: Some("난 이번 판 끝나고 가야 해.".to_string()),
                 },
             ]
         );
@@ -147,15 +153,21 @@ Line 8 - 당장 클립 따 놔.
 ";
 
         let parsed = parse_reply(raw).expect("labeled reply");
-        assert_eq!(parsed.target_en, "Did you see that clutch play?");
-        assert_eq!(parsed.target_ko, "방금 그 클러치 플레이 봤어?");
+        assert_eq!(parsed.target_text, "Did you see that clutch play?");
+        assert_eq!(
+            parsed.target_gloss.as_deref(),
+            Some("방금 그 클러치 플레이 봤어?")
+        );
         assert_eq!(parsed.replies.len(), 3);
-        assert_eq!(parsed.replies[0].en, "That was insane!");
-        assert_eq!(parsed.replies[0].ko, "진짜 미쳤더라!");
-        assert_eq!(parsed.replies[1].en, "No way you pulled that off.");
-        assert_eq!(parsed.replies[1].ko, "그걸 해내다니 말이 안 돼.");
-        assert_eq!(parsed.replies[2].en, "Clip that immediately.");
-        assert_eq!(parsed.replies[2].ko, "당장 클립 따 놔.");
+        assert_eq!(parsed.replies[0].text, "That was insane!");
+        assert_eq!(parsed.replies[0].gloss.as_deref(), Some("진짜 미쳤더라!"));
+        assert_eq!(parsed.replies[1].text, "No way you pulled that off.");
+        assert_eq!(
+            parsed.replies[1].gloss.as_deref(),
+            Some("그걸 해내다니 말이 안 돼.")
+        );
+        assert_eq!(parsed.replies[2].text, "Clip that immediately.");
+        assert_eq!(parsed.replies[2].gloss.as_deref(), Some("당장 클립 따 놔."));
     }
 
     #[test]
@@ -163,7 +175,7 @@ Line 8 - 당장 클립 따 놔.
         // Single Korean fallback line
         assert_eq!(parse_reply("알아들을 수 있는 내용이 없어."), None);
 
-        // Only target_en + target_ko (0 pairs)
+        // Only target_text + target_gloss (0 pairs)
         assert_eq!(parse_reply("▶ Hello there.\n안녕."), None);
 
         // 3 lines (incomplete first pair -> 0 pairs)
@@ -183,10 +195,10 @@ Always ready.
 Stray trailing line";
 
         let parsed = parse_reply(raw).expect("one complete pair");
-        assert_eq!(parsed.target_en, "Ready?");
-        assert_eq!(parsed.target_ko, "준비됐어?");
+        assert_eq!(parsed.target_text, "Ready?");
+        assert_eq!(parsed.target_gloss.as_deref(), Some("준비됐어?"));
         assert_eq!(parsed.replies.len(), 1);
-        assert_eq!(parsed.replies[0].en, "Always ready.");
-        assert_eq!(parsed.replies[0].ko, "언제든 준비됐지.");
+        assert_eq!(parsed.replies[0].text, "Always ready.");
+        assert_eq!(parsed.replies[0].gloss.as_deref(), Some("언제든 준비됐지."));
     }
 }

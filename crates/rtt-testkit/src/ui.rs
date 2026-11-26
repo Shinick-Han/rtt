@@ -100,6 +100,7 @@ mod tests {
             translation: Some("안녕.".to_string()),
             state: EntryState::Done,
             speaker: None,
+            lang: None,
         }));
         sink.send(UiUpdate::Notice("hotkey failed".to_string()));
 

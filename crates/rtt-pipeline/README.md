@@ -2,9 +2,9 @@
 
 Single-threaded state machine coordinating captions, translation scheduling (`P1`-`P11`), reply generation (`R1`-`R5`), cost metering (`T4.5`), and startup history loading (`T4.6`).
 
-Depends only on `rtt-core` traits/types and `rtt-store`. It never depends on `rtt-captions`, `rtt-llm`, or `rtt-ui`.
+Depends only on `rtt-core` traits/types and `rtt-store`. It never depends on `rtt-captions`, `rtt-llm`, or `rtt-tui`.
 
-## Assembly API for `rtt-app`
+## Assembly API for `rtt-runtime`
 
 ```rust
 use std::sync::Arc;

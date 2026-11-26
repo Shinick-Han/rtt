@@ -15,6 +15,7 @@ use rtt_core::{
 };
 use rtt_runtime::assembly::{AssembledRuntime, AssemblyConfig};
 use rtt_runtime::panic_guard::ThreadExit;
+use rtt_runtime::SharedEngineGate;
 use rtt_testkit::{
     FakeReplySuggester, FakeTranslator, ManualClock, ReplayMode, ReplayRecord, ReplaySource,
 };
@@ -102,7 +103,8 @@ fn replay_source_and_fake_translator_through_assembled_runtime_render_expected_t
         ..Config::default()
     };
 
-    let (runtime, cmd_sink) = AssembledRuntime::start(
+    let records_slot = Arc::new(std::sync::Mutex::new(Some(records)));
+    let (runtime, cmd_sink) = AssembledRuntime::start_gated(
         AssemblyConfig {
             data_dir: data_dir.clone(),
             config,
@@ -114,8 +116,16 @@ fn replay_source_and_fake_translator_through_assembled_runtime_render_expected_t
             utc_offset: UtcOffset::UTC,
             session_id: Some("tui-s2-6".to_string()),
         },
-        Box::new(ReplaySource::new(records, ReplayMode::Immediate)),
+        Box::new(move || {
+            let batch = records_slot
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .unwrap_or_default();
+            Box::new(ReplaySource::new(batch, ReplayMode::Immediate))
+        }),
         shared_sink,
+        Arc::new(SharedEngineGate::default()),
     )
     .expect("start assembled runtime");
 
@@ -184,10 +194,10 @@ fn replay_source_and_fake_translator_through_assembled_runtime_render_expected_t
 
 #[test]
 fn non_tty_stdout_exits_with_code_one_without_entering_tui() {
-    let bin = env!("CARGO_BIN_EXE_rtt-tui");
+    let bin = env!("CARGO_BIN_EXE_rtt");
     let output = Command::new(bin)
         .output()
-        .expect("spawn rtt-tui with piped stdout");
+        .expect("spawn rtt with piped stdout");
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -198,11 +208,11 @@ fn non_tty_stdout_exits_with_code_one_without_entering_tui() {
 
 #[test]
 fn invalid_theme_flag_exits_with_code_one_and_error_line() {
-    let bin = env!("CARGO_BIN_EXE_rtt-tui");
+    let bin = env!("CARGO_BIN_EXE_rtt");
     let output = Command::new(bin)
         .args(["--theme", "invalid-palette"])
         .output()
-        .expect("spawn rtt-tui with invalid --theme");
+        .expect("spawn rtt with invalid --theme");
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -213,12 +223,12 @@ fn invalid_theme_flag_exits_with_code_one_and_error_line() {
 
 #[test]
 fn u10_invalid_mode_and_missing_play_file_exit_with_code_one() {
-    let bin = env!("CARGO_BIN_EXE_rtt-tui");
+    let bin = env!("CARGO_BIN_EXE_rtt");
 
     let bad_mode = Command::new(bin)
         .args(["--mode", "unsupported"])
         .output()
-        .expect("spawn rtt-tui with invalid --mode");
+        .expect("spawn rtt with invalid --mode");
     assert_eq!(bad_mode.status.code(), Some(1));
     let stderr_mode = String::from_utf8_lossy(&bad_mode.stderr);
     assert!(
@@ -229,7 +239,7 @@ fn u10_invalid_mode_and_missing_play_file_exit_with_code_one() {
     let missing_play = Command::new(bin)
         .args(["play"])
         .output()
-        .expect("spawn rtt-tui with missing play arg");
+        .expect("spawn rtt with missing play arg");
     assert_eq!(missing_play.status.code(), Some(1));
     let stderr_play = String::from_utf8_lossy(&missing_play.stderr);
     assert!(
@@ -1328,52 +1338,4 @@ fn a1_start_gated_loads_zero_history_while_start_loads_existing_history() {
     );
     assert!(tui_recent.exists());
     let _ = fs::remove_dir_all(&tui_dir);
-
-    // 2. Window path (`AssembledRuntime::start`): keeps DEFAULT_HISTORY_LOAD_LIMIT (300) -> loads all 3.
-    let win_dir = unique_temp_dir("a1_win_start");
-    let (_win_old, _win_recent) = seed_history(&win_dir);
-    let (win_sink, win_rx) = TuiSink::channel();
-
-    let (win_rt, win_cmd) = AssembledRuntime::start(
-        AssemblyConfig {
-            data_dir: win_dir.clone(),
-            config: Config {
-                history_enabled: true,
-                history_retention_days: 7,
-                ..Config::default()
-            },
-            startup_notices: Vec::new(),
-            translator: Arc::new(FakeTranslator::new()),
-            reply_suggester: Arc::new(FakeReplySuggester::new()),
-            has_api_key: true,
-            clock: Arc::new(ManualClock::new(now)),
-            utc_offset: UtcOffset::UTC,
-            session_id: Some("a1-win".to_string()),
-        },
-        Box::new(ReplaySource::new(Vec::new(), ReplayMode::Immediate)),
-        Arc::new(win_sink),
-    )
-    .expect("start");
-
-    let mut win_loaded = None;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && win_loaded.is_none() {
-        while let Ok(u) = win_rx.try_recv() {
-            if let UiUpdate::HistoryLoaded(entries) = u {
-                win_loaded = Some(entries);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    win_cmd(UiCommand::Quit);
-    drop(win_cmd);
-    let _ = win_rt.shutdown();
-
-    let win_entries = win_loaded.expect("start must emit HistoryLoaded");
-    assert_eq!(
-        win_entries.len(),
-        3,
-        "A-1: Window AssembledRuntime::start must still load persisted history (limit=300)"
-    );
-    let _ = fs::remove_dir_all(&win_dir);
 }

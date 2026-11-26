@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
 use rtt_core::{
-    CaptionEvent, CaptionSink, CaptionSource, Clock, Config, SourceStatus, StopToken, SystemClock,
+    CaptionEvent, CaptionLocale, CaptionSink, CaptionSource, Clock, Config, SourceStatus,
+    StopToken, SystemClock,
 };
-use rtt_session_core::{MicCaptionsState, MicCaptionsSwitch};
+use rtt_session_core::{CaptionLocaleSwitch, MicCaptionsState, MicCaptionsSwitch};
 
 use crate::controller::{ControllerError, LiveCaptionsController};
 use crate::segmenter::{Segmenter, CLOSE_SETTLE_MS};
@@ -376,12 +377,29 @@ impl MicOptionSync {
     }
 }
 
+/// Returns the Live Captions recognition locale configured on this machine (`lang-plan` 3.4/4.4).
+///
+/// M0 stub: returns `Some(CaptionLocale::EnUs)` until M1 implements registry reading.
+#[must_use]
+pub fn current_caption_locale() -> Option<CaptionLocale> {
+    Some(CaptionLocale::EnUs)
+}
+
+/// Returns Live Captions locales with an installed Windows speech pack (`lang-plan` 3.4/4.4).
+///
+/// M0 stub: returns `vec![CaptionLocale::EnUs]` until M1 implements package discovery.
+#[must_use]
+pub fn installed_caption_locales() -> Vec<CaptionLocale> {
+    vec![CaptionLocale::EnUs]
+}
+
 /// Live Captions [`CaptionSource`] combining window control, UIA reading, and segmentation.
 pub struct LiveCaptionsSource {
     config: LiveCaptionsConfig,
     clock: Arc<dyn Clock>,
     backend_factory: Box<dyn BackendFactory>,
     mic_switch: Option<Arc<MicCaptionsSwitch>>,
+    locale_switch: Option<Arc<CaptionLocaleSwitch>>,
     mic_retry_interval: Duration,
 }
 
@@ -394,6 +412,7 @@ impl LiveCaptionsSource {
             clock: Arc::new(SystemClock),
             backend_factory: Box::new(Win32BackendFactory),
             mic_switch: None,
+            locale_switch: None,
             mic_retry_interval: MIC_RETRY_DELAY,
         }
     }
@@ -416,6 +435,14 @@ impl LiveCaptionsSource {
     #[must_use]
     pub fn with_mic_switch(mut self, switch: Arc<MicCaptionsSwitch>) -> Self {
         self.mic_switch = Some(switch);
+        self
+    }
+
+    /// Attaches a shared [`CaptionLocaleSwitch`] for switching Live Captions' recognition
+    /// language (`lang-plan` 3.4/4.4). Chainable after [`Self::from_config`].
+    #[must_use]
+    pub fn with_locale_switch(mut self, switch: Arc<CaptionLocaleSwitch>) -> Self {
+        self.locale_switch = Some(switch);
         self
     }
 
@@ -443,6 +470,7 @@ impl LiveCaptionsSource {
             clock,
             backend_factory: Box::new(ReadyBackend(backend)),
             mic_switch: None,
+            locale_switch: None,
             mic_retry_interval: MIC_RETRY_DELAY,
         }
     }
@@ -455,6 +483,7 @@ impl CaptionSource for LiveCaptionsSource {
             clock,
             backend_factory,
             mic_switch,
+            locale_switch: _locale_switch,
             mic_retry_interval,
         } = *self;
         let mut backend = backend_factory.create();

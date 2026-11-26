@@ -1,8 +1,8 @@
-//! Command-line argument parsing for `rtt-tui` (docs/session-plan.md U-10, docs/mic-plan.md MU-6).
+//! Command-line argument parsing for `rtt` (docs/session-plan.md U-10, docs/mic-plan.md MU-6).
 //!
 //! Supported invocation forms:
-//! - `rtt-tui [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe]`
-//! - `rtt-tui [--theme ...] [--mode ...] [--mic ...] play <file>`
+//! - `rtt [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe]`
+//! - `rtt [--theme ...] [--mode ...] [--mic ...] play <file>`
 
 use std::path::PathBuf;
 
@@ -10,7 +10,7 @@ use rtt_session_core::{MicMode, WorkMode};
 
 use crate::theme::ThemeChoice;
 
-/// Parsed CLI options for launching `rtt-tui` (U-10, MU-6).
+/// Parsed CLI options for launching `rtt` (U-10, MU-6).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CliArgs {
     /// Requested theme choice (`--theme auto|dark|light|plain`).
@@ -25,9 +25,9 @@ pub struct CliArgs {
     pub play_file: Option<PathBuf>,
 }
 
-const USAGE: &str = "사용법: rtt-tui [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [play <파일>]";
+const USAGE: &str = "사용법: rtt [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [play <파일>]";
 
-/// Parses `rtt-tui` command-line arguments (excluding `argv[0]`).
+/// Parses `rtt` command-line arguments (excluding `argv[0]`).
 pub fn parse_cli_args<I, S>(args: I) -> Result<CliArgs, String>
 where
     I: IntoIterator<Item = S>,

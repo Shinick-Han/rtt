@@ -1,6 +1,6 @@
 # `rtt-tui`
 
-RTT의 터미널 실행 파일(`rtt-tui.exe`)이다. 창 버전(`rtt.exe`)과 같은 엔진(`rtt-runtime`, `rtt-uicommon`, `rtt-captions`, `rtt-llm`, `rtt-pipeline`, `rtt-store`)을 공유하고, 화면만 `ratatui` 터미널 인터페이스로 대체한다.
+RTT의 터미널 실행 파일(`rtt.exe`)이다. 엔진(`rtt-runtime`, `rtt-uicommon`, `rtt-captions`, `rtt-llm`, `rtt-pipeline`, `rtt-store`, `rtt-session`, `rtt-audio`)과 `ratatui` 터미널 인터페이스를 결합한다.
 
 ## 실행 방법
 
@@ -17,9 +17,9 @@ cargo run -p rtt-tui --release -- --theme auto
   - `dark` / `light`: 배경색을 칠하지 않고 회색 단계(`Color::Rgb`, `DIM` 미사용)로 위계를 표현하며 오류 문구에만 빨강을 쓴다.
   - `plain`: 터미널 기본 전경·배경색에 `BOLD`/`DIM`과 오류 ANSI 빨강만 사용한다.
   - `NO_COLOR` 환경변수가 비어 있지 않게 설정되어 있으면 `--theme` 인자와 무관하게 항상 `plain`으로 동작한다.
-- 창 버전(`rtt.exe`)과 같은 단일 실행 잠금(`Local\RTT_SingleInstance_Mutex_v1`)을 공유한다. 이미 RTT가 실행 중이면 터미널 화면에 들어가지 않고 stderr에 `RTT가 이미 실행 중입니다.`를 출력한 뒤 종료 코드 1로 종료한다.
+- 단일 실행 잠금(`Local\RTT_SingleInstance_Mutex_v1`)을 사용한다. 이미 RTT가 실행 중이면 터미널 화면에 들어가지 않고 stderr에 `RTT가 이미 실행 중입니다.`를 출력한 뒤 종료 코드 1로 종료한다.
 - 표준 출력이 터미널(TTY)이 아닌 경우(파이프·리다이렉션) 화면에 들어가지 않고 한 줄 오류를 출력한 뒤 종료 코드 1로 종료한다.
-- 데이터 폴더(`%LOCALAPPDATA%\RTT` 또는 `RTT_DATA_DIR`), `config.json`, `usage.json`, `history\YYYY-MM-DD.jsonl`, `rtt.log`, `OPENAI_API_KEY` 규칙은 창 버전과 같다.
+- 데이터 폴더(`%LOCALAPPDATA%\RTT` 또는 `RTT_DATA_DIR`), `config.json`, `usage.json`, `history\YYYY-MM-DD.jsonl`, `rtt.log`, `OPENAI_API_KEY`를 사용한다.
 
 ### 오프라인 시연 예제 (`tui-demo`)
 
@@ -51,11 +51,11 @@ cargo run -p rtt-tui --release --example tui-demo -- --exit-after-ms 60000
 
 마우스 캡처는 켜지 않으므로 터미널 고유의 드래그 선택·복사를 그대로 사용할 수 있다.
 
-## 창 버전(`rtt`)과 다른 점
+## 화면 구성 특징
 
-- **화면 도구**: Slint 창 대신 `ratatui` 터미널 대체 화면을 사용한다. `always_on_top`과 `window.json`은 사용하지 않는다.
+- **화면 도구**: `ratatui` 터미널 대체 화면을 사용한다.
 - **시각 표현과 여백**: 배경색을 칠하지 않고 5개 역할(`primary`, `body`, `muted`, `rule`, `danger`) 기반 테마(`dark`/`light`/`plain`)로 회색 단계 위계를 만든다. 테두리·상자·이모지·아이콘·제목 장식을 쓰지 않고 답변 영역 위 가로줄(`─`) 한 줄만 표시하며, 화면 좌우 1칸씩 여백을 둔다(오른쪽 1칸은 기록 스크롤바 자리).
-- **단일 실행 충돌 처리**: 창 버전은 기존 창을 앞으로 가져오고 종료 코드 0으로 끝나지만, `rtt-tui`는 stderr에 `RTT가 이미 실행 중입니다.`를 쓰고 종료 코드 1로 끝난다.
+- **단일 실행 충돌 처리**: 이미 실행 중이면 stderr에 `RTT가 이미 실행 중입니다.`를 쓰고 종료 코드 1로 끝난다.
 - **답변 생성 중 표시**: 버튼이 없으므로 하단 오른쪽 키 안내 자리에 1칸 점자 스피너(`BRAILLE_SIX`, `muted`)와 함께 `추천 중 · q 종료`를 표시한다. 생성 중일 때만 약 100ms 간격으로 스피너를 갱신하며, 평상시에는 주기적 다시 그리기를 하지 않는다.
 - **기록 영역 스크롤바**: 기록 영역 오른쪽 1칸을 항상 비워 두어(글 줄바꿈 폭 = 전체 폭 - 2) 스크롤 시 재줄바꿈이 생기지 않게 한다. 위로 올려 자동 따라가기가 꺼졌고 내용이 화면보다 길 때만 세로선 thumb(`│`, `rule`)를 표시하고, `End`로 따라가기에 복귀하면 사라진다.
 - **현재 문장 렌더러 분리**: 최신 문장 그리기는 `CurrentSentenceRenderer` trait(`BoldCurrentRenderer` 기본 구현)으로 분리되어 있어, 배치·스크롤 코드를 바꾸지 않고 다른 렌더러로 교체할 수 있다.

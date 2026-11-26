@@ -3,11 +3,8 @@
 use rtt_core::{EntryState, LogEntry, ReplyState, SourceStatus, Speaker, StatsSnapshot, Timestamp};
 use time::{OffsetDateTime, UtcOffset};
 
-/// Translation placeholder for `Failed` entries (R4-B spec: `12.5px / t3`).
+/// Translation placeholder for `Failed` entries.
 pub const FAILED_TRANSLATION_TEXT: &str = "번역 실패";
-
-/// Default primary button label in listening state (R4-B spec: no hotkey hint in button).
-pub const REPLY_BUTTON_TEXT: &str = "답변 추천";
 
 /// Single-line fallback alert when global hotkey registration fails.
 pub const HOTKEY_FAILED_TEXT: &str = "단축키 등록 실패";
@@ -31,26 +28,26 @@ pub enum RowStateKind {
 pub struct FormattedRow {
     /// Local wall-clock time as `HH:MM:SS` (retained on struct for compatibility; not shown in R4-B).
     pub timestamp: String,
-    /// Original English caption text.
+    /// Original caption text.
     pub source: String,
-    /// Displayed Korean translation (`""` if not yet translated, `"번역 실패"` if failed).
+    /// Displayed translation (`""` if not yet translated, `"번역 실패"` if failed).
     pub translation: String,
     /// Visual state category for styling.
     pub state_kind: RowStateKind,
-    /// Optional speaker attribution copied from `LogEntry.speaker` (`None` when off or desktop app).
+    /// Optional speaker attribution copied from `LogEntry.speaker` (`None` when off).
     pub speaker: Option<Speaker>,
 }
 
-/// Formatted view model for the R4-B reply dock.
+/// Formatted view model for the reply dock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormattedReply {
-    /// Listening state: reply list hidden, primary `"답변 추천"` button shown.
+    /// Listening state: reply list hidden.
     Idle,
-    /// Generating state: reply list hidden, disabled `"추천 중…"` button shown.
+    /// Generating state: reply list hidden while streaming.
     Generating,
-    /// Structured parsed reply set: 3 `(en, ko)` pairs above `"닫기"` + `"다시 추천"`.
+    /// Structured parsed reply set: `(reply_text, gloss)` pairs.
     Structured {
-        /// Reply pairs `(english, korean)`.
+        /// Reply pairs `(text, gloss)`.
         replies: Vec<(String, String)>,
     },
     /// Unparsed raw model text (`ReplyState::Done(None)`): up to 3 wrapped lines in `t2`.
@@ -115,13 +112,7 @@ pub fn format_entry(entry: &LogEntry, offset: UtcOffset) -> FormattedRow {
     }
 }
 
-/// Formats the R4-B primary reply button label (`"답변 추천"`).
-#[must_use]
-pub fn format_reply_button(_hotkey: &str) -> String {
-    REPLY_BUTTON_TEXT.to_string()
-}
-
-/// Formats today's cost in the R4-B bottom-left format (e.g. `"오늘 $0.05"`).
+/// Formats today's cost in the bottom-left format (e.g. `"오늘 $0.05"`).
 #[must_use]
 pub fn format_cost_line(stats: &StatsSnapshot) -> String {
     format!("오늘 ${:.2}", stats.today_usd)
@@ -168,7 +159,7 @@ pub fn format_reply_state(state: &ReplyState) -> FormattedReply {
                 replies: parsed
                     .replies
                     .iter()
-                    .map(|pair| (pair.en.clone(), pair.ko.clone()))
+                    .map(|pair| (pair.text.clone(), pair.gloss.clone().unwrap_or_default()))
                     .collect(),
             },
             None => FormattedReply::Raw {
@@ -204,6 +195,7 @@ mod tests {
             translation: None,
             state: EntryState::Open,
             speaker: None,
+            lang: None,
         };
 
         // Untranslated open entry omits Korean text so only English renders.
@@ -306,11 +298,11 @@ mod tests {
         let parsed = ReplyOutput {
             raw: "raw".to_string(),
             parsed: Some(ReplySet {
-                target_en: "Did you hear that?".to_string(),
-                target_ko: "방금 그거 들었어?".to_string(),
+                target_text: "Did you hear that?".to_string(),
+                target_gloss: Some("방금 그거 들었어?".to_string()),
                 replies: vec![ReplyPair {
-                    en: "Yeah, loud and clear.".to_string(),
-                    ko: "응, 잘 들렸어.".to_string(),
+                    text: "Yeah, loud and clear.".to_string(),
+                    gloss: Some("응, 잘 들렸어.".to_string()),
                 }],
             }),
             usage: Usage::default(),
@@ -345,11 +337,5 @@ mod tests {
                 message: "오류: 최근 자막이 없습니다.".to_string(),
             }
         );
-    }
-
-    #[test]
-    fn formats_button_without_hotkey_hint() {
-        assert_eq!(format_reply_button("ctrl+alt+r"), "답변 추천");
-        assert_eq!(format_reply_button(""), "답변 추천");
     }
 }

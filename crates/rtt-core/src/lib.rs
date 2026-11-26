@@ -8,6 +8,7 @@ pub mod captions;
 pub mod clock;
 pub mod config;
 pub mod cost;
+pub mod lang;
 pub mod llm;
 pub mod ui;
 
@@ -22,6 +23,7 @@ pub use captions::{CaptionEvent, CaptionSink, CaptionSource, Phase, SentenceUpda
 pub use clock::{Clock, SystemClock};
 pub use config::Config;
 pub use cost::{Price, PriceTable};
+pub use lang::{CaptionLocale, FixedLanguages, Lang, LanguageSettings, LanguageView};
 pub use llm::{
     ContextPair, LlmError, ReplyOutput, ReplyPair, ReplyRequest, ReplySet, ReplySuggester,
     TranslateOutput, TranslateRequest, Translator, Usage,
@@ -32,7 +34,7 @@ pub use ui::{
 };
 
 /// Monotonically incremented contract version for `rtt-core`.
-pub const CONTRACT_VERSION: u32 = 3;
+pub const CONTRACT_VERSION: u32 = 4;
 
 /// Identifier of a caption sentence, incrementing from 1 within a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -194,8 +196,8 @@ mod tests {
     }
 
     #[test]
-    fn contract_version_is_three_and_speaker_and_clear_live_roundtrip() {
-        assert_eq!(CONTRACT_VERSION, 3);
+    fn contract_version_is_four_and_speaker_and_clear_live_roundtrip() {
+        assert_eq!(CONTRACT_VERSION, 4);
 
         let clear_cmd = UiCommand::ClearLive {
             keep_from: SentenceId(7),
@@ -222,9 +224,11 @@ mod tests {
             translation: Some("안녕".to_string()),
             state: EntryState::Done,
             speaker: None,
+            lang: None,
         };
         let json_none = serde_json::to_string(&entry_none).unwrap();
         assert!(!json_none.contains("speaker"));
+        assert!(!json_none.contains("lang"));
         assert_eq!(
             serde_json::from_str::<LogEntry>(&json_none).unwrap(),
             entry_none
@@ -240,5 +244,22 @@ mod tests {
             serde_json::from_str::<LogEntry>(&json_me).unwrap(),
             entry_me
         );
+    }
+
+    #[test]
+    fn k2_log_entry_reads_legacy_json_without_lang_and_roundtrips_with_lang() {
+        let legacy_json =
+            r#"{"id":1,"at":100,"source":"hello","translation":"안녕","state":"Done"}"#;
+        let parsed: LogEntry = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.lang, None);
+        assert_eq!(parsed.speaker, None);
+
+        let with_lang = LogEntry {
+            lang: Some(Lang::ZhHans),
+            ..parsed
+        };
+        let json = serde_json::to_string(&with_lang).unwrap();
+        assert!(json.contains("\"lang\":\"zh-Hans\""));
+        assert_eq!(serde_json::from_str::<LogEntry>(&json).unwrap(), with_lang);
     }
 }

@@ -73,6 +73,7 @@ fn entry_upsert_speaker(
         translation: translation.map(ToOwned::to_owned),
         state,
         speaker,
+        lang: None,
     })
 }
 
@@ -750,6 +751,7 @@ fn ms11_scen09_transcript_txt_speaker_prefixes_and_byte_identical_without_speake
             source: "How was your weekend?".to_string(),
             translation: Some("주말 어땠어?".to_string()),
             speaker: Some(Speaker::Them),
+            lang: None,
         },
         TranscriptLine {
             sentence: 2,
@@ -762,6 +764,7 @@ fn ms11_scen09_transcript_txt_speaker_prefixes_and_byte_identical_without_speake
             source: "It was great.".to_string(),
             translation: None,
             speaker: Some(Speaker::Me),
+            lang: None,
         },
         TranscriptLine {
             sentence: 3,
@@ -774,6 +777,7 @@ fn ms11_scen09_transcript_txt_speaker_prefixes_and_byte_identical_without_speake
             source: "Maybe?".to_string(),
             translation: Some("아마도?".to_string()),
             speaker: Some(Speaker::Unknown),
+            lang: None,
         },
         TranscriptLine {
             sentence: 4,
@@ -786,6 +790,7 @@ fn ms11_scen09_transcript_txt_speaker_prefixes_and_byte_identical_without_speake
             source: "Unattributed line.".to_string(),
             translation: None,
             speaker: None,
+            lang: None,
         },
     ];
     let txt_with = format_transcript_txt(&manifest, &with_speakers);
@@ -814,6 +819,7 @@ fn ms11_scen09_transcript_txt_speaker_prefixes_and_byte_identical_without_speake
         source: "Plain English.".to_string(),
         translation: Some("일반 번역.".to_string()),
         speaker: None,
+        lang: None,
     }];
     let txt_plain = format_transcript_txt(&manifest, &without_speakers);
     assert_eq!(txt_plain, "[00:00:05] Plain English.\n일반 번역.\n");

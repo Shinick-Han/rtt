@@ -5,10 +5,11 @@
 
 use std::path::PathBuf;
 
-use rtt_core::{EntryState, Speaker, Timestamp, UiUpdate};
+use rtt_core::{CaptionLocale, EntryState, Lang, Speaker, Timestamp, UiUpdate};
 use rtt_session_core::{
-    AudioPos, Level, MicCaptionsState, MicMode, PlayerStatus, RecordingStatus, SessionBackend,
-    SessionCommand, SessionId, SessionSummary, SessionUpdate, TranscriptLine, WorkMode,
+    AudioPos, CaptionLocaleState, LanguageStatus, Level, MicCaptionsState, MicMode, PlayerStatus,
+    RecordingStatus, SessionBackend, SessionCommand, SessionId, SessionSummary, SessionUpdate,
+    TranscriptLine, WorkMode,
 };
 
 /// Default simulated time step advanced on each [`SessionBackend::tick`] call (4 Hz = 250ms).
@@ -96,6 +97,7 @@ impl FakeSessionBackend {
                     "모두 환영합니다, 오늘 터미널 마일스톤을 함께 점검해 보죠.".to_string(),
                 ),
                 speaker: None,
+                lang: None,
             },
             TranscriptLine {
                 sentence: 2,
@@ -111,6 +113,7 @@ impl FakeSessionBackend {
                     "녹음과 재생이 이제 단일 스레드 세션 상태를 공유합니다.".to_string(),
                 ),
                 speaker: None,
+                lang: None,
             },
             TranscriptLine {
                 sentence: 3,
@@ -127,6 +130,7 @@ impl FakeSessionBackend {
                         .to_string(),
                 ),
                 speaker: None,
+                lang: None,
             },
             TranscriptLine {
                 sentence: 4,
@@ -142,6 +146,7 @@ impl FakeSessionBackend {
                     "F3으로 번역, 전사, 녹음만 모드를 바로 전환할 수 있습니다.".to_string(),
                 ),
                 speaker: None,
+                lang: None,
             },
             TranscriptLine {
                 sentence: 5,
@@ -156,6 +161,7 @@ impl FakeSessionBackend {
                     "이 시연의 모든 기능은 네트워크 호출 없이 오프라인으로 동작합니다.".to_string(),
                 ),
                 speaker: None,
+                lang: None,
             },
         ];
 
@@ -243,6 +249,7 @@ impl FakeSessionBackend {
                 source: "Hey, welcome back to the stream. How was your weekend?".to_string(),
                 translation: Some("안녕, 방송에 다시 온 걸 환영해. 주말은 어땠어?".to_string()),
                 speaker: Some(Speaker::Them),
+                lang: None,
             },
             TranscriptLine {
                 sentence: 2,
@@ -255,6 +262,7 @@ impl FakeSessionBackend {
                 source: "It was pretty good. I finally finished that new game.".to_string(),
                 translation: None,
                 speaker: Some(Speaker::Me),
+                lang: None,
             },
             TranscriptLine {
                 sentence: 3,
@@ -268,6 +276,7 @@ impl FakeSessionBackend {
                     .to_string(),
                 translation: Some("엔딩이 좀 호불호가 갈린다던데, 너는 어땠어?".to_string()),
                 speaker: Some(Speaker::Unknown),
+                lang: None,
             },
             TranscriptLine {
                 sentence: 4,
@@ -280,6 +289,7 @@ impl FakeSessionBackend {
                 source: "Too easy? I died like ten times on that boss.".to_string(),
                 translation: Some("너무 쉽다고? 난 그 보스에서 열 번은 죽었는데.".to_string()),
                 speaker: Some(Speaker::Them),
+                lang: None,
             },
             TranscriptLine {
                 sentence: 5,
@@ -292,6 +302,7 @@ impl FakeSessionBackend {
                 source: "Maybe you just need a better build.".to_string(),
                 translation: None,
                 speaker: Some(Speaker::Me),
+                lang: None,
             },
         ];
 
@@ -522,6 +533,7 @@ impl SessionBackend for FakeSessionBackend {
                 let next = self.mic_mode.next();
                 self.apply_mic_mode(next)
             }
+            SessionCommand::SetCaptionLocale(_) | SessionCommand::SetTarget(_) => Vec::new(),
             SessionCommand::ToggleRecording => {
                 if self.player.is_some() {
                     return vec![SessionUpdate::Notice(
@@ -818,6 +830,7 @@ impl SessionBackend for FakeSessionBackend {
                 None
             },
             speaker: entry.speaker,
+            lang: entry.lang,
         };
 
         if let Some(session) = self
@@ -886,6 +899,11 @@ impl SessionBackend for FakeSessionBackend {
         vec![
             SessionUpdate::Mode(self.mode),
             self.mic_update(),
+            SessionUpdate::Languages(LanguageStatus {
+                caption: CaptionLocaleState::Set(CaptionLocale::EnUs),
+                installed: vec![CaptionLocale::EnUs],
+                target: Lang::Ko,
+            }),
             SessionUpdate::Recording(self.recording_status()),
             SessionUpdate::List(self.summaries()),
             SessionUpdate::Player(self.player_status()),
@@ -988,6 +1006,7 @@ mod tests {
             translation: Some("외부 클립 문장.".to_string()),
             state: EntryState::Done,
             speaker: None,
+            lang: None,
         }));
         assert!(up
             .iter()

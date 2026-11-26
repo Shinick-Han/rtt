@@ -333,30 +333,30 @@ fn default_reply_action(req: &ReplyRequest, delay: Duration) -> FakeReplyAction 
         .last()
         .cloned()
         .unwrap_or_else(|| "Hello.".to_string());
-    let target_ko = format!("[ko] {target}");
+    let target_gloss = format!("[ko] {target}");
     let replies = vec![
         ReplyPair {
-            en: "Sounds good!".to_string(),
-            ko: "좋아!".to_string(),
+            text: "Sounds good!".to_string(),
+            gloss: Some("좋아!".to_string()),
         },
         ReplyPair {
-            en: "Yeah, totally.".to_string(),
-            ko: "응, 완전.".to_string(),
+            text: "Yeah, totally.".to_string(),
+            gloss: Some("응, 완전.".to_string()),
         },
         ReplyPair {
-            en: "Wait, really?".to_string(),
-            ko: "잠깐, 진짜?".to_string(),
+            text: "Wait, really?".to_string(),
+            gloss: Some("잠깐, 진짜?".to_string()),
         },
     ];
     let chunks = vec![
-        format!("▶ {target}\n{target_ko}\n"),
+        format!("▶ {target}\n{target_gloss}\n"),
         "Sounds good!\n좋아!\n".to_string(),
         "Yeah, totally.\n응, 완전.\n".to_string(),
         "Wait, really?\n잠깐, 진짜?".to_string(),
     ];
     let parsed = ReplySet {
-        target_en: target,
-        target_ko,
+        target_text: target,
+        target_gloss: Some(target_gloss),
         replies,
     };
     FakeReplyAction::ok_chunks(
@@ -419,7 +419,7 @@ impl ReplySuggester for FakeReplySuggester {
 mod tests {
     use std::sync::Arc;
 
-    use rtt_core::{ContextPair, SentenceId};
+    use rtt_core::{ContextPair, Lang, SentenceId};
 
     use super::*;
 
@@ -431,6 +431,8 @@ mod tests {
                 source: "Prev.".to_string(),
                 translation: "이전.".to_string(),
             }],
+            source: Some(Lang::En),
+            target: Lang::Ko,
         }
     }
 
@@ -509,6 +511,8 @@ mod tests {
         let mut deltas = Vec::new();
         let reply_req = ReplyRequest {
             lines: vec!["That was awesome!".to_string()],
+            conversation: Some(Lang::En),
+            gloss: Lang::Ko,
         };
         let out = fake
             .suggest(
@@ -546,6 +550,8 @@ mod tests {
             fake_worker.suggest(
                 &ReplyRequest {
                     lines: vec!["hi".to_string()],
+                    conversation: Some(Lang::En),
+                    gloss: Lang::Ko,
                 },
                 &mut |_| {},
                 &cancel2_worker,

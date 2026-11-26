@@ -1,4 +1,4 @@
-//! Runtime loop, thread spawners, synchronous test driver, and public handle for `rtt-app`.
+//! Runtime loop, thread spawners, synchronous test driver, and public handle for `rtt`.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -7,8 +7,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rtt_core::{
-    CaptionEvent, CaptionSink, Clock, Config, ReplySuggester, StopToken, SystemClock, Translator,
-    UiCommand, UiCommandSink, UiSink,
+    CaptionEvent, CaptionSink, Clock, Config, FixedLanguages, LanguageSettings, LanguageView,
+    ReplySuggester, StopToken, SystemClock, Translator, UiCommand, UiCommandSink, UiSink,
 };
 use rtt_store::{local_utc_offset, DataStore, UtcOffset};
 
@@ -204,7 +204,7 @@ impl WorkerSpawner for ManualSpawner {
     }
 }
 
-/// Components assembled by `rtt-app` (or tests) to construct and run a pipeline.
+/// Components assembled by `rtt-runtime` (or tests) to construct and run a pipeline.
 pub struct PipelineDeps {
     /// Loaded application configuration.
     pub config: Config,
@@ -214,7 +214,7 @@ pub struct PipelineDeps {
     pub translator: Arc<dyn Translator>,
     /// Streaming reply suggestion provider (`rtt-llm` or fake).
     pub reply_suggester: Arc<dyn ReplySuggester>,
-    /// Non-blocking UI update sink (`rtt-ui` or recording sink).
+    /// Non-blocking UI update sink (`rtt-tui` or recording sink).
     pub ui: Arc<dyn UiSink>,
     /// Clock used for scheduling, cost metering, and midnight rollover.
     pub clock: Arc<dyn Clock>,
@@ -228,11 +228,13 @@ pub struct PipelineDeps {
     pub startup_notices: Vec<String>,
     /// Number of recent history entries pushed via `UiUpdate::HistoryLoaded` (T4.6).
     pub history_load_limit: usize,
+    /// Read side of the active caption/translation languages (`lang-plan` 3.4).
+    pub languages: Arc<dyn LanguageView>,
 }
 
 impl PipelineDeps {
     /// Builds [`PipelineDeps`] with production defaults (`SystemClock`, local UTC offset,
-    /// `has_api_key = true`, `history_load_limit = 300`).
+    /// `has_api_key = true`, `history_load_limit = 300`, English -> Korean languages).
     #[must_use]
     pub fn production(
         config: Config,
@@ -255,6 +257,7 @@ impl PipelineDeps {
             has_api_key: true,
             startup_notices: Vec::new(),
             history_load_limit: DEFAULT_HISTORY_LOAD_LIMIT,
+            languages: Arc::new(FixedLanguages(LanguageSettings::default())),
         }
     }
 
@@ -276,6 +279,13 @@ impl PipelineDeps {
     #[must_use]
     pub fn with_utc_offset(mut self, offset: UtcOffset) -> Self {
         self.utc_offset = offset;
+        self
+    }
+
+    /// Overrides the [`LanguageView`] used when building translation and reply requests.
+    #[must_use]
+    pub fn with_languages(mut self, languages: Arc<dyn LanguageView>) -> Self {
+        self.languages = languages;
         self
     }
 
@@ -390,7 +400,8 @@ pub fn spawn_pipeline_with_speaker(
         deps.startup_notices,
     )
     .with_history_load_limit(deps.history_load_limit)
-    .with_translation_switch(translation_switch);
+    .with_translation_switch(translation_switch)
+    .with_languages(deps.languages);
     if let Some(attr) = speaker_attribution {
         engine = engine.with_speaker_attribution(attr);
     }
@@ -485,7 +496,8 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
             deps.startup_notices,
         )
         .with_history_load_limit(deps.history_load_limit)
-        .with_translation_switch(translation_switch);
+        .with_translation_switch(translation_switch)
+        .with_languages(deps.languages);
         if let Some(attr) = speaker_attribution {
             engine = engine.with_speaker_attribution(attr);
         }

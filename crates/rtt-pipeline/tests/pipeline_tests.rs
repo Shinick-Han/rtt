@@ -94,6 +94,9 @@ fn make_deps(
         has_api_key: true,
         startup_notices: Vec::new(),
         history_load_limit: 300,
+        languages: Arc::new(rtt_core::FixedLanguages(
+            rtt_core::LanguageSettings::default(),
+        )),
     }
 }
 
@@ -1097,6 +1100,9 @@ fn r4_reply_deltas_throttled_to_at_most_once_per_100ms() {
         has_api_key: true,
         startup_notices: Vec::new(),
         history_load_limit: 300,
+        languages: Arc::new(rtt_core::FixedLanguages(
+            rtt_core::LanguageSettings::default(),
+        )),
     };
 
     // Use ManualSpawner so deltas are emitted into inbox as clock advances, then processed individually!
@@ -1194,6 +1200,9 @@ fn r5_reply_runs_on_separate_thread_without_blocking_translation() {
         has_api_key: true,
         startup_notices: Vec::new(),
         history_load_limit: 300,
+        languages: Arc::new(rtt_core::FixedLanguages(
+            rtt_core::LanguageSettings::default(),
+        )),
     };
 
     let handle = spawn_pipeline(deps).expect("spawn pipeline");

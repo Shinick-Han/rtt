@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "rtt-tui"
+name = "rtt"
 path = "src/main.rs"
 
 [dependencies]

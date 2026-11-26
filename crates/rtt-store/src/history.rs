@@ -175,6 +175,7 @@ pub fn load_recent_history(data_dir: &Path, limit: usize) -> HistoryLoadResult {
                 translation,
                 state: EntryState::Done,
                 speaker: row.speaker,
+                lang: None,
             }
         })
         .collect();

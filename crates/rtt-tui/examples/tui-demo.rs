@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Offline interactive demo for `rtt-tui` (docs/tui-plan.md 3.8, docs/mic-plan.md MU-9).
+//! Offline interactive demo for `rtt` (docs/tui-plan.md 3.8, docs/mic-plan.md MU-9).
 //!
 //! Runs without Live Captions, microphone, speaker, network access, or data directory writes.
 //! Supports `--theme auto|dark|light|plain`, `--mic off|record|transcribe` (default `transcribe`
@@ -102,6 +102,7 @@ fn initial_dialogue_entries(base_ms: i64) -> Vec<LogEntry> {
             translation: Some("안녕, 방송에 다시 온 걸 환영해. 주말은 어땠어?".to_string()),
             state: EntryState::Done,
             speaker: Some(Speaker::Them),
+            lang: None,
         },
         LogEntry {
             id: SentenceId(2),
@@ -110,6 +111,7 @@ fn initial_dialogue_entries(base_ms: i64) -> Vec<LogEntry> {
             translation: None,
             state: EntryState::Done,
             speaker: Some(Speaker::Me),
+            lang: None,
         },
         LogEntry {
             id: SentenceId(3),
@@ -118,6 +120,7 @@ fn initial_dialogue_entries(base_ms: i64) -> Vec<LogEntry> {
             translation: Some("엔딩이 좀 호불호가 갈린다던데, 너는 어땠어?".to_string()),
             state: EntryState::Done,
             speaker: Some(Speaker::Unknown),
+            lang: None,
         },
         LogEntry {
             id: SentenceId(4),
@@ -126,6 +129,7 @@ fn initial_dialogue_entries(base_ms: i64) -> Vec<LogEntry> {
             translation: Some("너무 쉽다고? 난 그 보스에서 열 번은 죽었는데.".to_string()),
             state: EntryState::Done,
             speaker: Some(Speaker::Them),
+            lang: None,
         },
         LogEntry {
             id: SentenceId(5),
@@ -134,6 +138,7 @@ fn initial_dialogue_entries(base_ms: i64) -> Vec<LogEntry> {
             translation: None,
             state: EntryState::Done,
             speaker: Some(Speaker::Me),
+            lang: None,
         },
     ]
 }
@@ -147,6 +152,7 @@ fn initial_classic_entries(base_ms: i64) -> Vec<LogEntry> {
             translation: Some("안녕하세요, 시연에 참여해 주셔서 감사합니다.".to_string()),
             state: EntryState::Done,
             speaker: None,
+            lang: None,
         },
         LogEntry {
             id: SentenceId(2),
@@ -157,6 +163,7 @@ fn initial_classic_entries(base_ms: i64) -> Vec<LogEntry> {
             ),
             state: EntryState::Done,
             speaker: None,
+            lang: None,
         },
         LogEntry {
             id: SentenceId(3),
@@ -165,6 +172,7 @@ fn initial_classic_entries(base_ms: i64) -> Vec<LogEntry> {
             translation: Some("네트워크 호출이나 라이브 캡션 창은 사용하지 않습니다.".to_string()),
             state: EntryState::Done,
             speaker: None,
+            lang: None,
         },
     ]
 }
@@ -173,20 +181,20 @@ fn synthetic_replies() -> ReplyOutput {
     ReplyOutput {
         raw: "raw".to_string(),
         parsed: Some(ReplySet {
-            target_en: "Too easy? I died like ten times on that boss.".to_string(),
-            target_ko: "너무 쉽다고? 난 그 보스에서 열 번은 죽었는데.".to_string(),
+            target_text: "Too easy? I died like ten times on that boss.".to_string(),
+            target_gloss: Some("너무 쉽다고? 난 그 보스에서 열 번은 죽었는데.".to_string()),
             replies: vec![
                 ReplyPair {
-                    en: "Try upgrading your shield before phase two.".to_string(),
-                    ko: "2페이즈 들어가기 전에 방패부터 강화해 봐.".to_string(),
+                    text: "Try upgrading your shield before phase two.".to_string(),
+                    gloss: Some("2페이즈 들어가기 전에 방패부터 강화해 봐.".to_string()),
                 },
                 ReplyPair {
-                    en: "Happy to co-op if you want to run it again tonight.".to_string(),
-                    ko: "오늘 밤에 다시 도전할 거면 같이 해 줄 수 있어.".to_string(),
+                    text: "Happy to co-op if you want to run it again tonight.".to_string(),
+                    gloss: Some("오늘 밤에 다시 도전할 거면 같이 해 줄 수 있어.".to_string()),
                 },
                 ReplyPair {
-                    en: "Honestly that boss caught me off guard the first time too.".to_string(),
-                    ko: "솔직히 나도 처음엔 그 보스한테 꽤 당황했어.".to_string(),
+                    text: "Honestly that boss caught me off guard the first time too.".to_string(),
+                    gloss: Some("솔직히 나도 처음엔 그 보스한테 꽤 당황했어.".to_string()),
                 },
             ],
         }),
@@ -392,6 +400,7 @@ fn main() -> ExitCode {
                 translation: None,
                 state: EntryState::Open,
                 speaker: step.speaker,
+                lang: None,
             }));
             if !sleep_interruptible(&feed_stop, 800) {
                 break;
@@ -405,6 +414,7 @@ fn main() -> ExitCode {
                     translation: Some(step.ko_partial.to_string()),
                     state: EntryState::Translating,
                     speaker: step.speaker,
+                    lang: None,
                 }));
                 if !sleep_interruptible(&feed_stop, 900) {
                     break;
@@ -431,6 +441,7 @@ fn main() -> ExitCode {
                 translation: final_ko,
                 state: final_state,
                 speaker: step.speaker,
+                lang: None,
             }));
             feed_sink.send(UiUpdate::Stats(stats.clone()));
 
