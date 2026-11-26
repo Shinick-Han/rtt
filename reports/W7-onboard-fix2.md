@@ -85,3 +85,13 @@
 
 - **미검증**: `0.3.1`의 실제 npm 레지스트리 공개 및 공개 후 레지스트리에서 직접 받는 `npm i -g @bitefoundry/rtt@0.3.1`, `@bitefoundry/rtt-win32-x64` deprecate 표시 (10.3 오케스트레이터 범위).
 - **미검증**: 다른 PC 또는 신규 Windows 사용자 계정에서의 TTY 실기 실행 (P-O1 범위).
+
+---
+
+## 6. FIX2b 후속 수정 (`scripts/npm-smoke.ps1` Windows bsdtar 명시 호출)
+
+- **원인**: Git Bash 부모 프로세스(`PATH`에 `/usr/bin/tar` 우선)에서 실행 시 Check 4의 `tar -xzOf`가 GNU tar로 해석되어 `C:\...` 경로를 원격 호스트로 오인하고 실패(`exit=2`).
+- **수정**: `scripts/npm-smoke.ps1` Check 4에서 `(Join-Path $env:SystemRoot 'System32\tar.exe')`를 명시적으로 호출하고 파일이 없으면 명확한 오류를 던지도록 변경(그 외 변경 없음).
+- **검증**:
+  - PowerShell 7 (`.\scripts\npm-smoke.ps1`) → `NPM SMOKE TEST PASSED` (S-5 ①~⑤ 전부 통과)
+  - Git for Windows Bash (`& 'C:\Program Files\Git\bin\bash.exe' -lc 'which tar; powershell -NoProfile -ExecutionPolicy Bypass -File scripts/npm-smoke.ps1'`, `which tar` = `/usr/bin/tar`) → `NPM SMOKE TEST PASSED` (exit 0, S-5 ①~⑤ 전부 통과)

@@ -146,9 +146,13 @@ try {
     Write-Host "  [PASS 3/5] rtt.cmd & rtt.ps1 --version => '$cmdNoNode' / '$ps1NoNode' (with and without Node on PATH)" -ForegroundColor Green
 
     # Check 4: Tarball package.json has no install scripts and no optionalDependencies
-    $tarPkgRaw = (& tar -xzOf $rootTarball package/package.json | Out-String)
+    $windowsTar = Join-Path $env:SystemRoot 'System32\tar.exe'
+    if (-not (Test-Path -LiteralPath $windowsTar -PathType Leaf)) {
+        throw "Windows bsdtar not found at '$windowsTar'; cannot inspect packed tarball."
+    }
+    $tarPkgRaw = (& $windowsTar -xzOf $rootTarball package/package.json | Out-String)
     if ($LASTEXITCODE -ne 0 -or -not $tarPkgRaw) {
-        throw "Failed to read package/package.json from tarball (exit=$LASTEXITCODE)"
+        throw "Failed to read package/package.json from tarball using '$windowsTar' (exit=$LASTEXITCODE)"
     }
     $tarPkg = $tarPkgRaw | ConvertFrom-Json
     if ($null -ne $tarPkg.optionalDependencies) {
