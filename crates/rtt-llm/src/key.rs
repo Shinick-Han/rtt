@@ -33,6 +33,15 @@ impl ApiKey {
         }
     }
 
+    /// Returns the raw key so a `KeyStore` implementation can persist it.
+    ///
+    /// Use only to hand the key to secure storage; never log, print or format
+    /// the returned value (K-2).
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.secret
+    }
+
     /// Returns the last 4 characters, or `"****"` when shorter than 8 characters.
     #[must_use]
     pub fn last4(&self) -> String {

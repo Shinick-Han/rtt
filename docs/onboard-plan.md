@@ -181,7 +181,11 @@ pub struct KeyStoreError(pub String);
 /// In-memory store for tests.
 pub struct MemoryKeyStore { /* Mutex<Option<StoredKey>> */ }
 
-impl ApiKey { pub fn from_secret(s: &SecretText) -> ApiKey; }
+impl ApiKey {
+    pub fn from_secret(s: &SecretText) -> ApiKey;
+    /// For KeyStore implementations only (writing the key to secure storage). Never log it (K-2).
+    pub fn expose(&self) -> &str;
+}
 
 /// Key resolution order (C-9).
 pub struct ResolvedKey { pub key: Option<ApiKey>, pub origin: Option<KeyOrigin>, pub notices: Vec<String> }
