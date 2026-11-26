@@ -26,14 +26,20 @@ export function readCargoVersion(rootDir = DEFAULT_ROOT) {
   return version[1];
 }
 
+function normalizeLf(text) {
+  return text.replace(/\r\n/g, '\n');
+}
+
 function readJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
 function writeJson(file, data) {
-  const next = `${JSON.stringify(data, null, 2)}\n`;
+  const nextLf = `${JSON.stringify(data, null, 2)}\n`;
   const current = fs.readFileSync(file, 'utf8');
-  if (current === next) return false;
+  if (normalizeLf(current) === nextLf) return false;
+  const eol = current.includes('\r\n') ? '\r\n' : '\n';
+  const next = eol === '\n' ? nextLf : nextLf.replace(/\n/g, eol);
   fs.writeFileSync(file, next);
   return true;
 }
@@ -77,7 +83,7 @@ export function syncVersions({ rootDir = DEFAULT_ROOT, check = false } = {}) {
 
     if (check) {
       const serialized = `${JSON.stringify(data, null, 2)}\n`;
-      if (fs.readFileSync(file, 'utf8') !== serialized) {
+      if (normalizeLf(fs.readFileSync(file, 'utf8')) !== serialized) {
         outOfDate.push(path.relative(rootDir, file));
         changed += 1;
       }

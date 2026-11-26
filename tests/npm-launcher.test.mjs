@@ -216,3 +216,35 @@ test('N-T2: sync-version --check passes on repo and fails on mismatched manifest
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('N-T2: sync-version --check accepts CRLF manifests and preserves CRLF when writing', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rtt-sync-version-crlf-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'npm', 'rtt-win32-x64'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, 'Cargo.toml'),
+      '[workspace]\r\nmembers = []\r\n\r\n[workspace.package]\r\nversion = "0.3.0"\r\n',
+    );
+    const rootOkCrlf = `${JSON.stringify({ name: '@bitefoundry/rtt', version: '0.3.0', optionalDependencies: { '@bitefoundry/rtt-win32-x64': '0.3.0' } }, null, 2)}\n`.replace(/\n/g, '\r\n');
+    const platOkCrlf = `${JSON.stringify({ name: '@bitefoundry/rtt-win32-x64', version: '0.3.0' }, null, 2)}\n`.replace(/\n/g, '\r\n');
+    fs.writeFileSync(path.join(tmp, 'package.json'), rootOkCrlf);
+    fs.writeFileSync(path.join(tmp, 'npm', 'rtt-win32-x64', 'package.json'), platOkCrlf);
+
+    const okRes = syncVersions({ rootDir: tmp, check: true });
+    assert.equal(okRes.version, '0.3.0');
+    assert.equal(okRes.changed, 0);
+    assert.deepEqual(okRes.outOfDate, []);
+
+    // Writing an outdated CRLF manifest preserves CRLF line endings.
+    const rootOldCrlf = `${JSON.stringify({ name: '@bitefoundry/rtt', version: '0.2.0', optionalDependencies: { '@bitefoundry/rtt-win32-x64': '0.2.0' } }, null, 2)}\n`.replace(/\n/g, '\r\n');
+    fs.writeFileSync(path.join(tmp, 'package.json'), rootOldCrlf);
+    const writeRes = syncVersions({ rootDir: tmp, check: false });
+    assert.equal(writeRes.changed, 1);
+    const written = fs.readFileSync(path.join(tmp, 'package.json'), 'utf8');
+    assert.ok(written.includes('\r\n'), 'expected CRLF line endings to be preserved');
+    assert.equal(written, rootOkCrlf);
+    assert.equal(syncVersions({ rootDir: tmp, check: true }).changed, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
