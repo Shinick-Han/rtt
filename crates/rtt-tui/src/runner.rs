@@ -541,6 +541,16 @@ pub fn run_tui_loop_with_backend(
                                         dirty = true;
                                     }
                                 }
+                                TuiAction::CommandAndSession(cmd, session_cmd) => {
+                                    if cmd == UiCommand::Quit {
+                                        should_quit = true;
+                                    }
+                                    on_command(cmd);
+                                    let updates = backend.handle(session_cmd);
+                                    if state.apply_session_updates(updates) {
+                                        dirty = true;
+                                    }
+                                }
                             }
                         }
                         Ok(Event::Resize(_, _)) => {

@@ -301,10 +301,31 @@ fn main() -> ExitCode {
                     reply_sink.send(UiUpdate::Reply(ReplyState::Generating {
                         text: String::new(),
                     }));
-                    if !sleep_interruptible(&reply_stop, 350) {
-                        break;
+                    let mut cancelled = false;
+                    let mut elapsed = 0u64;
+                    while elapsed < 350 && !reply_stop.is_stopped() {
+                        match cmd_rx.recv_timeout(Duration::from_millis(50)) {
+                            Ok(UiCommand::ClearLive { .. }) => {
+                                reply_sink.send(UiUpdate::Reply(ReplyState::Idle));
+                                cancelled = true;
+                                break;
+                            }
+                            Ok(UiCommand::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                reply_stop.stop();
+                                cancelled = true;
+                                break;
+                            }
+                            Ok(UiCommand::RequestReply) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                                elapsed = elapsed.saturating_add(50);
+                            }
+                        }
                     }
-                    reply_sink.send(UiUpdate::Reply(ReplyState::Done(synthetic_replies())));
+                    if !cancelled && !reply_stop.is_stopped() {
+                        reply_sink.send(UiUpdate::Reply(ReplyState::Done(synthetic_replies())));
+                    }
+                }
+                Ok(UiCommand::ClearLive { .. }) => {
+                    reply_sink.send(UiUpdate::Reply(ReplyState::Idle));
                 }
                 Ok(UiCommand::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     reply_stop.stop();

@@ -470,6 +470,16 @@ fn render_bottom_border_hints(
                 ("F9", true),
                 (" 마이크 · ", false),
                 ("Tab", true),
+                (" 화면 · ", false),
+                ("Ctrl+L", true),
+                (" 비우기", false),
+            ],
+            &[
+                ("F2", true),
+                (" 녹음 · ", false),
+                ("F9", true),
+                (" 마이크 · ", false),
+                ("Tab", true),
                 (" 화면", false),
             ],
             &[
@@ -481,6 +491,18 @@ fn render_bottom_border_hints(
             &[("F2", true), (" · ", false), ("Tab", true)],
         ],
         ActiveTab::Live => &[
+            &[
+                ("Enter", true),
+                (" 답변 · ", false),
+                ("F2", true),
+                (" 녹음 · ", false),
+                ("F9", true),
+                (" 마이크 · ", false),
+                ("Tab", true),
+                (" 화면 · ", false),
+                ("Ctrl+L", true),
+                (" 비우기", false),
+            ],
             &[
                 ("Enter", true),
                 (" 답변 · ", false),
@@ -3479,5 +3501,80 @@ mod tests {
                 "expected full-width selected bg at ({x}, {y_sel_me})"
             );
         }
+    }
+
+    #[test]
+    fn t7_live_hints_include_ctrl_l_clear_in_all_modes_and_drop_it_first_when_narrow() {
+        let row_at = |buf: &Buffer, row: usize| -> String {
+            buffer_to_text(buf)
+                .lines()
+                .nth(row)
+                .unwrap_or_default()
+                .to_string()
+        };
+
+        // 1. All three modes include "Ctrl+L 비우기" at width 80 while keeping existing hints intact.
+        for (mode, expected_existing) in [
+            (
+                DisplayMode::Translate,
+                "Enter 답변 · F2 녹음 · F9 마이크 · Tab 화면",
+            ),
+            (
+                DisplayMode::Transcribe,
+                "Enter 답변 · F2 녹음 · F9 마이크 · Tab 화면",
+            ),
+            (DisplayMode::RecordOnly, "F2 녹음 · F9 마이크 · Tab 화면"),
+        ] {
+            let mut st = TuiState::new(UtcOffset::UTC);
+            st.set_display_mode(mode);
+            let buf = render_to_buffer(&mut st, 80, 14);
+            let bottom_border = row_at(&buf, 12);
+            let expected_full = format!("{expected_existing} · Ctrl+L 비우기");
+            assert!(
+                bottom_border.contains(&expected_full),
+                "mode {mode:?} at w=80 must show '{expected_full}', got: {bottom_border}"
+            );
+        }
+
+        // 2. Narrow framed width drops "Ctrl+L 비우기" FIRST while keeping existing hints intact.
+        let mut st_tr = TuiState::new(UtcOffset::UTC);
+        st_tr.set_display_mode(DisplayMode::Translate);
+        let buf_narrow_tr = render_to_buffer(&mut st_tr, 60, 14);
+        let border_narrow_tr = row_at(&buf_narrow_tr, 12);
+        assert!(
+            !border_narrow_tr.contains("Ctrl+L"),
+            "Translate at w=60 must drop Ctrl+L first: {border_narrow_tr}"
+        );
+        assert!(
+            border_narrow_tr.contains("Enter 답변 · F2 녹음 · F9 마이크 · Tab 화면"),
+            "Translate at w=60 must keep existing full hint when Ctrl+L drops: {border_narrow_tr}"
+        );
+
+        let mut st_rec = TuiState::new(UtcOffset::UTC);
+        st_rec.set_display_mode(DisplayMode::RecordOnly);
+        let buf_narrow_rec = render_to_buffer(&mut st_rec, 48, 14);
+        let border_narrow_rec = row_at(&buf_narrow_rec, 12);
+        assert!(
+            !border_narrow_rec.contains("Ctrl+L"),
+            "RecordOnly at w=48 must drop Ctrl+L first: {border_narrow_rec}"
+        );
+        assert!(
+            border_narrow_rec.contains("F2 녹음 · F9 마이크 · Tab 화면"),
+            "RecordOnly at w=48 must keep existing full hint when Ctrl+L drops: {border_narrow_rec}"
+        );
+
+        // 3. Clearing produces the normal empty state with no new toast/notice text.
+        let mut st_cleared = TuiState::new(UtcOffset::UTC);
+        st_cleared.apply_update(UiUpdate::EntryUpsert(mk_entry(
+            1,
+            "Hello.",
+            Some("안녕."),
+            EntryState::Done,
+        )));
+        let _ = st_cleared.clear_live();
+        assert_eq!(st_cleared.active_alert(), None);
+        let cleared_screen = buffer_to_text(&render_to_buffer(&mut st_cleared, 80, 14));
+        assert!(!cleared_screen.contains("Hello."));
+        assert!(!cleared_screen.contains("비웠습니다"));
     }
 }

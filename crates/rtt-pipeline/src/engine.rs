@@ -270,6 +270,7 @@ pub struct PipelineEngine {
     meter_failure_notified: bool,
 
     in_flight_reply: Option<InFlightReply>,
+    reply_floor: SentenceId,
 
     last_stats_sent_at: Option<Timestamp>,
     last_usage_save_at: Timestamp,
@@ -324,6 +325,7 @@ impl PipelineEngine {
             speaker_attribution: None,
             meter_failure_notified: false,
             in_flight_reply: None,
+            reply_floor: SentenceId(0),
             last_stats_sent_at: None,
             last_usage_save_at: now,
             history_write_error_notified: false,
@@ -861,6 +863,25 @@ impl PipelineEngine {
                 self.shutdown();
                 actions.push(PipelineAction::Shutdown);
             }
+            UiCommand::ClearLive { keep_from } => self.on_clear_live(keep_from),
+        }
+    }
+
+    fn on_clear_live(&mut self, keep_from: SentenceId) {
+        // C-1: Monotonic floor for reply and translation context.
+        if keep_from > self.reply_floor {
+            self.reply_floor = keep_from;
+        }
+        let floor = self.reply_floor;
+
+        // C-3: Drop pre-clear pairs from closed translation context.
+        self.completed_closed_context.retain(|(id, _)| *id >= floor);
+
+        // C-4: Cancel any in-flight reply and emit ReplyState::Idle; late deltas/results
+        // from the cancelled worker are ignored by job_id matching.
+        if let Some(reply) = self.in_flight_reply.take() {
+            reply.cancel.cancel();
+            self.ui.send(UiUpdate::Reply(ReplyState::Idle));
         }
     }
 
@@ -916,6 +937,9 @@ impl PipelineEngine {
         let mut fresh: Vec<&SentenceState> = Vec::new();
 
         for id in &self.sentence_order {
+            if *id < self.reply_floor {
+                continue;
+            }
             if let Some(s) = self.sentences.get(id) {
                 if s.latest_text.trim().is_empty() {
                     continue;
@@ -1510,7 +1534,7 @@ impl PipelineEngine {
             .completed_closed_context
             .iter()
             .rev()
-            .filter(|(id, _)| *id != target_id)
+            .filter(|(id, _)| *id != target_id && *id >= self.reply_floor)
             .take(limit)
             .map(|(_, pair)| pair.clone())
             .collect();
@@ -1519,6 +1543,9 @@ impl PipelineEngine {
     }
 
     fn upsert_closed_context(&mut self, id: SentenceId, pair: ContextPair) {
+        if id < self.reply_floor {
+            return;
+        }
         if let Some((_, existing)) = self
             .completed_closed_context
             .iter_mut()
