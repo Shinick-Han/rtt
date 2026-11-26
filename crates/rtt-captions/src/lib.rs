@@ -26,6 +26,7 @@ pub use controller::{
 };
 pub use first_run::{
     live_captions_availability, ConsentHelper, ConsentProgress, LiveCaptionsAvailability,
+    HAS_USER_CONSENTED_VALUE, LIVE_CAPTIONS_MISSING_NOTICE, MIN_LIVE_CAPTIONS_BUILD,
 };
 pub use locale_reg::{
     current_caption_locale, current_caption_locale_with, installed_caption_locales,

@@ -300,6 +300,20 @@ impl UiaCaptionReader {
         Ok(ids)
     }
 
+    /// Returns `true` when `hwnd` exposes either `CaptionsTextBlock` or `ReadyToCaptionTextBlock`.
+    ///
+    /// Used by [`crate::first_run::ConsentHelper`] to detect when Live Captions has finished
+    /// consent and speech-pack preparation without duplicating UIA tree lookups (L-2).
+    pub(crate) fn has_caption_or_ready_element(&self, hwnd: HWND) -> Result<bool, UiaError> {
+        if !is_hwnd_alive(hwnd) {
+            return Err(UiaError::WindowLost);
+        }
+        if self.try_find_captions_element(hwnd)?.is_some() {
+            return Ok(true);
+        }
+        self.has_ready_element(hwnd)
+    }
+
     fn try_find_captions_element(
         &self,
         hwnd: HWND,

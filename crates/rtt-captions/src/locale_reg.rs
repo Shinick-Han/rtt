@@ -15,7 +15,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
     RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_ENUMERATE_SUB_KEYS, KEY_READ, KEY_SET_VALUE,
-    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
 
 /// Registry subkey under `HKEY_CURRENT_USER` storing Live Captions UI settings.
@@ -223,7 +223,7 @@ impl CaptionRegistry for Win32CaptionRegistry {
     }
 }
 
-fn query_reg_sz(hkey: HKEY, value_name: PCWSTR) -> Result<Option<String>, String> {
+pub(crate) fn query_reg_sz(hkey: HKEY, value_name: PCWSTR) -> Result<Option<String>, String> {
     let mut value_type = REG_VALUE_TYPE::default();
     let mut data_len = 0u32;
     // SAFETY: Querying required buffer length on an open registry key handle.
@@ -289,6 +289,36 @@ fn query_reg_sz(hkey: HKEY, value_name: PCWSTR) -> Result<Option<String>, String
     }
     let text = String::from_utf16_lossy(&wide).trim().to_string();
     Ok(Some(text))
+}
+
+pub(crate) fn query_reg_dword(hkey: HKEY, value_name: PCWSTR) -> Result<Option<u32>, String> {
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut value: u32 = 0;
+    let mut data_len = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `hkey` is an open registry key handle; `value` is a stack `u32` (4 bytes)
+    // and `data_len` is initialized to 4 bytes.
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_name,
+            None,
+            Some(&mut value_type),
+            Some((&mut value as *mut u32).cast::<u8>()),
+            Some(&mut data_len),
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS {
+        return Err(format!("RegQueryValueExW(dword) failed: {status:?}"));
+    }
+    if value_type != REG_DWORD || data_len as usize != std::mem::size_of::<u32>() {
+        return Err(format!(
+            "unexpected registry value type {value_type:?} / len {data_len} (expected REG_DWORD)"
+        ));
+    }
+    Ok(Some(value))
 }
 
 /// Extracts a supported [`CaptionLocale`] from an AppModel package subkey name matching
