@@ -24,6 +24,9 @@ pub const PROBE_SENTENCE: &str = "Hello, can you hear me?";
 /// (`https://platform.claude.com/docs/en/api/models/list`).
 pub const ANTHROPIC_VERSION_HEADER: &str = "2023-06-01";
 
+/// Public OpenRouter models catalog URL queried without credentials for model pricing (`price-plan` P-2).
+pub const PUBLIC_PRICE_CATALOG_URL: &str = "https://openrouter.ai/api/v1/models";
+
 const LIST_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TRANSLATE_TIMEOUT: Duration = Duration::from_secs(20);
 const PROBE_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -170,6 +173,125 @@ pub fn list_models(
         | Provider::Nvidia
         | Provider::Custom => list_openai_compat(&agent, provider, &base, key),
     }
+}
+
+/// Returns `true` for providers that use the public OpenRouter price catalog (`price-plan` P-3, P-4).
+#[must_use]
+pub const fn supports_public_prices(provider: Provider) -> bool {
+    matches!(
+        provider,
+        Provider::OpenAi | Provider::Gemini | Provider::Anthropic
+    )
+}
+
+/// Maps a provider model ID to its exact key in the public OpenRouter price catalog (`price-plan` P-3).
+///
+/// Returns `None` for providers that do not use the public catalog (OpenRouter, Groq, NVIDIA,
+/// Custom), for empty IDs, and for variant IDs containing `':'` (such as `:batch`).
+#[must_use]
+pub fn public_price_key(provider: Provider, model_id: &str) -> Option<String> {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() || trimmed.contains(':') {
+        return None;
+    }
+
+    match provider {
+        Provider::OpenAi => Some(format!("openai/{trimmed}")),
+        Provider::Gemini => {
+            let stripped = trimmed.strip_prefix("models/").unwrap_or(trimmed);
+            if stripped.is_empty() {
+                return None;
+            }
+            Some(format!("google/{stripped}"))
+        }
+        Provider::Anthropic => {
+            let without_date = strip_compact_date_suffix(trimmed).unwrap_or(trimmed);
+            if without_date.is_empty() {
+                return None;
+            }
+            let dotted = replace_digit_hyphens_with_dots(without_date);
+            Some(format!("anthropic/{dotted}"))
+        }
+        Provider::OpenRouter | Provider::Groq | Provider::Nvidia | Provider::Custom => None,
+    }
+}
+
+/// Looks up a model's price in a fetched public OpenRouter [`PriceTable`] using [`public_price_key`].
+#[must_use]
+pub fn lookup_public_price(
+    public_prices: &PriceTable,
+    provider: Provider,
+    model_id: &str,
+) -> Option<Price> {
+    let key = public_price_key(provider, model_id)?;
+    public_prices.get(&key).copied()
+}
+
+/// Parses a public OpenRouter `/api/v1/models` JSON body into a [`PriceTable`] (`price-plan` P-2).
+///
+/// Drops variant IDs containing `':'` (e.g. `:batch`), entries missing prompt/completion prices,
+/// and entries with negative or non-numeric prices. Never logs the raw response body.
+pub fn parse_public_prices_json(raw: &str) -> Result<PriceTable, CatalogError> {
+    let parsed: OpenRouterModelsResponse = serde_json::from_str(raw).map_err(|e| {
+        CatalogError::Other(sanitize_message(
+            &format!("Could not read public price catalog: {e}"),
+            None,
+            Some(MAX_ERROR_CHARS),
+        ))
+    })?;
+
+    let mut table = PriceTable::new();
+    for item in parsed.data {
+        let id = item.id.trim();
+        if id.is_empty() || id.contains(':') {
+            continue;
+        }
+        if let Some(price) = item.pricing.as_ref().and_then(parse_openrouter_price) {
+            table.insert(id.to_string(), price);
+        }
+    }
+    Ok(table)
+}
+
+/// Fetches the public OpenRouter price catalog without sending any credentials (`price-plan` P-2).
+pub fn fetch_public_prices() -> Result<PriceTable, CatalogError> {
+    fetch_public_prices_from(PUBLIC_PRICE_CATALOG_URL)
+}
+
+/// Fetches a public OpenRouter-formatted price catalog from `url` without sending any credentials.
+pub fn fetch_public_prices_from(url: &str) -> Result<PriceTable, CatalogError> {
+    let valid_url = validate_base_url(url)?;
+    let agent = build_agent(ActiveCalls::default(), DEFAULT_CONNECT_TIMEOUT);
+
+    let mut resp = agent
+        .get(&valid_url)
+        .config()
+        .timeout_global(Some(LIST_TIMEOUT))
+        .build()
+        .call()
+        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
+
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(match status {
+            401 => CatalogError::BadKey,
+            403 => CatalogError::Denied("Access denied to public price catalog.".to_string()),
+            404 => CatalogError::NotFound("Public price catalog not found.".to_string()),
+            429 => {
+                CatalogError::Limited("Rate limit reached for public price catalog.".to_string())
+            }
+            _ => CatalogError::Other(format!("HTTP {status} error")),
+        });
+    }
+
+    let raw = resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_CATALOG_BODY_BYTES)
+        .read_to_string()
+        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
+
+    parse_public_prices_json(&raw)
 }
 
 /// Runs a short probe call for `model` and `purpose` using the `reasoning_effort` ladder
@@ -515,6 +637,11 @@ pub(crate) fn strip_date_suffix(id: &str) -> Option<&str> {
             return Some(&id[..bytes.len() - 11]);
         }
     }
+    strip_compact_date_suffix(id)
+}
+
+fn strip_compact_date_suffix(id: &str) -> Option<&str> {
+    let bytes = id.as_bytes();
     // -YYYYMMDD (9 bytes)
     if bytes.len() > 9 {
         let tail = &bytes[bytes.len() - 9..];
@@ -523,6 +650,24 @@ pub(crate) fn strip_date_suffix(id: &str) -> Option<&str> {
         }
     }
     None
+}
+
+fn replace_digit_hyphens_with_dots(id: &str) -> String {
+    let bytes = id.as_bytes();
+    let mut out = String::with_capacity(id.len());
+    for (i, ch) in id.char_indices() {
+        if ch == '-'
+            && i > 0
+            && i + 1 < bytes.len()
+            && bytes[i - 1].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+        {
+            out.push('.');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn finalize_catalog(entries: Vec<RawModelEntry>) -> Result<ModelCatalog, CatalogError> {

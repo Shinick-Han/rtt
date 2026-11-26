@@ -12,12 +12,15 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use rtt_core::{Config, KeyOrigin, Lang, ModelInfo, ModelPurpose, Provider};
+use rtt_core::{
+    Config, KeyOrigin, Lang, ModelInfo, ModelPurpose, Price, PriceTable, Provider, SharedPriceTable,
+};
 use rtt_llm::catalog::{
-    list_models, probe_model, validate_base_url, CatalogError, ModelCatalog, Probe,
+    fetch_public_prices, list_models, lookup_public_price, probe_model, supports_public_prices,
+    validate_base_url, CatalogError, ModelCatalog, Probe,
 };
 use rtt_llm::{resolve_key, ApiKey, KeySource, KeyStore, LlmSwitch, OpenAiClient, StoredKey};
 use rtt_session_core::{
@@ -47,6 +50,11 @@ pub trait CatalogOps: Send + Sync {
         purpose: ModelPurpose,
         target: Lang,
     ) -> Result<Probe, CatalogError>;
+
+    /// Fetches the public OpenRouter price catalog without credentials (`price-plan` P-2).
+    fn fetch_public_prices(&self) -> Result<PriceTable, CatalogError> {
+        Ok(PriceTable::new())
+    }
 }
 
 /// Production [`CatalogOps`] delegating directly to [`rtt_llm::catalog`].
@@ -74,6 +82,10 @@ impl CatalogOps for RealCatalogOps {
     ) -> Result<Probe, CatalogError> {
         probe_model(provider, base, key, model, purpose, target)
     }
+
+    fn fetch_public_prices(&self) -> Result<PriceTable, CatalogError> {
+        fetch_public_prices()
+    }
 }
 
 enum WorkerJob {
@@ -94,6 +106,7 @@ enum WorkerJob {
         purpose: ModelPurpose,
         target: Lang,
     },
+    BackfillPrices,
 }
 
 enum WorkerEvent {
@@ -103,6 +116,7 @@ enum WorkerEvent {
         last4: String,
         pending: bool,
         catalog: ModelCatalog,
+        public_prices: Option<PriceTable>,
     },
     Probed {
         generation: u64,
@@ -115,6 +129,7 @@ enum WorkerEvent {
         task: SettingsTask,
         reason: String,
     },
+    BackfillReady(PriceTable),
 }
 
 struct PendingDraft {
@@ -129,7 +144,7 @@ struct ModelDraft {
     probed_translate: Option<(String, BTreeMap<String, Value>)>,
     chosen_reply: Option<String>,
     probed_reply: Option<(String, BTreeMap<String, Value>)>,
-    last_catalog: Option<ModelCatalog>,
+    raw_provider_prices: BTreeMap<String, Price>,
 }
 
 /// Non-blocking settings controller holding the shared [`LlmSwitch`], [`KeyStore`], and `data_dir`.
@@ -139,6 +154,9 @@ pub struct SettingsController {
     key_store: Arc<dyn KeyStore>,
     key_source: KeySource,
     llm_switch: Arc<LlmSwitch>,
+    shared_prices: SharedPriceTable,
+    public_prices_cache: Arc<Mutex<Option<PriceTable>>>,
+    backfill_started: bool,
     key_hint: Option<KeyHint>,
     active_key: Option<ApiKey>,
     target_lang: Lang,
@@ -190,14 +208,17 @@ impl SettingsController {
         catalog_ops: Arc<dyn CatalogOps>,
     ) -> Self {
         let generation = Arc::new(AtomicU64::new(0));
+        let public_prices_cache: Arc<Mutex<Option<PriceTable>>> = Arc::new(Mutex::new(None));
+        let shared_prices = SharedPriceTable::new(config.prices.clone());
         let (job_tx, job_rx) = mpsc::channel::<WorkerJob>();
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
 
         let worker_gen = Arc::clone(&generation);
+        let worker_cache = Arc::clone(&public_prices_cache);
         let worker = thread::Builder::new()
             .name("rtt-settings-worker".to_string())
             .spawn(move || {
-                run_worker_loop(job_rx, event_tx, worker_gen, catalog_ops);
+                run_worker_loop(job_rx, event_tx, worker_gen, worker_cache, catalog_ops);
             })
             .ok();
 
@@ -207,6 +228,9 @@ impl SettingsController {
             key_store,
             key_source,
             llm_switch,
+            shared_prices,
+            public_prices_cache,
+            backfill_started: false,
             key_hint: initial_key,
             active_key: None,
             target_lang: Lang::Ko,
@@ -218,6 +242,55 @@ impl SettingsController {
             event_rx,
             worker,
         }
+    }
+
+    /// Attaches a shared live [`SharedPriceTable`] updated immediately on `Apply` and startup
+    /// price backfill (`price-plan` P-8).
+    #[must_use]
+    pub fn with_shared_prices(mut self, shared_prices: SharedPriceTable) -> Self {
+        self.shared_prices = shared_prices;
+        self
+    }
+
+    /// Returns a reference to the shared live [`SharedPriceTable`].
+    #[must_use]
+    pub fn shared_prices(&self) -> &SharedPriceTable {
+        &self.shared_prices
+    }
+
+    /// Starts a one-time non-blocking background fetch of the public OpenRouter price catalog
+    /// when an API key is present, the provider is OpenAI/Gemini/Anthropic, and either the
+    /// translation or reply model lacks a price in P-1 steps 1..3 (`price-plan` P-7).
+    pub fn start_price_backfill(&mut self) {
+        if self.backfill_started {
+            return;
+        }
+        let has_key = self.key_hint.is_some() || self.resolve_active_key().is_some();
+        if !has_key || !supports_public_prices(self.config.provider) {
+            return;
+        }
+
+        let default_prices = PriceTable::with_defaults();
+        let has_local_price = |model_id: &str| {
+            self.config.prices.get(model_id).is_some() || default_prices.get(model_id).is_some()
+        };
+        if has_local_price(&self.config.translate_model)
+            && has_local_price(&self.config.reply_model)
+        {
+            return;
+        }
+
+        self.backfill_started = true;
+        if let Some(ref tx) = self.job_tx {
+            let _ = tx.send(WorkerJob::BackfillPrices);
+        }
+    }
+
+    fn cached_public_prices(&self) -> Option<PriceTable> {
+        self.public_prices_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Returns the data directory containing `config.json`.
@@ -473,20 +546,32 @@ impl SettingsController {
         }
 
         let mut updated_prices = self.config.prices.clone();
+        let mut target_models = vec![next_translate_model.as_str()];
+        if next_reply_model != next_translate_model {
+            target_models.push(next_reply_model.as_str());
+        }
+
         if target_provider == Provider::OpenRouter {
-            if let Some(ref catalog) = self.models.last_catalog {
-                for model_id in [&next_translate_model, &next_reply_model] {
-                    if let Some(price) = catalog
-                        .chat
-                        .iter()
-                        .find(|m| m.id == *model_id)
-                        .and_then(|m| m.price)
-                    {
-                        updated_prices.insert(model_id.clone(), price);
-                        if let Ok(val) = serde_json::to_value(price) {
-                            owned_updates.push((format!("prices.{model_id}"), val));
-                        }
+            for model_id in target_models {
+                if let Some(&price) = self.models.raw_provider_prices.get(model_id) {
+                    updated_prices.insert(model_id.to_string(), price);
+                    if let Ok(val) = serde_json::to_value(price) {
+                        owned_updates.push((format!("prices.{model_id}"), val));
                     }
+                }
+            }
+        } else {
+            let public_prices = self.cached_public_prices();
+            let price_updates = collect_missing_price_updates(
+                target_provider,
+                &target_models,
+                previous_bytes.as_deref(),
+                public_prices.as_ref(),
+            );
+            for (model_id, price) in price_updates {
+                updated_prices.insert(model_id.clone(), price);
+                if let Ok(val) = serde_json::to_value(price) {
+                    owned_updates.push((format!("prices.{model_id}"), val));
                 }
             }
         }
@@ -541,6 +626,7 @@ impl SettingsController {
         self.config.reply_model = next_reply_model;
         self.config.reply_extra = next_reply_extra;
         self.config.prices = updated_prices;
+        self.shared_prices.replace(self.config.prices.clone());
 
         self.active_key = next_key.clone();
         self.key_hint = next_hint;
@@ -646,6 +732,56 @@ impl SettingsController {
             chat.sort_by(|a, b| b.suggested.cmp(&a.suggested).then_with(|| a.id.cmp(&b.id)));
         }
     }
+    fn apply_backfill_prices(&mut self, public_prices: &PriceTable) {
+        if !supports_public_prices(self.config.provider) {
+            return;
+        }
+        let config_path = self.data_dir.join("config.json");
+        let existing_bytes = match fs::read(&config_path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => {
+                log::warn!("failed to read config.json during price backfill: {err}");
+                return;
+            }
+        };
+
+        let mut target_models = vec![self.config.translate_model.as_str()];
+        if self.config.reply_model != self.config.translate_model {
+            target_models.push(self.config.reply_model.as_str());
+        }
+
+        let price_updates = collect_missing_price_updates(
+            self.config.provider,
+            &target_models,
+            existing_bytes.as_deref(),
+            Some(public_prices),
+        );
+        if price_updates.is_empty() {
+            return;
+        }
+
+        let mut owned_updates: Vec<(String, Value)> = Vec::with_capacity(price_updates.len());
+        for (model_id, price) in &price_updates {
+            if let Ok(val) = serde_json::to_value(price) {
+                owned_updates.push((format!("prices.{model_id}"), val));
+            }
+        }
+        let update_refs: Vec<(&str, Value)> = owned_updates
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+
+        if let Err(err) = rtt_store::update_config_keys(&self.data_dir, &update_refs) {
+            log::warn!("failed to save backfilled prices: {err}");
+            return;
+        }
+
+        for (model_id, price) in price_updates {
+            self.config.prices.insert(model_id, price);
+        }
+        self.shared_prices.replace(self.config.prices.clone());
+    }
 }
 
 impl SettingsBackend for SettingsController {
@@ -674,14 +810,38 @@ impl SettingsBackend for SettingsController {
                     last4,
                     pending,
                     mut catalog,
+                    public_prices,
                 } => {
                     if generation != current_gen {
                         continue;
                     }
                     self.apply_same_provider_model_preference(provider, &mut catalog.chat);
+
+                    let mut raw_provider_prices = BTreeMap::new();
+                    if provider == Provider::OpenRouter {
+                        for m in &catalog.chat {
+                            if let Some(p) = m.price {
+                                raw_provider_prices.insert(m.id.clone(), p);
+                            }
+                        }
+                    }
+
+                    let default_prices = PriceTable::with_defaults();
+                    let effective_public = public_prices.or_else(|| self.cached_public_prices());
+                    for model in &mut catalog.chat {
+                        model.price = resolve_model_price(
+                            provider,
+                            &model.id,
+                            model.price,
+                            &self.config.prices,
+                            &default_prices,
+                            effective_public.as_ref(),
+                        );
+                    }
+
                     let chat = catalog.chat.clone();
                     let speech = catalog.speech.clone();
-                    self.models.last_catalog = Some(catalog);
+                    self.models.raw_provider_prices = raw_provider_prices;
                     self.pending_updates.push(SettingsUpdate::Models {
                         provider,
                         last4,
@@ -735,6 +895,9 @@ impl SettingsBackend for SettingsController {
                     self.pending_updates
                         .push(SettingsUpdate::Failed { task, reason });
                 }
+                WorkerEvent::BackfillReady(public_prices) => {
+                    self.apply_backfill_prices(&public_prices);
+                }
             }
         }
 
@@ -762,10 +925,99 @@ impl Drop for SettingsController {
     }
 }
 
+/// Resolves a chat model's price using the P-1 priority order:
+/// 1. OpenRouter provider catalog price
+/// 2. `config.json` `prices.<id>`
+/// 3. Built-in defaults (`PriceTable::with_defaults`)
+/// 4. Public OpenRouter price catalog (`OpenAi` / `Gemini` / `Anthropic`)
+/// 5. `None`
+fn resolve_model_price(
+    provider: Provider,
+    model_id: &str,
+    provider_price: Option<Price>,
+    config_prices: &PriceTable,
+    default_prices: &PriceTable,
+    public_prices: Option<&PriceTable>,
+) -> Option<Price> {
+    if provider == Provider::OpenRouter {
+        if let Some(price) = provider_price {
+            return Some(price);
+        }
+    }
+    if let Some(price) = config_prices.get(model_id) {
+        return Some(*price);
+    }
+    if let Some(price) = default_prices.get(model_id) {
+        return Some(*price);
+    }
+    public_prices.and_then(|table| lookup_public_price(table, provider, model_id))
+}
+
+fn config_has_price(raw_bytes: Option<&[u8]>, model_id: &str) -> bool {
+    let Some(bytes) = raw_bytes else {
+        return false;
+    };
+    let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    root.get("prices")
+        .and_then(Value::as_object)
+        .is_some_and(|prices| prices.contains_key(model_id))
+}
+
+fn collect_missing_price_updates(
+    provider: Provider,
+    model_ids: &[&str],
+    existing_config_bytes: Option<&[u8]>,
+    public_prices: Option<&PriceTable>,
+) -> Vec<(String, Price)> {
+    let default_prices = PriceTable::with_defaults();
+    let mut updates = Vec::new();
+    for &model_id in model_ids {
+        if config_has_price(existing_config_bytes, model_id) {
+            continue;
+        }
+        let price = default_prices.get(model_id).copied().or_else(|| {
+            public_prices.and_then(|table| lookup_public_price(table, provider, model_id))
+        });
+        if let Some(price) = price {
+            updates.push((model_id.to_string(), price));
+        }
+    }
+    updates
+}
+
+fn get_or_fetch_public_prices(
+    ops: &dyn CatalogOps,
+    cache: &Mutex<Option<PriceTable>>,
+) -> Option<PriceTable> {
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        return Some(cached);
+    }
+    match ops.fetch_public_prices() {
+        Ok(table) => {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(table.clone());
+            Some(table)
+        }
+        Err(err) => {
+            log::warn!("failed to fetch public price catalog: {err}");
+            None
+        }
+    }
+}
+
 fn run_worker_loop(
     job_rx: Receiver<WorkerJob>,
     event_tx: Sender<WorkerEvent>,
     generation: Arc<AtomicU64>,
+    public_prices_cache: Arc<Mutex<Option<PriceTable>>>,
     ops: Arc<dyn CatalogOps>,
 ) {
     while let Ok(job) = job_rx.recv() {
@@ -786,13 +1038,24 @@ fn run_worker_loop(
                     continue;
                 }
                 let evt = match result {
-                    Ok(catalog) => WorkerEvent::Listed {
-                        generation: job_gen,
-                        provider,
-                        last4,
-                        pending,
-                        catalog,
-                    },
+                    Ok(catalog) => {
+                        let public_prices = if supports_public_prices(provider) {
+                            get_or_fetch_public_prices(ops.as_ref(), &public_prices_cache)
+                        } else {
+                            None
+                        };
+                        if job_gen != generation.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        WorkerEvent::Listed {
+                            generation: job_gen,
+                            provider,
+                            last4,
+                            pending,
+                            catalog,
+                            public_prices,
+                        }
+                    }
                     Err(err) => WorkerEvent::Failed {
                         generation: job_gen,
                         task: SettingsTask::Listing,
@@ -831,6 +1094,12 @@ fn run_worker_loop(
                     },
                 };
                 let _ = event_tx.send(evt);
+            }
+            WorkerJob::BackfillPrices => {
+                if let Some(table) = get_or_fetch_public_prices(ops.as_ref(), &public_prices_cache)
+                {
+                    let _ = event_tx.send(WorkerEvent::BackfillReady(table));
+                }
             }
         }
     }

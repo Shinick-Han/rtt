@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use rtt_core::{PriceTable, StatsSnapshot, Timestamp, Usage};
+use rtt_core::{PriceTable, SharedPriceTable, StatsSnapshot, Timestamp, Usage};
 use rtt_store::{local_date_string, UtcOffset};
 
 const HOURLY_WINDOW_MAX_MS: u64 = 300_000;
@@ -13,7 +13,7 @@ const HOURLY_WINDOW_MAX_SECS: f64 = 300.0;
 /// hourly spend rate, and token/call/error counters.
 #[derive(Debug, Clone)]
 pub struct CostMeter {
-    prices: PriceTable,
+    prices: SharedPriceTable,
     utc_offset: UtcOffset,
     started_at: Timestamp,
     current_day: String,
@@ -33,6 +33,22 @@ impl CostMeter {
     #[must_use]
     pub fn new(
         prices: PriceTable,
+        utc_offset: UtcOffset,
+        started_at: Timestamp,
+        initial_today_usd: f64,
+    ) -> Self {
+        Self::with_shared_prices(
+            SharedPriceTable::new(prices),
+            utc_offset,
+            started_at,
+            initial_today_usd,
+        )
+    }
+
+    /// Creates a new cost meter backed by a hot-swappable [`SharedPriceTable`] (`price-plan` P-8).
+    #[must_use]
+    pub fn with_shared_prices(
+        prices: SharedPriceTable,
         utc_offset: UtcOffset,
         started_at: Timestamp,
         initial_today_usd: f64,
@@ -57,6 +73,12 @@ impl CostMeter {
             errors: 0,
             dirty: false,
         }
+    }
+
+    /// Returns a reference to the underlying [`SharedPriceTable`].
+    #[must_use]
+    pub fn shared_prices(&self) -> &SharedPriceTable {
+        &self.prices
     }
 
     /// Checks whether the local date has crossed midnight relative to `now`.
@@ -104,6 +126,7 @@ impl CostMeter {
                 self.today_usd += cost;
                 self.recent.push_back((now, cost));
                 self.prune_recent(now);
+                self.unpriced_model_seen = false;
                 self.dirty = true;
             }
             Some(_) => {}

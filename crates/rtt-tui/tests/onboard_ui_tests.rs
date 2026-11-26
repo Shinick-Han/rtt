@@ -1054,3 +1054,129 @@ fn onboard_captures_all_report_renders_without_panicking() {
     }
     let _ = fb.poll();
 }
+
+#[test]
+fn pt4_and_p10_model_list_attaches_config_price_and_renders_formatted_price() {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::sync::Arc;
+    use std::thread;
+
+    use rtt_core::SecretText;
+    use rtt_llm::catalog::{CatalogError, ModelCatalog, Probe};
+    use rtt_llm::{ApiKey, KeySource, KeyStore, MemoryKeyStore};
+    use rtt_runtime::assembly::prepare_assembly;
+    use rtt_session::settings::CatalogOps;
+    use rtt_session::SettingsController;
+
+    struct FakeEmptyPriceCatalog;
+
+    impl CatalogOps for FakeEmptyPriceCatalog {
+        fn list_models(
+            &self,
+            _provider: Provider,
+            _base: &str,
+            _key: &ApiKey,
+        ) -> Result<ModelCatalog, CatalogError> {
+            Ok(ModelCatalog {
+                chat: vec![ModelInfo {
+                    id: "gpt-4o-mini".to_string(),
+                    kind: ModelKind::Chat,
+                    price: None,
+                    suggested: true,
+                }],
+                speech: Vec::new(),
+                other_count: 0,
+            })
+        }
+
+        fn probe_model(
+            &self,
+            _provider: Provider,
+            _base: &str,
+            _key: &ApiKey,
+            _model: &str,
+            _purpose: ModelPurpose,
+            _target: Lang,
+        ) -> Result<Probe, CatalogError> {
+            Ok(Probe {
+                latency_ms: 100,
+                extra: BTreeMap::new(),
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("rtt-pt4-tui-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    fs::write(
+        dir.join("config.json"),
+        r#"{
+            "provider": "openai",
+            "prices": {
+                "gpt-4o-mini": {"input": 0.15, "cached_input": 0.075, "output": 0.60}
+            }
+        }"#,
+    )
+    .expect("write config.json");
+
+    let store = Arc::new(MemoryKeyStore::new());
+    let prepared = prepare_assembly(&dir, store.as_ref(), KeySource::Missing);
+    let mut ctrl = SettingsController::with_catalog_ops(
+        dir.clone(),
+        prepared.assembly.config,
+        store as Arc<dyn KeyStore>,
+        KeySource::Missing,
+        prepared.llm_switch,
+        prepared.initial_key,
+        Arc::new(FakeEmptyPriceCatalog),
+    );
+
+    ctrl.send(SettingsCommand::SubmitKey {
+        key: SecretText::new("sk-pt4-test-key-1234").unwrap(),
+        provider: Some(Provider::OpenAi),
+        base_url: None,
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let models_update = loop {
+        let updates = ctrl.poll();
+        if let Some(found) = updates
+            .into_iter()
+            .find(|u| matches!(u, SettingsUpdate::Models { .. }))
+        {
+            break found;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for Models");
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    if let SettingsUpdate::Models { ref chat, .. } = models_update {
+        assert_eq!(
+            chat[0].price,
+            Some(Price {
+                input: 0.15,
+                cached_input: 0.075,
+                output: 0.60,
+            })
+        );
+    }
+
+    let t0 = Instant::now();
+    let mut onboarding =
+        OnboardingState::new(LiveCaptionsAvailability::Ready, false, Theme::Plain, t0);
+    let _ = onboarding.apply_settings_update(&models_update, t0);
+
+    let buf = render_onboarding_buffer(&mut onboarding, 80, 12);
+    let text = buffer_to_text(&buf);
+    assert!(
+        text.contains("gpt-4o-mini"),
+        "expected model id in rendered picker:\n{text}"
+    );
+    assert!(
+        text.contains("$0.15 / $0.60"),
+        "expected formatted config.json price '$0.15 / $0.60' in rendered picker:\n{text}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

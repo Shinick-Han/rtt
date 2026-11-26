@@ -55,6 +55,8 @@ All chat calls use the OpenAI-compatible Chat Completions format.
 | NVIDIA | `nvidia` | `nvapi-` | https://build.nvidia.com |
 | Custom | `custom` | - | Any OpenAI-compatible `https://` base URL |
 
+Model prices and cost estimates are resolved from the OpenRouter model list (OpenRouter), the public OpenRouter price catalog fetched without sending any API key (OpenAI, Gemini, and Anthropic), and `prices` in `config.json` (USD per 1M tokens with `input`, `cached_input`, and `output`; an entry with the same model ID takes precedence over built-in and public prices). Models without a known price display `Cost unknown`. Example: `"prices": { "my-model": { "input": 0.15, "cached_input": 0.075, "output": 0.6 } }`.
+
 ## Languages
 
 Press `F10` (or open the `Settings` tab) to change `Caption language` and `Translate to`. The default target language is `Korean`. Additional caption languages appear after you install their speech language pack in Windows Settings.

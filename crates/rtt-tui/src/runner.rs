@@ -937,7 +937,9 @@ pub fn run_tui_app(
         key_source,
         Arc::clone(&prepared_asm.llm_switch),
         prepared_asm.initial_key,
-    );
+    )
+    .with_shared_prices(prepared_asm.shared_prices.clone());
+    settings_controller.start_price_backfill();
 
     // 2.2 / U-1: run only needed first-run steps BEFORE starting AssembledRuntime so Live Captions
     // consent runs visibly prior to hidden caption capture, and Ctrl+C exits cleanly.
@@ -1036,11 +1038,12 @@ pub fn run_tui_app(
     let (tui_sink, updates_rx) = TuiSink::channel();
     let shared_ui_sink: Arc<dyn UiSink> = Arc::new(tui_sink);
 
-    let (runtime, command_sink) = match AssembledRuntime::start_gated(
+    let (runtime, command_sink) = match AssembledRuntime::start_gated_with_prices(
         assembly_cfg,
         source_factory,
         shared_ui_sink,
         Arc::clone(&prepared.gate),
+        prepared_asm.shared_prices,
     ) {
         Ok(pair) => pair,
         Err(err) => {

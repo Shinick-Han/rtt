@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use rtt_core::{
     CancelToken, CaptionEvent, CaptionSource, Config, ContextPair, EntryState, LlmError, LogEntry,
-    Phase, ReplyOutput, ReplyRequest, ReplyState, ReplySuggester, SentenceId, SentenceUpdate,
-    SourceStatus, StopToken, Timestamp, TranslateOutput, UiCommand, UiUpdate, Usage,
+    Phase, Price, PriceTable, ReplyOutput, ReplyRequest, ReplyState, ReplySuggester, SentenceId,
+    SentenceUpdate, SharedPriceTable, SourceStatus, StopToken, Timestamp, TranslateOutput,
+    UiCommand, UiUpdate, Usage,
 };
 use rtt_pipeline::{
     spawn_pipeline, InlineSpawner, ManualSpawner, PipelineDeps, PipelineDriver, WorkerKind,
@@ -1634,4 +1635,87 @@ fn t4_5_stats_emitted_every_1s_and_usage_saved_every_15s() {
     assert!(dir.path().join("usage.json").exists());
     let loaded = load_usage(dir.path());
     assert!(loaded.days.get("2026-11-24").copied().unwrap_or(0.0) > 0.0);
+}
+
+#[test]
+fn pt7_live_price_update_transitions_unpriced_to_priced_without_restart() {
+    let base = parse_rfc3339_timestamp("2026-11-27T10:00:00.000+09:00").expect("ts");
+    let clock = ManualClock::new(base);
+    let translator = Arc::new(FakeTranslator::new());
+
+    let make_out = |text: &str| {
+        FakeTranslateAction::ok_with_output(TranslateOutput {
+            text: text.to_string(),
+            usage: Usage {
+                model: "gpt-4o-mini".to_string(),
+                input_tokens: 1_000_000,
+                cached_input_tokens: 0,
+                output_tokens: 1_000_000,
+            },
+            latency_ms: 10,
+        })
+    };
+    translator.push_action(make_out("첫 호출"));
+    translator.push_action(make_out("둘째 호출"));
+
+    let ui = Arc::new(RecordingUiSink::new());
+    let shared_prices = SharedPriceTable::new(PriceTable::with_defaults());
+    let deps = make_deps(
+        Config::default(),
+        clock.clone(),
+        Arc::clone(&translator),
+        Arc::new(FakeReplySuggester::new()),
+        Arc::clone(&ui),
+        None,
+    );
+    let mut driver = PipelineDriver::new_with_prices(
+        deps,
+        Arc::new(InlineSpawner),
+        rtt_pipeline::TranslationSwitch::enabled(),
+        None,
+        shared_prices.clone(),
+    );
+
+    // Call 1: gpt-4o-mini has no price yet -> unpriced_model_seen == true, cost stays 0.
+    driver.send_caption(sentence_rec(0, base, 1, "First sentence.", Phase::Closed).event);
+    driver.tick();
+    let stats_1 = ui
+        .updates()
+        .into_iter()
+        .rev()
+        .find_map(|u| match u {
+            UiUpdate::Stats(s) => Some(s),
+            _ => None,
+        })
+        .expect("stats after unpriced call");
+    assert!(stats_1.unpriced_model_seen);
+    assert!((stats_1.session_usd - 0.0).abs() < 1e-9);
+    assert!((stats_1.today_usd - 0.0).abs() < 1e-9);
+
+    // Live price update (P-8) without restarting the pipeline.
+    shared_prices.insert(
+        "gpt-4o-mini",
+        Price {
+            input: 0.15,
+            cached_input: 0.075,
+            output: 0.60,
+        },
+    );
+
+    // Call 2: same model now priced -> cost increases by $0.75 and unpriced_model_seen becomes false (P-9).
+    clock.advance_ms(1_100);
+    driver.send_caption(sentence_rec(1_100, base, 2, "Second sentence.", Phase::Closed).event);
+    driver.tick();
+    let stats_2 = ui
+        .updates()
+        .into_iter()
+        .rev()
+        .find_map(|u| match u {
+            UiUpdate::Stats(s) => Some(s),
+            _ => None,
+        })
+        .expect("stats after priced call");
+    assert!(!stats_2.unpriced_model_seen);
+    assert!((stats_2.session_usd - 0.75).abs() < 1e-9);
+    assert!((stats_2.today_usd - 0.75).abs() < 1e-9);
 }

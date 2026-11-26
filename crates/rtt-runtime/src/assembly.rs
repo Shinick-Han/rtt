@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use rtt_core::{
     CaptionEvent, CaptionSink, CaptionSource, Clock, Config, LlmAvailability, Phase,
-    ReplySuggester, SentenceId, SentenceUpdate, StopToken, SystemClock, Timestamp, Translator,
-    UiCommand, UiCommandSink, UiSink,
+    ReplySuggester, SentenceId, SentenceUpdate, SharedPriceTable, StopToken, SystemClock,
+    Timestamp, Translator, UiCommand, UiCommandSink, UiSink,
 };
 use rtt_llm::{resolve_key, KeySource, KeyStore, LlmSwitch, OpenAiClient};
-use rtt_pipeline::{spawn_pipeline_with_speaker, PipelineDeps, PipelineHandle};
+use rtt_pipeline::{spawn_pipeline_with_prices, PipelineDeps, PipelineHandle};
 use rtt_session_core::KeyHint;
 use rtt_store::{load_config, DataStore, UtcOffset};
 
@@ -43,12 +43,15 @@ pub struct AssemblyConfig {
     pub session_id: Option<String>,
 }
 
-/// Output of [`prepare_assembly`]: runtime config plus shared [`LlmSwitch`] and initial [`KeyHint`].
+/// Output of [`prepare_assembly`]: runtime config plus shared [`LlmSwitch`],
+/// [`SharedPriceTable`], and initial [`KeyHint`].
 pub struct PreparedAssembly {
-    /// Assembly configuration passed to [`AssembledRuntime::start_gated`].
+    /// Assembly configuration passed to [`AssembledRuntime::start_gated_with_prices`].
     pub assembly: AssemblyConfig,
     /// Shared hot-swappable LLM switch wired into `assembly` and [`SettingsController`].
     pub llm_switch: Arc<LlmSwitch>,
+    /// Shared hot-swappable price table wired into `CostMeter` and [`SettingsController`] (`price-plan` P-8).
+    pub shared_prices: SharedPriceTable,
     /// Non-secret summary of the API key resolved at startup, if any.
     pub initial_key: Option<KeyHint>,
 }
@@ -88,6 +91,8 @@ pub fn prepare_assembly(
         );
     }
 
+    let shared_prices = SharedPriceTable::new(loaded.config.prices.clone());
+
     let assembly = AssemblyConfig {
         data_dir: data_dir.to_path_buf(),
         config: loaded.config,
@@ -103,6 +108,7 @@ pub fn prepare_assembly(
     PreparedAssembly {
         assembly,
         llm_switch,
+        shared_prices,
         initial_key,
     }
 }
@@ -171,6 +177,19 @@ impl AssembledRuntime {
         ui_sink: Arc<dyn UiSink>,
         gate: Arc<SharedEngineGate>,
     ) -> io::Result<(Self, UiCommandSink)> {
+        let shared_prices = SharedPriceTable::new(cfg.config.prices.clone());
+        Self::start_gated_with_prices(cfg, make_source, ui_sink, gate, shared_prices)
+    }
+
+    /// Starts the real `rtt-pipeline` with a shared hot-swappable [`SharedPriceTable`]
+    /// (`price-plan` P-8) and a gated, supervised [`CaptionSource`] supervisor.
+    pub fn start_gated_with_prices(
+        cfg: AssemblyConfig,
+        make_source: Box<dyn Fn() -> Box<dyn CaptionSource> + Send>,
+        ui_sink: Arc<dyn UiSink>,
+        gate: Arc<SharedEngineGate>,
+        shared_prices: SharedPriceTable,
+    ) -> io::Result<(Self, UiCommandSink)> {
         let stop = StopToken::new();
         let pipeline_stop = StopToken::new();
         let session_id = cfg.session_id.unwrap_or_else(generate_session_id);
@@ -193,10 +212,11 @@ impl AssembledRuntime {
         deps.history_load_limit = 0;
 
         gate.reconcile_mic_effect();
-        let pipeline = spawn_pipeline_with_speaker(
+        let pipeline = spawn_pipeline_with_prices(
             deps,
             gate.translation_switch(),
             gate.speaker_attribution(),
+            shared_prices,
         )?;
         let shared_caption_sink = Arc::new(Mutex::new(pipeline.caption_sink()));
         let pipeline_cmd_sink = pipeline.ui_command_sink();

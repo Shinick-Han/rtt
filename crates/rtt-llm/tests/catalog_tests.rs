@@ -13,7 +13,11 @@ use rtt_core::{
     CancelToken, Config, KeyOrigin, Lang, LlmAvailability, LlmError, ModelKind, ModelPurpose,
     Provider, ReplyRequest, ReplySuggester, SentenceId, TranslateRequest, Translator,
 };
-use rtt_llm::catalog::{list_models, probe_model, CatalogError, ANTHROPIC_VERSION_HEADER};
+use rtt_llm::catalog::{
+    fetch_public_prices, fetch_public_prices_from, list_models, lookup_public_price,
+    parse_public_prices_json, probe_model, public_price_key, CatalogError,
+    ANTHROPIC_VERSION_HEADER,
+};
 use rtt_llm::{
     resolve_key, ApiKey, KeySource, KeyStore, LlmSwitch, MemoryKeyStore, OpenAiClient, StoredKey,
     PROVIDER_MISMATCH_NOTICE,
@@ -855,4 +859,173 @@ fn c_10_live_catalog_and_probe_smoke() {
             }
         }
     }
+}
+
+#[test]
+fn pt1_public_price_key_examples_and_negative_cases() {
+    // OpenAI
+    assert_eq!(
+        public_price_key(Provider::OpenAi, "gpt-4o-mini").as_deref(),
+        Some("openai/gpt-4o-mini")
+    );
+
+    // Gemini (with and without models/ prefix)
+    assert_eq!(
+        public_price_key(Provider::Gemini, "gemini-3.5-flash").as_deref(),
+        Some("google/gemini-3.5-flash")
+    );
+    assert_eq!(
+        public_price_key(Provider::Gemini, "models/gemini-3.5-flash").as_deref(),
+        Some("google/gemini-3.5-flash")
+    );
+
+    // Anthropic (strip trailing -YYYYMMDD and convert digit-digit to digit.digit)
+    assert_eq!(
+        public_price_key(Provider::Anthropic, "claude-opus-5-5").as_deref(),
+        Some("anthropic/claude-opus-5.5")
+    );
+    assert_eq!(
+        public_price_key(Provider::Anthropic, "claude-haiku-5-5-20261001").as_deref(),
+        Some("anthropic/claude-haiku-5.5")
+    );
+    assert_eq!(
+        public_price_key(Provider::Anthropic, "claude-sonnet-5").as_deref(),
+        Some("anthropic/claude-sonnet-5")
+    );
+
+    // Negative cases: unsupported providers, :batch, empty, missing in table
+    assert_eq!(
+        public_price_key(Provider::Groq, "llama-3.1-8b-instant"),
+        None
+    );
+    assert_eq!(
+        public_price_key(Provider::OpenRouter, "openai/gpt-4o-mini"),
+        None
+    );
+    assert_eq!(
+        public_price_key(Provider::Nvidia, "nvidia/llama-3.1-nemotron-70b-instruct"),
+        None
+    );
+    assert_eq!(public_price_key(Provider::Custom, "gpt-4o-mini"), None);
+    assert_eq!(
+        public_price_key(Provider::OpenAi, "gpt-4o-mini:batch"),
+        None
+    );
+    assert_eq!(public_price_key(Provider::OpenAi, "   "), None);
+    assert_eq!(public_price_key(Provider::Gemini, "models/"), None);
+
+    let table = parse_public_prices_json(
+        r#"{"data":[{"id":"openai/gpt-4o-mini","pricing":{"prompt":"0.00000015","completion":"0.0000006"}}]}"#,
+    )
+    .expect("parse table");
+    assert!(lookup_public_price(&table, Provider::OpenAi, "gpt-4o-mini").is_some());
+    assert_eq!(
+        lookup_public_price(&table, Provider::OpenAi, "gpt-4o-mini:batch"),
+        None
+    );
+    assert_eq!(
+        lookup_public_price(&table, Provider::OpenAi, "gpt-not-in-list"),
+        None
+    );
+}
+
+#[test]
+fn pt2_public_price_catalog_json_parsing_and_no_auth_header() {
+    let fixture = r#"{
+      "data": [
+        {
+          "id": "openai/gpt-4o-mini",
+          "pricing": {
+            "prompt": "0.00000015",
+            "completion": "0.0000006",
+            "input_cache_read": "0.000000075"
+          }
+        },
+        {
+          "id": "google/gemini-3.5-flash",
+          "pricing": {
+            "prompt": "0.0000003",
+            "completion": "0.0000025"
+          }
+        },
+        {
+          "id": "openai/gpt-4o-mini:batch",
+          "pricing": {
+            "prompt": "0.000000075",
+            "completion": "0.0000003"
+          }
+        },
+        {
+          "id": "openai/negative-model",
+          "pricing": {
+            "prompt": "-0.000001",
+            "completion": "0.000002"
+          }
+        },
+        {
+          "id": "openai/text-price-model",
+          "pricing": {
+            "prompt": "free",
+            "completion": "0.000002"
+          }
+        },
+        {
+          "id": "openai/missing-completion",
+          "pricing": {
+            "prompt": "0.000001"
+          }
+        }
+      ]
+    }"#;
+
+    let table = parse_public_prices_json(fixture).expect("parse fixture");
+    assert_eq!(table.prices().len(), 2);
+
+    let mini = table.get("openai/gpt-4o-mini").expect("gpt-4o-mini");
+    assert!((mini.input - 0.15).abs() < 1e-9);
+    assert!((mini.cached_input - 0.075).abs() < 1e-9);
+    assert!((mini.output - 0.60).abs() < 1e-9);
+
+    // Without input_cache_read, cached_input defaults to input.
+    let gem = table
+        .get("google/gemini-3.5-flash")
+        .expect("gemini-3.5-flash");
+    assert!((gem.input - 0.3).abs() < 1e-9);
+    assert!((gem.cached_input - 0.3).abs() < 1e-9);
+    assert!((gem.output - 2.5).abs() < 1e-9);
+
+    // Excluded entries: ':' variant, negative, non-numeric, incomplete.
+    assert_eq!(table.get("openai/gpt-4o-mini:batch"), None);
+    assert_eq!(table.get("openai/negative-model"), None);
+    assert_eq!(table.get("openai/text-price-model"), None);
+    assert_eq!(table.get("openai/missing-completion"), None);
+
+    // Over loopback HTTP: verifies NO Authorization or x-api-key header is sent.
+    let srv_ok = MockServer::spawn(move |req, stream, _| {
+        assert_eq!(req.method, "GET");
+        assert!(!req.headers.contains_key("authorization"));
+        assert!(!req.headers.contains_key("x-api-key"));
+        write_json(stream, 200, fixture);
+    });
+    let fetched = fetch_public_prices_from(&format!("{}/models", srv_ok.base_url()))
+        .expect("fetch from loopback");
+    assert_eq!(fetched.prices().len(), 2);
+
+    // HTTP error returns CatalogError without exposing body.
+    let srv_err = MockServer::spawn(|_req, stream, _| {
+        write_json(stream, 503, r#"{"error":"upstream overloaded"}"#);
+    });
+    let err = fetch_public_prices_from(&format!("{}/models", srv_err.base_url())).unwrap_err();
+    assert!(matches!(err, CatalogError::Other(_)));
+    assert!(!err.to_string().contains("upstream overloaded"));
+}
+
+#[test]
+#[ignore = "live public OpenRouter price catalog check (run by orchestrator only)"]
+fn pt_live_fetch_public_prices_contains_gpt_4o_mini() {
+    let table = fetch_public_prices().expect("fetch public OpenRouter price catalog");
+    assert!(
+        table.get("openai/gpt-4o-mini").is_some(),
+        "expected openai/gpt-4o-mini in public OpenRouter price catalog"
+    );
 }

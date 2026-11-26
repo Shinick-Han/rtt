@@ -374,7 +374,6 @@ fn parse_prices(obj: &Map<String, Value>, target: &mut PriceTable, notices: &mut
         return;
     };
 
-    let mut table = PriceTable::new();
     for (model, entry) in map {
         match serde_json::from_value::<Price>(entry.clone()) {
             Ok(price)
@@ -385,7 +384,7 @@ fn parse_prices(obj: &Map<String, Value>, target: &mut PriceTable, notices: &mut
                     && price.output.is_finite()
                     && price.output >= 0.0 =>
             {
-                table.insert(model.clone(), price);
+                target.insert(model.clone(), price);
             }
             _ => {
                 log::warn!("config.json prices entry for model '{model}' is invalid; skipped");
@@ -395,5 +394,4 @@ fn parse_prices(obj: &Map<String, Value>, target: &mut PriceTable, notices: &mut
             }
         }
     }
-    *target = table;
 }

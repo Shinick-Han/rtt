@@ -79,7 +79,7 @@ pub struct StatsSnapshot {
     pub today_usd: f64,
     /// Extrapolated hourly spend rate based on the last 5 minutes (USD/hr).
     pub hourly_usd: f64,
-    /// True if any usage record had a model without configured pricing.
+    /// True if the most recently recorded usage had a model without configured pricing.
     pub unpriced_model_seen: bool,
     /// Total completed translation calls in this session.
     pub translate_calls: u64,

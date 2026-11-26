@@ -7,8 +7,8 @@ use std::sync::Arc;
 use rtt_core::{
     CancelToken, CaptionEvent, Clock, Config, ContextPair, EntryState, FixedAvailability,
     FixedLanguages, Lang, LanguageSettings, LanguageView, LlmAvailability, LlmError, LogEntry,
-    Phase, ReplyOutput, ReplyRequest, ReplyState, SentenceId, SentenceUpdate, Speaker, Timestamp,
-    TranslateOutput, TranslateRequest, UiCommand, UiSink, UiUpdate,
+    Phase, ReplyOutput, ReplyRequest, ReplyState, SentenceId, SentenceUpdate, SharedPriceTable,
+    Speaker, Timestamp, TranslateOutput, TranslateRequest, UiCommand, UiSink, UiUpdate,
 };
 use rtt_session_core::{CaptureSource, MicCaptionsState};
 use rtt_store::{local_date_string, DataStore, UtcOffset};
@@ -255,7 +255,9 @@ pub struct PipelineEngine {
     clock: Arc<dyn Clock>,
     ui: Arc<dyn UiSink>,
     store: Option<DataStore>,
+    shared_prices: SharedPriceTable,
     cost_meter: CostMeter,
+    utc_offset: UtcOffset,
 
     startup_notices: Vec<String>,
     history_load_limit: usize,
@@ -316,14 +318,17 @@ impl PipelineEngine {
     ) -> Self {
         let now = clock.now();
         let max_retained_sentences = DEFAULT_MAX_RETAINED_SENTENCES.max(config.reply_context_lines);
-        let cost_meter = CostMeter::new(config.prices.clone(), utc_offset, now, 0.0);
+        let shared_prices = SharedPriceTable::new(config.prices.clone());
+        let cost_meter = CostMeter::with_shared_prices(shared_prices.clone(), utc_offset, now, 0.0);
 
         Self {
             config,
             clock,
             ui,
             store,
+            shared_prices,
             cost_meter,
+            utc_offset,
             startup_notices,
             history_load_limit: DEFAULT_HISTORY_LOAD_LIMIT,
             max_retained_sentences,
@@ -392,6 +397,17 @@ impl PipelineEngine {
         self
     }
 
+    /// Attaches a hot-swappable [`SharedPriceTable`] read by [`CostMeter`] (`price-plan` P-8).
+    #[must_use]
+    pub fn with_shared_prices(mut self, shared_prices: SharedPriceTable) -> Self {
+        let now = self.clock.now();
+        let today = self.cost_meter.today_usd();
+        self.cost_meter =
+            CostMeter::with_shared_prices(shared_prices.clone(), self.utc_offset, now, today);
+        self.shared_prices = shared_prices;
+        self
+    }
+
     /// Returns whether runtime translation is currently enabled via the shared switch.
     #[must_use]
     pub fn is_translation_enabled(&self) -> bool {
@@ -438,8 +454,8 @@ impl PipelineEngine {
             }
             let today = local_date_string(now, store.utc_offset());
             let initial_today = usage_res.days.get(&today).copied().unwrap_or(0.0);
-            self.cost_meter = CostMeter::new(
-                self.config.prices.clone(),
+            self.cost_meter = CostMeter::with_shared_prices(
+                self.shared_prices.clone(),
                 store.utc_offset(),
                 now,
                 initial_today,
