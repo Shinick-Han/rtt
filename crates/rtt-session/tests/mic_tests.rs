@@ -289,7 +289,7 @@ fn ms3_ms4_scen02_mic_start_failure_and_missing_mic_recorder_continue_system() {
         })
         .collect();
     assert_eq!(errs1.len(), 1);
-    assert!(errs1[0].starts_with("마이크를 녹음할 수 없습니다:"));
+    assert!(errs1[0].starts_with("Could not record mic:"));
     assert!(u1.iter().any(|u| matches!(
         u,
         SessionUpdate::Recording(RecordingStatus::Active {
@@ -315,7 +315,7 @@ fn ms3_ms4_scen02_mic_start_failure_and_missing_mic_recorder_continue_system() {
         })
         .collect();
     assert_eq!(errs2.len(), 1);
-    assert!(errs2[0].starts_with("마이크를 녹음할 수 없습니다:"));
+    assert!(errs2[0].starts_with("Could not record mic:"));
     let sid2 = h2.ctrl.active_session().unwrap().clone();
     assert!(h2.ctrl.store().load_manifest(&sid2).unwrap().parts[0]
         .mic
@@ -351,7 +351,7 @@ fn ms5_scen03_mic_only_failure_finalizes_mic_and_keeps_system_recording() {
         })
         .collect();
     assert_eq!(errs.len(), 1);
-    assert!(errs[0].starts_with("마이크 녹음이 멈췄습니다:"));
+    assert!(errs[0].starts_with("Mic recording stopped:"));
     assert!(tick_u.iter().any(|u| matches!(
         u,
         SessionUpdate::Recording(RecordingStatus::Active {
@@ -417,7 +417,7 @@ fn ms6_scen04_mic_mode_change_during_recording_splits_only_when_records_changes(
     assert!(h.mic_rec.is_recording());
     assert!(u_rec.iter().any(|u| matches!(
         u,
-        SessionUpdate::Notice(m) if m == "마이크 설정이 바뀌어 새 part로 이어서 녹음합니다"
+        SessionUpdate::Notice(m) if m == "Mic settings changed; recording continues in a new part"
     )));
     assert!(u_rec.iter().any(|u| matches!(
         u,
@@ -443,7 +443,7 @@ fn ms6_scen04_mic_mode_change_during_recording_splits_only_when_records_changes(
     assert!(!h.mic_rec.is_recording());
     assert!(u_off.iter().any(|u| matches!(
         u,
-        SessionUpdate::Notice(m) if m == "마이크 설정이 바뀌어 새 part로 이어서 녹음합니다"
+        SessionUpdate::Notice(m) if m == "Mic settings changed; recording continues in a new part"
     )));
     assert!(u_off.iter().any(|u| matches!(
         u,
@@ -487,7 +487,8 @@ fn ms4_scen05_primary_record_source_microphone_skips_mic_track_with_single_notic
         u1.iter()
             .filter(|u| matches!(
                 u,
-                SessionUpdate::Notice(m) if m == "주 녹음이 마이크라서 마이크 트랙은 따로 녹음하지 않습니다"
+                SessionUpdate::Notice(m)
+                    if m == "Main recording already uses the mic, so no separate mic track is recorded."
             ))
             .count(),
         1
@@ -629,21 +630,21 @@ fn ms10_scen07_mic_update_state_transitions_failed_error_once_and_pending_wants_
 
     // Gate transitions On -> Failed(reason): tick emits Mic(Failed) + Error ONCE.
     h.gate
-        .set_mic_captions_state(MicCaptionsState::Failed("권한 없음".to_string()));
+        .set_mic_captions_state(MicCaptionsState::Failed("permission denied".to_string()));
     let t_fail = h.ctrl.tick();
     assert!(t_fail.iter().any(|u| matches!(
         u,
         SessionUpdate::Mic {
             mode: MicMode::Transcribe,
             captions: MicCaptionsState::Failed(r)
-        } if r == "권한 없음"
+        } if r == "permission denied"
     )));
     assert_eq!(
         t_fail
             .iter()
             .filter(|u| matches!(
                 u,
-                SessionUpdate::Error(m) if m == "마이크 전사를 켜지 못했습니다: 권한 없음"
+                SessionUpdate::Error(m) if m == "Could not turn on mic transcription: permission denied"
             ))
             .count(),
         1
@@ -795,12 +796,12 @@ fn ms11_scen09_transcript_txt_speaker_prefixes_and_byte_identical_without_speake
     ];
     let txt_with = format_transcript_txt(&manifest, &with_speakers);
     let expected_with = "\
-[00:00:01] 상대: How was your weekend?
+[00:00:01] Them: How was your weekend?
 주말 어땠어?
 
-[00:00:04] 나: It was great.
+[00:00:04] Me: It was great.
 
-[00:00:07] 미확인: Maybe?
+[00:00:07] Unknown: Maybe?
 아마도?
 
 [00:00:10] Unattributed line.
@@ -912,7 +913,7 @@ fn ms8_scen10_dual_track_playback_load_tracks_offset_fallback_and_part_switch() 
             .iter()
             .filter(|u| matches!(
                 u,
-                SessionUpdate::Notice(m) if m == "마이크 트랙을 열 수 없어 상대 소리만 재생합니다"
+                SessionUpdate::Notice(m) if m == "Could not open mic track; playing system audio only."
             ))
             .count(),
         1
@@ -948,7 +949,7 @@ fn ms8_scen10_dual_track_playback_load_tracks_offset_fallback_and_part_switch() 
             .iter()
             .filter(|u| matches!(
                 u,
-                SessionUpdate::Notice(m) if m == "마이크 트랙을 열 수 없어 상대 소리만 재생합니다"
+                SessionUpdate::Notice(m) if m == "Could not open mic track; playing system audio only."
             ))
             .count(),
         1

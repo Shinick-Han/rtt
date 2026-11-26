@@ -1165,10 +1165,10 @@ mod tests {
         assert_eq!(sw.state(), MicCaptionsState::Pending);
         sw.set_state(MicCaptionsState::On);
         assert_eq!(sw.state(), MicCaptionsState::On);
-        sw.set_state(MicCaptionsState::Failed("권한 없음".to_string()));
+        sw.set_state(MicCaptionsState::Failed("permission denied".to_string()));
         assert_eq!(
             sw.state(),
-            MicCaptionsState::Failed("권한 없음".to_string())
+            MicCaptionsState::Failed("permission denied".to_string())
         );
 
         let mut handles = Vec::new();

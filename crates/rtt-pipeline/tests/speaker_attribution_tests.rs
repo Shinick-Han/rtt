@@ -751,7 +751,7 @@ fn rt3_meter_failure_emits_notice_once_and_stops_attribution() {
     meter.set_running(true, false);
     meter.inject_failure(AudioError::new(
         AudioErrorKind::NoDevice,
-        "마이크 장치가 분리되었습니다",
+        "mic device disconnected",
     ));
     driver.tick();
     driver.tick();
@@ -759,10 +759,10 @@ fn rt3_meter_failure_emits_notice_once_and_stops_attribution() {
     let notices: Vec<String> = ui
         .notices()
         .into_iter()
-        .filter(|n| n.starts_with("화자 구분을 멈췄습니다:"))
+        .filter(|n| n.starts_with("Speaker detection stopped:"))
         .collect();
     assert_eq!(notices.len(), 1);
-    assert!(notices[0].contains("마이크 장치가 분리되었습니다"));
+    assert!(notices[0].contains("mic device disconnected"));
 
     // Attribution automatically stops because SP-1 checks is_running for both sources.
     driver.send_caption(sentence_ev(2_000, base, 2, "After fail.", Phase::Closed));

@@ -430,7 +430,7 @@ impl SessionController {
             if let MicCaptionsState::Failed(reason) = &current {
                 if prev != current {
                     updates.push(SessionUpdate::Error(format!(
-                        "마이크 전사를 켜지 못했습니다: {reason}"
+                        "Could not turn on mic transcription: {reason}"
                     )));
                 }
             }
@@ -479,7 +479,7 @@ impl SessionController {
         // S-L2: reject uninstalled locale with Error only; do not touch gate.
         if !self.cfg.installed_caption_locales.contains(&locale) {
             updates.push(SessionUpdate::Error(format!(
-                "{} 음성 언어팩이 이 PC에 없습니다",
+                "{} speech language pack is not installed on this PC",
                 locale.label()
             )));
             return updates;
@@ -605,7 +605,7 @@ impl SessionController {
                     }
                     updates = filtered;
                     updates.push(SessionUpdate::Notice(
-                        "마이크 설정이 바뀌어 새 part로 이어서 녹음합니다".to_string(),
+                        "Mic settings changed; recording continues in a new part".to_string(),
                     ));
                 }
             }
@@ -625,14 +625,16 @@ impl SessionController {
                 Ok(m) if !m.is_external() => m,
                 Ok(_) => {
                     updates.push(SessionUpdate::Notice(
-                        "외부 파일 세션에는 이어서 녹음할 수 없습니다.".to_string(),
+                        "Cannot continue recording in an external file session.".to_string(),
                     ));
                     return false;
                 }
                 Err(_) => match self.store.create_session(now, None) {
                     Ok(m) => m,
                     Err(err) => {
-                        updates.push(SessionUpdate::Error(format!("세션 생성 실패: {err}")));
+                        updates.push(SessionUpdate::Error(format!(
+                            "Could not create session: {err}"
+                        )));
                         return false;
                     }
                 },
@@ -640,7 +642,9 @@ impl SessionController {
             None => match self.store.create_session(now, None) {
                 Ok(m) => m,
                 Err(err) => {
-                    updates.push(SessionUpdate::Error(format!("세션 생성 실패: {err}")));
+                    updates.push(SessionUpdate::Error(format!(
+                        "Could not create session: {err}"
+                    )));
                     return false;
                 }
             },
@@ -652,7 +656,7 @@ impl SessionController {
         let session_dir = match self.store.validated_session_dir(&manifest.id) {
             Ok(d) => d,
             Err(err) => {
-                updates.push(SessionUpdate::Error(format!("세션 경로 오류: {err}")));
+                updates.push(SessionUpdate::Error(format!("Session path error: {err}")));
                 return false;
             }
         };
@@ -663,7 +667,8 @@ impl SessionController {
                 if !self.mic_primary_notice_emitted {
                     self.mic_primary_notice_emitted = true;
                     updates.push(SessionUpdate::Notice(
-                        "주 녹음이 마이크라서 마이크 트랙은 따로 녹음하지 않습니다".to_string(),
+                        "Main recording already uses the mic, so no separate mic track is recorded."
+                            .to_string(),
                     ));
                 }
                 false
@@ -678,7 +683,9 @@ impl SessionController {
         let mut part_index = match self.store.next_part_index_safe(&manifest) {
             Ok(idx) => idx,
             Err(err) => {
-                updates.push(SessionUpdate::Error(format!("파트 번호 계산 실패: {err}")));
+                updates.push(SessionUpdate::Error(format!(
+                    "Could not determine part number: {err}"
+                )));
                 return false;
             }
         };
@@ -725,7 +732,9 @@ impl SessionController {
                 "session {}: failed to save manifest before start: {err}",
                 manifest.id.0
             );
-            updates.push(SessionUpdate::Error(format!("세션 저장 실패: {err}")));
+            updates.push(SessionUpdate::Error(format!(
+                "Could not save session: {err}"
+            )));
             return false;
         }
 
@@ -786,7 +795,9 @@ impl SessionController {
             }
             let _ = self.refresh_summaries();
             updates.push(SessionUpdate::List(self.summaries.clone()));
-            updates.push(SessionUpdate::Error(format!("녹음 시작 실패: {err}")));
+            updates.push(SessionUpdate::Error(format!(
+                "Could not start recording: {err}"
+            )));
             return false;
         }
 
@@ -807,7 +818,7 @@ impl SessionController {
                 Some(mic_rec) => mic_rec.start(&mic_path, &mic_cfg),
                 None => Err(AudioError::new(
                     AudioErrorKind::NoDevice,
-                    "마이크 녹음기가 없습니다",
+                    "no mic recorder available",
                 )),
             };
             match mic_res {
@@ -840,7 +851,7 @@ impl SessionController {
                     }
                     manifest.updated_at = self.clock.now();
                     let _ = self.store.save_manifest(&manifest);
-                    mic_start_error = Some(format!("마이크를 녹음할 수 없습니다: {}", err.message));
+                    mic_start_error = Some(format!("Could not record mic: {}", err.message));
                 }
             }
         }
@@ -872,7 +883,7 @@ impl SessionController {
         if used_flac_fallback && !self.flac_fallback_notified {
             self.flac_fallback_notified = true;
             updates.push(SessionUpdate::Notice(
-                "FLAC 인코딩을 지원하지 않아 WAV 형식으로 녹음합니다.".to_string(),
+                "FLAC encoding is not supported; recording in WAV format.".to_string(),
             ));
         }
         if let Some(err_msg) = mic_start_error {
@@ -900,7 +911,7 @@ impl SessionController {
                 mic_rec.elapsed_ms(),
             );
             updates.push(SessionUpdate::Error(format!(
-                "마이크 녹음이 멈췄습니다: {}",
+                "Mic recording stopped: {}",
                 err.message
             )));
             return;
@@ -931,7 +942,7 @@ impl SessionController {
                     mic_rec.elapsed_ms(),
                 );
                 updates.push(SessionUpdate::Error(format!(
-                    "마이크 녹음이 멈췄습니다: {}",
+                    "Mic recording stopped: {}",
                     err.message
                 )));
             }
@@ -1019,7 +1030,7 @@ impl SessionController {
                     part.duration_ms = fallback_dur;
                     part.complete = true;
                 }
-                updates.push(SessionUpdate::Error(format!("녹음 정지 오류: {err}")));
+                updates.push(SessionUpdate::Error(format!("Recording stop error: {err}")));
             }
         }
 
@@ -1034,7 +1045,9 @@ impl SessionController {
                 "session {}: failed to save manifest on stop: {err}",
                 rec.manifest.id.0
             );
-            updates.push(SessionUpdate::Error(format!("세션 저장 실패: {err}")));
+            updates.push(SessionUpdate::Error(format!(
+                "Could not save session: {err}"
+            )));
         }
 
         self.regenerate_transcript_txt(&rec.manifest, updates);
@@ -1051,7 +1064,7 @@ impl SessionController {
         updates: &mut Vec<SessionUpdate>,
     ) {
         if self.recording.is_none() {
-            updates.push(SessionUpdate::Error(format!("녹음 오류: {err}")));
+            updates.push(SessionUpdate::Error(format!("Recording error: {err}")));
             return;
         }
 
@@ -1059,7 +1072,7 @@ impl SessionController {
         self.tap.clear_engine_map();
 
         let Some(mut rec) = self.recording.take() else {
-            updates.push(SessionUpdate::Error(format!("녹음 오류: {err}")));
+            updates.push(SessionUpdate::Error(format!("Recording error: {err}")));
             return;
         };
 
@@ -1106,7 +1119,7 @@ impl SessionController {
 
         updates.push(SessionUpdate::Recording(RecordingStatus::Idle));
         updates.push(SessionUpdate::List(self.summaries.clone()));
-        updates.push(SessionUpdate::Error(format!("녹음 오류: {err}")));
+        updates.push(SessionUpdate::Error(format!("Recording error: {err}")));
     }
 
     /// Rewrites `transcript.txt` whenever `transcript.jsonl` has at least one line (R1-6).
@@ -1125,7 +1138,9 @@ impl SessionController {
                         "session {}: failed to write transcript.txt: {err}",
                         manifest.id.0
                     );
-                    updates.push(SessionUpdate::Error(format!("전사 파일 쓰기 실패: {err}")));
+                    updates.push(SessionUpdate::Error(format!(
+                        "Could not write transcript file: {err}"
+                    )));
                 }
             }
             Err(err) => {
@@ -1214,7 +1229,9 @@ impl SessionController {
                 "session {}: failed to append transcript line: {err}",
                 session_id.0
             );
-            updates.push(SessionUpdate::Error(format!("전사 저장 실패: {err}")));
+            updates.push(SessionUpdate::Error(format!(
+                "Could not save transcript: {err}"
+            )));
         }
         let mut player_update = None;
         if let Some(player) = &mut self.player_state {
@@ -1280,7 +1297,7 @@ impl SessionController {
         if !*mic_fallback_notified {
             *mic_fallback_notified = true;
             updates.push(SessionUpdate::Notice(
-                "마이크 트랙을 열 수 없어 상대 소리만 재생합니다".to_string(),
+                "Could not open mic track; playing system audio only.".to_string(),
             ));
         }
         Ok(info)
@@ -1304,7 +1321,7 @@ impl SessionController {
         if manifest.parts.is_empty() {
             self.close_previous_for_failed_open(updates);
             updates.push(SessionUpdate::Error(
-                "재생할 오디오 파트가 없는 세션입니다.".to_string(),
+                "This session has no audio parts to play.".to_string(),
             ));
             return;
         }
@@ -1316,7 +1333,7 @@ impl SessionController {
                 _ => {
                     self.close_previous_for_failed_open(updates);
                     updates.push(SessionUpdate::Error(
-                        "원본 오디오 파일을 찾을 수 없습니다.".to_string(),
+                        "Original audio file not found.".to_string(),
                     ));
                     return;
                 }
@@ -1351,7 +1368,7 @@ impl SessionController {
                     updates.push(SessionUpdate::Transcript(Vec::new()));
                     updates.push(SessionUpdate::Player(PlayerStatus::Closed));
                 }
-                updates.push(SessionUpdate::Error(format!("오디오 열기 실패: {err}")));
+                updates.push(SessionUpdate::Error(format!("Could not open audio: {err}")));
                 return;
             }
         };
@@ -1364,7 +1381,10 @@ impl SessionController {
                     manifest.id.0
                 );
                 self.maybe_push_corrupt_notice(
-                    Some("전사 파일을 읽지 못해 빈 전사로 엽니다.".to_string()),
+                    Some(
+                        "Could not read transcript file; opening with an empty transcript."
+                            .to_string(),
+                    ),
                     updates,
                 );
                 crate::storage::TranscriptLoadResult::default()
@@ -1373,7 +1393,7 @@ impl SessionController {
         if loaded.skipped_lines > 0 {
             self.maybe_push_corrupt_notice(
                 Some(format!(
-                    "손상된 전사 줄 {}개를 건너뛰었습니다.",
+                    "Skipped {} corrupted transcript lines.",
                     loaded.skipped_lines
                 )),
                 updates,
@@ -1541,14 +1561,17 @@ impl SessionController {
             match self.switch_player_to_part(target_part_idx, updates) {
                 Ok(updated) => manifest_updated = updated,
                 Err(err) => {
-                    self.sync_player_after_seek_error(updates, format!("파트 전환 실패: {err}"));
+                    self.sync_player_after_seek_error(
+                        updates,
+                        format!("Could not switch part: {err}"),
+                    );
                     return;
                 }
             }
         }
 
         if let Err(err) = self.player.seek_to(local_offset) {
-            self.sync_player_after_seek_error(updates, format!("위치 이동 실패: {err}"));
+            self.sync_player_after_seek_error(updates, format!("Could not seek: {err}"));
             return;
         }
 
@@ -1610,14 +1633,17 @@ impl SessionController {
             match self.switch_player_to_part(target_part_idx, updates) {
                 Ok(updated) => manifest_updated = updated,
                 Err(err) => {
-                    self.sync_player_after_seek_error(updates, format!("파트 전환 실패: {err}"));
+                    self.sync_player_after_seek_error(
+                        updates,
+                        format!("Could not switch part: {err}"),
+                    );
                     return;
                 }
             }
         }
 
         if let Err(err) = self.player.seek_to(offset_ms) {
-            self.sync_player_after_seek_error(updates, format!("문장 이동 실패: {err}"));
+            self.sync_player_after_seek_error(updates, format!("Could not jump to line: {err}"));
             return;
         }
 
@@ -1685,7 +1711,7 @@ impl SessionBackend for SessionController {
                     self.stop_recording(&mut updates);
                 } else if self.player_state.is_some() {
                     updates.push(SessionUpdate::Notice(
-                        "재생 중에는 녹음할 수 없습니다".to_string(),
+                        "Cannot record during playback".to_string(),
                     ));
                 } else {
                     let target = self.active_session.clone();
@@ -1716,14 +1742,14 @@ impl SessionBackend for SessionController {
                 } else {
                     self.active_session = None;
                     updates.push(SessionUpdate::Notice(
-                        "다음 녹음에서 새 세션을 시작합니다.".to_string(),
+                        "Next recording will start a new session.".to_string(),
                     ));
                 }
             }
             SessionCommand::ContinueSession(id) => {
                 if self.player_state.is_some() {
                     updates.push(SessionUpdate::Notice(
-                        "재생 중에는 녹음할 수 없습니다".to_string(),
+                        "Cannot record during playback".to_string(),
                     ));
                     self.poll_mic_captions_state(false, &mut updates);
                     return updates;
@@ -1731,16 +1757,14 @@ impl SessionBackend for SessionController {
                 match self.store.load_manifest(&id) {
                     Ok(m) if m.is_external() => {
                         updates.push(SessionUpdate::Notice(
-                            "외부 파일 세션에는 이어서 녹음할 수 없습니다.".to_string(),
+                            "Cannot continue recording in an external file session.".to_string(),
                         ));
                         self.poll_mic_captions_state(false, &mut updates);
                         return updates;
                     }
                     Ok(_) => {}
                     Err(err) => {
-                        updates.push(SessionUpdate::Error(format!(
-                            "세션을 찾을 수 없습니다: {err}"
-                        )));
+                        updates.push(SessionUpdate::Error(format!("Session not found: {err}")));
                         self.poll_mic_captions_state(false, &mut updates);
                         return updates;
                     }
@@ -1759,7 +1783,7 @@ impl SessionBackend for SessionController {
                 let trimmed = name.trim();
                 if trimmed.is_empty() {
                     updates.push(SessionUpdate::Notice(
-                        "세션 이름은 비워 둘 수 없습니다.".to_string(),
+                        "Session name cannot be empty.".to_string(),
                     ));
                     self.poll_mic_captions_state(false, &mut updates);
                     return updates;
@@ -1769,7 +1793,9 @@ impl SessionBackend for SessionController {
                         manifest.name = trimmed.to_string();
                         manifest.updated_at = self.clock.now();
                         if let Err(err) = self.store.save_manifest(&manifest) {
-                            updates.push(SessionUpdate::Error(format!("이름 변경 실패: {err}")));
+                            updates.push(SessionUpdate::Error(format!(
+                                "Could not rename session: {err}"
+                            )));
                             self.poll_mic_captions_state(false, &mut updates);
                             return updates;
                         }
@@ -1798,7 +1824,9 @@ impl SessionBackend for SessionController {
                         updates.push(SessionUpdate::List(self.summaries.clone()));
                     }
                     Err(err) => {
-                        updates.push(SessionUpdate::Error(format!("이름 변경 실패: {err}")));
+                        updates.push(SessionUpdate::Error(format!(
+                            "Could not rename session: {err}"
+                        )));
                     }
                 }
             }
@@ -1811,7 +1839,7 @@ impl SessionBackend for SessionController {
                     .is_some_and(|p| p.manifest.id == id);
                 if is_recording_target || is_open_in_player {
                     updates.push(SessionUpdate::Notice(
-                        "녹음 중이거나 재생 중인 세션은 휴지통으로 옮길 수 없습니다.".to_string(),
+                        "Cannot move a session to trash while recording or playing.".to_string(),
                     ));
                     self.poll_mic_captions_state(false, &mut updates);
                     return updates;
@@ -1825,14 +1853,16 @@ impl SessionBackend for SessionController {
                         updates.push(SessionUpdate::List(self.summaries.clone()));
                     }
                     Err(err) => {
-                        updates.push(SessionUpdate::Error(format!("휴지통 이동 실패: {err}")));
+                        updates.push(SessionUpdate::Error(format!(
+                            "Could not move session to trash: {err}"
+                        )));
                     }
                 }
             }
             SessionCommand::OpenSession(id) => {
                 if self.recording.is_some() {
                     updates.push(SessionUpdate::Notice(
-                        "녹음 중에는 재생할 수 없습니다".to_string(),
+                        "Cannot play while recording".to_string(),
                     ));
                     self.poll_mic_captions_state(false, &mut updates);
                     return updates;
@@ -1841,14 +1871,16 @@ impl SessionBackend for SessionController {
                     Ok(manifest) => self.open_manifest_in_player(manifest, false, &mut updates),
                     Err(err) => {
                         self.close_previous_for_failed_open(&mut updates);
-                        updates.push(SessionUpdate::Error(format!("세션 열기 실패: {err}")));
+                        updates.push(SessionUpdate::Error(format!(
+                            "Could not open session: {err}"
+                        )));
                     }
                 }
             }
             SessionCommand::OpenFile(path) => {
                 if self.recording.is_some() {
                     updates.push(SessionUpdate::Notice(
-                        "녹음 중에는 재생할 수 없습니다".to_string(),
+                        "Cannot play while recording".to_string(),
                     ));
                     self.poll_mic_captions_state(false, &mut updates);
                     return updates;
@@ -1857,7 +1889,7 @@ impl SessionBackend for SessionController {
                 if !normalized.is_file() {
                     self.close_previous_for_failed_open(&mut updates);
                     updates.push(SessionUpdate::Error(
-                        "원본 오디오 파일을 찾을 수 없습니다.".to_string(),
+                        "Original audio file not found.".to_string(),
                     ));
                     self.poll_mic_captions_state(false, &mut updates);
                     return updates;
@@ -1872,7 +1904,9 @@ impl SessionBackend for SessionController {
                     }
                     Err(err) => {
                         self.close_previous_for_failed_open(&mut updates);
-                        updates.push(SessionUpdate::Error(format!("외부 파일 열기 실패: {err}")));
+                        updates.push(SessionUpdate::Error(format!(
+                            "Could not open external file: {err}"
+                        )));
                     }
                 }
             }
@@ -1895,7 +1929,9 @@ impl SessionBackend for SessionController {
                         match self.switch_player_to_part(0, &mut updates) {
                             Ok(updated) => manifest_updated = updated,
                             Err(err) => {
-                                updates.push(SessionUpdate::Error(format!("재생 실패: {err}")));
+                                updates.push(SessionUpdate::Error(format!(
+                                    "Could not start playback: {err}"
+                                )));
                                 self.poll_mic_captions_state(false, &mut updates);
                                 return updates;
                             }
@@ -2039,7 +2075,7 @@ impl SessionBackend for SessionController {
                 }
             }
             updates.push(SessionUpdate::Error(format!(
-                "마이크 녹음이 멈췄습니다: {}",
+                "Mic recording stopped: {}",
                 mic_err.message
             )));
         }
@@ -2048,7 +2084,7 @@ impl SessionBackend for SessionController {
             if self.player_state.is_some() {
                 self.close_player_internal(&mut updates, true);
             }
-            updates.push(SessionUpdate::Error(format!("재생 오류: {err}")));
+            updates.push(SessionUpdate::Error(format!("Playback error: {err}")));
         }
 
         let now = self.clock.now();
@@ -2148,7 +2184,9 @@ impl SessionBackend for SessionController {
                         state.playing = false;
                         state.finished = true;
                     }
-                    updates.push(SessionUpdate::Error(format!("다음 파트 열기 실패: {err}")));
+                    updates.push(SessionUpdate::Error(format!(
+                        "Could not open next part: {err}"
+                    )));
                     force_emit = true;
                 }
             }

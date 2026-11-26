@@ -275,7 +275,7 @@ impl SettingsController {
         let Some(provider) = explicit_provider.or_else(|| Provider::detect(key.expose())) else {
             self.pending_updates.push(SettingsUpdate::Failed {
                 task: SettingsTask::Listing,
-                reason: "공급자를 판별할 수 없습니다. 공급자를 선택해 주세요.".to_string(),
+                reason: "Could not detect provider. Select a provider.".to_string(),
             });
             return;
         };
@@ -326,7 +326,7 @@ impl SettingsController {
             let Some(active_key) = self.resolve_active_key() else {
                 self.pending_updates.push(SettingsUpdate::Failed {
                     task: SettingsTask::Probing(purpose),
-                    reason: "먼저 API 키를 입력해 주세요.".to_string(),
+                    reason: "Enter an API key first.".to_string(),
                 });
                 return;
             };
@@ -387,7 +387,7 @@ impl SettingsController {
         {
             self.pending_updates.push(SettingsUpdate::Failed {
                 task: SettingsTask::Applying,
-                reason: "먼저 모델 시험을 통과해야 합니다.".to_string(),
+                reason: "Pass the model test first.".to_string(),
             });
             return;
         }
@@ -424,7 +424,7 @@ impl SettingsController {
             Err(err) => {
                 self.pending_updates.push(SettingsUpdate::Failed {
                     task: SettingsTask::Applying,
-                    reason: format!("설정 파일을 읽을 수 없습니다: {err}"),
+                    reason: format!("Could not read config file: {err}"),
                 });
                 return;
             }
@@ -499,7 +499,7 @@ impl SettingsController {
         if let Err(err) = rtt_store::update_config_keys(&self.data_dir, &update_refs) {
             self.pending_updates.push(SettingsUpdate::Failed {
                 task: SettingsTask::Applying,
-                reason: format!("설정 저장에 실패했습니다: {err}"),
+                reason: format!("Could not save settings: {err}"),
             });
             return;
         }
@@ -601,7 +601,7 @@ impl SettingsController {
         let Some(active_key) = self.resolve_active_key() else {
             self.pending_updates.push(SettingsUpdate::Failed {
                 task: SettingsTask::Listing,
-                reason: "활성 API 키가 없습니다.".to_string(),
+                reason: "No active API key.".to_string(),
             });
             return;
         };

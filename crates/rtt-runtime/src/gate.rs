@@ -96,8 +96,8 @@ impl LanguageView for GateLanguageView {
 /// Debounce window applied to consecutive caption-gate transitions (G-6).
 pub const CAPTION_GATE_DEBOUNCE: Duration = Duration::from_millis(200);
 
-/// User-facing Korean error returned when speaker attribution is requested without a working meter.
-pub const METER_UNAVAILABLE_REASON: &str = "화자 구분 계측기를 열 수 없습니다";
+/// User-facing error returned when speaker attribution is requested without a working meter.
+pub const METER_UNAVAILABLE_REASON: &str = "Could not open speaker detection meter";
 
 #[derive(Debug)]
 struct CaptionsGateState {
@@ -280,7 +280,7 @@ impl SharedEngineGate {
                 );
                 self.locale_switch.set_state(CaptionLocaleState::Failed {
                     to: locale,
-                    reason: format!("등록부 쓰기 실패: {err}"),
+                    reason: format!("Could not write to the registry: {err}"),
                 });
             }
         }
@@ -741,7 +741,7 @@ mod tests {
         // Failed -> heard = None.
         sw.set_state(CaptionLocaleState::Failed {
             to: CaptionLocale::KoKr,
-            reason: "실패".to_string(),
+            reason: "failed".to_string(),
         });
         assert_eq!(view.current().heard, None);
 

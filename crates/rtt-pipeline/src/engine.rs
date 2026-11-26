@@ -27,14 +27,14 @@ pub const DEFAULT_HISTORY_LOAD_LIMIT: usize = 300;
 pub const DEFAULT_MAX_RETAINED_SENTENCES: usize = 256;
 
 /// Exact user-facing failure message required by R3 when no captions exist yet.
-pub const NO_CAPTIONS_MESSAGE: &str = "최근 자막이 없습니다.";
+pub const NO_CAPTIONS_MESSAGE: &str = "No recent captions.";
 
 /// Provider-neutral notice emitted once when no API key is available (I-2, E-1, E-2).
 pub const MISSING_KEY_NOTICE: &str =
-    "API 키가 없습니다. 설정 탭에서 키를 넣으면 번역과 답변 추천을 씁니다. 지금은 받아 적기만 합니다.";
+    "No API key. Add one in the Settings tab to turn on translation and reply suggestions. Transcription only for now.";
 
 /// Provider-neutral reply failure message when no API key is available (E-2).
-pub const MISSING_KEY_REPLY_MESSAGE: &str = "API 키가 없습니다.";
+pub const MISSING_KEY_REPLY_MESSAGE: &str = "No API key.";
 
 const CLOSED_RETRY_DEFAULT_DELAY_MS: u64 = 500;
 const RATE_LIMIT_MAX_DELAY_MS: u64 = 10_000;
@@ -452,8 +452,9 @@ impl PipelineEngine {
                     log::warn!("history retention cleanup failed: {err}");
                     if !self.history_write_error_notified {
                         self.history_write_error_notified = true;
-                        self.ui
-                            .send(UiUpdate::Notice(format!("오래된 기록 정리 실패: {err}")));
+                        self.ui.send(UiUpdate::Notice(format!(
+                            "Could not prune old history: {err}"
+                        )));
                     }
                 }
                 let loaded = store.load_recent_history(self.history_load_limit);
@@ -1387,7 +1388,7 @@ impl PipelineEngine {
                         err.message
                     };
                     self.ui.send(UiUpdate::Notice(format!(
-                        "화자 구분을 멈췄습니다: {reason}"
+                        "Speaker detection stopped: {reason}"
                     )));
                 }
             }
@@ -1760,7 +1761,7 @@ impl PipelineEngine {
                     "hourly cost (${hourly:.4}) exceeded max_hourly_usd (${limit:.4}); pausing partial translation for 5 minutes"
                 );
                 self.ui.send(UiUpdate::Notice(format!(
-                    "시간당 예상 비용(${hourly:.2})이 상한(${limit:.2})을 넘어 중간 번역을 중지합니다(5분 후 재확인)."
+                    "Estimated hourly cost (${hourly:.2}) exceeded limit (${limit:.2}); partial translation paused (rechecking in 5 min)."
                 )));
             }
         } else if self
@@ -1971,8 +1972,9 @@ impl PipelineEngine {
                 log::warn!("failed to append history id={id}: {err}");
                 if !self.history_write_error_notified {
                     self.history_write_error_notified = true;
-                    self.ui
-                        .send(UiUpdate::Notice(format!("기록 파일 저장 실패: {err}")));
+                    self.ui.send(UiUpdate::Notice(format!(
+                        "Could not save history file: {err}"
+                    )));
                 }
             }
         }
@@ -2064,8 +2066,9 @@ impl PipelineEngine {
                 log::warn!("failed to save usage.json: {err}");
                 if !self.usage_write_error_notified {
                     self.usage_write_error_notified = true;
-                    self.ui
-                        .send(UiUpdate::Notice(format!("비용 파일 저장 실패: {err}")));
+                    self.ui.send(UiUpdate::Notice(format!(
+                        "Could not save usage file: {err}"
+                    )));
                 }
                 false
             }

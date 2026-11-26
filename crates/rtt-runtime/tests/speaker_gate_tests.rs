@@ -199,12 +199,14 @@ fn rt1_rt2_start_gated_wires_speaker_attribution_and_skips_me_translation() {
     assert_eq!(entry.translation, None);
 
     // Inject async meter failure and verify RT-3 Notice arrives on pipeline tick.
-    *meter.failure.lock().expect("lock") =
-        Some(AudioError::new(AudioErrorKind::Backend, "장치 연결 끊김"));
+    *meter.failure.lock().expect("lock") = Some(AudioError::new(
+        AudioErrorKind::Backend,
+        "device disconnected",
+    ));
     assert!(wait_until(Duration::from_secs(2), || {
         ui.notices()
             .iter()
-            .any(|n| n.contains("화자 구분을 멈췄습니다: 장치 연결 끊김"))
+            .any(|n| n.contains("Speaker detection stopped: device disconnected"))
     }));
 
     let report = runtime.shutdown();

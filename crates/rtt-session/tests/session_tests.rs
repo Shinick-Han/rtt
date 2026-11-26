@@ -732,7 +732,7 @@ fn c2_mutual_exclusion_recording_vs_playback() {
     let rec_attempt = h.ctrl.handle(SessionCommand::ToggleRecording);
     assert!(rec_attempt.iter().any(|u| matches!(
         u,
-        SessionUpdate::Notice(msg) if msg == "재생 중에는 녹음할 수 없습니다"
+        SessionUpdate::Notice(msg) if msg == "Cannot record during playback"
     )));
     assert!(!h.recorder.is_recording());
 
@@ -743,7 +743,7 @@ fn c2_mutual_exclusion_recording_vs_playback() {
     let open_s = h.ctrl.handle(SessionCommand::OpenSession(id));
     assert!(open_s.iter().any(|u| matches!(
         u,
-        SessionUpdate::Notice(msg) if msg == "녹음 중에는 재생할 수 없습니다"
+        SessionUpdate::Notice(msg) if msg == "Cannot play while recording"
     )));
 
     let ext = h._dir.path().join("dummy.wav");
@@ -751,7 +751,7 @@ fn c2_mutual_exclusion_recording_vs_playback() {
     let open_f = h.ctrl.handle(SessionCommand::OpenFile(ext));
     assert!(open_f.iter().any(|u| matches!(
         u,
-        SessionUpdate::Notice(msg) if msg == "녹음 중에는 재생할 수 없습니다"
+        SessionUpdate::Notice(msg) if msg == "Cannot play while recording"
     )));
 }
 
@@ -1588,15 +1588,15 @@ fn flac_unsupported_falls_back_to_wav_and_rename_updates_live_status() {
 
     let renamed = h.ctrl.handle(SessionCommand::Rename {
         id: sid.clone(),
-        name: "팀 주간 회의".to_string(),
+        name: "Weekly team meeting".to_string(),
     });
     assert!(renamed.iter().any(|u| matches!(
         u,
-        SessionUpdate::Recording(RecordingStatus::Active { name, .. }) if name == "팀 주간 회의"
+        SessionUpdate::Recording(RecordingStatus::Active { name, .. }) if name == "Weekly team meeting"
     )));
     h.ctrl.handle(SessionCommand::ToggleRecording);
 
     let m = h.ctrl.store().load_manifest(&sid).unwrap();
-    assert_eq!(m.name, "팀 주간 회의");
+    assert_eq!(m.name, "Weekly team meeting");
     assert_eq!(m.parts[0].codec, Some(AudioCodec::Wav));
 }

@@ -135,9 +135,7 @@ impl CatalogOps for FakeCatalogOps {
     ) -> Result<Probe, CatalogError> {
         self.probe_calls.fetch_add(1, Ordering::SeqCst);
         if self.probe_fail.load(Ordering::Acquire) {
-            return Err(CatalogError::NotFound(
-                "모델을 찾을 수 없습니다.".to_string(),
-            ));
+            return Err(CatalogError::NotFound("Model not found.".to_string()));
         }
         Ok(Probe {
             latency_ms: 420,
@@ -156,7 +154,9 @@ impl KeyStore for FailingSaveKeyStore {
     }
 
     fn save(&self, _key: &StoredKey) -> Result<(), KeyStoreError> {
-        Err(KeyStoreError("자격 증명 저장 실패(주입)".to_string()))
+        Err(KeyStoreError(
+            "Could not save credential (injected)".to_string(),
+        ))
     }
 
     fn delete(&self) -> Result<(), KeyStoreError> {
@@ -316,7 +316,7 @@ fn sc_t2_apply_rollback_on_keystore_failure_and_reject_unprobed_apply() {
         ops,
     );
 
-    // 1. SubmitKey -> Apply WITHOUT probing -> Failed ("먼저 모델 시험을 통과해야 합니다.")
+    // 1. SubmitKey -> Apply WITHOUT probing -> Failed ("Pass the model test first.")
     ctrl.send(SettingsCommand::SubmitKey {
         key: SecretText::new("gsk_test_groq_key_1234").unwrap(),
         provider: None,
@@ -333,7 +333,7 @@ fn sc_t2_apply_rollback_on_keystore_failure_and_reject_unprobed_apply() {
         SettingsUpdate::Failed {
             task: SettingsTask::Applying,
             reason
-        } if reason == "먼저 모델 시험을 통과해야 합니다."
+        } if reason == "Pass the model test first."
     )));
 
     // 2. Probe model, then Apply -> KeyStore::save fails -> config.json rolled back identically & LlmSwitch unchanged
@@ -352,7 +352,7 @@ fn sc_t2_apply_rollback_on_keystore_failure_and_reject_unprobed_apply() {
         SettingsUpdate::Failed {
             task: SettingsTask::Applying,
             reason
-        } if reason.contains("자격 증명 저장 실패")
+        } if reason.contains("Could not save credential")
     )));
 
     let after_json = fs::read_to_string(dir.path().join("config.json")).expect("read rolled back");
