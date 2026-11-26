@@ -32,6 +32,7 @@ struct ScriptStep {
     speaker: Option<Speaker>,
 }
 
+// hangul-ok-begin: B-6 synthetic Korean translation and reply gloss demo data
 const DIALOGUE_SCRIPT: &[ScriptStep] = &[
     ScriptStep {
         source_partial: "Anyway, are you joining the tournament",
@@ -208,6 +209,7 @@ fn synthetic_replies() -> ReplyOutput {
         },
     }
 }
+// hangul-ok-end
 
 struct DemoFlags {
     exit_after_ms: Option<u64>,
@@ -237,38 +239,40 @@ fn parse_demo_flags(args: &[String]) -> Result<DemoFlags, String> {
             }
         } else if arg == "--mic" {
             let Some(v) = args.get(i + 1) else {
-                return Err("--mic 값이 필요합니다 (허용: off, record, transcribe)".to_string());
+                return Err(
+                    "Missing value for --mic (allowed: off, record, transcribe)".to_string()
+                );
             };
             flags.mic_mode =
-                MicMode::parse(v.trim()).ok_or_else(|| format!("알 수 없는 --mic 값: {v}"))?;
+                MicMode::parse(v.trim()).ok_or_else(|| format!("Unknown --mic value: {v}"))?;
             i += 1;
         } else if let Some(v) = arg.strip_prefix("--mic=") {
             flags.mic_mode =
-                MicMode::parse(v.trim()).ok_or_else(|| format!("알 수 없는 --mic 값: {v}"))?;
+                MicMode::parse(v.trim()).ok_or_else(|| format!("Unknown --mic value: {v}"))?;
         } else if arg == "--from" {
             let Some(v) = args.get(i + 1) else {
-                return Err("--from 값이 필요합니다".to_string());
+                return Err("Missing value for --from".to_string());
             };
             flags.from = Some(
                 CaptionLocale::from_tag(v.trim())
-                    .ok_or_else(|| format!("알 수 없는 --from 값: {v}"))?,
+                    .ok_or_else(|| format!("Unknown --from value: {v}"))?,
             );
             i += 1;
         } else if let Some(v) = arg.strip_prefix("--from=") {
             flags.from = Some(
                 CaptionLocale::from_tag(v.trim())
-                    .ok_or_else(|| format!("알 수 없는 --from 값: {v}"))?,
+                    .ok_or_else(|| format!("Unknown --from value: {v}"))?,
             );
         } else if arg == "--to" {
             let Some(v) = args.get(i + 1) else {
-                return Err("--to 값이 필요합니다".to_string());
+                return Err("Missing value for --to".to_string());
             };
             flags.to =
-                Some(Lang::from_code(v.trim()).ok_or_else(|| format!("알 수 없는 --to 값: {v}"))?);
+                Some(Lang::from_code(v.trim()).ok_or_else(|| format!("Unknown --to value: {v}"))?);
             i += 1;
         } else if let Some(v) = arg.strip_prefix("--to=") {
             flags.to =
-                Some(Lang::from_code(v.trim()).ok_or_else(|| format!("알 수 없는 --to 값: {v}"))?);
+                Some(Lang::from_code(v.trim()).ok_or_else(|| format!("Unknown --to value: {v}"))?);
         } else if arg == "--recording" {
             flags.start_recording = true;
         } else if arg == "--static" {
@@ -310,7 +314,7 @@ fn main() -> ExitCode {
     };
 
     if !is_stdout_terminal() {
-        eprintln!("표준 출력이 터미널이 아닙니다. 터미널에서 실행해 주세요.");
+        eprintln!("Standard output is not a terminal. Run rtt in a terminal.");
         return ExitCode::FAILURE;
     }
 
@@ -512,7 +516,7 @@ fn main() -> ExitCode {
         enable_hotkey: false,
         stop_token: Some(stop.clone()),
         theme: resolution.theme,
-        sessions_dir_display: "C:\\Users\\demo\\Documents\\RTT (시연)".to_string(),
+        sessions_dir_display: "C:\\Users\\demo\\Documents\\RTT (demo)".to_string(),
         last_open_dir: None,
         initial_session_updates,
     };

@@ -74,7 +74,7 @@ translator.push_action(
     FakeTranslateAction::err(LlmError::RateLimited { retry_after_ms: Some(500) })
         .with_delay(Duration::from_millis(20)),
 );
-translator.push_ok("와, 빠르네.");
+translator.push_ok("와, 빠르네."); // hangul-ok: B-6 Korean translation sample
 
 let req = TranslateRequest {
     id: SentenceId(1),
@@ -85,7 +85,7 @@ let cancel = CancelToken::new();
 
 assert!(matches!(translator.translate(&req, &cancel), Err(LlmError::RateLimited { .. })));
 let out = translator.translate(&req, &cancel).unwrap();
-assert_eq!(out.text, "와, 빠르네.");
+assert_eq!(out.text, "와, 빠르네."); // hangul-ok: B-6 Korean translation sample
 assert_eq!(translator.call_count(), 2);
 ```
 
@@ -97,10 +97,10 @@ use rtt_testkit::RecordingUiSink;
 
 let ui = RecordingUiSink::new();
 ui.send(UiUpdate::Source(SourceStatus::Ready));
-ui.send(UiUpdate::Notice("단축키 등록 실패".to_string()));
+ui.send(UiUpdate::Notice("Hotkey registration failed".to_string()));
 
 assert_eq!(ui.len(), 2);
-assert_eq!(ui.notices(), vec!["단축키 등록 실패"]);
+assert_eq!(ui.notices(), vec!["Hotkey registration failed"]);
 ```
 
 ### 4. Deterministic time (`ManualClock`)

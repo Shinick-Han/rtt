@@ -8,7 +8,7 @@ use crate::key::{ApiKey, KeySource};
 
 /// Notice emitted when the stored credential's provider does not match `config.provider` (C-9).
 pub const PROVIDER_MISMATCH_NOTICE: &str =
-    "저장된 키의 공급자가 설정과 달라 쓰지 않습니다. 설정 탭에서 다시 골라 주세요.";
+    "The saved key belongs to a different provider than the settings, so it is not used. Choose it again in the Settings tab.";
 
 /// Persistent store for the user's own API key. Stores one key at a time.
 pub trait KeyStore: Send + Sync {
@@ -33,7 +33,7 @@ pub struct StoredKey {
     pub key: ApiKey,
 }
 
-/// User-facing Korean error from [`KeyStore`] operations; never contains any API key.
+/// User-facing error from [`KeyStore`] operations; never contains any API key.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct KeyStoreError(pub String);
@@ -121,7 +121,7 @@ pub fn resolve_key(store: &dyn KeyStore, env: &KeySource, config: &Config) -> Re
         Ok(None) => {}
         Err(err) => {
             log::warn!("key store load failed: {err}");
-            notices.push(format!("자격 증명 저장소 읽기 실패: {err}"));
+            notices.push(format!("Could not read credential store: {err}"));
         }
     }
 

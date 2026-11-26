@@ -185,6 +185,7 @@ pub fn is_idle_guidance_text(raw: &str) -> bool {
         "setting up live captions",
         "getting ready to caption",
         "live captions is ready",
+        // hangul-ok-begin: B-4 Korean Windows Live Captions idle/setup placeholder strings
         "캡션 준비",
         "자막 준비",
         "자막이 여기에",
@@ -192,6 +193,7 @@ pub fn is_idle_guidance_text(raw: &str) -> bool {
         "캡션 표시 준비",
         "라이브 캡션을 설정",
         "음성 파일 다운로드",
+        // hangul-ok-end
     ];
     known_phrases
         .iter()

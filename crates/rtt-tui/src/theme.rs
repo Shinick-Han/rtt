@@ -32,7 +32,7 @@ impl ThemeChoice {
             "light" => Ok(Self::Light),
             "plain" => Ok(Self::Plain),
             _ => Err(format!(
-                "알 수 없는 --theme 값: {raw} (허용: auto, dark, light, plain)"
+                "Unknown --theme value: {raw} (allowed: auto, dark, light, plain)"
             )),
         }
     }
@@ -98,9 +98,9 @@ impl Theme {
         }
     }
 
-    /// Role `muted`: all English lines, reply Korean lines, reply numbers (`1`..`3`), `"복사됨"`,
-    /// past `Pending` translations, `"번역 실패"` (current & past), cost, footer descriptions & `·`,
-    /// non-error alerts, spinner, and `"추천 중"`.
+    /// Role `muted`: all English lines, reply Korean lines, reply numbers (`1`..`3`), `"Copied"`,
+    /// past `Pending` translations, `"Translation failed"` (current & past), cost, footer descriptions & `·`,
+    /// non-error alerts, spinner, and `"Suggesting…"`.
     #[must_use]
     pub fn muted(self) -> Style {
         match self {
@@ -271,14 +271,16 @@ where
         let s = arg.as_ref();
         if s == "--theme" {
             let Some(val) = it.next() else {
-                return Err("--theme 값이 필요합니다 (허용: auto, dark, light, plain)".to_string());
+                return Err(
+                    "Missing value for --theme (allowed: auto, dark, light, plain)".to_string(),
+                );
             };
             choice = ThemeChoice::parse(val.as_ref())?;
         } else if let Some(val) = s.strip_prefix("--theme=") {
             choice = ThemeChoice::parse(val)?;
         } else if !allow_other_flags {
             return Err(format!(
-                "알 수 없는 인자: {s} (사용법: rtt [--theme auto|dark|light|plain])"
+                "Unknown argument: {s} (Usage: rtt [--theme auto|dark|light|plain])"
             ));
         }
     }
@@ -311,9 +313,18 @@ mod tests {
             parse_theme_from_args(["--theme", "PLAIN"], false),
             Ok(ThemeChoice::Plain)
         );
-        assert!(parse_theme_from_args(["--theme", "sepia"], false).is_err());
-        assert!(parse_theme_from_args(["--theme"], false).is_err());
-        assert!(parse_theme_from_args(["--unknown"], false).is_err());
+        assert_eq!(
+            parse_theme_from_args(["--theme", "sepia"], false).unwrap_err(),
+            "Unknown --theme value: sepia (allowed: auto, dark, light, plain)"
+        );
+        assert_eq!(
+            parse_theme_from_args(["--theme"], false).unwrap_err(),
+            "Missing value for --theme (allowed: auto, dark, light, plain)"
+        );
+        assert_eq!(
+            parse_theme_from_args(["--unknown"], false).unwrap_err(),
+            "Unknown argument: --unknown (Usage: rtt [--theme auto|dark|light|plain])"
+        );
         assert_eq!(
             parse_theme_from_args(["--exit-after-ms", "5000", "--theme", "dark"], true),
             Ok(ThemeChoice::Dark)

@@ -48,13 +48,13 @@ const REDACTED_SUBTREE_IDS: &[&str] = &["CaptionsScrollViewer"];
 const REDACTED_NODE_IDS: &[&str] = &["CaptionsTextBlock", "ReadyToCaptionTextBlock"];
 
 const SETTINGS_AID: &str = "SettingsButton";
-const SETTINGS_NAMES: &[&str] = &["설정", "Settings"];
+const SETTINGS_NAMES: &[&str] = &["설정", "Settings"]; // hangul-ok: B-4 Windows Live Captions UIA label
 
 const PREFERENCES_AID: &str = "PreferencesButton";
-const PREFERENCES_NAMES: &[&str] = &["기본 설정", "Preferences"];
+const PREFERENCES_NAMES: &[&str] = &["기본 설정", "Preferences"]; // hangul-ok: B-4 Windows Live Captions UIA label
 
 const MICROPHONE_AID: &str = "MicrophoneMenuFlyoutItem";
-const MICROPHONE_NAMES: &[&str] = &["마이크 오디오 포함", "Include microphone audio"];
+const MICROPHONE_NAMES: &[&str] = &["마이크 오디오 포함", "Include microphone audio"]; // hangul-ok: B-4 Windows Live Captions UIA label
 
 const MICROPHONE_ERROR_TIP_AID: &str = "MicrophoneErrorTip";
 

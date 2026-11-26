@@ -14,10 +14,10 @@ use rtt_runtime::{resolve_data_dir, CredentialKeyStore, APP_VERSION};
 use rtt_tui::{is_stdout_terminal, parse_cli_args, resolve_theme, run_tui_app, TuiLaunchConfig};
 
 /// Error line written to stderr when another RTT instance holds the single-instance lock.
-const ALREADY_RUNNING_MESSAGE: &str = "RTT가 이미 실행 중입니다.";
+const ALREADY_RUNNING_MESSAGE: &str = "RTT is already running.";
 
 /// Error line written to stderr when stdout is not attached to a terminal.
-const NOT_A_TERMINAL_MESSAGE: &str = "표준 출력이 터미널이 아닙니다. 터미널에서 실행해 주세요.";
+const NOT_A_TERMINAL_MESSAGE: &str = "Standard output is not a terminal. Run rtt in a terminal.";
 
 fn main() -> ExitCode {
     let cli = match parse_cli_args(std::env::args().skip(1)) {
@@ -45,7 +45,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         Err(err) => {
-            eprintln!("RTT 단일 실행 잠금 초기화 실패: {err}");
+            eprintln!("Could not initialize single-instance lock: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -53,7 +53,7 @@ fn main() -> ExitCode {
     let data_dir = resolve_data_dir();
     let log_path = data_dir.join("rtt.log");
     if let Err(err) = init_file_logger(&log_path, LevelFilter::Info) {
-        eprintln!("RTT 로그 초기화 실패: {err}");
+        eprintln!("Could not initialize log file: {err}");
     }
 
     // Resolve theme once BEFORE entering raw mode / alternate screen (R3-2).
@@ -99,7 +99,7 @@ fn main() -> ExitCode {
         }
         Err(err) => {
             log::error!(target: "rtt_tui", "rtt exited with error: {err}");
-            eprintln!("rtt 종료 오류: {err}");
+            eprintln!("rtt exited with error: {err}");
             ExitCode::FAILURE
         }
     }

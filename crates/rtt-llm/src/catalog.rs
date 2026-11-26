@@ -97,11 +97,11 @@ pub struct Probe {
     pub extra: BTreeMap<String, Value>,
 }
 
-/// Categorized user-facing Korean errors for model listing and probing (C-6).
+/// Categorized user-facing errors for model listing and probing (C-6).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CatalogError {
     /// HTTP 401 unauthorized / invalid key.
-    #[error("키가 올바르지 않습니다.")]
+    #[error("Invalid API key.")]
     BadKey,
     /// HTTP 403 forbidden / model permission denied.
     #[error("{0}")]
@@ -127,7 +127,7 @@ pub enum CatalogError {
 pub fn validate_base_url(base: &str) -> Result<String, CatalogError> {
     let trimmed = base.trim().trim_end_matches('/');
     if trimmed.is_empty() {
-        return Err(CatalogError::Other("API 주소가 비어 있습니다.".to_string()));
+        return Err(CatalogError::Other("API URL is empty.".to_string()));
     }
 
     if let Some(rest) = trimmed.strip_prefix("https://") {
@@ -148,8 +148,7 @@ pub fn validate_base_url(base: &str) -> Result<String, CatalogError> {
     }
 
     Err(CatalogError::Other(
-        "API 주소는 https://로 시작해야 합니다(예외: http://localhost, http://127.0.0.1)."
-            .to_string(),
+        "API URL must start with https:// (or http://localhost or http://127.0.0.1).".to_string(),
     ))
 }
 
@@ -213,7 +212,7 @@ pub fn probe_model(
             .header("Content-Type", "application/json")
             .header("Authorization", &key.authorization_header())
             .send(&body)
-            .map_err(|_| CatalogError::Network("인터넷 연결을 확인해 주세요.".to_string()))?;
+            .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
 
         let status = resp.status().as_u16();
         if (200..300).contains(&status) {
@@ -226,7 +225,7 @@ pub fn probe_model(
                 return Ok(Probe { latency_ms, extra });
             }
             return Err(CatalogError::Other(
-                "모델 응답이 비어 있습니다.".to_string(),
+                "Model returned an empty response.".to_string(),
             ));
         }
 
@@ -239,7 +238,7 @@ pub fn probe_model(
         return Err(map_http_error(status, &body_text, key));
     }
 
-    Err(CatalogError::Other("모델 시험에 실패했습니다.".to_string()))
+    Err(CatalogError::Other("Model test failed.".to_string()))
 }
 
 fn list_openai_compat(
@@ -256,7 +255,7 @@ fn list_openai_compat(
         .build()
         .header("Authorization", &key.authorization_header())
         .call()
-        .map_err(|_| CatalogError::Network("인터넷 연결을 확인해 주세요.".to_string()))?;
+        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
 
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
@@ -269,11 +268,11 @@ fn list_openai_compat(
         .with_config()
         .limit(MAX_CATALOG_BODY_BYTES)
         .read_to_string()
-        .map_err(|_| CatalogError::Network("인터넷 연결을 확인해 주세요.".to_string()))?;
+        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
 
     let parsed: OpenAiModelsResponse = serde_json::from_str(&raw).map_err(|e| {
         CatalogError::Other(sanitize_message(
-            &format!("모델 목록 응답을 읽을 수 없습니다: {e}"),
+            &format!("Could not read model list response: {e}"),
             Some(key),
             Some(MAX_ERROR_CHARS),
         ))
@@ -313,7 +312,7 @@ fn list_anthropic(agent: &Agent, base: &str, key: &ApiKey) -> Result<ModelCatalo
         .header("x-api-key", key.as_secret())
         .header("anthropic-version", ANTHROPIC_VERSION_HEADER)
         .call()
-        .map_err(|_| CatalogError::Network("인터넷 연결을 확인해 주세요.".to_string()))?;
+        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
 
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
@@ -326,11 +325,11 @@ fn list_anthropic(agent: &Agent, base: &str, key: &ApiKey) -> Result<ModelCatalo
         .with_config()
         .limit(MAX_CATALOG_BODY_BYTES)
         .read_to_string()
-        .map_err(|_| CatalogError::Network("인터넷 연결을 확인해 주세요.".to_string()))?;
+        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
 
     let parsed: OpenAiModelsResponse = serde_json::from_str(&raw).map_err(|e| {
         CatalogError::Other(sanitize_message(
-            &format!("모델 목록 응답을 읽을 수 없습니다: {e}"),
+            &format!("Could not read model list response: {e}"),
             Some(key),
             Some(MAX_ERROR_CHARS),
         ))
@@ -367,7 +366,7 @@ fn list_openrouter(agent: &Agent, base: &str, key: &ApiKey) -> Result<ModelCatal
         .build()
         .header("Authorization", &key.authorization_header())
         .call()
-        .map_err(|_| CatalogError::Network("인터넷 연결을 확인해 주세요.".to_string()))?;
+        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
 
     let key_status = key_resp.status().as_u16();
     if !(200..300).contains(&key_status) {
@@ -386,7 +385,7 @@ fn list_openrouter(agent: &Agent, base: &str, key: &ApiKey) -> Result<ModelCatal
         .build()
         .header("Authorization", &key.authorization_header())
         .call()
-        .map_err(|_| CatalogError::Network("인터넷 연결을 확인해 주세요.".to_string()))?;
+        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
 
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
@@ -399,11 +398,11 @@ fn list_openrouter(agent: &Agent, base: &str, key: &ApiKey) -> Result<ModelCatal
         .with_config()
         .limit(MAX_CATALOG_BODY_BYTES)
         .read_to_string()
-        .map_err(|_| CatalogError::Network("인터넷 연결을 확인해 주세요.".to_string()))?;
+        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
 
     let parsed: OpenRouterModelsResponse = serde_json::from_str(&raw).map_err(|e| {
         CatalogError::Other(sanitize_message(
-            &format!("모델 목록 응답을 읽을 수 없습니다: {e}"),
+            &format!("Could not read model list response: {e}"),
             Some(key),
             Some(MAX_ERROR_CHARS),
         ))
@@ -571,7 +570,7 @@ fn finalize_catalog(entries: Vec<RawModelEntry>) -> Result<ModelCatalog, Catalog
 
     if chat.is_empty() {
         return Err(CatalogError::Other(
-            "이 키로 쓸 수 있는 대화 모델이 없습니다.".to_string(),
+            "No chat models available for this key.".to_string(),
         ));
     }
 
@@ -671,7 +670,7 @@ fn build_probe_body(
     }
 
     serde_json::to_vec(&Value::Object(root))
-        .map_err(|e| CatalogError::Other(format!("시험 요청 직렬화 실패: {e}")))
+        .map_err(|e| CatalogError::Other(format!("Could not serialize test request: {e}")))
 }
 
 fn json_message(role: &str, content: &str) -> Value {
@@ -690,11 +689,11 @@ fn read_probe_translate_non_empty(
         .with_config()
         .limit(MAX_PROBE_BODY_BYTES)
         .read_to_string()
-        .map_err(|_| CatalogError::Network("인터넷 연결을 확인해 주세요.".to_string()))?;
+        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
 
     let parsed: ChatCompletionResponse = serde_json::from_str(&raw).map_err(|e| {
         CatalogError::Other(sanitize_message(
-            &format!("시험 응답을 읽을 수 없습니다: {e}"),
+            &format!("Could not read test response: {e}"),
             Some(key),
             Some(MAX_ERROR_CHARS),
         ))
@@ -721,7 +720,7 @@ fn read_probe_reply_non_empty(resp: Response<Body>, key: &ApiKey) -> Result<bool
         raw_line.clear();
         let bytes_read = buf_reader
             .read_until(b'\n', &mut raw_line)
-            .map_err(|_| CatalogError::Network("인터넷 연결을 확인해 주세요.".to_string()))?;
+            .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
         if bytes_read == 0 {
             break;
         }
@@ -745,7 +744,7 @@ fn read_probe_reply_non_empty(resp: Response<Body>, key: &ApiKey) -> Result<bool
 
         let chunk: StreamChunk = serde_json::from_str(payload).map_err(|e| {
             CatalogError::Other(sanitize_message(
-                &format!("스트리밍 시험 응답을 읽을 수 없습니다: {e}"),
+                &format!("Could not read streaming test response: {e}"),
                 Some(key),
                 Some(MAX_ERROR_CHARS),
             ))
@@ -792,18 +791,18 @@ fn is_reasoning_effort_error(body: &str) -> bool {
     lower.contains("reasoning") || lower.contains("effort")
 }
 
-/// Maps an HTTP error status and raw response body to a sanitized Korean [`CatalogError`] (C-6).
+/// Maps an HTTP error status and raw response body to a sanitized [`CatalogError`] (C-6).
 pub(crate) fn map_http_error(status: u16, raw_body: &str, key: &ApiKey) -> CatalogError {
     match status {
         401 => CatalogError::BadKey,
-        403 => CatalogError::Denied("이 키로는 이 모델을 쓸 수 없습니다.".to_string()),
-        404 => CatalogError::NotFound("모델을 찾을 수 없습니다.".to_string()),
-        429 => CatalogError::Limited("요청 한도나 잔액을 확인해 주세요.".to_string()),
+        403 => CatalogError::Denied("This key cannot access this model.".to_string()),
+        404 => CatalogError::NotFound("Model not found.".to_string()),
+        429 => CatalogError::Limited("Check your rate limit or account balance.".to_string()),
         _ => {
             let extracted = extract_error_message(raw_body);
             let sanitized = sanitize_message(extracted.trim(), Some(key), Some(MAX_ERROR_CHARS));
             let msg = if sanitized.is_empty() {
-                format!("HTTP {status} 오류")
+                format!("HTTP {status} error")
             } else {
                 sanitized
             };
@@ -1053,18 +1052,18 @@ mod tests {
         let key = ApiKey::new("sk-secret-do-not-leak-9999").expect("key");
 
         assert_eq!(map_http_error(401, "bad key", &key), CatalogError::BadKey);
-        assert_eq!(CatalogError::BadKey.to_string(), "키가 올바르지 않습니다.");
+        assert_eq!(CatalogError::BadKey.to_string(), "Invalid API key.");
         assert_eq!(
             map_http_error(403, "forbidden", &key),
-            CatalogError::Denied("이 키로는 이 모델을 쓸 수 없습니다.".to_string())
+            CatalogError::Denied("This key cannot access this model.".to_string())
         );
         assert_eq!(
             map_http_error(404, "not found", &key),
-            CatalogError::NotFound("모델을 찾을 수 없습니다.".to_string())
+            CatalogError::NotFound("Model not found.".to_string())
         );
         assert_eq!(
             map_http_error(429, "rate limit", &key),
-            CatalogError::Limited("요청 한도나 잔액을 확인해 주세요.".to_string())
+            CatalogError::Limited("Check your rate limit or account balance.".to_string())
         );
 
         let leaking_body = r#"{"error":{"message":"invalid key sk-secret-do-not-leak-9999 with Authorization: Bearer sk-another-secret"}}"#;
