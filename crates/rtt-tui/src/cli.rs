@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 
 use rtt_core::{CaptionLocale, Lang};
+use rtt_runtime::APP_VERSION;
 use rtt_session_core::{MicMode, WorkMode};
 
 use crate::theme::ThemeChoice;
@@ -33,9 +34,76 @@ pub struct CliArgs {
     pub play_file: Option<PathBuf>,
     /// Whether `--version` was requested (`onboard-plan` B-2, U-6).
     pub version: bool,
+    /// Whether `-h` or `--help` was requested (`en-plan` 11.3 H-1).
+    pub help: bool,
 }
 
-const USAGE: &str = "Usage: rtt [--version] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [play <file>]";
+const USAGE: &str = "Usage: rtt [--help] [--version] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [play <file>]";
+
+/// Returns the formatted `--help` text for `rtt` (`en-plan` 11.3 H-3, H-4).
+#[must_use]
+pub fn help_text() -> String {
+    let locale_tags: Vec<&str> = CaptionLocale::ALL.iter().map(|l| l.tag()).collect();
+    let lang_codes: Vec<&str> = Lang::ALL.iter().map(|l| l.code()).collect();
+    let locales_block = wrap_comma_list(&locale_tags, 80);
+    let langs_block = wrap_comma_list(&lang_codes, 80);
+
+    format!(
+        "rtt {APP_VERSION}\n\
+         Real-time captions, translation and reply suggestions for Windows Live Captions.\n\
+         \n\
+         Usage:\n\
+         \x20\x20rtt [options]              Start live captions\n\
+         \x20\x20rtt [options] play <file>  Open an audio file\n\
+         \n\
+         Options:\n\
+         \x20\x20--mode <mode>    Start mode: translate, transcribe, record-only\n\
+         \x20\x20--mic <mode>     Microphone: off, record, transcribe\n\
+         \x20\x20--from <tag>     Caption language (see below)\n\
+         \x20\x20--to <code>      Translate to, this run only (see below)\n\
+         \x20\x20--theme <name>   Colors: auto, dark, light, plain\n\
+         \x20\x20--version        Print the version\n\
+         \x20\x20-h, --help       Print this help\n\
+         \n\
+         Caption languages (--from):\n\
+         {locales_block}\n\
+         \n\
+         Translate to (--to):\n\
+         {langs_block}\n\
+         \n\
+         In the app: Tab switches tabs, F10 changes languages, q quits.\n"
+    )
+}
+
+fn wrap_comma_list(items: &[&str], max_width: usize) -> String {
+    let mut lines = Vec::new();
+    let mut current = String::from("  ");
+
+    for (idx, item) in items.iter().enumerate() {
+        let is_last = idx + 1 == items.len();
+        let token = if is_last {
+            (*item).to_string()
+        } else {
+            format!("{item},")
+        };
+
+        if current.len() == 2 {
+            current.push_str(&token);
+        } else if current.len() + 1 + token.len() <= max_width {
+            current.push(' ');
+            current.push_str(&token);
+        } else {
+            lines.push(current);
+            current = format!("  {token}");
+        }
+    }
+
+    if current.len() > 2 {
+        lines.push(current);
+    }
+
+    lines.join("\n")
+}
 
 /// Parses `rtt` command-line arguments (excluding `argv[0]`).
 pub fn parse_cli_args<I, S>(args: I) -> Result<CliArgs, String>
@@ -43,6 +111,14 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    let args: Vec<S> = args.into_iter().collect();
+    if args.iter().any(|a| matches!(a.as_ref(), "-h" | "--help")) {
+        return Ok(CliArgs {
+            help: true,
+            ..CliArgs::default()
+        });
+    }
+
     let mut out = CliArgs::default();
     let mut it = args.into_iter();
 
@@ -189,6 +265,7 @@ mod tests {
                 from: None,
                 play_file: Some(PathBuf::from("C:\\audio\\회의 녹음.flac")),
                 version: false,
+                help: false,
             })
         );
 
@@ -203,6 +280,7 @@ mod tests {
                 from: None,
                 play_file: Some(PathBuf::from("sample.wav")),
                 version: false,
+                help: false,
             })
         );
 
@@ -304,6 +382,66 @@ mod tests {
             assert!(
                 err.contains("--version"),
                 "usage message should advertise --version, got: {err}"
+            );
+            assert!(
+                err.contains("[--help]"),
+                "usage message should advertise [--help], got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn h6_parses_help_flag_anywhere_and_help_text_matches_contract() {
+        for case in [
+            vec!["--help"],
+            vec!["-h"],
+            vec!["--bogus", "--help"],
+            vec!["--mode", "nope", "-h"],
+            vec!["--help", "--version"],
+        ] {
+            let parsed = parse_cli_args(case.clone()).expect("help should override all args");
+            assert!(parsed.help, "expected help=true for {case:?}");
+        }
+
+        let text = help_text();
+        assert!(text.ends_with('\n'), "help_text must end with a newline");
+        assert!(
+            !text.ends_with("\n\n"),
+            "help_text must end with a single newline"
+        );
+        assert_eq!(
+            text.lines().next(),
+            Some(format!("rtt {APP_VERSION}").as_str())
+        );
+
+        for line in text.lines() {
+            assert!(
+                line.chars().count() <= 80,
+                "help_text line exceeds 80 columns ({}): {line}",
+                line.chars().count()
+            );
+        }
+
+        assert!(
+            !text.chars().any(|c| matches!(
+                c,
+                '\u{AC00}'..='\u{D7A3}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}'
+            )),
+            "help_text must not contain Hangul"
+        );
+
+        for lang in Lang::ALL {
+            assert!(
+                text.contains(lang.code()),
+                "help_text missing Lang code: {}",
+                lang.code()
+            );
+        }
+        for locale in CaptionLocale::ALL {
+            assert!(
+                text.contains(locale.tag()),
+                "help_text missing CaptionLocale tag: {}",
+                locale.tag()
             );
         }
     }

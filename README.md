@@ -26,10 +26,11 @@ rtt
 4. **API key**: Paste an API key and press `Enter`. RTT detects the provider from the key prefix (or use `←` / `→` to choose a provider) and loads available chat models. Press `Esc` to start without a key (transcription only).
 5. **Select model**: Choose a model for translation and press `Enter` to run a short model test, save the setting, and open the `Live` tab.
 
-Check the installed version:
+Check the installed version or list command-line options:
 
 ```powershell
 rtt --version
+rtt --help
 ```
 
 ## Updating

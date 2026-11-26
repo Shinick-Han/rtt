@@ -26,7 +26,7 @@ use crate::wrap::{display_width, truncate_to_width, wrap_text};
 
 /// Notice displayed and forwarded to runtime when Windows Live Captions is absent (`onboard-plan` L-5).
 pub const MISSING_LIVE_CAPTIONS_NOTICE: &str =
-    "Live Captions is not available on this Windows (requires Windows 11 22H2 or later). Only recording and playback work.";
+    "Live Captions is not available on this version of Windows (requires Windows 11 22H2 or later). Only recording and playback work.";
 
 /// Polling interval for [`ConsentSession::poll`] (500ms, `onboard-plan` L-2).
 pub const CONSENT_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -614,7 +614,7 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
                 y = y.saturating_add(2);
             }
             for line in [
-                "Live Captions is not available on this Windows (requires Windows 11 22H2 or later).",
+                "Live Captions is not available on this version of Windows (requires Windows 11 22H2 or later).",
                 "Only recording and playback work.",
             ] {
                 for wrapped in wrap_text(line, width) {

@@ -35,7 +35,7 @@ pub const HAS_USER_CONSENTED_VALUE: &str = "HasUserConsented";
 
 /// User-facing notice shown when Windows Live Captions is unavailable (L-5).
 pub const LIVE_CAPTIONS_MISSING_NOTICE: &str =
-    "Live Captions is not available on this Windows (requires Windows 11 22H2 or later). Only recording and playback work.";
+    "Live Captions is not available on this version of Windows (requires Windows 11 22H2 or later). Only recording and playback work.";
 
 const CLOSE_POLL_SLICE: Duration = Duration::from_millis(50);
 const CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
