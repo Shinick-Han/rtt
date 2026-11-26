@@ -119,24 +119,24 @@ impl Lang {
         }
     }
 
-    /// Korean label displayed in the terminal UI.
+    /// English label displayed in the terminal UI.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::En => "영어",
-            Self::Ko => "한국어",
-            Self::Ja => "일본어",
-            Self::ZhHans => "중국어(간체)",
-            Self::ZhHant => "중국어(번체)",
-            Self::Fr => "프랑스어",
-            Self::De => "독일어",
-            Self::Es => "스페인어",
-            Self::Pt => "포르투갈어",
-            Self::It => "이탈리아어",
-            Self::Da => "덴마크어",
-            Self::Vi => "베트남어",
-            Self::Id => "인도네시아어",
-            Self::Ru => "러시아어",
+            Self::En => "English",
+            Self::Ko => "Korean",
+            Self::Ja => "Japanese",
+            Self::ZhHans => "Chinese (Simplified)",
+            Self::ZhHant => "Chinese (Traditional)",
+            Self::Fr => "French",
+            Self::De => "German",
+            Self::Es => "Spanish",
+            Self::Pt => "Portuguese",
+            Self::It => "Italian",
+            Self::Da => "Danish",
+            Self::Vi => "Vietnamese",
+            Self::Id => "Indonesian",
+            Self::Ru => "Russian",
         }
     }
 
@@ -144,7 +144,7 @@ impl Lang {
     #[must_use]
     pub const fn style_hint(self) -> Option<&'static str> {
         match self {
-            Self::Ko => Some("Use casual 반말 consistently."),
+            Self::Ko => Some("Use casual 반말 consistently."), // hangul-ok: Korean register prompt hint (B-1)
             _ => None,
         }
     }
@@ -310,31 +310,31 @@ impl CaptionLocale {
         }
     }
 
-    /// Korean label displayed in the terminal UI.
+    /// English label displayed in the terminal UI.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::EnUs => "영어(미국)",
-            Self::EnGb => "영어(영국)",
-            Self::EnAu => "영어(호주)",
-            Self::EnCa => "영어(캐나다)",
-            Self::EnIn => "영어(인도)",
-            Self::EnIe => "영어(아일랜드)",
-            Self::EnNz => "영어(뉴질랜드)",
-            Self::ZhCn => "중국어(간체)",
-            Self::ZhHk => "중국어(홍콩)",
-            Self::ZhTw => "중국어(대만)",
-            Self::FrFr => "프랑스어(프랑스)",
-            Self::FrCa => "프랑스어(캐나다)",
-            Self::PtBr => "포르투갈어(브라질)",
-            Self::PtPt => "포르투갈어(포르투갈)",
-            Self::EsEs => "스페인어(스페인)",
-            Self::EsMx => "스페인어(멕시코)",
-            Self::KoKr => "한국어",
-            Self::JaJp => "일본어",
-            Self::DeDe => "독일어",
-            Self::ItIt => "이탈리아어",
-            Self::DaDk => "덴마크어",
+            Self::EnUs => "English (US)",
+            Self::EnGb => "English (UK)",
+            Self::EnAu => "English (Australia)",
+            Self::EnCa => "English (Canada)",
+            Self::EnIn => "English (India)",
+            Self::EnIe => "English (Ireland)",
+            Self::EnNz => "English (New Zealand)",
+            Self::ZhCn => "Chinese (Simplified)",
+            Self::ZhHk => "Chinese (Hong Kong)",
+            Self::ZhTw => "Chinese (Taiwan)",
+            Self::FrFr => "French (France)",
+            Self::FrCa => "French (Canada)",
+            Self::PtBr => "Portuguese (Brazil)",
+            Self::PtPt => "Portuguese (Portugal)",
+            Self::EsEs => "Spanish (Spain)",
+            Self::EsMx => "Spanish (Mexico)",
+            Self::KoKr => "Korean",
+            Self::JaJp => "Japanese",
+            Self::DeDe => "German",
+            Self::ItIt => "Italian",
+            Self::DaDk => "Danish",
         }
     }
 }

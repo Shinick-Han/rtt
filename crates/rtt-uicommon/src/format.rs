@@ -1,28 +1,28 @@
-//! Pure formatting helpers mapping `rtt-core` state into R4-B Korean UI copy.
+//! Pure formatting helpers mapping `rtt-core` state into R4-B English UI copy.
 
 use rtt_core::{EntryState, LogEntry, ReplyState, SourceStatus, Speaker, StatsSnapshot, Timestamp};
 use time::{OffsetDateTime, UtcOffset};
 
 /// Translation placeholder for `Failed` entries.
-pub const FAILED_TRANSLATION_TEXT: &str = "번역 실패";
+pub const FAILED_TRANSLATION_TEXT: &str = "Translation failed";
 
 /// Single-line fallback alert when global hotkey registration fails.
-pub const HOTKEY_FAILED_TEXT: &str = "단축키 등록 실패";
+pub const HOTKEY_FAILED_TEXT: &str = "Hotkey registration failed";
 
 /// Single-line fallback alert when partial translation is paused due to hourly cap.
-pub const PARTIAL_OFF_TEXT: &str = "중간 번역 꺼짐";
+pub const PARTIAL_OFF_TEXT: &str = "Partial translation off";
 
 /// Cost label displayed when an unpriced model has been used (`onboard-plan` U-5).
-pub const UNKNOWN_PRICE_TEXT: &str = "요금 미상";
+pub const UNKNOWN_PRICE_TEXT: &str = "Cost unknown";
 
 /// Visual state category for a history row's translation line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowStateKind {
     /// Completed translation (`t1` when current, `t2` when past).
     Done = 0,
-    /// Open or translating (`t3` live Korean line, or omitted when empty).
+    /// Open or translating (`t3` live translation line, or omitted when empty).
     Pending = 1,
-    /// Translation failed (`"번역 실패"` in `12.5px / t3`).
+    /// Translation failed (`"Translation failed"` in `12.5px / t3`).
     Failed = 2,
 }
 
@@ -33,7 +33,7 @@ pub struct FormattedRow {
     pub timestamp: String,
     /// Original caption text.
     pub source: String,
-    /// Displayed translation (`""` if not yet translated, `"번역 실패"` if failed).
+    /// Displayed translation (`""` if not yet translated, `"Translation failed"` if failed).
     pub translation: String,
     /// Visual state category for styling.
     pub state_kind: RowStateKind,
@@ -60,7 +60,7 @@ pub enum FormattedReply {
     },
     /// Reply generation failed: single-line error color text above bottom bar.
     Failed {
-        /// Error message prefixed with `"오류: "`.
+        /// Error message prefixed with `"Error: "`.
         message: String,
     },
 }
@@ -115,14 +115,14 @@ pub fn format_entry(entry: &LogEntry, offset: UtcOffset) -> FormattedRow {
     }
 }
 
-/// Formats today's cost in the status bar format (e.g. `"오늘 $0.05"`), or `"요금 미상"` when
+/// Formats today's cost in the status bar format (e.g. `"Today $0.05"`), or `"Cost unknown"` when
 /// an unpriced model has been used (`onboard-plan` U-5).
 #[must_use]
 pub fn format_cost_line(stats: &StatsSnapshot) -> String {
     if stats.unpriced_model_seen {
         UNKNOWN_PRICE_TEXT.to_string()
     } else {
-        format!("오늘 ${:.2}", stats.today_usd)
+        format!("Today ${:.2}", stats.today_usd)
     }
 }
 
@@ -148,10 +148,13 @@ pub fn format_status_line(stats: &StatsSnapshot, hotkey_failed: bool) -> String 
 pub fn format_source_banner(status: &SourceStatus) -> (String, bool) {
     match status {
         SourceStatus::Ready => (String::new(), false),
-        SourceStatus::Starting => ("라이브 캡션 연결 중…".to_string(), false),
-        SourceStatus::Lost { .. } => ("라이브 캡션이 끊겼습니다. 다시 연결 중…".to_string(), false),
+        SourceStatus::Starting => ("Connecting to Live Captions…".to_string(), false),
+        SourceStatus::Lost { .. } => (
+            "Live Captions disconnected. Reconnecting…".to_string(),
+            false,
+        ),
         SourceStatus::Unavailable { reason } => {
-            (format!("라이브 캡션을 사용할 수 없습니다: {reason}"), true)
+            (format!("Live Captions unavailable: {reason}"), true)
         }
     }
 }
@@ -183,7 +186,7 @@ pub fn format_reply_state(state: &ReplyState) -> FormattedReply {
             },
         },
         ReplyState::Failed { message } => FormattedReply::Failed {
-            message: format!("오류: {message}"),
+            message: format!("Error: {message}"),
         },
     }
 }
@@ -237,7 +240,7 @@ mod tests {
         let mut failed = base;
         failed.state = EntryState::Failed;
         let failed_row = format_entry(&failed, utc);
-        assert_eq!(failed_row.translation, "번역 실패");
+        assert_eq!(failed_row.translation, "Translation failed");
         assert_eq!(failed_row.state_kind, RowStateKind::Failed);
     }
 
@@ -254,7 +257,7 @@ mod tests {
             errors: 0,
             partial_translation_on: true,
         };
-        assert_eq!(format_cost_line(&stats), "오늘 $0.05");
+        assert_eq!(format_cost_line(&stats), "Today $0.05");
         assert_eq!(format_status_line(&stats, false), "");
 
         stats.unpriced_model_seen = true;
@@ -263,7 +266,7 @@ mod tests {
         assert_eq!(format_cost_line(&stats), UNKNOWN_PRICE_TEXT);
         assert_eq!(
             format_status_line(&stats, true),
-            "단축키 등록 실패 · 중간 번역 꺼짐"
+            "Hotkey registration failed · Partial translation off"
         );
     }
 
@@ -275,22 +278,22 @@ mod tests {
         );
         assert_eq!(
             format_source_banner(&SourceStatus::Starting),
-            ("라이브 캡션 연결 중…".to_string(), false)
+            ("Connecting to Live Captions…".to_string(), false)
         );
         assert_eq!(
             format_source_banner(&SourceStatus::Lost {
                 reason: "closed".to_string()
             }),
-            ("라이브 캡션이 끊겼습니다. 다시 연결 중…".to_string(), false)
+            (
+                "Live Captions disconnected. Reconnecting…".to_string(),
+                false
+            )
         );
         assert_eq!(
             format_source_banner(&SourceStatus::Unavailable {
-                reason: "설치되지 않음".to_string()
+                reason: "not installed".to_string()
             }),
-            (
-                "라이브 캡션을 사용할 수 없습니다: 설치되지 않음".to_string(),
-                true
-            )
+            ("Live Captions unavailable: not installed".to_string(), true)
         );
     }
 
@@ -375,10 +378,10 @@ mod tests {
 
         assert_eq!(
             format_reply_state(&ReplyState::Failed {
-                message: "최근 자막이 없습니다.".to_string()
+                message: "No recent captions.".to_string()
             }),
             FormattedReply::Failed {
-                message: "오류: 최근 자막이 없습니다.".to_string(),
+                message: "Error: No recent captions.".to_string(),
             }
         );
     }

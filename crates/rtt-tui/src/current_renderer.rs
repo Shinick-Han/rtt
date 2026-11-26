@@ -43,8 +43,8 @@ pub trait CurrentSentenceRenderer {
     );
 }
 
-/// Default current-sentence renderer: `primary + BOLD` Korean translation for both completed and
-/// live partial entries (`Done` and `Pending`), `muted` only for `"번역 실패"` (`Failed`), above
+/// Default current-sentence renderer: `primary + BOLD` translation for both completed and
+/// live partial entries (`Done` and `Pending`), `muted` only for `"Translation failed"` (`Failed`), above
 /// `muted` English source text (docs/tui-plan.md 3.2 & 3.4).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BoldCurrentRenderer;
@@ -159,7 +159,7 @@ mod tests {
         assert!(buf_done[(0, 1)].modifier.contains(Modifier::DIM));
 
         let failed = CurrentSentenceInput {
-            korean: "번역 실패",
+            korean: "Translation failed",
             english: "Hello world.",
             state: RowStateKind::Failed,
             width: 40,
@@ -217,9 +217,9 @@ mod tests {
         assert_eq!(buf_pending[(0, 0)].fg, Color::Rgb(0x8c, 0x8c, 0x8c));
         assert!(!buf_pending[(0, 0)].modifier.contains(Modifier::BOLD));
 
-        // Failed stays muted for both "번역 실패" and English source.
+        // Failed stays muted for both "Translation failed" and English source.
         let failed = CurrentSentenceInput {
-            korean: "번역 실패",
+            korean: "Translation failed",
             english: "Failed line.",
             state: RowStateKind::Failed,
             width: 40,

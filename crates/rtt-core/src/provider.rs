@@ -86,7 +86,7 @@ impl Provider {
             Self::OpenRouter => "OpenRouter",
             Self::Groq => "Groq",
             Self::Nvidia => "NVIDIA",
-            Self::Custom => "직접 입력",
+            Self::Custom => "Custom",
         }
     }
 

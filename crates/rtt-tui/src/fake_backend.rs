@@ -99,6 +99,7 @@ impl FakeSessionBackend {
     #[must_use]
     pub fn new_demo() -> Self {
         let base_ms = 1_795_521_600_000i64; // 2026-11-25T12:00:00Z
+                                            // hangul-ok-begin: demo Korean translation samples (B-6, U-5)
         let recorded_lines = vec![
             TranscriptLine {
                 sentence: 1,
@@ -180,6 +181,7 @@ impl FakeSessionBackend {
                 lang: None,
             },
         ];
+        // hangul-ok-end
 
         let recorded_id = SessionId("20261125-143000".to_string());
         let external_id = SessionId("20261125-110000".to_string());
@@ -189,7 +191,7 @@ impl FakeSessionBackend {
             FakeSession {
                 summary: SessionSummary {
                     id: recorded_id,
-                    name: "주간 제품 회의".to_string(),
+                    name: "Weekly product meeting".to_string(),
                     created_at: Timestamp::from_millis(base_ms + 9_000_000),
                     total_duration_ms: 35_000,
                     parts: 2,
@@ -271,6 +273,7 @@ impl FakeSessionBackend {
         backend.mic_mode = initial_mic;
 
         let base_ms = 1_795_521_600_000i64;
+        // hangul-ok-begin: demo Korean translation samples (B-6, U-5)
         let dialogue_lines = vec![
             TranscriptLine {
                 sentence: 1,
@@ -339,13 +342,14 @@ impl FakeSessionBackend {
                 lang: None,
             },
         ];
+        // hangul-ok-end
 
         backend.sessions.insert(
             0,
             FakeSession {
                 summary: SessionSummary {
                     id: SessionId("20261126-dialogue".to_string()),
-                    name: "대화형 시연 세션".to_string(),
+                    name: "Interactive demo session".to_string(),
                     created_at: Timestamp::from_millis(base_ms + 18_000_000),
                     total_duration_ms: 20_000,
                     parts: 1,
@@ -454,7 +458,7 @@ impl FakeSessionBackend {
         let seq = self.next_session_seq;
         self.next_session_seq = self.next_session_seq.saturating_add(1);
         let id = SessionId(format!("20261125-demo-{seq:02}"));
-        let name = format!("녹음-{seq:02}");
+        let name = format!("Recording-{seq:02}");
         let created = Timestamp::now_utc();
         self.sessions.insert(
             0,
@@ -492,15 +496,15 @@ impl FakeSessionBackend {
     fn open_session_by_id(&mut self, id: &SessionId) -> Vec<SessionUpdate> {
         if self.recording.is_some() {
             return vec![SessionUpdate::Notice(
-                "녹음 중에는 재생할 수 없습니다".to_string(),
+                "Cannot play while recording".to_string(),
             )];
         }
         let Some(session) = self.sessions.iter().find(|s| s.summary.id == *id) else {
-            return vec![SessionUpdate::Error("세션을 찾을 수 없습니다".to_string())];
+            return vec![SessionUpdate::Error("Session not found".to_string())];
         };
         if session.summary.missing_media {
             return vec![SessionUpdate::Error(
-                "원본 오디오 파일을 찾을 수 없습니다".to_string(),
+                "Original audio file not found.".to_string(),
             )];
         }
         let live_transcribing = session.transcript.is_empty() && self.mode.captions();
@@ -551,7 +555,7 @@ impl FakeSessionBackend {
                 out.push(SessionUpdate::List(self.summaries()));
                 out.push(SessionUpdate::Recording(self.recording_status()));
                 out.push(SessionUpdate::Notice(
-                    "마이크 설정이 바뀌어 새 part로 이어서 녹음합니다".to_string(),
+                    "Mic settings changed; recording continues in a new part".to_string(),
                 ));
             }
         }
@@ -578,7 +582,7 @@ impl SessionBackend for FakeSessionBackend {
             SessionCommand::SetCaptionLocale(loc) => {
                 if !self.installed_locales.contains(&loc) {
                     return vec![SessionUpdate::Error(format!(
-                        "{} 음성 언어팩이 이 PC에 없습니다",
+                        "{} speech language pack is not installed on this PC",
                         loc.label()
                     ))];
                 }
@@ -592,7 +596,7 @@ impl SessionBackend for FakeSessionBackend {
             SessionCommand::ToggleRecording => {
                 if self.player.is_some() {
                     return vec![SessionUpdate::Notice(
-                        "재생 중에는 녹음할 수 없습니다".to_string(),
+                        "Cannot record during playback".to_string(),
                     )];
                 }
                 if self.recording.is_some() {
@@ -631,23 +635,21 @@ impl SessionBackend for FakeSessionBackend {
                     out
                 } else {
                     self.active_session_id = None;
-                    vec![SessionUpdate::Notice(
-                        "새 세션이 준비되었습니다".to_string(),
-                    )]
+                    vec![SessionUpdate::Notice("New session ready.".to_string())]
                 }
             }
             SessionCommand::ContinueSession(id) => {
                 if self.player.is_some() {
                     return vec![SessionUpdate::Notice(
-                        "재생 중에는 녹음할 수 없습니다".to_string(),
+                        "Cannot record during playback".to_string(),
                     )];
                 }
                 let Some(idx) = self.sessions.iter().position(|s| s.summary.id == id) else {
-                    return vec![SessionUpdate::Error("세션을 찾을 수 없습니다".to_string())];
+                    return vec![SessionUpdate::Error("Session not found".to_string())];
                 };
                 if self.sessions[idx].summary.external {
                     return vec![SessionUpdate::Notice(
-                        "외부 파일 세션에는 이어서 녹음할 수 없습니다".to_string(),
+                        "Cannot continue recording in an external file session.".to_string(),
                     )];
                 }
                 let mut out = self.stop_recording_internal();
@@ -700,7 +702,7 @@ impl SessionBackend for FakeSessionBackend {
                     || self.player.as_ref().is_some_and(|p| p.session_id == id)
                 {
                     return vec![SessionUpdate::Notice(
-                        "녹음 중이거나 재생 중인 세션은 삭제할 수 없습니다".to_string(),
+                        "Cannot delete a session while recording or playing.".to_string(),
                     )];
                 }
                 let before = self.sessions.len();
@@ -711,7 +713,7 @@ impl SessionBackend for FakeSessionBackend {
                 if self.sessions.len() != before {
                     vec![
                         SessionUpdate::List(self.summaries()),
-                        SessionUpdate::Notice("세션을 휴지통으로 옮겼습니다".to_string()),
+                        SessionUpdate::Notice("Session moved to trash.".to_string()),
                     ]
                 } else {
                     Vec::new()
@@ -721,7 +723,7 @@ impl SessionBackend for FakeSessionBackend {
             SessionCommand::OpenFile(path) => {
                 if self.recording.is_some() {
                     return vec![SessionUpdate::Notice(
-                        "녹음 중에는 재생할 수 없습니다".to_string(),
+                        "Cannot play while recording".to_string(),
                     )];
                 }
                 if let Some(existing_id) = self
@@ -1505,9 +1507,10 @@ mod tests {
         let u_missing = backend.handle(SessionCommand::SetCaptionLocale(CaptionLocale::JaJp));
         assert_eq!(
             u_missing,
-            vec![SessionUpdate::Error(
-                "일본어 음성 언어팩이 이 PC에 없습니다".to_string()
-            )]
+            vec![SessionUpdate::Error(format!(
+                "{} speech language pack is not installed on this PC",
+                CaptionLocale::JaJp.label()
+            ))]
         );
 
         // SetTarget updates target language and emits Languages.

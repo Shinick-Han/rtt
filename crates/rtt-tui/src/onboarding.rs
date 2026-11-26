@@ -26,7 +26,7 @@ use crate::wrap::{display_width, truncate_to_width, wrap_text};
 
 /// Notice displayed and forwarded to runtime when Windows Live Captions is absent (`onboard-plan` L-5).
 pub const MISSING_LIVE_CAPTIONS_NOTICE: &str =
-    "이 Windows에는 라이브 캡션이 없습니다(Windows 11 22H2 이상 필요). 녹음과 재생만 쓸 수 있습니다.";
+    "Live Captions is not available on this Windows (requires Windows 11 22H2 or later). Only recording and playback work.";
 
 /// Polling interval for [`ConsentSession::poll`] (500ms, `onboard-plan` L-2).
 pub const CONSENT_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -610,12 +610,12 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
         OnboardingStep::LiveCaptionsMissing => {
             let mut y = top_y;
             if y < bottom_y {
-                buf.set_stringn(x, y, "라이브 캡션 없음", width, primary_bold);
+                buf.set_stringn(x, y, "Live Captions unavailable", width, primary_bold);
                 y = y.saturating_add(2);
             }
             for line in [
-                "이 Windows에는 라이브 캡션이 없습니다(Windows 11 22H2 이상 필요).",
-                "녹음과 재생만 쓸 수 있습니다.",
+                "Live Captions is not available on this Windows (requires Windows 11 22H2 or later).",
+                "Only recording and playback work.",
             ] {
                 for wrapped in wrap_text(line, width) {
                     if y < bottom_y {
@@ -628,7 +628,7 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
                 x,
                 bottom_y,
                 width,
-                &[("Enter", body), (" 계속", muted)],
+                &[("Enter", body), (" Continue", muted)],
                 buf,
             );
         }
@@ -644,12 +644,12 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
             let mut y = top_y;
 
             if y < bottom_y {
-                buf.set_stringn(x, y, "라이브 캡션 첫 설정", width, primary_bold);
+                buf.set_stringn(x, y, "Live Captions setup", width, primary_bold);
                 y = y.saturating_add(2);
             }
             for line in [
-                "화면에 뜬 라이브 캡션 창에서 동의하면 음성 인식 파일을 받습니다(인터넷 필요).",
-                "준비되면 자동으로 이어집니다.",
+                "Accept the prompt in the Live Captions window to download speech files (internet required).",
+                "Setup continues automatically when ready.",
             ] {
                 for wrapped in wrap_text(line, width) {
                     if y < bottom_y {
@@ -666,14 +666,14 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
                     buf.set_stringn(x, y, &clipped, width, danger);
                 } else if progress == ConsentProgress::Closed {
                     let msg = truncate_to_width(
-                        "라이브 캡션 창이 닫혔습니다. Enter로 다시 열거나 Esc로 건너뛸 수 있습니다.",
+                        "Live Captions window was closed. Press Enter to reopen or Esc to skip.",
                         width,
                     );
                     buf.set_stringn(x, y, &msg, width, danger);
                 } else {
                     let status_text = match progress {
-                        ConsentProgress::Preparing => "음성 파일을 받는 중",
-                        _ => "동의를 기다리는 중",
+                        ConsentProgress::Preparing => "Downloading speech files",
+                        _ => "Waiting for consent",
                     };
                     let label = format!("{status_text} · {}", format_consent_elapsed(elapsed));
                     let throbber = Throbber::default()
@@ -702,9 +702,9 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
                     width,
                     &[
                         ("Enter", body),
-                        (" 다시 열기   ", muted),
+                        (" Reopen   ", muted),
                         ("Esc", body),
-                        (" 건너뛰기(이번에는 녹음만)", muted),
+                        (" Skip (record only this run)", muted),
                     ],
                     buf,
                 );
@@ -713,7 +713,7 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
                     x,
                     bottom_y,
                     width,
-                    &[("Esc", body), (" 건너뛰기(이번에는 녹음만)", muted)],
+                    &[("Esc", body), (" Skip (record only this run)", muted)],
                     buf,
                 );
             }
@@ -721,11 +721,11 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
         OnboardingStep::ApiKey(input) => {
             let mut y = top_y;
             if y < bottom_y {
-                buf.set_stringn(x, y, "API 키", width, primary_bold);
+                buf.set_stringn(x, y, "API key", width, primary_bold);
                 y = y.saturating_add(2);
             }
             for wrapped in wrap_text(
-                "번역과 답변 추천에 쓸 API 키를 붙여 넣으세요. 키는 이 PC의 자격 증명 관리자에만 저장됩니다.",
+                "Paste an API key for translation and reply suggestions. Stored only in Windows Credential Manager.",
                 width,
             ) {
                 if y < bottom_y {
@@ -755,23 +755,30 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
                 );
             }
 
-            render_hint_spans(
-                x,
-                bottom_y,
-                width,
-                &[
-                    ("Enter", body),
-                    (" 확인   ", muted),
-                    ("Esc", body),
-                    (" 키 없이 시작(받아 적기만)", muted),
-                ],
-                buf,
-            );
+            let full_hints: &[(&str, Style)] = &[
+                ("Enter", body),
+                (" OK   ", muted),
+                ("Esc", body),
+                (" Start without key (transcription only)", muted),
+            ];
+            let compact_hints: &[(&str, Style)] = &[
+                ("Enter", body),
+                (" OK   ", muted),
+                ("Esc", body),
+                (" Skip (transcription only)", muted),
+            ];
+            let full_w: usize = full_hints.iter().map(|(s, _)| display_width(s)).sum();
+            let chosen_hints = if full_w <= width {
+                full_hints
+            } else {
+                compact_hints
+            };
+            render_hint_spans(x, bottom_y, width, chosen_hints, buf);
         }
         OnboardingStep::ModelSelect(picker) => {
             let mut y = top_y;
             if y < bottom_y {
-                buf.set_stringn(x, y, "모델 고르기", width, primary_bold);
+                buf.set_stringn(x, y, "Select model", width, primary_bold);
                 y = y.saturating_add(2);
             }
             if y < bottom_y {
@@ -793,11 +800,11 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
                 width,
                 &[
                     ("↑↓", body),
-                    (" 고르기   ", muted),
+                    (" Select   ", muted),
                     ("Enter", body),
-                    (" 시험 후 고르기   ", muted),
+                    (" Test and select   ", muted),
                     ("Esc", body),
-                    (" 닫기", muted),
+                    (" Close", muted),
                 ],
                 buf,
             );

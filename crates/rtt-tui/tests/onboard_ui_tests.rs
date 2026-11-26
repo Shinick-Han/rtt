@@ -226,9 +226,10 @@ fn t1_first_run_skips_unneeded_steps_and_handles_missing_consent_and_key_order()
     let buf_missing = render_onboarding_buffer(&mut missing, 80, 12);
     assert_no_background_colors(&buf_missing);
     let txt_missing = buffer_to_text(&buf_missing);
-    assert!(txt_missing.contains("라이브 캡션 없음"));
-    assert!(txt_missing.contains("Windows 11 22H2 이상 필요"));
-    assert!(txt_missing.contains("Enter 계속"));
+    assert!(txt_missing.contains("Live Captions unavailable"));
+    assert!(txt_missing.contains("requires Windows 11 22H2"));
+    assert!(txt_missing.contains("Only recording and playback work."));
+    assert!(txt_missing.contains("Enter Continue"));
 
     let _ = missing.handle_key(press(KeyCode::Enter), t0);
     assert_eq!(
@@ -266,16 +267,16 @@ fn t1_first_run_skips_unneeded_steps_and_handles_missing_consent_and_key_order()
     let buf_wait = render_onboarding_buffer(&mut flow, 80, 12);
     assert_no_background_colors(&buf_wait);
     let txt_wait = buffer_to_text(&buf_wait);
-    assert!(txt_wait.contains("라이브 캡션 첫 설정"));
-    assert!(txt_wait.contains("동의를 기다리는 중 · 0:42"));
-    assert!(txt_wait.contains("Esc 건너뛰기(이번에는 녹음만)"));
+    assert!(txt_wait.contains("Live Captions setup"));
+    assert!(txt_wait.contains("Waiting for consent · 0:42"));
+    assert!(txt_wait.contains("Esc Skip (record only this run)"));
 
     // Preparing
     let p2 = session.as_mut().unwrap().poll();
     let (_, act2) = flow.on_consent_progress(p2, t_wait + Duration::from_secs(5));
     assert_eq!(act2, OnboardingAction::None);
     let txt_prep = buffer_to_text(&render_onboarding_buffer(&mut flow, 80, 12));
-    assert!(txt_prep.contains("음성 파일을 받는 중 · 0:47"));
+    assert!(txt_prep.contains("Downloading speech files · 0:47"));
 
     // Ready => finishes consent helper and advances automatically to ApiKey!
     let p3 = session.as_mut().unwrap().poll();
@@ -451,10 +452,10 @@ fn t2_key_input_paste_typing_masking_non_ascii_provider_picker_and_custom_url() 
     let buf = render_onboarding_buffer(&mut ob, 84, 14);
     assert_no_background_colors(&buf);
     let screen = buffer_to_text(&buf);
-    assert!(screen.contains("API 키"));
+    assert!(screen.contains("API key"));
     assert!(screen.contains("●●●●●●●●●●●●…f2a9"));
-    assert!(screen.contains("OpenAI 키로 보입니다"));
-    assert!(screen.contains("Enter 확인   Esc 키 없이 시작(받아 적기만)"));
+    assert!(screen.contains("OpenAI key detected"));
+    assert!(screen.contains("Enter OK   Esc Start without key (transcription only)"));
     assert!(!screen.contains("nevervisible"));
     assert!(!screen.contains("sk-proj"));
 
@@ -489,17 +490,17 @@ fn t3_model_picker_filter_scroll_price_suggested_speech_count_and_probe_states()
         t0,
     );
 
-    // 1. Render full list -> suggested "기본", price "$0.75 / $4.50", speech count line, scrollable.
+    // 1. Render full list -> suggested "Default", price "$0.75 / $4.50", speech count line, scrollable.
     let buf_full = render_onboarding_buffer(&mut ob, 80, 12);
     assert_no_background_colors(&buf_full);
     let txt_full = buffer_to_text(&buf_full);
-    assert!(txt_full.contains("번역 모델"));
-    assert!(txt_full.contains("입력해서 거르기"));
+    assert!(txt_full.contains("Translation model"));
+    assert!(txt_full.contains("Type to filter"));
     assert!(txt_full.contains("gpt-5.4-mini"));
-    assert!(txt_full.contains("기본"));
+    assert!(txt_full.contains("Default"));
     assert!(txt_full.contains("$0.75 / $4.50"));
-    assert!(txt_full.contains("대화 모델 42개 · 음성 인식 모델 9개는 다국어 2단계에서 씁니다"));
-    assert!(txt_full.contains("↑↓ 고르기   Enter 시험 후 고르기   Esc 닫기"));
+    assert!(txt_full.contains("42 chat models · 9 speech-to-text models (for future use)"));
+    assert!(txt_full.contains("↑↓ Select   Enter Test and select   Esc Close"));
 
     // 2. Scroll to bottom with End -> later models become visible.
     let _ = ob.handle_key(press(KeyCode::End), t0);
@@ -521,12 +522,12 @@ fn t3_model_picker_filter_scroll_price_suggested_speech_count_and_probe_states()
         panic!("expected ModelSelect step");
     }
     let txt_filtered = buffer_to_text(&render_onboarding_buffer(&mut ob, 80, 12));
-    assert!(txt_filtered.contains("번역 모델  MINI_"));
+    assert!(txt_filtered.contains("Translation model  MINI_"));
     assert!(txt_filtered.contains("gpt-5.4-mini"));
     assert!(txt_filtered.contains("gpt-4.1-mini"));
     assert!(!txt_filtered.contains("gpt-5.4-nano"));
 
-    // 4. Enter starts probe -> renders spinner + "시험 중".
+    // 4. Enter starts probe -> renders spinner + "Testing…".
     let (_, act) = ob.handle_key(press(KeyCode::Enter), t0);
     assert_eq!(
         act,
@@ -536,30 +537,30 @@ fn t3_model_picker_filter_scroll_price_suggested_speech_count_and_probe_states()
         })
     );
     let txt_probing = buffer_to_text(&render_onboarding_buffer(&mut ob, 80, 12));
-    assert!(txt_probing.contains("시험 중"));
+    assert!(txt_probing.contains("Testing…"));
 
     // 5. Probe failure -> renders red danger reason and returns to selectable list!
     let _ = ob.apply_settings_update(
         &SettingsUpdate::Failed {
             task: SettingsTask::Probing(ModelPurpose::Translate),
-            reason: "이 키로는 이 모델을 쓸 수 없습니다.".to_string(),
+            reason: "This key cannot use this model.".to_string(),
         },
         t0,
     );
     let buf_fail = render_onboarding_buffer(&mut ob, 80, 12);
     let txt_fail = buffer_to_text(&buf_fail);
-    assert!(txt_fail.contains("이 키로는 이 모델을 쓸 수 없습니다."));
+    assert!(txt_fail.contains("This key cannot use this model."));
     // Verify the error row is rendered in red danger style.
     let err_row = (0..buf_fail.area.height)
-        .find(|&y| find_substr_x(&buf_fail, y, "이 키로는 이 모델을").is_some())
+        .find(|&y| find_substr_x(&buf_fail, y, "This key cannot use").is_some())
         .expect("error row");
-    let err_x = find_substr_x(&buf_fail, err_row, "이 키로는 이 모델을").unwrap();
+    let err_x = find_substr_x(&buf_fail, err_row, "This key cannot use").unwrap();
     assert_eq!(
         buf_fail[(err_x, err_row)].fg,
         Theme::Dark.danger().fg.unwrap()
     );
 
-    // 6. Probe success on a single-purpose picker renders "시험 0.8초".
+    // 6. Probe success on a single-purpose picker renders "Test 0.8s".
     let (chat2, speech2) = sample_catalog_models(4, 2);
     let mut single_picker =
         ModelPickerState::new(ModelPurpose::Translate, false, chat2, speech2.len(), None);
@@ -621,25 +622,25 @@ fn t4_settings_tab_navigation_enter_delete_twice_envvar_and_language_commands() 
         .modifier
         .contains(Modifier::BOLD));
     let txt_overview = buffer_to_text(&buf_overview);
-    assert!(txt_overview.contains("실시간 · 세션 · 설정"));
+    assert!(txt_overview.contains("Live · Sessions · Settings"));
     assert!(txt_overview.contains("API"));
-    assert!(txt_overview.contains("공급자"));
+    assert!(txt_overview.contains("Provider"));
     assert!(txt_overview.contains("OpenAI"));
     assert!(txt_overview.contains("…f2a9"));
-    assert!(txt_overview.contains("자격 증명 관리자"));
-    assert!(txt_overview.contains("번역 모델"));
+    assert!(txt_overview.contains("Credential Manager"));
+    assert!(txt_overview.contains("Translation model"));
     assert!(txt_overview.contains("gpt-5.4-mini"));
-    assert!(txt_overview.contains("답변 모델"));
-    assert!(txt_overview.contains("언어"));
-    assert!(txt_overview.contains("듣는 언어"));
-    assert!(txt_overview.contains("영어(미국)"));
-    assert!(txt_overview.contains("번역 언어"));
-    assert!(txt_overview.contains("한국어"));
+    assert!(txt_overview.contains("Reply model"));
+    assert!(txt_overview.contains("Language"));
+    assert!(txt_overview.contains("Caption language"));
+    assert!(txt_overview.contains("English (US)"));
+    assert!(txt_overview.contains("Translate to"));
+    assert!(txt_overview.contains("Korean"));
     assert!(txt_overview.contains(&format!(
         r"rtt {} · C:\Users\user\Tools\rtt\rtt.exe",
         rtt_runtime::APP_VERSION
     )));
-    assert!(txt_overview.contains("↑↓ 줄 · Enter 바꾸기 · Del 키 지우기 · Tab 화면"));
+    assert!(txt_overview.contains("↑↓ Move · Enter Change · Del Delete key · Tab Next tab"));
 
     // 2. Move down to Key row, test two-step Delete confirmation.
     let _ = st.handle_key(press(KeyCode::Down), t0);
@@ -669,10 +670,10 @@ fn t4_settings_tab_navigation_enter_delete_twice_envvar_and_language_commands() 
     backend.send(SettingsCommand::RemoveKey);
     drain_tui_settings(&mut st, &mut backend);
 
-    // EnvVar fallback key displays "환경 변수 OPENAI_API_KEY".
+    // EnvVar fallback key displays "Environment variable OPENAI_API_KEY".
     let txt_env = buffer_to_text(&render_tui_buffer(&mut st, 80, 18));
     assert!(txt_env.contains("…99aa"));
-    assert!(txt_env.contains("환경 변수 OPENAI_API_KEY"));
+    assert!(txt_env.contains("Environment variable OPENAI_API_KEY"));
 
     // 3. Move down to TranslateModel -> Enter refreshes & opens inline U-3 model picker -> single probe + Apply.
     let _ = st.handle_key(press(KeyCode::Down), t1);
@@ -686,7 +687,7 @@ fn t4_settings_tab_navigation_enter_delete_twice_envvar_and_language_commands() 
         SettingsSubView::ModelPicker(_)
     ));
 
-    // Pick second model ("gpt-5.4-nano") -> probes ONLY Translate, then Apply, then displays "시험 0.8초".
+    // Pick second model ("gpt-5.4-nano") -> probes ONLY Translate, then Apply, then displays "Test 0.8s".
     let _ = st.handle_key(press(KeyCode::Down), t1);
     let (_, act_choose) = st.handle_key(press(KeyCode::Enter), t1);
     assert_eq!(
@@ -704,7 +705,7 @@ fn t4_settings_tab_navigation_enter_delete_twice_envvar_and_language_commands() 
     assert_eq!(st.settings_tab().sub_view, SettingsSubView::Overview);
     assert_eq!(st.settings_status().translate_model, "gpt-5.4-nano");
     let txt_after_model = buffer_to_text(&render_tui_buffer(&mut st, 80, 18));
-    assert!(txt_after_model.contains("gpt-5.4-nano   시험 0.8초"));
+    assert!(txt_after_model.contains("gpt-5.4-nano   Test 0.8s"));
 
     // 4. Move to CaptionLocale & TargetLang -> emit exact same SessionCommands as F10 panel.
     let _ = st.handle_key(press(KeyCode::Down), t1); // ReplyModel
@@ -785,16 +786,16 @@ fn t5_unknown_price_and_no_key_status_bar_preserve_narrow_shrink_priority() {
         .unwrap_or("")
         .to_string();
     assert!(
-        status_unpriced.contains("번역 영어→한국어 · 마이크 전사 · 요금 미상"),
+        status_unpriced.contains("Translate English→Korean · Mic transcribe · Cost unknown"),
         "got: {status_unpriced}"
     );
-    let x_unknown = find_substr_x(&buf_unpriced, 11, "요금 미상").expect("unknown price x");
+    let x_unknown = find_substr_x(&buf_unpriced, 11, "Cost unknown").expect("unknown price x");
     assert_eq!(
         buf_unpriced[(x_unknown, 11)].fg,
         Theme::Dark.muted().fg.unwrap()
     );
 
-    // 2. No API key -> "키 없음" in muted style.
+    // 2. No API key -> "No key" in muted style.
     st.apply_update(UiUpdate::Stats(StatsSnapshot {
         today_usd: 0.0,
         unpriced_model_seen: false,
@@ -816,14 +817,14 @@ fn t5_unknown_price_and_no_key_status_bar_preserve_narrow_shrink_priority() {
         .unwrap_or("")
         .to_string();
     assert!(
-        status_nokey.contains("번역 영어→한국어 · 마이크 전사 · 키 없음"),
+        status_nokey.contains("Translate English→Korean · Mic transcribe · No key"),
         "got: {status_nokey}"
     );
-    let x_nokey = find_substr_x(&buf_nokey, 11, "키 없음").expect("no-key x");
+    let x_nokey = find_substr_x(&buf_nokey, 11, "No key").expect("no-key x");
     assert_eq!(buf_nokey[(x_nokey, 11)].fg, Theme::Dark.muted().fg.unwrap());
 
-    // 3. Narrow width shrink order: language drops FIRST, keeping mic & "키 없음" until tighter,
-    //    then recording name -> mic level -> sys level -> "키 없음" -> mic label, keeping ● HH:MM:SS & mode.
+    // 3. Narrow width shrink order: language drops FIRST, keeping mic & "No key" until tighter,
+    //    then recording name -> mic level -> sys level -> "No key" -> mic label, keeping ● HH:MM:SS & mode.
     let buf_narrow_idle = render_tui_buffer(&mut st, 40, 12);
     let s_narrow_idle = buffer_to_text(&buf_narrow_idle)
         .lines()
@@ -831,12 +832,12 @@ fn t5_unknown_price_and_no_key_status_bar_preserve_narrow_shrink_priority() {
         .unwrap_or("")
         .to_string();
     assert!(
-        s_narrow_idle.contains("번역 · 마이크 전사 · 키 없음"),
+        s_narrow_idle.contains("Translate · Mic transcribe · No key"),
         "lang should drop first while keeping mic + no-key: {s_narrow_idle}"
     );
 
     st.set_recording_badge(Some(RecordingBadge {
-        name: "긴회의이름".to_string(),
+        name: "LongMeetingName".to_string(),
         elapsed_ms: 12_000,
         level_bars: [0.4, 0.6, 0.3],
         mic_level_bars: Some([0.2, 0.5, 0.1]),
@@ -848,12 +849,12 @@ fn t5_unknown_price_and_no_key_status_bar_preserve_narrow_shrink_priority() {
         .unwrap_or("")
         .to_string();
     assert!(s_very_narrow.contains("● 00:00:12"), "got: {s_very_narrow}");
-    assert!(s_very_narrow.contains("번역"), "got: {s_very_narrow}");
+    assert!(s_very_narrow.contains("Translate"), "got: {s_very_narrow}");
 
-    // 4. Frameless narrow footer (< 40 width) also displays "키 없음" / "요금 미상".
+    // 4. Frameless narrow footer (< 40 width) also displays "No key" / "Cost unknown".
     st.set_display_mode(DisplayMode::Translate);
     let buf_frameless = render_tui_buffer(&mut st, 36, 8);
-    assert!(buffer_to_text(&buf_frameless).contains("키 없음"));
+    assert!(buffer_to_text(&buf_frameless).contains("No key"));
 }
 
 // ---- T-7: Ctrl+C always quits on onboarding & Settings; unrelated shortcuts ignored ----
@@ -978,7 +979,7 @@ fn onboard_captures_all_report_renders_without_panicking() {
     let mut s_missing =
         OnboardingState::new(LiveCaptionsAvailability::Missing, false, Theme::Plain, t0);
     let r_missing = buffer_to_text(&render_onboarding_buffer(&mut s_missing, 80, 12));
-    assert!(r_missing.contains("라이브 캡션 없음"));
+    assert!(r_missing.contains("Live Captions unavailable"));
 
     // 2. Live Captions Consent
     let mut s_consent = OnboardingState::new(
@@ -992,13 +993,13 @@ fn onboard_captures_all_report_renders_without_panicking() {
         t0 + Duration::from_secs(42),
     );
     let r_consent = buffer_to_text(&render_onboarding_buffer(&mut s_consent, 80, 12));
-    assert!(r_consent.contains("라이브 캡션 첫 설정"));
+    assert!(r_consent.contains("Live Captions setup"));
 
     // 3. API Key
     let mut s_key = OnboardingState::new(LiveCaptionsAvailability::Ready, false, Theme::Plain, t0);
     assert!(s_key.handle_paste("sk-proj-samplekey1234f2a9"));
     let r_key = buffer_to_text(&render_onboarding_buffer(&mut s_key, 80, 12));
-    assert!(r_key.contains("OpenAI 키로 보입니다"));
+    assert!(r_key.contains("OpenAI key detected"));
 
     // 4. Model list (U-3)
     let (chat, speech) = sample_catalog_models(42, 9);
@@ -1038,7 +1039,7 @@ fn onboard_captures_all_report_renders_without_panicking() {
     });
     let r_settings = buffer_to_text(&render_tui_buffer(&mut st, 80, 16));
     assert!(r_settings.contains(&format!("rtt {}", rtt_runtime::APP_VERSION)));
-    assert!(r_settings.contains("시험 0.8초"));
+    assert!(r_settings.contains("Test 0.8s"));
 
     // Print only when explicitly requested via `--nocapture` for report verification.
     if std::env::var_os("RTT_PRINT_RENDERS").is_some() {
