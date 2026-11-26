@@ -101,6 +101,18 @@ impl HistoryIndex {
         }
     }
 
+    /// Removes all tracked entries with `id < min_id`, preserving the relative order of
+    /// remaining entries, and returns the number of removed entries.
+    pub fn retain_from(&mut self, min_id: SentenceId) -> usize {
+        let before = self.ids.len();
+        self.ids.retain(|&id| id >= min_id);
+        let removed = before.saturating_sub(self.ids.len());
+        if removed > 0 {
+            self.rebuild_map();
+        }
+        removed
+    }
+
     /// Returns the tracked sentence IDs in display order (oldest first).
     #[cfg(test)]
     #[must_use]
@@ -190,5 +202,31 @@ mod tests {
         assert_eq!(idx.len(), 1_800);
         assert_eq!(idx.ids().first().copied(), Some(SentenceId(501)));
         assert_eq!(idx.ids().last().copied(), Some(SentenceId(2_300)));
+    }
+
+    #[test]
+    fn retain_from_removes_older_ids_and_rebuilds_lookup_map() {
+        let mut idx = HistoryIndex::new();
+        for id in 1..=4 {
+            assert_eq!(
+                idx.upsert(SentenceId(id)),
+                UpsertAction::Appended { evicted: 0 }
+            );
+        }
+        assert_eq!(idx.retain_from(SentenceId(3)), 2);
+        assert_eq!(idx.ids(), &[SentenceId(3), SentenceId(4)]);
+        assert_eq!(
+            idx.upsert(SentenceId(3)),
+            UpsertAction::Replaced { index: 0 }
+        );
+        assert_eq!(
+            idx.upsert(SentenceId(4)),
+            UpsertAction::Replaced { index: 1 }
+        );
+        assert_eq!(
+            idx.upsert(SentenceId(5)),
+            UpsertAction::Appended { evicted: 0 }
+        );
+        assert_eq!(idx.ids(), &[SentenceId(3), SentenceId(4), SentenceId(5)]);
     }
 }

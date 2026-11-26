@@ -113,6 +113,12 @@ pub enum UiCommand {
     RequestReply,
     /// Request graceful application shutdown.
     Quit,
+    /// Clears the live view. Sentences with `id < keep_from` leave the reply and
+    /// translation context; nothing stored is deleted.
+    ClearLive {
+        /// Lowest sentence identifier retained in post-clear context.
+        keep_from: SentenceId,
+    },
 }
 
 /// Non-blocking sink for pushing [`UiUpdate`] values to the UI thread.

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use rtt_core::{ReplyState, SentenceId, StatsSnapshot, Timestamp, UiCommand, UiUpdate};
+use rtt_core::{EntryState, ReplyState, SentenceId, StatsSnapshot, Timestamp, UiCommand, UiUpdate};
 use rtt_session_core::{
     Level, MicCaptionsState, MicMode, PlayerStatus, RecordingStatus, SessionCommand, SessionId,
     SessionSummary, SessionUpdate, TranscriptLine, WorkMode,
@@ -211,6 +211,8 @@ pub enum TuiAction {
     CopyToClipboard(String),
     /// Dispatch a [`SessionCommand`] to the single-threaded [`rtt_session_core::SessionBackend`].
     Session(SessionCommand),
+    /// Dispatch a [`UiCommand`] first and then a [`SessionCommand`] (used by F4, L-3).
+    CommandAndSession(UiCommand, SessionCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,6 +243,9 @@ pub struct TuiState {
     mic_level_history: [f32; 3],
     history_index: HistoryIndex,
     rows: Vec<FormattedRow>,
+    row_meta: Vec<(SentenceId, EntryState)>,
+    max_seen_id: Option<SentenceId>,
+    live_floor: SentenceId,
 
     source_banner: String,
     source_banner_error: bool,
@@ -311,6 +316,9 @@ impl TuiState {
             mic_level_history: [0.0; 3],
             history_index: HistoryIndex::new(),
             rows: Vec::new(),
+            row_meta: Vec::new(),
+            max_seen_id: None,
+            live_floor: SentenceId(0),
             source_banner: String::new(),
             source_banner_error: false,
             notice_text: String::new(),
@@ -950,40 +958,63 @@ impl TuiState {
     pub fn apply_update(&mut self, update: UiUpdate) {
         match update {
             UiUpdate::HistoryLoaded(entries) => {
+                for entry in &entries {
+                    self.max_seen_id = Some(match self.max_seen_id {
+                        Some(prev) => prev.max(entry.id),
+                        None => entry.id,
+                    });
+                }
                 let start = self.history_index.load(&entries);
                 let mut rows = Vec::with_capacity(entries.len().saturating_sub(start));
+                let mut row_meta = Vec::with_capacity(entries.len().saturating_sub(start));
                 let mut seen: HashMap<SentenceId, usize> = HashMap::new();
                 for entry in &entries[start..] {
                     let row = format_entry(entry, self.local_offset);
                     if let Some(&pos) = seen.get(&entry.id) {
                         rows[pos] = row;
+                        row_meta[pos] = (entry.id, entry.state);
                     } else {
                         seen.insert(entry.id, rows.len());
                         rows.push(row);
+                        row_meta.push((entry.id, entry.state));
                     }
                 }
                 self.rows = rows;
+                self.row_meta = row_meta;
+                if self.live_floor > SentenceId(0) {
+                    self.retain_rows_from_floor();
+                }
                 self.follow = true;
                 self.pending_evicted_rows = 0;
             }
             UiUpdate::EntryUpsert(entry) => {
+                self.max_seen_id = Some(match self.max_seen_id {
+                    Some(prev) => prev.max(entry.id),
+                    None => entry.id,
+                });
+                if entry.id < self.live_floor {
+                    return;
+                }
                 let row = format_entry(&entry, self.local_offset);
                 match self.history_index.upsert(entry.id) {
                     UpsertAction::Replaced { index } => {
                         if index < self.rows.len() {
                             self.rows[index] = row;
+                            self.row_meta[index] = (entry.id, entry.state);
                         }
                     }
                     UpsertAction::Appended { evicted } => {
                         if evicted > 0 {
                             let drop_n = evicted.min(self.rows.len());
                             self.rows.drain(0..drop_n);
+                            self.row_meta.drain(0..drop_n);
                             if !self.follow {
                                 self.pending_evicted_rows =
                                     self.pending_evicted_rows.saturating_add(drop_n);
                             }
                         }
                         self.rows.push(row);
+                        self.row_meta.push((entry.id, entry.state));
                     }
                 }
             }
@@ -1159,6 +1190,70 @@ impl TuiState {
         changed
     }
 
+    /// Returns the monotonic live-view floor (`SentenceId` below which incoming upserts are dropped).
+    #[must_use]
+    pub fn live_floor(&self) -> SentenceId {
+        self.live_floor
+    }
+
+    /// Clears completed sentences from the live view while preserving any contiguous trailing
+    /// `EntryState::Open` sentences, resets scroll to bottom-follow, closes the reply dock,
+    /// advances the monotonic `live_floor`, and returns `keep_from` for [`UiCommand::ClearLive`]
+    /// (docs/live-clear-plan.md 3.3, L-2, L-3).
+    pub fn clear_live(&mut self) -> SentenceId {
+        let mut trailing_open_start: Option<usize> = None;
+        for idx in (0..self.row_meta.len()).rev() {
+            if self.row_meta[idx].1 == EntryState::Open {
+                trailing_open_start = Some(idx);
+            } else {
+                break;
+            }
+        }
+
+        let keep_from = match trailing_open_start {
+            Some(idx) => self.row_meta[idx].0,
+            None => match self.max_seen_id {
+                Some(max_id) => max_id.next(),
+                None => SentenceId(0),
+            },
+        };
+
+        if keep_from > self.live_floor {
+            self.live_floor = keep_from;
+        }
+        self.retain_rows_from_floor();
+
+        self.follow = true;
+        self.scroll_top = 0;
+        self.pending_evicted_rows = 0;
+
+        self.reply_open = false;
+        self.reply_generating = false;
+        self.next_spinner_tick = None;
+        self.reply_options.clear();
+        self.reply_plain_text.clear();
+        self.reply_plain_is_error = false;
+        self.reply_plain_is_raw = false;
+        self.copied_index = None;
+        self.copied_until = None;
+
+        self.live_floor
+    }
+
+    fn retain_rows_from_floor(&mut self) {
+        self.history_index.retain_from(self.live_floor);
+        let mut next_rows = Vec::with_capacity(self.rows.len());
+        let mut next_meta = Vec::with_capacity(self.row_meta.len());
+        for (row, meta) in self.rows.drain(..).zip(self.row_meta.drain(..)) {
+            if meta.0 >= self.live_floor {
+                next_rows.push(row);
+                next_meta.push(meta);
+            }
+        }
+        self.rows = next_rows;
+        self.row_meta = next_meta;
+    }
+
     /// Requests a reply suggestion (used by both keyboard `r`/`R`/`ㄱ` and global hotkey).
     ///
     /// Returns `Some(UiCommand::RequestReply)` unless a reply is already generating.
@@ -1236,7 +1331,14 @@ impl TuiState {
             KeyCode::F(4) if no_ctrl_alt => {
                 self.session_alert = None;
                 self.pending_trash = None;
-                return (false, TuiAction::Session(SessionCommand::NewSession));
+                let keep_from = self.clear_live();
+                return (
+                    true,
+                    TuiAction::CommandAndSession(
+                        UiCommand::ClearLive { keep_from },
+                        SessionCommand::NewSession,
+                    ),
+                );
             }
             KeyCode::F(9) if no_ctrl_alt => {
                 self.session_alert = None;
@@ -1326,6 +1428,13 @@ impl TuiState {
         no_ctrl_alt: bool,
         now: Instant,
     ) -> (bool, TuiAction) {
+        let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl_only && matches!(key.code, KeyCode::Char('l' | 'L' | 'ㅣ')) {
+            let keep_from = self.clear_live();
+            return (true, TuiAction::Command(UiCommand::ClearLive { keep_from }));
+        }
+
         match key.code {
             KeyCode::Enter | KeyCode::Char(' ' | 'r' | 'R' | 'ㄱ') if no_ctrl_alt => {
                 if let Some(cmd) = self.trigger_reply_request() {
@@ -2078,7 +2187,15 @@ mod tests {
         );
         assert_eq!(
             st.handle_key(press(KeyCode::F(4)), t0),
-            (false, TuiAction::Session(SessionCommand::NewSession))
+            (
+                true,
+                TuiAction::CommandAndSession(
+                    UiCommand::ClearLive {
+                        keep_from: SentenceId(0)
+                    },
+                    SessionCommand::NewSession
+                )
+            )
         );
 
         // Switch to Sessions tab and test navigation: Down / End / Home / Up
@@ -2492,6 +2609,327 @@ mod tests {
         assert_eq!(
             format_level_meter(badge.mic_level_bars.expect("mic bars")),
             "▁▁▅"
+        );
+    }
+
+    #[test]
+    fn t1_ctrl_l_keeps_trailing_open_entries_and_sends_keep_from_open_id() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        st.apply_update(UiUpdate::EntryUpsert(entry(
+            1,
+            "First done.",
+            Some("첫째."),
+            EntryState::Done,
+        )));
+        st.apply_update(UiUpdate::EntryUpsert(entry(
+            2,
+            "Second done.",
+            Some("둘째."),
+            EntryState::Done,
+        )));
+        st.apply_update(UiUpdate::EntryUpsert(entry(
+            3,
+            "Third still speaking",
+            None,
+            EntryState::Open,
+        )));
+
+        let t0 = Instant::now();
+        let ctrl_l = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
+        let (changed, action) = st.handle_key(ctrl_l, t0);
+        assert!(changed);
+        assert_eq!(
+            action,
+            TuiAction::Command(UiCommand::ClearLive {
+                keep_from: SentenceId(3)
+            })
+        );
+        assert_eq!(st.live_floor(), SentenceId(3));
+        assert_eq!(st.rows().len(), 1);
+        assert_eq!(st.rows()[0].source, "Third still speaking");
+    }
+
+    #[test]
+    fn t2_ctrl_l_clears_all_completed_entries_and_still_sends_command_when_empty() {
+        let t0 = Instant::now();
+        let ctrl_l = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
+
+        // Empty state still emits ClearLive { keep_from: 0 }.
+        let mut empty = TuiState::new(UtcOffset::UTC);
+        assert_eq!(
+            empty.handle_key(ctrl_l, t0),
+            (
+                true,
+                TuiAction::Command(UiCommand::ClearLive {
+                    keep_from: SentenceId(0)
+                })
+            )
+        );
+        assert!(empty.rows().is_empty());
+
+        // Completed rows (including Translating, which is NOT Open) -> empty screen, keep_from = max_id + 1.
+        let mut st = TuiState::new(UtcOffset::UTC);
+        st.apply_update(UiUpdate::EntryUpsert(entry(
+            4,
+            "Done line.",
+            Some("완료."),
+            EntryState::Done,
+        )));
+        st.apply_update(UiUpdate::EntryUpsert(entry(
+            5,
+            "Closed translating line.",
+            None,
+            EntryState::Translating,
+        )));
+        let (changed, action) = st.handle_key(ctrl_l, t0);
+        assert!(changed);
+        assert_eq!(
+            action,
+            TuiAction::Command(UiCommand::ClearLive {
+                keep_from: SentenceId(6)
+            })
+        );
+        assert!(st.rows().is_empty());
+        assert_eq!(st.live_floor(), SentenceId(6));
+    }
+
+    #[test]
+    fn t3_after_clear_upserts_below_floor_are_dropped_and_at_or_above_floor_appear() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        st.apply_update(UiUpdate::EntryUpsert(entry(
+            1,
+            "Old translating.",
+            None,
+            EntryState::Translating,
+        )));
+        st.apply_update(UiUpdate::EntryUpsert(entry(
+            2,
+            "Old done.",
+            Some("옛날."),
+            EntryState::Done,
+        )));
+
+        let t0 = Instant::now();
+        let (_, action) =
+            st.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL), t0);
+        assert_eq!(
+            action,
+            TuiAction::Command(UiCommand::ClearLive {
+                keep_from: SentenceId(3)
+            })
+        );
+        assert!(st.rows().is_empty());
+
+        // Late translation completion for id=1 (< floor 3) must NOT revive row 1.
+        st.apply_update(UiUpdate::EntryUpsert(entry(
+            1,
+            "Old translating.",
+            Some("늦게 도착한 번역."),
+            EntryState::Done,
+        )));
+        assert!(st.rows().is_empty());
+
+        // New sentence id=3 (>= floor 3) appears normally.
+        st.apply_update(UiUpdate::EntryUpsert(entry(
+            3,
+            "Fresh line.",
+            Some("새 줄."),
+            EntryState::Done,
+        )));
+        assert_eq!(st.rows().len(), 1);
+        assert_eq!(st.rows()[0].source, "Fresh line.");
+        assert_eq!(st.rows()[0].translation, "새 줄.");
+    }
+
+    #[test]
+    fn t4_ctrl_l_supports_korean_ime_and_ignores_other_tabs_overlays_and_alt() {
+        use crate::fake_backend::FakeSessionBackend;
+        use rtt_session_core::SessionBackend;
+
+        let t0 = Instant::now();
+        let ctrl_korean = KeyEvent::new(KeyCode::Char('ㅣ'), KeyModifiers::CONTROL);
+        let ctrl_alt_l = KeyEvent::new(
+            KeyCode::Char('l'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        let ctrl_l = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
+
+        // Ctrl+Alt+L is ignored on Live tab.
+        let mut st = TuiState::new(UtcOffset::UTC);
+        st.apply_update(UiUpdate::EntryUpsert(entry(
+            1,
+            "Keep me.",
+            Some("유지."),
+            EntryState::Done,
+        )));
+        assert_eq!(st.handle_key(ctrl_alt_l, t0), (false, TuiAction::None));
+        assert_eq!(st.rows().len(), 1);
+
+        // Ctrl+ㅣ (Korean IME) clears on Live tab.
+        assert_eq!(
+            st.handle_key(ctrl_korean, t0),
+            (
+                true,
+                TuiAction::Command(UiCommand::ClearLive {
+                    keep_from: SentenceId(2)
+                })
+            )
+        );
+        assert!(st.rows().is_empty());
+
+        // Add a fresh row (id=2), then test non-Live tabs, rename input, and explorer overlay.
+        st.apply_update(UiUpdate::EntryUpsert(entry(
+            2,
+            "Stay intact.",
+            Some("그대로."),
+            EntryState::Done,
+        )));
+        let mut backend = FakeSessionBackend::new_demo();
+        let _ = st.apply_session_updates(backend.snapshot());
+
+        // Sessions tab -> ignored.
+        st.set_active_tab(ActiveTab::Sessions);
+        assert_eq!(st.handle_key(ctrl_l, t0), (false, TuiAction::None));
+        assert_eq!(st.rows().len(), 1);
+
+        // Rename input active -> ignored.
+        let _ = st.handle_key(press(KeyCode::F(6)), t0);
+        assert!(st.rename_buffer().is_some());
+        assert_eq!(st.handle_key(ctrl_l, t0), (false, TuiAction::None));
+        assert_eq!(st.rows().len(), 1);
+        let _ = st.handle_key(press(KeyCode::Esc), t0);
+
+        // File explorer overlay open -> ignored.
+        let _ = st.handle_key(press(KeyCode::F(7)), t0);
+        assert!(st.is_explorer_open());
+        assert_eq!(st.handle_key(ctrl_l, t0), (false, TuiAction::None));
+        assert_eq!(st.rows().len(), 1);
+        let _ = st.handle_key(press(KeyCode::Esc), t0);
+
+        // Player tab -> ignored.
+        let open_id = st.sessions()[0].id.clone();
+        let _ = st.apply_session_updates(backend.handle(SessionCommand::OpenSession(open_id)));
+        assert_eq!(st.active_tab(), ActiveTab::Player);
+        assert_eq!(st.handle_key(ctrl_l, t0), (false, TuiAction::None));
+        assert_eq!(st.rows().len(), 1);
+    }
+
+    #[test]
+    fn t5_f4_clears_live_and_emits_clear_live_before_new_session_on_all_tabs() {
+        let t0 = Instant::now();
+        for (idx, tab) in [ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Player]
+            .into_iter()
+            .enumerate()
+        {
+            let mut st = TuiState::new(UtcOffset::UTC);
+            let id = (idx as u64) + 10;
+            st.apply_update(UiUpdate::EntryUpsert(entry(
+                id,
+                "Before F4.",
+                Some("F4 이전."),
+                EntryState::Done,
+            )));
+            if tab == ActiveTab::Player {
+                st.set_player_open(true);
+            }
+            st.set_active_tab(tab);
+
+            let (changed, action) = st.handle_key(press(KeyCode::F(4)), t0);
+            assert!(changed, "F4 on {tab:?} must mark screen dirty");
+            assert!(st.rows().is_empty(), "F4 on {tab:?} must clear live rows");
+            assert_eq!(
+                action,
+                TuiAction::CommandAndSession(
+                    UiCommand::ClearLive {
+                        keep_from: SentenceId(id + 1)
+                    },
+                    SessionCommand::NewSession
+                ),
+                "F4 on {tab:?} must emit ClearLive then NewSession"
+            );
+        }
+    }
+
+    #[test]
+    fn t6_ctrl_l_closes_open_reply_panel_and_resets_scroll_to_follow() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        for id in 1..=10 {
+            st.apply_update(UiUpdate::EntryUpsert(entry(
+                id,
+                &format!("Line {id}."),
+                Some(&format!("줄 {id}.")),
+                EntryState::Done,
+            )));
+        }
+        // Scroll up away from bottom follow and open the reply panel with a copied index.
+        let _ = st.sync_scroll_metrics(30, 10);
+        let t0 = Instant::now();
+        let _ = st.handle_key(press(KeyCode::Up), t0);
+        assert!(!st.is_following());
+
+        st.apply_update(UiUpdate::Reply(ReplyState::Done(sample_reply_output())));
+        assert!(st.is_reply_open());
+        let _ = st.handle_key(press(KeyCode::Char('1')), t0);
+        assert_eq!(st.copied_index(), Some(0));
+
+        let (changed, action) =
+            st.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL), t0);
+        assert!(changed);
+        assert_eq!(
+            action,
+            TuiAction::Command(UiCommand::ClearLive {
+                keep_from: SentenceId(11)
+            })
+        );
+        assert!(!st.is_reply_open());
+        assert!(!st.is_reply_generating());
+        assert_eq!(st.copied_index(), None);
+        assert!(st.is_following());
+        assert!(st.rows().is_empty());
+    }
+
+    #[test]
+    fn t8_runner_style_dispatch_still_forwards_sub_floor_upserts_to_fake_backend() {
+        use crate::fake_backend::FakeSessionBackend;
+        use rtt_session_core::SessionBackend;
+
+        let mut backend = FakeSessionBackend::new_demo();
+        let mut st = TuiState::new(UtcOffset::UTC);
+        let _ = st.apply_session_updates(backend.snapshot());
+        // Start recording so FakeSessionBackend records incoming Done entries into the session.
+        let _ = st.apply_session_updates(backend.handle(SessionCommand::ToggleRecording));
+
+        let pre_clear_open = entry(1, "Spoken before clear.", None, EntryState::Translating);
+        let up1 = UiUpdate::EntryUpsert(pre_clear_open);
+        let _ = st.apply_session_updates(backend.on_ui_update(&up1));
+        st.apply_update(up1);
+
+        // Clear live view -> floor becomes 2, live screen becomes empty.
+        let t0 = Instant::now();
+        let _ = st.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL), t0);
+        assert_eq!(st.live_floor(), SentenceId(2));
+        assert!(st.rows().is_empty());
+
+        // Late translation completion for id=1 (< live_floor): runner feeds backend FIRST, then state.
+        let late_done = UiUpdate::EntryUpsert(entry(
+            1,
+            "Spoken before clear.",
+            Some("비우기 전 발화."),
+            EntryState::Done,
+        ));
+        let session_updates = backend.on_ui_update(&late_done);
+        st.apply_update(late_done);
+        let _ = st.apply_session_updates(session_updates);
+
+        // Live screen remains empty (L-2 / 3.3), while the session backend received and stored line 1 (L-5).
+        assert!(st.rows().is_empty());
+        let recorded_summary = st
+            .sessions()
+            .first()
+            .expect("active recording session in list");
+        assert!(
+            recorded_summary.lines >= 1,
+            "sub-floor EntryUpsert must still reach SessionBackend (L-5)"
         );
     }
 }

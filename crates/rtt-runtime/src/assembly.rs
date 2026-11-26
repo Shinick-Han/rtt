@@ -218,6 +218,8 @@ impl AssembledRuntime {
         .with_startup_notices(cfg.startup_notices)
         .with_utc_offset(cfg.utc_offset);
         deps.clock = cfg.clock;
+        // L-1: TUI starts with a clean live view (history pruning still runs; window app keeps 300).
+        deps.history_load_limit = 0;
 
         gate.reconcile_mic_effect();
         let pipeline = spawn_pipeline_with_speaker(

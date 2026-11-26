@@ -1242,3 +1242,138 @@ fn mu7_cap1_unavailable_surfaces_mic_captions_failed_without_hiding() {
 
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn a1_start_gated_loads_zero_history_while_start_loads_existing_history() {
+    use rtt_core::UiUpdate;
+    use rtt_runtime::SharedEngineGate;
+    use rtt_session_core::WorkMode;
+
+    let seed_history = |dir: &std::path::Path| -> (PathBuf, PathBuf) {
+        let history_dir = dir.join("history");
+        fs::create_dir_all(&history_dir).expect("create history dir");
+        let old_file = history_dir.join("2020-01-01.jsonl");
+        let recent_file = history_dir.join("2026-11-26.jsonl");
+        fs::write(
+            &old_file,
+            "{\"id\":1,\"session\":\"old\",\"at\":\"2020-01-01T00:00:00.000Z\",\"source\":\"Old\",\"translation\":\"옛날\",\"model\":\"m\"}\n",
+        )
+        .expect("write old history");
+        fs::write(
+            &recent_file,
+            concat!(
+                "{\"id\":1,\"session\":\"s1\",\"at\":\"2026-11-26T00:00:01.000Z\",\"source\":\"One.\",\"translation\":\"하나.\",\"model\":\"m\"}\n",
+                "{\"id\":2,\"session\":\"s1\",\"at\":\"2026-11-26T00:00:02.000Z\",\"source\":\"Two.\",\"translation\":\"둘.\",\"model\":\"m\"}\n",
+                "{\"id\":3,\"session\":\"s1\",\"at\":\"2026-11-26T00:00:03.000Z\",\"source\":\"Three.\",\"translation\":\"셋.\",\"model\":\"m\"}\n",
+            ),
+        )
+        .expect("write recent history");
+        (old_file, recent_file)
+    };
+
+    let now = Timestamp::from_millis(1_795_662_000_000); // 2026-11-26 UTC
+
+    // 1. TUI path (`AssembledRuntime::start_gated`): history_load_limit = 0 -> HistoryLoaded([]),
+    //    old history file still pruned, recent history file untouched.
+    let tui_dir = unique_temp_dir("a1_tui_gated");
+    let (tui_old, tui_recent) = seed_history(&tui_dir);
+    let (tui_sink, tui_rx) = TuiSink::channel();
+    let gate = Arc::new(SharedEngineGate::from_mode(WorkMode::RecordOnly));
+
+    let (tui_rt, tui_cmd) = AssembledRuntime::start_gated(
+        AssemblyConfig {
+            data_dir: tui_dir.clone(),
+            config: Config {
+                history_enabled: true,
+                history_retention_days: 7,
+                ..Config::default()
+            },
+            startup_notices: Vec::new(),
+            translator: Arc::new(FakeTranslator::new()),
+            reply_suggester: Arc::new(FakeReplySuggester::new()),
+            has_api_key: true,
+            clock: Arc::new(ManualClock::new(now)),
+            utc_offset: UtcOffset::UTC,
+            session_id: Some("a1-tui".to_string()),
+        },
+        Box::new(|| Box::new(ReplaySource::new(Vec::new(), ReplayMode::Immediate))),
+        Arc::new(tui_sink),
+        gate,
+    )
+    .expect("start_gated");
+
+    let mut tui_loaded = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && tui_loaded.is_none() {
+        while let Ok(u) = tui_rx.try_recv() {
+            if let UiUpdate::HistoryLoaded(entries) = u {
+                tui_loaded = Some(entries);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    tui_cmd(UiCommand::Quit);
+    drop(tui_cmd);
+    let _ = tui_rt.shutdown();
+
+    let tui_entries = tui_loaded.expect("start_gated must emit HistoryLoaded");
+    assert!(
+        tui_entries.is_empty(),
+        "A-1: TUI start_gated must load 0 history entries, got {}",
+        tui_entries.len()
+    );
+    assert!(
+        !tui_old.exists(),
+        "A-1: start_gated must still prune expired history files"
+    );
+    assert!(tui_recent.exists());
+    let _ = fs::remove_dir_all(&tui_dir);
+
+    // 2. Window path (`AssembledRuntime::start`): keeps DEFAULT_HISTORY_LOAD_LIMIT (300) -> loads all 3.
+    let win_dir = unique_temp_dir("a1_win_start");
+    let (_win_old, _win_recent) = seed_history(&win_dir);
+    let (win_sink, win_rx) = TuiSink::channel();
+
+    let (win_rt, win_cmd) = AssembledRuntime::start(
+        AssemblyConfig {
+            data_dir: win_dir.clone(),
+            config: Config {
+                history_enabled: true,
+                history_retention_days: 7,
+                ..Config::default()
+            },
+            startup_notices: Vec::new(),
+            translator: Arc::new(FakeTranslator::new()),
+            reply_suggester: Arc::new(FakeReplySuggester::new()),
+            has_api_key: true,
+            clock: Arc::new(ManualClock::new(now)),
+            utc_offset: UtcOffset::UTC,
+            session_id: Some("a1-win".to_string()),
+        },
+        Box::new(ReplaySource::new(Vec::new(), ReplayMode::Immediate)),
+        Arc::new(win_sink),
+    )
+    .expect("start");
+
+    let mut win_loaded = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && win_loaded.is_none() {
+        while let Ok(u) = win_rx.try_recv() {
+            if let UiUpdate::HistoryLoaded(entries) = u {
+                win_loaded = Some(entries);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    win_cmd(UiCommand::Quit);
+    drop(win_cmd);
+    let _ = win_rt.shutdown();
+
+    let win_entries = win_loaded.expect("start must emit HistoryLoaded");
+    assert_eq!(
+        win_entries.len(),
+        3,
+        "A-1: Window AssembledRuntime::start must still load persisted history (limit=300)"
+    );
+    let _ = fs::remove_dir_all(&win_dir);
+}
