@@ -336,6 +336,7 @@ fn default_reply_action(req: &ReplyRequest, delay: Duration) -> FakeReplyAction 
     let glossed = req.conversation != Some(req.gloss);
     if glossed {
         let target_gloss = format!("[{}] {target}", req.gloss.code());
+        // hangul-ok-begin: B-6 synthetic Korean reply gloss fixtures for fake LLM output
         let replies = vec![
             ReplyPair {
                 text: "Sounds good!".to_string(),
@@ -356,6 +357,7 @@ fn default_reply_action(req: &ReplyRequest, delay: Duration) -> FakeReplyAction 
             "Yeah, totally.\n응, 완전.\n".to_string(),
             "Wait, really?\n잠깐, 진짜?".to_string(),
         ];
+        // hangul-ok-end
         let parsed = ReplySet {
             target_text: target,
             target_gloss: Some(target_gloss),

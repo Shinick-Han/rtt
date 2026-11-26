@@ -33,9 +33,9 @@ pub const MIN_LIVE_CAPTIONS_BUILD: u32 = 22_621;
 /// Registry value name (`REG_DWORD`) indicating whether the user completed Live Captions consent.
 pub const HAS_USER_CONSENTED_VALUE: &str = "HasUserConsented";
 
-/// User-facing Korean notice shown when Windows Live Captions is unavailable (L-5).
+/// User-facing notice shown when Windows Live Captions is unavailable (L-5).
 pub const LIVE_CAPTIONS_MISSING_NOTICE: &str =
-    "이 Windows에는 라이브 캡션이 없습니다(Windows 11 22H2 이상 필요). 녹음과 재생만 쓸 수 있습니다.";
+    "Live Captions is not available on this Windows (requires Windows 11 22H2 or later). Only recording and playback work.";
 
 const CLOSE_POLL_SLICE: Duration = Duration::from_millis(50);
 const CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -211,10 +211,10 @@ impl ConsentBackend for Win32ConsentBackend {
         let child = match Command::new(LIVE_CAPTIONS_EXE).spawn() {
             Ok(child) => child,
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Err("라이브 캡션 실행 파일을 찾을 수 없습니다.".to_string());
+                return Err("Could not find the Live Captions executable.".to_string());
             }
             Err(err) => {
-                return Err(format!("라이브 캡션을 실행할 수 없습니다: {err}"));
+                return Err(format!("Could not start Live Captions: {err}"));
             }
         };
         self.child = Some(child);

@@ -441,7 +441,7 @@ impl LocaleSwitchSync {
             self.failed_desired = Some(ps.to);
             self.switch.set_state(CaptionLocaleState::Failed {
                 to: ps.to,
-                reason: "라이브 캡션 재시작 시간이 초과되었습니다".to_string(),
+                reason: "Live Captions restart timed out".to_string(),
             });
             None
         } else {
@@ -469,7 +469,7 @@ impl LocaleSwitchSync {
                 self.failed_desired = Some(ps.to);
                 self.switch.set_state(CaptionLocaleState::Failed {
                     to: ps.to,
-                    reason: "라이브 캡션 재시작 시간이 초과되었습니다".to_string(),
+                    reason: "Live Captions restart timed out".to_string(),
                 });
             } else if current == Some(ps.to) {
                 self.failed_desired = None;
@@ -478,7 +478,7 @@ impl LocaleSwitchSync {
                 self.failed_desired = Some(ps.to);
                 self.switch.set_state(CaptionLocaleState::Failed {
                     to: ps.to,
-                    reason: "변경된 언어가 등록부에 유지되지 않았습니다".to_string(),
+                    reason: "Language change did not persist in the registry".to_string(),
                 });
             }
             return;
@@ -546,7 +546,7 @@ impl LocaleSwitchSync {
                     self.failed_desired = Some(to);
                     self.switch.set_state(CaptionLocaleState::Failed {
                         to,
-                        reason: format!("등록부 쓰기 실패: {err}"),
+                        reason: format!("Could not write to the registry: {err}"),
                     });
                     LocalePollAction::RestartForSwitch
                 }
@@ -567,7 +567,7 @@ impl LocaleSwitchSync {
                     self.failed_desired = Some(to);
                     self.switch.set_state(CaptionLocaleState::Failed {
                         to,
-                        reason: format!("등록부 쓰기 실패: {err}"),
+                        reason: format!("Could not write to the registry: {err}"),
                     });
                 }
             }

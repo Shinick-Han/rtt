@@ -35,7 +35,7 @@ pub struct CliArgs {
     pub version: bool,
 }
 
-const USAGE: &str = "사용법: rtt [--version] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <태그>] [--to <코드>] [play <파일>]";
+const USAGE: &str = "Usage: rtt [--version] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [play <file>]";
 
 /// Parses `rtt` command-line arguments (excluding `argv[0]`).
 pub fn parse_cli_args<I, S>(args: I) -> Result<CliArgs, String>
@@ -52,7 +52,9 @@ where
             out.version = true;
         } else if s == "--theme" {
             let Some(val) = it.next() else {
-                return Err("--theme 값이 필요합니다 (허용: auto, dark, light, plain)".to_string());
+                return Err(
+                    "Missing value for --theme (allowed: auto, dark, light, plain)".to_string(),
+                );
             };
             out.theme = ThemeChoice::parse(val.as_ref())?;
         } else if let Some(val) = s.strip_prefix("--theme=") {
@@ -60,7 +62,8 @@ where
         } else if s == "--mode" {
             let Some(val) = it.next() else {
                 return Err(
-                    "--mode 값이 필요합니다 (허용: record-only, transcribe, translate)".to_string(),
+                    "Missing value for --mode (allowed: record-only, transcribe, translate)"
+                        .to_string(),
                 );
             };
             out.mode = Some(parse_work_mode(val.as_ref())?);
@@ -68,7 +71,9 @@ where
             out.mode = Some(parse_work_mode(val)?);
         } else if s == "--mic" {
             let Some(val) = it.next() else {
-                return Err("--mic 값이 필요합니다 (허용: off, record, transcribe)".to_string());
+                return Err(
+                    "Missing value for --mic (allowed: off, record, transcribe)".to_string()
+                );
             };
             out.mic = Some(parse_mic_mode(val.as_ref())?);
         } else if let Some(val) = s.strip_prefix("--mic=") {
@@ -76,7 +81,7 @@ where
         } else if s == "--to" {
             let Some(val) = it.next() else {
                 return Err(format!(
-                    "--to 값이 필요합니다 (허용: {})",
+                    "Missing value for --to (allowed: {})",
                     allowed_lang_codes()
                 ));
             };
@@ -86,7 +91,7 @@ where
         } else if s == "--from" {
             let Some(val) = it.next() else {
                 return Err(format!(
-                    "--from 값이 필요합니다 (허용: {})",
+                    "Missing value for --from (allowed: {})",
                     allowed_locale_tags()
                 ));
             };
@@ -95,18 +100,18 @@ where
             out.from = Some(parse_caption_locale(val)?);
         } else if s == "play" {
             if out.play_file.is_some() {
-                return Err(format!("play 인자가 중복되었습니다 ({USAGE})"));
+                return Err(format!("Duplicate play argument ({USAGE})"));
             }
             let Some(file) = it.next() else {
-                return Err(format!("play 뒤에 파일 경로가 필요합니다 ({USAGE})"));
+                return Err(format!("Missing file path after play ({USAGE})"));
             };
             let trimmed = file.as_ref();
             if trimmed.is_empty() {
-                return Err(format!("play 파일 경로가 비어 있습니다 ({USAGE})"));
+                return Err(format!("Empty file path for play ({USAGE})"));
             }
             out.play_file = Some(PathBuf::from(trimmed));
         } else {
-            return Err(format!("알 수 없는 인자: {s} ({USAGE})"));
+            return Err(format!("Unknown argument: {s} ({USAGE})"));
         }
     }
 
@@ -115,13 +120,13 @@ where
 
 fn parse_work_mode(raw: &str) -> Result<WorkMode, String> {
     WorkMode::parse(raw.trim()).ok_or_else(|| {
-        format!("알 수 없는 --mode 값: {raw} (허용: record-only, transcribe, translate)")
+        format!("Unknown --mode value: {raw} (allowed: record-only, transcribe, translate)")
     })
 }
 
 fn parse_mic_mode(raw: &str) -> Result<MicMode, String> {
     MicMode::parse(raw.trim())
-        .ok_or_else(|| format!("알 수 없는 --mic 값: {raw} (허용: off, record, transcribe)"))
+        .ok_or_else(|| format!("Unknown --mic value: {raw} (allowed: off, record, transcribe)"))
 }
 
 fn allowed_lang_codes() -> String {
@@ -141,14 +146,18 @@ fn allowed_locale_tags() -> String {
 }
 
 fn parse_target_lang(raw: &str) -> Result<Lang, String> {
-    Lang::from_code(raw.trim())
-        .ok_or_else(|| format!("알 수 없는 --to 값: {raw} (허용: {})", allowed_lang_codes()))
+    Lang::from_code(raw.trim()).ok_or_else(|| {
+        format!(
+            "Unknown --to value: {raw} (allowed: {})",
+            allowed_lang_codes()
+        )
+    })
 }
 
 fn parse_caption_locale(raw: &str) -> Result<CaptionLocale, String> {
     CaptionLocale::from_tag(raw.trim()).ok_or_else(|| {
         format!(
-            "알 수 없는 --from 값: {raw} (허용: {})",
+            "Unknown --from value: {raw} (allowed: {})",
             allowed_locale_tags()
         )
     })
@@ -255,12 +264,27 @@ mod tests {
 
     #[test]
     fn u10_rejects_invalid_mode_missing_values_and_unknown_flags() {
-        assert!(parse_cli_args(["--mode"]).is_err());
-        assert!(parse_cli_args(["--mode", "invalid"]).is_err());
-        assert!(parse_cli_args(["--theme", "sepia"]).is_err());
-        assert!(parse_cli_args(["play"]).is_err());
-        assert!(parse_cli_args(["play", "a.wav", "play", "b.wav"]).is_err());
-        assert!(parse_cli_args(["--unknown"]).is_err());
+        assert_eq!(
+            parse_cli_args(["--mode"]).unwrap_err(),
+            "Missing value for --mode (allowed: record-only, transcribe, translate)"
+        );
+        assert_eq!(
+            parse_cli_args(["--mode", "invalid"]).unwrap_err(),
+            "Unknown --mode value: invalid (allowed: record-only, transcribe, translate)"
+        );
+        assert_eq!(
+            parse_cli_args(["--theme", "sepia"]).unwrap_err(),
+            "Unknown --theme value: sepia (allowed: auto, dark, light, plain)"
+        );
+        assert!(parse_cli_args(["play"])
+            .unwrap_err()
+            .starts_with("Missing file path after play (Usage: rtt "));
+        assert!(parse_cli_args(["play", "a.wav", "play", "b.wav"])
+            .unwrap_err()
+            .starts_with("Duplicate play argument (Usage: rtt "));
+        assert!(parse_cli_args(["--unknown"])
+            .unwrap_err()
+            .starts_with("Unknown argument: --unknown (Usage: rtt "));
     }
 
     #[test]

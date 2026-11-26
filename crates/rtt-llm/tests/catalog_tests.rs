@@ -387,14 +387,14 @@ fn c_t1_catalog_parsing_classification_and_date_hiding_across_providers() {
     assert_eq!(nv_cat.other_count, 2);
     assert_eq!(nv_cat.chat[0].kind, ModelKind::Chat);
 
-    // Empty chat list returns specific Korean error
+    // Empty chat list returns specific error
     let empty_srv = MockServer::spawn(|_req, stream, _| {
         write_json(stream, 200, r#"{"data": [{"id": "whisper-1"}]}"#);
     });
     let empty_err = list_models(Provider::OpenAi, empty_srv.base_url(), &key).unwrap_err();
     assert_eq!(
         empty_err,
-        CatalogError::Other("이 키로 쓸 수 있는 대화 모델이 없습니다.".to_string())
+        CatalogError::Other("No chat models available for this key.".to_string())
     );
 }
 
