@@ -278,8 +278,15 @@ fn full_assembly_missing_key_emits_notice_and_keeps_recording_captions() {
     assert_eq!(report.captions, ThreadExit::Completed);
 
     assert!(
-        ui.notices().iter().any(|n| n.contains("OPENAI_API_KEY")),
-        "expected missing-key notice, got {:?}",
+        ui.notices()
+            .iter()
+            .any(|n| n == rtt_runtime::startup::MISSING_KEY_NOTICE),
+        "expected provider-neutral missing-key notice, got {:?}",
+        ui.notices()
+    );
+    assert!(
+        ui.notices().iter().all(|n| !n.contains("OPENAI_API_KEY")),
+        "missing-key notice must be provider-neutral, got {:?}",
         ui.notices()
     );
     let entries = ui.entries();

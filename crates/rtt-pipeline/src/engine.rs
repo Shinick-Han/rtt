@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rtt_core::{
-    CancelToken, CaptionEvent, Clock, Config, ContextPair, EntryState, FixedLanguages, Lang,
-    LanguageSettings, LanguageView, LlmError, LogEntry, Phase, ReplyOutput, ReplyRequest,
-    ReplyState, SentenceId, SentenceUpdate, Speaker, Timestamp, TranslateOutput, TranslateRequest,
-    UiCommand, UiSink, UiUpdate,
+    CancelToken, CaptionEvent, Clock, Config, ContextPair, EntryState, FixedAvailability,
+    FixedLanguages, Lang, LanguageSettings, LanguageView, LlmAvailability, LlmError, LogEntry,
+    Phase, ReplyOutput, ReplyRequest, ReplyState, SentenceId, SentenceUpdate, Speaker, Timestamp,
+    TranslateOutput, TranslateRequest, UiCommand, UiSink, UiUpdate,
 };
 use rtt_session_core::{CaptureSource, MicCaptionsState};
 use rtt_store::{local_date_string, DataStore, UtcOffset};
@@ -28,6 +28,13 @@ pub const DEFAULT_MAX_RETAINED_SENTENCES: usize = 256;
 
 /// Exact user-facing failure message required by R3 when no captions exist yet.
 pub const NO_CAPTIONS_MESSAGE: &str = "최근 자막이 없습니다.";
+
+/// Provider-neutral notice emitted once when no API key is available (I-2, E-1, E-2).
+pub const MISSING_KEY_NOTICE: &str =
+    "API 키가 없습니다. 설정 탭에서 키를 넣으면 번역과 답변 추천을 씁니다. 지금은 받아 적기만 합니다.";
+
+/// Provider-neutral reply failure message when no API key is available (E-2).
+pub const MISSING_KEY_REPLY_MESSAGE: &str = "API 키가 없습니다.";
 
 const CLOSED_RETRY_DEFAULT_DELAY_MS: u64 = 500;
 const RATE_LIMIT_MAX_DELAY_MS: u64 = 10_000;
@@ -273,7 +280,9 @@ pub struct PipelineEngine {
     partial_paused_by_budget: bool,
     budget_recheck_at: Option<Timestamp>,
 
-    missing_key: bool,
+    llm_available: Arc<dyn LlmAvailability>,
+    last_llm_available: bool,
+    latched_missing_key: bool,
     missing_key_notified: bool,
 
     translation_switch: TranslationSwitch,
@@ -332,7 +341,9 @@ impl PipelineEngine {
             partial_paused_by_backlog: false,
             partial_paused_by_budget: false,
             budget_recheck_at: None,
-            missing_key: !has_api_key,
+            llm_available: Arc::new(FixedAvailability(has_api_key)),
+            last_llm_available: has_api_key,
+            latched_missing_key: false,
             missing_key_notified: false,
             translation_switch: TranslationSwitch::enabled(),
             min_valid_translate_job_id: 0,
@@ -352,6 +363,16 @@ impl PipelineEngine {
     #[must_use]
     pub fn with_history_load_limit(mut self, limit: usize) -> Self {
         self.history_load_limit = limit;
+        self
+    }
+
+    /// Attaches a dynamic [`LlmAvailability`] probe queried before every translation/reply
+    /// request (`onboard-plan` 3.4, 4.7 E-1).
+    #[must_use]
+    pub fn with_llm_available(mut self, llm_available: Arc<dyn LlmAvailability>) -> Self {
+        self.last_llm_available = llm_available.available();
+        self.latched_missing_key = false;
+        self.llm_available = llm_available;
         self
     }
 
@@ -447,7 +468,7 @@ impl PipelineEngine {
             self.ui.send(UiUpdate::HistoryLoaded(Vec::new()));
         }
 
-        if self.missing_key {
+        if !self.sync_llm_availability() {
             self.notify_missing_key_once();
         }
     }
@@ -515,13 +536,13 @@ impl PipelineEngine {
         }
     }
 
-    /// Returns whether partial translation is currently active (respecting config, P9, P10, P11, G-1, E-L2).
+    /// Returns whether partial translation is currently active (respecting config, P9, P10, P11, G-1, E-L2, E-1).
     #[must_use]
     pub fn is_partial_translation_active(&self) -> bool {
         self.config.partial_translation
             && !self.partial_paused_by_backlog
             && !self.partial_paused_by_budget
-            && !self.missing_key
+            && self.is_llm_available()
             && self.is_translation_enabled()
             && !self.languages.current().same_language()
     }
@@ -580,7 +601,11 @@ impl PipelineEngine {
         let langs = self.languages.current();
         let same_language = langs.same_language();
         let translation_enabled = self.is_translation_enabled();
-        let translation_off = self.missing_key || !translation_enabled || same_language;
+        let llm_available = self.sync_llm_availability();
+        if !llm_available {
+            self.notify_missing_key_once();
+        }
+        let translation_off = !llm_available || !translation_enabled || same_language;
 
         let is_new = !self.sentences.contains_key(&id);
         let prev_snapshot = self.sentences.get(&id).map(|s| {
@@ -621,8 +646,7 @@ impl PipelineEngine {
                     last_partial_req_at: None,
                     last_partial_req_text: None,
                     persisted_seq: 0,
-                    completed_without_translation: (!translation_enabled || same_language)
-                        && phase == Phase::Closed,
+                    completed_without_translation: translation_off && phase == Phase::Closed,
                     min_valid_translate_job_id: 0,
                 },
             );
@@ -634,13 +658,14 @@ impl PipelineEngine {
             state.latest_text = update.text;
             state.phase = phase;
             state.latest_seq = seq;
-            if self.missing_key {
-                state.entry_state = if phase == Phase::Closed {
-                    EntryState::Done
+            if !llm_available {
+                if phase == Phase::Closed {
+                    state.entry_state = EntryState::Done;
+                    state.completed_without_translation = true;
                 } else {
-                    EntryState::Open
-                };
-                state.completed_without_translation = false;
+                    state.entry_state = EntryState::Open;
+                    state.completed_without_translation = false;
+                }
             } else if !translation_enabled || same_language {
                 if phase == Phase::Closed {
                     state.translation = None;
@@ -919,11 +944,11 @@ impl PipelineEngine {
             return;
         }
 
-        // P11: Never call LLM when API key is missing.
-        if self.missing_key {
+        // P11 / E-1: Check dynamic LLM availability right before dispatching a reply request.
+        if !self.sync_llm_availability() {
             self.notify_missing_key_once();
             self.ui.send(UiUpdate::Reply(ReplyState::Failed {
-                message: "OPENAI_API_KEY가 설정되지 않았습니다.".to_string(),
+                message: MISSING_KEY_REPLY_MESSAGE.to_string(),
             }));
             return;
         }
@@ -1074,7 +1099,7 @@ impl PipelineEngine {
             Err(LlmError::MissingKey) => {
                 self.activate_missing_key_mode();
                 self.ui.send(UiUpdate::Reply(ReplyState::Failed {
-                    message: "OPENAI_API_KEY가 설정되지 않았습니다.".to_string(),
+                    message: MISSING_KEY_REPLY_MESSAGE.to_string(),
                 }));
             }
             Err(err) => {
@@ -1183,6 +1208,13 @@ impl PipelineEngine {
             Err(LlmError::MissingKey) => {
                 self.activate_missing_key_mode();
                 if kind == TranslateKind::Closed {
+                    if let Some(state) = self.sentences.get_mut(&sentence_id) {
+                        if state.phase == Phase::Closed {
+                            state.entry_state = EntryState::Done;
+                            state.completed_without_translation = true;
+                            self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+                        }
+                    }
                     self.persist_closed_sentence(sentence_id, seq, &source_text, "", "");
                 }
                 return;
@@ -1411,7 +1443,13 @@ impl PipelineEngine {
     }
 
     fn maybe_dispatch_closed(&mut self, actions: &mut Vec<PipelineAction>) {
-        if self.missing_key || !self.is_translation_enabled() || self.in_flight_closed.is_some() {
+        if !self.is_translation_enabled() || self.in_flight_closed.is_some() {
+            return;
+        }
+        if !self.sync_llm_availability() {
+            if !self.closed_queue.is_empty() || self.pending_closed_retry.is_some() {
+                self.flush_pending_without_key();
+            }
             return;
         }
 
@@ -1537,8 +1575,9 @@ impl PipelineEngine {
     }
 
     fn maybe_dispatch_partial(&mut self, actions: &mut Vec<PipelineAction>) {
-        // P3, P4, P9, P10, P11, E-L2, E-L5
-        if !self.is_partial_translation_active()
+        // P3, P4, P9, P10, P11, E-L2, E-L5, E-1
+        if !self.sync_llm_availability()
+            || !self.is_partial_translation_active()
             || self.in_flight_partial.is_some()
             || self.open_sentences.is_empty()
         {
@@ -1844,8 +1883,27 @@ impl PipelineEngine {
         self.evict_old_sentences();
     }
 
-    fn activate_missing_key_mode(&mut self) {
-        self.missing_key = true;
+    fn is_llm_available(&self) -> bool {
+        let live = self.llm_available.available();
+        if !live {
+            return false;
+        }
+        if !self.last_llm_available {
+            return true;
+        }
+        !self.latched_missing_key
+    }
+
+    fn sync_llm_availability(&mut self) -> bool {
+        let live = self.llm_available.available();
+        if !self.last_llm_available && live {
+            self.latched_missing_key = false;
+        }
+        self.last_llm_available = live;
+        live && !self.latched_missing_key
+    }
+
+    fn flush_pending_without_key(&mut self) {
         self.notify_missing_key_once();
         self.pending_closed_retry = None;
 
@@ -1854,21 +1912,27 @@ impl PipelineEngine {
         for id in queued {
             if let Some((seq, source, entry)) = self.sentences.get_mut(&id).map(|s| {
                 s.entry_state = EntryState::Done;
+                s.completed_without_translation = true;
                 (s.latest_seq, s.latest_text.clone(), s.to_log_entry())
             }) {
                 self.ui.send(UiUpdate::EntryUpsert(entry));
                 self.persist_closed_sentence(id, seq, &source, "", "");
             }
         }
+        self.update_backlog_guard();
+    }
+
+    fn activate_missing_key_mode(&mut self) {
+        self.last_llm_available = self.llm_available.available();
+        self.latched_missing_key = true;
+        self.flush_pending_without_key();
     }
 
     fn notify_missing_key_once(&mut self) {
         if !self.missing_key_notified {
             self.missing_key_notified = true;
-            self.ui.send(UiUpdate::Notice(
-                "OPENAI_API_KEY가 없어 번역과 답변 추천을 비활성화합니다. 자막 기록만 계속합니다."
-                    .to_string(),
-            ));
+            self.ui
+                .send(UiUpdate::Notice(MISSING_KEY_NOTICE.to_string()));
         }
     }
 
@@ -1930,7 +1994,7 @@ impl PipelineEngine {
         if state.phase != Phase::Closed {
             return false;
         }
-        let finished = if self.missing_key {
+        let finished = if !self.is_llm_available() {
             state.entry_state == EntryState::Done || state.entry_state == EntryState::Failed
         } else {
             Self::is_closed_translation_up_to_date(state)

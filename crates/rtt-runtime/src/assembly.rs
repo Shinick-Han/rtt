@@ -84,7 +84,7 @@ pub fn prepare_assembly(
     if !llm_switch.available() {
         log::warn!(
             target: "rtt_app::assembly",
-            "OPENAI_API_KEY is not configured; running in caption-only mode"
+            "API key is not configured; running in caption-only mode"
         );
     }
 
