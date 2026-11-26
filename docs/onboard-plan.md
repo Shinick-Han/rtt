@@ -516,8 +516,8 @@ M0 구현(자리): `CredentialKeyStore`는 `load`가 `Ok(None)`이고 `save`·`d
 
 ## 9. 사용자에게 필요한 것
 - **D-1 지원 공급자**: OpenAI, Google Gemini, Anthropic, OpenRouter, Groq, NVIDIA와 직접 입력.
-- **D-2 패키지 라이선스**: `UNLICENSED`(권리 유보, 기본값) 또는 다른 `@bitefoundry` 패키지처럼 MIT. npm 공개 전에 정한다.
-- **D-3 이 PC의 설치 방식**: 지금처럼 `C:\Users\user\Tools\rtt`를 쓸지, npm 설치로 바꿀지. 둘 다 PATH에 있으면 앞에 있는 쪽이 실행된다. M2 전에 정한다.
+- **D-2 패키지 라이선스**: MIT로 결정(2026-11-26). 다른 `@bitefoundry` 패키지와 같은 문구다.
+- **D-3 이 PC의 설치 방식**: npm 설치로 결정(2026-11-26). `C:\Users\user\Tools\rtt`는 PATH에서 빼고 비운다.
 - **npm 공개 확인**: M2에서 올라갈 파일 목록을 보여 드리고 확인을 받은 뒤 공개한다.
 - **P-O1**: Node.js가 있는 다른 PC나 시험용 Windows 사용자 계정에서 10분 정도 시험.
 - 선택: Gemini·Anthropic 키를 주시면 그 두 공급자도 실제 호출로 확인한다.

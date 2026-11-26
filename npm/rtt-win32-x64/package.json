@@ -2,7 +2,7 @@
   "name": "@bitefoundry/rtt-win32-x64",
   "version": "0.3.0",
   "description": "Prebuilt rtt binary for Windows x64",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "os": [
     "win32"
   ],
