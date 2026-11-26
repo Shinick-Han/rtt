@@ -126,3 +126,114 @@ npm notice total files: 3
 
 ### E2-4. 미검증 항목
 - **미검증**: release `bin/rtt.exe`를 포함한 최종 `npm pack` / `npm-smoke.ps1` / `check-imports.ps1` 및 `rtt.exe --version` (`rtt 0.4.0`) 실실행 검증(E3 오케스트레이터 단계 범위).
+
+---
+
+## EN-FIX1 (11장: F-1 문장 수정 및 `--help`/`-h`)
+
+### FIX1-1. 구현 요약
+- **기준 커밋**: `9406094` (`git merge main` fast-forward, 충돌 없음)
+- **커밋**: `6ec72e7` — `w3: update Live Captions unavailable copy and add --help/-h (EN)`
+- **바꾼 파일 목록** (9개, 모두 계획서 11.1 소유 경로 내):
+  - `crates/rtt-captions/src/first_run.rs`: `LIVE_CAPTIONS_MISSING_NOTICE`를 `on this version of Windows`로 수정(F-1).
+  - `crates/rtt-tui/src/onboarding.rs`: `MISSING_LIVE_CAPTIONS_NOTICE` 및 `OnboardingStep::LiveCaptionsMissing` 두 줄 표시 첫 줄을 `on this version of Windows`로 수정(F-1).
+  - `crates/rtt-tui/src/cli.rs`: `CliArgs.help: bool` 추가 및 어디에든 `-h`/`--help`가 있으면 다른 인자와 무관하게 도움말 우선(H-1), `pub fn help_text() -> String` 구현 및 80칸 이하 `", "` 줄바꿈(H-3, H-4), `USAGE`에 `[--help]` 추가(H-5), 단위 테스트 `h6_parses_help_flag_anywhere_and_help_text_matches_contract` 추가(H-6).
+  - `crates/rtt-tui/src/main.rs`: `--version` 앞에서 `cli.help` 시 stdout 출력 후 종료 코드 0 즉시 반환(H-2).
+  - `crates/rtt-tui/tests/integration_tests.rs`: 실제 바이너리로 `--help`/`-h`를 검증하는 `h6_help_flags_print_help_text_and_exit_zero_without_tty` 추가(H-6).
+  - `crates/rtt-tui/tests/onboard_ui_tests.rs`: F-1 문장 길이 증가에 따른 80칸 줄바꿈에 맞춰 `t1_first_run_skips_unneeded_steps_and_handles_missing_consent_and_key_order`가 F-1 전체 문장을 검증하도록 갱신.
+  - `reports/W1-en-captures.md`: 기존 U-6 캡처 생성 테스트(`RTT_WRITE_EN_CAPTURES=... cargo test -p rtt-tui --test en_ui_tests en_u6_captures_all_screens_at_80x24_and_52x16 -- --exact`)로 재생성(수동 편집 없음).
+  - `README.md`: Getting started의 `rtt --version` 옆에 `rtt --help` 한 줄 추가(H-7).
+  - `crates/rtt-tui/README.md`: Usage 줄에 `[--help]` 반영(H-5 일치).
+
+### FIX1-2. 실제 `rtt.exe --help` 출력 전문
+
+```text
+rtt 0.4.0
+Real-time captions, translation and reply suggestions for Windows Live Captions.
+
+Usage:
+  rtt [options]              Start live captions
+  rtt [options] play <file>  Open an audio file
+
+Options:
+  --mode <mode>    Start mode: translate, transcribe, record-only
+  --mic <mode>     Microphone: off, record, transcribe
+  --from <tag>     Caption language (see below)
+  --to <code>      Translate to, this run only (see below)
+  --theme <name>   Colors: auto, dark, light, plain
+  --version        Print the version
+  -h, --help       Print this help
+
+Caption languages (--from):
+  en-US, en-GB, en-AU, en-CA, en-IN, en-IE, en-NZ, zh-CN, zh-HK, zh-TW, fr-FR,
+  fr-CA, pt-BR, pt-PT, es-ES, es-MX, ko-KR, ja-JP, de-DE, it-IT, da-DK
+
+Translate to (--to):
+  en, ko, ja, zh-Hans, zh-Hant, fr, de, es, pt, it, da, vi, id, ru
+
+In the app: Tab switches tabs, F10 changes languages, q quits.
+```
+
+### FIX1-3. 다시 만든 캡처에서 F-1 문장이 보이는 두 화면
+
+#### Onboarding — Live Captions unavailable (80x24)
+
+```text
+
+ Live Captions unavailable
+
+ Live Captions is not available on this version of Windows (requires Windows 11
+ 22H2 or later).
+ Only recording and playback work.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ Enter Continue
+```
+
+#### Onboarding — Live Captions unavailable (52x16)
+
+```text
+
+ Live Captions unavailable
+
+ Live Captions is not available on this version of
+ Windows (requires Windows 11 22H2 or later).
+ Only recording and playback work.
+
+
+
+
+
+
+
+
+
+ Enter Continue
+```
+
+### FIX1-4. 실제로 돌린 검증과 결과
+- **빌드 출력 경로**: `C:\Users\user\source\RTT\.worktrees\w3\target`
+- `pwsh -NoProfile -File scripts/check.ps1`: **통과**
+  - `cargo fmt --check`: 통과
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 통과 (경고 0)
+  - `cargo test --workspace`: 통과 (**453 passed, 0 failed, 12 ignored**, 총 465; 기존 451 + 새 테스트 2건)
+  - `node scripts/sync-version.mjs --check`: 통과 (`0.4.0`)
+  - `node scripts/check-hangul.mjs`: 통과 (`[check-hangul] no Hangul in 106 files`)
+- `git diff main -- crates/rtt-llm/prompts`: 비어 있음 (통과)
+- `.\target\debug\rtt.exe --help`: 종료 코드 0, stderr 비어 있음, 위 전문 출력 확인.
+- **미검증**: release 빌드 바이너리(`target/release/rtt.exe`) 및 npm 패키징(E3 오케스트레이터 단계 범위).
