@@ -1452,3 +1452,29 @@ fn b2_version_flag_prints_version_and_exits_zero_without_tty() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn h6_help_flags_print_help_text_and_exit_zero_without_tty() {
+    let bin = env!("CARGO_BIN_EXE_rtt");
+    let expected = rtt_tui::cli::help_text();
+
+    for flag in ["--help", "-h"] {
+        let output = Command::new(bin)
+            .arg(flag)
+            .output()
+            .unwrap_or_else(|e| panic!("spawn rtt {flag}: {e}"));
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "expected exit 0 for {flag}, stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+        assert_eq!(stdout, expected, "stdout mismatch for {flag}");
+        assert!(
+            output.stderr.is_empty(),
+            "expected empty stderr for {flag}, got: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

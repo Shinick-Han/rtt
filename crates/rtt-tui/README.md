@@ -15,7 +15,7 @@ cargo run -p rtt-tui --release -- --theme auto
 Supported CLI options:
 
 ```text
-Usage: rtt [--version] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [play <file>]
+Usage: rtt [--help] [--version] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [play <file>]
 ```
 
 - `--theme auto|dark|light|plain` (default `auto`):

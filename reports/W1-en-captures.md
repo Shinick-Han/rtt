@@ -289,7 +289,7 @@ Generated via `ratatui::TestBackend` using `FakeSessionBackend`, `FakeSettingsBa
 
 ```text
 ╭ Live · Sessions · Settings ──────────────────────────────────────────────────╮
-│ C:\Users\user\AppData\Local\Temp\rtt_…_en_captures_59984_1795705723596020200 │
+│ C:\Users\user\AppData\Local\Temp\rtt_…_en_captures_65092_1795707037925308000 │
 │                                                                              │
 │ ../                                                                          │
 │ meetings/                                                                    │
@@ -368,7 +368,7 @@ Generated via `ratatui::TestBackend` using `FakeSessionBackend`, `FakeSettingsBa
 
 ```text
 ╭ Live · Sessions · Settings ──────────────────────╮
-│ C:\Users\user\AppData\L…9984_1795705723596020200 │
+│ C:\Users\user\AppData\L…5092_1795707037925308000 │
 │                                                  │
 │ ../                                              │
 │ meetings/                                        │
@@ -422,7 +422,7 @@ Generated via `ratatui::TestBackend` using `FakeSessionBackend`, `FakeSettingsBa
 │   Caption language    English (US)                                           │
 │   Translate to        Korean                                                 │
 │                                                                              │
-│ rtt 0.3.1 · C:\Users\demo\Tools\rtt\rtt.exe                                  │
+│ rtt 0.4.0 · C:\Users\demo\Tools\rtt\rtt.exe                                  │
 │                                                                              │
 │                                                                              │
 │                                                                              │
@@ -451,7 +451,7 @@ Generated via `ratatui::TestBackend` using `FakeSessionBackend`, `FakeSettingsBa
 │   Caption language    English (US)                                           │
 │   Translate to        Korean                                                 │
 │                                                                              │
-│ rtt 0.3.1 · C:\Users\demo\Tools\rtt\rtt.exe                                  │
+│ rtt 0.4.0 · C:\Users\demo\Tools\rtt\rtt.exe                                  │
 │                                                                              │
 │                                                                              │
 │                                                                              │
@@ -538,7 +538,7 @@ Generated via `ratatui::TestBackend` using `FakeSessionBackend`, `FakeSettingsBa
 │   Caption language    English (US)               │
 │   Translate to        Korean                     │
 │                                                  │
-│ rtt 0.3.1 · C:\Users\demo\Tools\rtt\rtt.exe      │
+│ rtt 0.4.0 · C:\Users\demo\Tools\rtt\rtt.exe      │
 │                                                  │
 │                                                  │
 ╰────────── ↑↓ Move · Enter Change · Tab Next tab ─╯
@@ -559,7 +559,7 @@ Generated via `ratatui::TestBackend` using `FakeSessionBackend`, `FakeSettingsBa
 │   Caption language    English (US)               │
 │   Translate to        Korean                     │
 │                                                  │
-│ rtt 0.3.1 · C:\Users\demo\Tools\rtt\rtt.exe      │
+│ rtt 0.4.0 · C:\Users\demo\Tools\rtt\rtt.exe      │
 │                                                  │
 │                                                  │
 ╰────────── ↑↓ Move · Enter Change · Tab Next tab ─╯
@@ -668,8 +668,8 @@ Generated via `ratatui::TestBackend` using `FakeSessionBackend`, `FakeSettingsBa
 
  Live Captions unavailable
 
- Live Captions is not available on this Windows (requires Windows 11 22H2 or
- later).
+ Live Captions is not available on this version of Windows (requires Windows 11
+ 22H2 or later).
  Only recording and playback work.
 
 
@@ -784,8 +784,8 @@ Generated via `ratatui::TestBackend` using `FakeSessionBackend`, `FakeSettingsBa
 
  Live Captions unavailable
 
- Live Captions is not available on this Windows
- (requires Windows 11 22H2 or later).
+ Live Captions is not available on this version of
+ Windows (requires Windows 11 22H2 or later).
  Only recording and playback work.
 
 

@@ -28,6 +28,11 @@ fn main() -> ExitCode {
         }
     };
 
+    if cli.help {
+        print!("{}", rtt_tui::cli::help_text());
+        return ExitCode::SUCCESS;
+    }
+
     if cli.version {
         println!("rtt {APP_VERSION}");
         return ExitCode::SUCCESS;

@@ -226,8 +226,11 @@ fn t1_first_run_skips_unneeded_steps_and_handles_missing_consent_and_key_order()
     let buf_missing = render_onboarding_buffer(&mut missing, 80, 12);
     assert_no_background_colors(&buf_missing);
     let txt_missing = buffer_to_text(&buf_missing);
+    let collapsed_missing: String = txt_missing.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(txt_missing.contains("Live Captions unavailable"));
-    assert!(txt_missing.contains("requires Windows 11 22H2"));
+    assert!(collapsed_missing.contains(
+        "Live Captions is not available on this version of Windows (requires Windows 11 22H2 or later)."
+    ));
     assert!(txt_missing.contains("Only recording and playback work."));
     assert!(txt_missing.contains("Enter Continue"));
 
