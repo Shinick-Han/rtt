@@ -429,7 +429,12 @@ fn render_bottom_border_hints(
         return;
     }
 
-    if active_tab == ActiveTab::Live && reply_generating && !lang_panel_open {
+    if active_tab == ActiveTab::Live && lang_panel_open {
+        // The F10 language panel displays its own key hints directly above the bottom border (U-L1).
+        return;
+    }
+
+    if active_tab == ActiveTab::Live && reply_generating {
         let candidates: &[&[(&str, bool)]] = &[
             &[("추천 중 · ", false), ("q", true), (" 종료", false)],
             &[("추천 중", false)],
@@ -474,33 +479,6 @@ fn render_bottom_border_hints(
     }
 
     let candidates: &[&[(&str, bool)]] = match active_tab {
-        ActiveTab::Live if lang_panel_open => &[
-            &[
-                ("↑↓", true),
-                (" 항목 · ", false),
-                ("←→", true),
-                (" 바꾸기 · ", false),
-                ("Enter", true),
-                (" 적용 · ", false),
-                ("Esc", true),
-                (" 닫기", false),
-            ],
-            &[
-                ("↑↓←→", true),
-                (" · ", false),
-                ("Enter", true),
-                (" 적용 · ", false),
-                ("Esc", true),
-                (" 닫기", false),
-            ],
-            &[
-                ("Enter", true),
-                (" 적용 · ", false),
-                ("Esc", true),
-                (" 닫기", false),
-            ],
-            &[("Enter", true), (" · ", false), ("Esc", true)],
-        ],
         ActiveTab::Live if reply_open => &[
             &[
                 ("1-3", true),
@@ -1356,11 +1334,12 @@ fn render_status_bar(
     let mode_lang = build_mode_with_lang_spans(mode, languages, theme);
     let cost_w = display_width(cost_text);
 
+    type MeasuredSpans = (StyledSpanLine, usize);
     let (right_full_with_lang, right_full, right_full_w, right_no_cost): (
-        Option<(StyledSpanLine, usize)>,
+        Option<MeasuredSpans>,
         StyledSpanLine,
         usize,
-        Option<(StyledSpanLine, usize)>,
+        Option<MeasuredSpans>,
     ) = if let Some((mic_label, mic_style)) = mic_segment {
         let mic_w = display_width(mic_label);
         let full_with_lang = mode_lang.map(|(mut ml_spans, ml_w)| {
@@ -1489,71 +1468,20 @@ fn render_status_bar(
         .saturating_add(full_name_extra);
 
     let (chosen_right, chosen_right_w): (&StyledSpanLine, usize) =
-        if let Some((ref fl_spans, fl_w)) = right_full_with_lang {
-            if full_left_w.saturating_add(1).saturating_add(fl_w) <= width {
-                if let Some(ref dual_str) = dual_level_str {
-                    left_spans.push((dual_str.clone(), muted));
-                } else {
-                    left_spans.push((single_level_str, muted));
-                }
-                if !badge.name.is_empty() {
-                    left_spans.push(("  ".to_string(), muted));
-                    left_spans.push((badge.name.clone(), muted));
-                }
-                (fl_spans, fl_w)
-            } else if let (Some(ref dual_str), Some(dual_w)) = (&dual_level_str, dual_level_w) {
-                if core_w
-                    .saturating_add(dual_w)
-                    .saturating_add(1)
-                    .saturating_add(right_full_w)
-                    <= width
-                {
-                    left_spans.push((dual_str.clone(), muted));
-                    append_name(&mut left_spans, core_w.saturating_add(dual_w), right_full_w);
-                    (&right_full, right_full_w)
-                } else if core_w
-                    .saturating_add(single_level_w)
-                    .saturating_add(1)
-                    .saturating_add(right_full_w)
-                    <= width
-                {
-                    left_spans.push((single_level_str, muted));
-                    (&right_full, right_full_w)
-                } else if core_w.saturating_add(1).saturating_add(right_full_w) <= width {
-                    (&right_full, right_full_w)
-                } else if let Some((ref nc_spans, nc_w)) = right_no_cost {
-                    if core_w.saturating_add(1).saturating_add(nc_w) <= width {
-                        (nc_spans, nc_w)
-                    } else {
-                        (&right_mode_only, right_mode_only_w.min(width))
-                    }
-                } else {
-                    (&right_mode_only, right_mode_only_w.min(width))
-                }
-            } else if core_w
-                .saturating_add(single_level_w)
-                .saturating_add(1)
-                .saturating_add(right_full_w)
-                <= width
-            {
-                left_spans.push((single_level_str, muted));
-                append_name(
-                    &mut left_spans,
-                    core_w.saturating_add(single_level_w),
-                    right_full_w,
-                );
-                (&right_full, right_full_w)
-            } else if core_w.saturating_add(1).saturating_add(right_full_w) <= width {
-                (&right_full, right_full_w)
-            } else if let Some((ref nc_spans, nc_w)) = right_no_cost {
-                if core_w.saturating_add(1).saturating_add(nc_w) <= width {
-                    (nc_spans, nc_w)
-                } else {
-                    (&right_mode_only, right_mode_only_w.min(width))
-                }
+        if let Some((ref fl_spans, fl_w)) = right_full_with_lang
+            .as_ref()
+            .filter(|(_, fl_w)| full_left_w.saturating_add(1).saturating_add(*fl_w) <= width)
+        {
+            if let Some(ref dual_str) = dual_level_str {
+                left_spans.push((dual_str.clone(), muted));
             } else {
-                (&right_mode_only, right_mode_only_w.min(width))
+                left_spans.push((single_level_str, muted));
             }
+            if !badge.name.is_empty() {
+                left_spans.push(("  ".to_string(), muted));
+                left_spans.push((badge.name.clone(), muted));
+            }
+            (fl_spans, *fl_w)
         } else if let (Some(ref dual_str), Some(dual_w)) = (&dual_level_str, dual_level_w) {
             if core_w
                 .saturating_add(dual_w)
@@ -4313,6 +4241,24 @@ mod tests {
         assert!(!buf_multi[(x_val2, y_row2)]
             .modifier
             .contains(Modifier::BOLD));
+
+        // Key hints inside panel: key names brighter (body) than descriptions (muted),
+        // and not duplicated on the bottom frame border.
+        let (x_key, y_hint_row) = (0..buf_multi.area.height)
+            .find_map(|y| find_substr_x(&buf_multi, y, "↑↓ 항목").map(|x| (x, y)))
+            .expect("panel key hints row");
+        let x_desc = find_substr_x(&buf_multi, y_hint_row, "항목").expect("panel key desc");
+        assert_eq!(buf_multi[(x_key, y_hint_row)].fg, body_fg);
+        assert_eq!(buf_multi[(x_desc, y_hint_row)].fg, muted_fg);
+        let bottom_border = buffer_to_text(&buf_multi)
+            .lines()
+            .nth(usize::from(buf_multi.area.height - 2))
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            !bottom_border.contains("항목"),
+            "panel hints must not duplicate on bottom border: {bottom_border}"
+        );
 
         // 2. Single installed locale (T-8): shows muted Windows speech-pack hint line.
         let mut st_one = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);

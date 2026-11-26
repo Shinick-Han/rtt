@@ -1409,6 +1409,18 @@ fn lang_t7_cli_to_and_from_exit_codes_and_to_does_not_write_tui_json() {
     );
 
     assert_eq!(prepared.gate.target_language(), Lang::Ja);
+    assert_eq!(
+        prepared.gate.locale_switch().desired(),
+        Some(CaptionLocale::EnUs),
+        "--from must dispatch SetCaptionLocale to the engine gate on startup"
+    );
+    assert!(
+        prepared
+            .initial_session_updates
+            .iter()
+            .any(|u| matches!(u, SessionUpdate::Languages(_))),
+        "--from must produce an initial Languages update"
+    );
     assert!(prepared.controller.snapshot().iter().any(|u| matches!(
         u,
         SessionUpdate::Languages(ls) if ls.target == Lang::Ja
