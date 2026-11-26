@@ -6,15 +6,18 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
 use ratatui::Frame;
-use rtt_core::Speaker;
-use rtt_session_core::{MicCaptionsState, MicMode, PlayerStatus};
+use rtt_core::{CaptionLocale, Speaker};
+use rtt_session_core::{
+    CaptionLocaleState, LanguageStatus, MicCaptionsState, MicMode, PlayerStatus,
+};
 use rtt_uicommon::format::{FormattedRow, RowStateKind};
 use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 
 use crate::current_renderer::{CurrentSentenceInput, CurrentSentenceRenderer};
 use crate::state::{
     format_duration_compact, format_elapsed_hms, format_level_meter, format_session_datetime,
-    ActiveTab, AlertLine, DisplayMode, RecordingBadge, TuiState, COPIED_LABEL,
+    ActiveTab, AlertLine, DisplayMode, LangPanelRow, LangPanelState, RecordingBadge, TuiState,
+    COPIED_LABEL,
 };
 use crate::theme::Theme;
 use crate::wrap::{
@@ -90,9 +93,10 @@ fn render_framed<R: CurrentSentenceRenderer>(
         buf.set_stringn(right_x, y, "│", 1, rule);
     }
 
-    // 3. Bottom border with right-aligned key hints (U-1, R4-4).
+    // 3. Bottom border with right-aligned key hints (U-1, R4-4, U-L3).
     let active_tab = state.active_tab();
     let mode = state.display_mode();
+    let lang_panel_open = state.is_lang_panel_open();
     let reply_open = state.is_reply_open();
     let reply_generating = state.is_reply_generating();
     let rename_active = state.rename_buffer().is_some();
@@ -101,6 +105,7 @@ fn render_framed<R: CurrentSentenceRenderer>(
         Rect::new(left_x, bottom_border_y, area.width, 1),
         active_tab,
         mode,
+        lang_panel_open,
         reply_open,
         reply_generating,
         rename_active,
@@ -110,10 +115,11 @@ fn render_framed<R: CurrentSentenceRenderer>(
         buf,
     );
 
-    // 4. Outer status bar below the frame (U-3, MU-2, MU-3, 1-cell outer left/right padding).
+    // 4. Outer status bar below the frame (U-3, MU-2, MU-3, U-L2, 1-cell outer left/right padding).
     let cost_text = state.cost_text();
     let mic_mode = state.mic_mode();
     let mic_captions = state.mic_captions_state().clone();
+    let languages = state.language_status().clone();
     let recording = state.recording_badge().cloned();
     render_status_bar(
         Rect::new(
@@ -124,6 +130,7 @@ fn render_framed<R: CurrentSentenceRenderer>(
         ),
         recording.as_ref(),
         mode,
+        &languages,
         mic_mode,
         &mic_captions,
         &cost_text,
@@ -193,12 +200,14 @@ fn render_frameless_live<R: CurrentSentenceRenderer>(
     let footer_y = area.y.saturating_add(area.height.saturating_sub(footer_h));
     let cost_text = state.cost_text();
     let mode = state.display_mode();
+    let lang_panel_open = state.is_lang_panel_open();
     let reply_open = state.is_reply_open();
     let reply_generating = state.is_reply_generating();
     render_frameless_footer(
         Rect::new(inner_x, footer_y, inner_w, footer_h),
         &cost_text,
         mode,
+        lang_panel_open,
         reply_open,
         reply_generating,
         theme,
@@ -268,8 +277,27 @@ fn render_live_content<R: CurrentSentenceRenderer>(
         return;
     }
 
-    // Structured reply area above alert (only when open).
-    if state.is_reply_open() {
+    // F10 language selection panel or structured reply dock above alert (U-L1).
+    if let Some(panel) = state.lang_panel() {
+        let panel_lines = build_lang_panel_lines(
+            panel,
+            &state.language_status().installed,
+            usize::from(text_area.width),
+            theme,
+        );
+        let panel_h = (panel_lines.len() as u16).min(remaining_h);
+        if panel_h > 0 {
+            let panel_y = text_area
+                .y
+                .saturating_add(remaining_h.saturating_sub(panel_h));
+            render_span_lines(
+                Rect::new(text_area.x, panel_y, text_area.width, panel_h),
+                &panel_lines[..usize::from(panel_h)],
+                buf,
+            );
+            remaining_h = remaining_h.saturating_sub(panel_h);
+        }
+    } else if state.is_reply_open() {
         let reply_lines = build_reply_lines(
             state.reply_options(),
             state.copied_index(),
@@ -359,6 +387,7 @@ fn render_bottom_border_hints(
     area: Rect,
     active_tab: ActiveTab,
     display_mode: DisplayMode,
+    lang_panel_open: bool,
     reply_open: bool,
     reply_generating: bool,
     rename_active: bool,
@@ -397,6 +426,11 @@ fn render_bottom_border_hints(
     let trailing_rule = 1usize;
     let max_hint_w = inner_w.saturating_sub(trailing_rule.saturating_add(2));
     if max_hint_w == 0 {
+        return;
+    }
+
+    if active_tab == ActiveTab::Live && lang_panel_open {
+        // The F10 language panel displays its own key hints directly above the bottom border (U-L1).
         return;
     }
 
@@ -471,8 +505,20 @@ fn render_bottom_border_hints(
                 (" 마이크 · ", false),
                 ("Tab", true),
                 (" 화면 · ", false),
+                ("F10", true),
+                (" 언어 · ", false),
                 ("Ctrl+L", true),
                 (" 비우기", false),
+            ],
+            &[
+                ("F2", true),
+                (" 녹음 · ", false),
+                ("F9", true),
+                (" 마이크 · ", false),
+                ("Tab", true),
+                (" 화면 · ", false),
+                ("F10", true),
+                (" 언어", false),
             ],
             &[
                 ("F2", true),
@@ -500,8 +546,22 @@ fn render_bottom_border_hints(
                 (" 마이크 · ", false),
                 ("Tab", true),
                 (" 화면 · ", false),
+                ("F10", true),
+                (" 언어 · ", false),
                 ("Ctrl+L", true),
                 (" 비우기", false),
+            ],
+            &[
+                ("Enter", true),
+                (" 답변 · ", false),
+                ("F2", true),
+                (" 녹음 · ", false),
+                ("F9", true),
+                (" 마이크 · ", false),
+                ("Tab", true),
+                (" 화면 · ", false),
+                ("F10", true),
+                (" 언어", false),
             ],
             &[
                 ("Enter", true),
@@ -1143,17 +1203,94 @@ fn render_scrollbar(
     StatefulWidget::render(scrollbar, sb_area, buf, &mut sb_state);
 }
 
-/// Renders the outer status bar (U-3, MU-2, MU-3):
+fn build_mode_with_lang_spans(
+    mode: DisplayMode,
+    languages: &LanguageStatus,
+    theme: Theme,
+) -> Option<(StyledSpanLine, usize)> {
+    if mode == DisplayMode::RecordOnly {
+        return None;
+    }
+
+    let body = theme.body();
+    let muted = theme.muted();
+    let mode_label = mode.label();
+
+    match &languages.caption {
+        CaptionLocaleState::Unknown => None,
+        CaptionLocaleState::Set(loc) => match mode {
+            DisplayMode::Translate => {
+                let text = format!(
+                    "{mode_label} {}→{}",
+                    loc.lang().label(),
+                    languages.target.label()
+                );
+                let style = if loc.lang() == languages.target {
+                    muted
+                } else {
+                    body
+                };
+                let w = display_width(&text);
+                Some((vec![(text, style)], w))
+            }
+            DisplayMode::Transcribe => {
+                let text = format!("{mode_label} {}", loc.lang().label());
+                let w = display_width(&text);
+                Some((vec![(text, body)], w))
+            }
+            DisplayMode::RecordOnly => None,
+        },
+        CaptionLocaleState::Applying { to } => {
+            let p1 = format!("{mode_label} ");
+            let p2 = format!("{}…", to.lang().label());
+            match mode {
+                DisplayMode::Translate => {
+                    let p3 = format!("→{}", languages.target.label());
+                    let w = display_width(&p1)
+                        .saturating_add(display_width(&p2))
+                        .saturating_add(display_width(&p3));
+                    Some((vec![(p1, body), (p2, muted), (p3, body)], w))
+                }
+                DisplayMode::Transcribe => {
+                    let w = display_width(&p1).saturating_add(display_width(&p2));
+                    Some((vec![(p1, body), (p2, muted)], w))
+                }
+                DisplayMode::RecordOnly => None,
+            }
+        }
+        CaptionLocaleState::NeedsRestart { to } | CaptionLocaleState::Failed { to, .. } => {
+            let p1 = format!("{mode_label} ");
+            let p2 = to.lang().label().to_string();
+            match mode {
+                DisplayMode::Translate => {
+                    let p3 = format!("→{}", languages.target.label());
+                    let w = display_width(&p1)
+                        .saturating_add(display_width(&p2))
+                        .saturating_add(display_width(&p3));
+                    Some((vec![(p1, body), (p2, muted), (p3, body)], w))
+                }
+                DisplayMode::Transcribe => {
+                    let w = display_width(&p1).saturating_add(display_width(&p2));
+                    Some((vec![(p1, body), (p2, muted)], w))
+                }
+                DisplayMode::RecordOnly => None,
+            }
+        }
+    }
+}
+
+/// Renders the outer status bar (U-3, MU-2, MU-3, U-L2):
 /// - Left (only while recording): `●` (`recording`), `HH:MM:SS` (`body`), level meter(s) (`muted`),
 ///   session name (`muted`). With a mic track: `상대 ▃▅▂ 나 ▂▁▁`.
-/// - Right: `mode` (`body`) · optional mic state (MU-2) · `cost` (`muted`).
-/// - Shrinks in strict priority: session name -> mic level -> level -> cost -> mic label,
-///   always keeping `● HH:MM:SS` and `mode`.
+/// - Right: `mode [lang]` (`body`/`muted`) · optional mic state (MU-2) · `cost` (`muted`).
+/// - Shrinks in strict priority: language part FIRST (U-L2) -> session name -> mic level ->
+///   system level -> cost -> mic label, always keeping `● HH:MM:SS` and `mode`.
 #[allow(clippy::too_many_arguments)]
 fn render_status_bar(
     area: Rect,
     recording: Option<&RecordingBadge>,
     mode: DisplayMode,
+    languages: &LanguageStatus,
     mic_mode: MicMode,
     mic_captions: &MicCaptionsState,
     cost_text: &str,
@@ -1194,12 +1331,29 @@ fn render_status_bar(
     let right_mode_only: StyledSpanLine = vec![(mode_label.to_string(), body)];
     let right_mode_only_w = mode_w;
 
-    let (right_full, right_full_w, right_no_cost): (
+    let mode_lang = build_mode_with_lang_spans(mode, languages, theme);
+    let cost_w = display_width(cost_text);
+
+    type MeasuredSpans = (StyledSpanLine, usize);
+    let (right_full_with_lang, right_full, right_full_w, right_no_cost): (
+        Option<MeasuredSpans>,
         StyledSpanLine,
         usize,
-        Option<(StyledSpanLine, usize)>,
+        Option<MeasuredSpans>,
     ) = if let Some((mic_label, mic_style)) = mic_segment {
         let mic_w = display_width(mic_label);
+        let full_with_lang = mode_lang.map(|(mut ml_spans, ml_w)| {
+            ml_spans.push((" · ".to_string(), muted));
+            ml_spans.push((mic_label.to_string(), mic_style));
+            ml_spans.push((" · ".to_string(), muted));
+            ml_spans.push((cost_text.to_string(), muted));
+            let w = ml_w
+                .saturating_add(3)
+                .saturating_add(mic_w)
+                .saturating_add(3)
+                .saturating_add(cost_w);
+            (ml_spans, w)
+        });
         let full = vec![
             (mode_label.to_string(), body),
             (" · ".to_string(), muted),
@@ -1211,29 +1365,47 @@ fn render_status_bar(
             .saturating_add(3)
             .saturating_add(mic_w)
             .saturating_add(3)
-            .saturating_add(display_width(cost_text));
+            .saturating_add(cost_w);
         let no_cost = vec![
             (mode_label.to_string(), body),
             (" · ".to_string(), muted),
             (mic_label.to_string(), mic_style),
         ];
         let no_cost_w = mode_w.saturating_add(3).saturating_add(mic_w);
-        (full, full_w, Some((no_cost, no_cost_w)))
+        (full_with_lang, full, full_w, Some((no_cost, no_cost_w)))
     } else {
+        let full_with_lang = mode_lang.map(|(mut ml_spans, ml_w)| {
+            ml_spans.push((" · ".to_string(), muted));
+            ml_spans.push((cost_text.to_string(), muted));
+            let w = ml_w.saturating_add(3).saturating_add(cost_w);
+            (ml_spans, w)
+        });
         let full = vec![
             (mode_label.to_string(), body),
             (" · ".to_string(), muted),
             (cost_text.to_string(), muted),
         ];
-        let full_w = mode_w
-            .saturating_add(3)
-            .saturating_add(display_width(cost_text));
-        (full, full_w, None)
+        let full_w = mode_w.saturating_add(3).saturating_add(cost_w);
+        (full_with_lang, full, full_w, None)
     };
 
     let Some(badge) = recording else {
-        // Not recording: left side is empty; shrink right: cost -> mic -> mode (MU-2).
-        let (right_spans, right_w) = if right_full_w <= width {
+        // Not recording: left side is empty; shrink right: lang FIRST -> cost -> mic -> mode (U-L2, MU-2).
+        let (right_spans, right_w) = if let Some((ref fl_spans, fl_w)) = right_full_with_lang {
+            if fl_w <= width {
+                (fl_spans, fl_w)
+            } else if right_full_w <= width {
+                (&right_full, right_full_w)
+            } else if let Some((ref nc_spans, nc_w)) = right_no_cost {
+                if nc_w <= width {
+                    (nc_spans, nc_w)
+                } else {
+                    (&right_mode_only, right_mode_only_w.min(width))
+                }
+            } else {
+                (&right_mode_only, right_mode_only_w.min(width))
+            }
+        } else if right_full_w <= width {
             (&right_full, right_full_w)
         } else if let Some((ref nc_spans, nc_w)) = right_no_cost {
             if nc_w <= width {
@@ -1283,10 +1455,34 @@ fn render_status_bar(
         }
     };
 
-    // Shrink order (U-3 + MU-2 + MU-3):
-    // session name -> mic level -> system level -> cost -> mic label; keep core & mode.
+    // Shrink order (U-L2 + U-3 + MU-2 + MU-3):
+    // language part FIRST -> session name -> mic level -> system level -> cost -> mic label; keep core & mode.
+    let best_meter_w = dual_level_w.unwrap_or(single_level_w);
+    let full_name_extra = if badge.name.is_empty() {
+        0
+    } else {
+        2usize.saturating_add(name_w)
+    };
+    let full_left_w = core_w
+        .saturating_add(best_meter_w)
+        .saturating_add(full_name_extra);
+
     let (chosen_right, chosen_right_w): (&StyledSpanLine, usize) =
-        if let (Some(ref dual_str), Some(dual_w)) = (&dual_level_str, dual_level_w) {
+        if let Some((ref fl_spans, fl_w)) = right_full_with_lang
+            .as_ref()
+            .filter(|(_, fl_w)| full_left_w.saturating_add(1).saturating_add(*fl_w) <= width)
+        {
+            if let Some(ref dual_str) = dual_level_str {
+                left_spans.push((dual_str.clone(), muted));
+            } else {
+                left_spans.push((single_level_str, muted));
+            }
+            if !badge.name.is_empty() {
+                left_spans.push(("  ".to_string(), muted));
+                left_spans.push((badge.name.clone(), muted));
+            }
+            (fl_spans, *fl_w)
+        } else if let (Some(ref dual_str), Some(dual_w)) = (&dual_level_str, dual_level_w) {
             if core_w
                 .saturating_add(dual_w)
                 .saturating_add(1)
@@ -1419,8 +1615,95 @@ fn build_alert_lines(
     }
 }
 
+fn build_lang_panel_lines(
+    panel: &LangPanelState,
+    installed: &[CaptionLocale],
+    width: usize,
+    theme: Theme,
+) -> Vec<StyledSpanLine> {
+    if width == 0 {
+        return Vec::new();
+    }
+
+    let primary_bold = theme.primary_bold();
+    let body = theme.body();
+    let muted = theme.muted();
+    let rule = theme.rule();
+
+    let mut out: Vec<StyledSpanLine> = Vec::new();
+    out.push(vec![("─".repeat(width), rule)]);
+
+    let caption_val = panel.selected_caption.map_or("-", CaptionLocale::label);
+    let caption_style = if panel.selected_row == LangPanelRow::Caption {
+        primary_bold
+    } else {
+        body
+    };
+    out.push(vec![
+        ("듣는 언어   ".to_string(), muted),
+        (caption_val.to_string(), caption_style),
+    ]);
+
+    let target_style = if panel.selected_row == LangPanelRow::Target {
+        primary_bold
+    } else {
+        body
+    };
+    out.push(vec![
+        ("번역 언어   ".to_string(), muted),
+        (panel.selected_target.label().to_string(), target_style),
+    ]);
+
+    if installed.len() <= 1 {
+        for line in wrap_text(
+            "다른 언어는 Windows에서 그 언어의 음성 언어팩을 받으면 나옵니다",
+            width,
+        ) {
+            out.push(vec![(line, muted)]);
+        }
+    }
+
+    out.push(Vec::new());
+
+    let hint_candidates: &[&[(&str, bool)]] = &[
+        &[
+            ("↑↓", true),
+            (" 항목 · ", false),
+            ("←→", true),
+            (" 바꾸기 · ", false),
+            ("Enter", true),
+            (" 적용 · ", false),
+            ("Esc", true),
+            (" 닫기", false),
+        ],
+        &[
+            ("↑↓←→", true),
+            (" · ", false),
+            ("Enter", true),
+            (" 적용 · ", false),
+            ("Esc", true),
+            (" 닫기", false),
+        ],
+        &[
+            ("Enter", true),
+            (" 적용 · ", false),
+            ("Esc", true),
+            (" 닫기", false),
+        ],
+        &[("Enter", true), (" · ", false), ("Esc", true)],
+    ];
+    let chosen = hint_candidates
+        .iter()
+        .copied()
+        .find(|segs| hint_segments_width(segs) <= width)
+        .unwrap_or(hint_candidates[hint_candidates.len() - 1]);
+    out.push(hint_segments_to_spans(chosen, theme));
+
+    out
+}
+
 fn build_reply_lines(
-    replies: &[(String, String)],
+    replies: &[(String, Option<String>)],
     copied_index: Option<usize>,
     width: usize,
     theme: Theme,
@@ -1440,27 +1723,27 @@ fn build_reply_lines(
     let content_width = width.saturating_sub(2).max(1);
     let copied_suffix_w = 1usize.saturating_add(display_width(COPIED_LABEL));
 
-    for (idx, (en, ko)) in replies.iter().enumerate() {
+    for (idx, (text, gloss)) in replies.iter().enumerate() {
         let is_copied = copied_index == Some(idx);
-        let en_wrapped = wrap_text(en, content_width);
+        let text_wrapped = wrap_text(text, content_width);
         let prefix = format!("{} ", idx + 1);
-        let total_en_lines = en_wrapped.len();
+        let total_text_lines = text_wrapped.len();
         let mut copied_placed = false;
 
-        if total_en_lines == 0 {
+        if total_text_lines == 0 {
             let mut spans = vec![(prefix, muted)];
             if is_copied {
                 spans.push((COPIED_LABEL.to_string(), muted));
             }
             out.push(spans);
         } else {
-            for (line_idx, line) in en_wrapped.into_iter().enumerate() {
+            for (line_idx, line) in text_wrapped.into_iter().enumerate() {
                 let lead = if line_idx == 0 {
                     prefix.clone()
                 } else {
                     "  ".to_string()
                 };
-                let is_last = line_idx + 1 == total_en_lines;
+                let is_last = line_idx + 1 == total_text_lines;
                 let line_w = display_width(&line);
                 let mut spans = vec![(lead, muted), (line, primary)];
                 if is_copied && is_last && line_w.saturating_add(copied_suffix_w) <= content_width {
@@ -1477,9 +1760,11 @@ fn build_reply_lines(
             }
         }
 
-        let ko_wrapped = wrap_text(ko, content_width);
-        for line in ko_wrapped {
-            out.push(vec![("  ".to_string(), muted), (line, muted)]);
+        if let Some(gloss_text) = gloss {
+            let gloss_wrapped = wrap_text(gloss_text, content_width);
+            for line in gloss_wrapped {
+                out.push(vec![("  ".to_string(), muted), (line, muted)]);
+            }
         }
     }
 
@@ -1506,6 +1791,7 @@ fn render_frameless_footer(
     area: Rect,
     cost_text: &str,
     display_mode: DisplayMode,
+    lang_panel_open: bool,
     reply_open: bool,
     reply_generating: bool,
     theme: Theme,
@@ -1527,7 +1813,7 @@ fn render_frameless_footer(
         return;
     }
 
-    if reply_generating {
+    if reply_generating && !lang_panel_open {
         let candidates: &[&[(&str, bool)]] = &[
             &[("추천 중 · ", false), ("q", true), (" 종료", false)],
             &[("추천 중", false)],
@@ -1576,7 +1862,17 @@ fn render_frameless_footer(
         return;
     }
 
-    let candidates: &[&[(&str, bool)]] = if reply_open {
+    let candidates: &[&[(&str, bool)]] = if lang_panel_open {
+        &[
+            &[
+                ("Enter", true),
+                (" 적용 · ", false),
+                ("Esc", true),
+                (" 닫기", false),
+            ],
+            &[("Enter", true), (" · ", false), ("Esc", true)],
+        ]
+    } else if reply_open {
         &[
             &[
                 ("1-3", true),
@@ -3515,7 +3811,7 @@ mod tests {
                 .to_string()
         };
 
-        // 1. All three modes include "Ctrl+L 비우기" at width 80 while keeping existing hints intact.
+        // 1. All three modes include "F10 언어 · Ctrl+L 비우기" at width 80 while keeping existing hints intact.
         for (mode, expected_existing) in [
             (
                 DisplayMode::Translate,
@@ -3531,14 +3827,14 @@ mod tests {
             st.set_display_mode(mode);
             let buf = render_to_buffer(&mut st, 80, 14);
             let bottom_border = row_at(&buf, 12);
-            let expected_full = format!("{expected_existing} · Ctrl+L 비우기");
+            let expected_full = format!("{expected_existing} · F10 언어 · Ctrl+L 비우기");
             assert!(
                 bottom_border.contains(&expected_full),
                 "mode {mode:?} at w=80 must show '{expected_full}', got: {bottom_border}"
             );
         }
 
-        // 2. Narrow framed width drops "Ctrl+L 비우기" FIRST while keeping existing hints intact.
+        // 2. Narrow framed width drops "Ctrl+L 비우기" FIRST while keeping F10 언어 and existing hints intact.
         let mut st_tr = TuiState::new(UtcOffset::UTC);
         st_tr.set_display_mode(DisplayMode::Translate);
         let buf_narrow_tr = render_to_buffer(&mut st_tr, 60, 14);
@@ -3548,8 +3844,8 @@ mod tests {
             "Translate at w=60 must drop Ctrl+L first: {border_narrow_tr}"
         );
         assert!(
-            border_narrow_tr.contains("Enter 답변 · F2 녹음 · F9 마이크 · Tab 화면"),
-            "Translate at w=60 must keep existing full hint when Ctrl+L drops: {border_narrow_tr}"
+            border_narrow_tr.contains("Enter 답변 · F2 녹음 · F9 마이크 · Tab 화면 · F10 언어"),
+            "Translate at w=60 must keep F10 언어 when Ctrl+L drops: {border_narrow_tr}"
         );
 
         let mut st_rec = TuiState::new(UtcOffset::UTC);
@@ -3561,8 +3857,8 @@ mod tests {
             "RecordOnly at w=48 must drop Ctrl+L first: {border_narrow_rec}"
         );
         assert!(
-            border_narrow_rec.contains("F2 녹음 · F9 마이크 · Tab 화면"),
-            "RecordOnly at w=48 must keep existing full hint when Ctrl+L drops: {border_narrow_rec}"
+            border_narrow_rec.contains("F2 녹음 · F9 마이크 · Tab 화면 · F10 언어"),
+            "RecordOnly at w=48 must keep F10 언어 when Ctrl+L drops: {border_narrow_rec}"
         );
 
         // 3. Clearing produces the normal empty state with no new toast/notice text.
@@ -3578,5 +3874,424 @@ mod tests {
         let cleared_screen = buffer_to_text(&render_to_buffer(&mut st_cleared, 80, 14));
         assert!(!cleared_screen.contains("Hello."));
         assert!(!cleared_screen.contains("비웠습니다"));
+    }
+
+    #[test]
+    fn lang_t4_status_bar_renders_all_language_states_and_drops_lang_first_when_narrow() {
+        use rtt_core::Lang;
+        use rtt_session_core::SessionUpdate;
+
+        let status_row = |st: &mut TuiState, w: u16| -> (Buffer, String) {
+            let buf = render_to_buffer(st, w, 12);
+            let row = buffer_to_text(&buf)
+                .lines()
+                .last()
+                .unwrap_or("")
+                .to_string();
+            (buf, row)
+        };
+        let installed = vec![CaptionLocale::EnUs, CaptionLocale::KoKr];
+        let body_fg = Color::Rgb(0xc8, 0xc8, 0xc8);
+        let muted_fg = Color::Rgb(0x8c, 0x8c, 0x8c);
+        let danger_fg = Color::Rgb(0xf1, 0x4c, 0x4c);
+
+        let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+        st.apply_update(UiUpdate::Stats(StatsSnapshot {
+            today_usd: 0.03,
+            partial_translation_on: true,
+            ..StatsSnapshot::default()
+        }));
+
+        // 1. Translate: "번역 영어→한국어" (body)
+        st.set_display_mode(DisplayMode::Translate);
+        let _ = st.apply_session_update(SessionUpdate::Languages(LanguageStatus {
+            caption: CaptionLocaleState::Set(CaptionLocale::EnUs),
+            installed: installed.clone(),
+            target: Lang::Ko,
+        }));
+        let (b_tr, r_tr) = status_row(&mut st, 80);
+        assert!(
+            r_tr.contains("번역 영어→한국어 · 오늘 $0.03"),
+            "got: {r_tr}"
+        );
+        let x_tr = find_substr_x(&b_tr, 11, "번역 영어→한국어").expect("translate lang");
+        assert_eq!(b_tr[(x_tr, 11)].fg, body_fg);
+
+        // 2. Transcribe: "전사 영어" (body)
+        st.set_display_mode(DisplayMode::Transcribe);
+        let (_, r_ts) = status_row(&mut st, 80);
+        assert!(r_ts.contains("전사 영어 · 오늘 $0.03"), "got: {r_ts}");
+        assert!(!r_ts.contains('→'), "got: {r_ts}");
+
+        // 3. RecordOnly: "녹음만" (no language part)
+        st.set_display_mode(DisplayMode::RecordOnly);
+        let (_, r_ro) = status_row(&mut st, 80);
+        assert!(r_ro.contains("녹음만 · 오늘 $0.03"), "got: {r_ro}");
+        assert!(!r_ro.contains("영어"), "got: {r_ro}");
+
+        // 4. Same language in Translate: "번역 한국어→한국어" (muted) + one-shot notice
+        st.set_display_mode(DisplayMode::Translate);
+        let _ = st.apply_session_update(SessionUpdate::Languages(LanguageStatus {
+            caption: CaptionLocaleState::Set(CaptionLocale::KoKr),
+            installed: installed.clone(),
+            target: Lang::Ko,
+        }));
+        let (b_same, r_same) = status_row(&mut st, 80);
+        assert!(
+            r_same.contains("번역 한국어→한국어 · 오늘 $0.03"),
+            "got: {r_same}"
+        );
+        let x_same = find_substr_x(&b_same, 11, "번역 한국어→한국어").expect("same lang");
+        assert_eq!(b_same[(x_same, 11)].fg, muted_fg);
+        assert!(buffer_to_text(&b_same).contains("듣는 언어와 번역 언어가 같아 번역하지 않습니다"));
+
+        // 5. Applying: "<to>…" (muted)
+        let _ = st.apply_session_update(SessionUpdate::Languages(LanguageStatus {
+            caption: CaptionLocaleState::Applying {
+                to: CaptionLocale::KoKr,
+            },
+            installed: installed.clone(),
+            target: Lang::En,
+        }));
+        let (b_app, r_app) = status_row(&mut st, 80);
+        assert!(
+            r_app.contains("번역 한국어…→영어 · 오늘 $0.03"),
+            "got: {r_app}"
+        );
+        let x_app = find_substr_x(&b_app, 11, "한국어…").expect("applying");
+        assert_eq!(b_app[(x_app, 11)].fg, muted_fg);
+
+        // 6. NeedsRestart: "<to>" (muted) + notice alert
+        let _ = st.apply_session_update(SessionUpdate::Languages(LanguageStatus {
+            caption: CaptionLocaleState::NeedsRestart {
+                to: CaptionLocale::KoKr,
+            },
+            installed: installed.clone(),
+            target: Lang::En,
+        }));
+        let (b_nr, r_nr) = status_row(&mut st, 80);
+        assert!(
+            r_nr.contains("번역 한국어→영어 · 오늘 $0.03"),
+            "got: {r_nr}"
+        );
+        let x_nr = find_substr_x(&b_nr, 11, "한국어").expect("needs restart");
+        assert_eq!(b_nr[(x_nr, 11)].fg, muted_fg);
+        assert!(buffer_to_text(&b_nr).contains("라이브 캡션을 껐다 켜면 한국어로 바뀝니다"));
+
+        // 7. Failed: "<to>" (muted) + RED danger alert
+        let _ = st.apply_session_update(SessionUpdate::Languages(LanguageStatus {
+            caption: CaptionLocaleState::Failed {
+                to: CaptionLocale::KoKr,
+                reason: "시간 초과".to_string(),
+            },
+            installed: installed.clone(),
+            target: Lang::En,
+        }));
+        let (b_fl, r_fl) = status_row(&mut st, 80);
+        assert!(
+            r_fl.contains("번역 한국어→영어 · 오늘 $0.03"),
+            "got: {r_fl}"
+        );
+        let x_fl = find_substr_x(&b_fl, 11, "한국어").expect("failed status");
+        assert_eq!(b_fl[(x_fl, 11)].fg, muted_fg);
+        let (x_err, y_err) = (0..b_fl.area.height)
+            .find_map(|y| {
+                find_substr_x(&b_fl, y, "한국어로 바꾸지 못했습니다: 시간 초과").map(|x| (x, y))
+            })
+            .expect("failed red alert");
+        assert_eq!(b_fl[(x_err, y_err)].fg, danger_fg);
+
+        // 8. Unknown: language part omitted
+        let _ = st.apply_session_update(SessionUpdate::Languages(LanguageStatus {
+            caption: CaptionLocaleState::Unknown,
+            installed: installed.clone(),
+            target: Lang::Ko,
+        }));
+        let (_, r_unk) = status_row(&mut st, 80);
+        assert!(r_unk.contains("번역 · 오늘 $0.03"), "got: {r_unk}");
+        assert!(!r_unk.contains('→'), "got: {r_unk}");
+
+        // 9. Narrow width drops language part FIRST while keeping mode, mic, cost, and recording.
+        let _ = st.apply_session_update(SessionUpdate::Languages(LanguageStatus {
+            caption: CaptionLocaleState::Set(CaptionLocale::EnUs),
+            installed,
+            target: Lang::Ko,
+        }));
+        st.set_mic_state(MicMode::Transcribe, MicCaptionsState::On);
+        // Idle at width 40 (avail 38): "번역 영어→한국어 · 마이크 전사 · 오늘 $0.03" = 42 > 38,
+        // dropping language gives "번역 · 마이크 전사 · 오늘 $0.03" = 30 <= 38 -> mic and cost stay!
+        let (_, r_narrow_idle) = status_row(&mut st, 40);
+        assert!(
+            r_narrow_idle.contains("번역 · 마이크 전사 · 오늘 $0.03"),
+            "narrow idle must drop language first while keeping mode/mic/cost, got: {r_narrow_idle}"
+        );
+        assert!(
+            !r_narrow_idle.contains("영어→한국어"),
+            "got: {r_narrow_idle}"
+        );
+
+        // Recording at width 50 (avail 48) with session name: language drops before name/level/cost.
+        st.set_mic_state(MicMode::Off, MicCaptionsState::Off);
+        st.set_recording_badge(Some(RecordingBadge {
+            name: "회의-1125".to_string(),
+            elapsed_ms: 754_000,
+            level_bars: [0.3, 0.7, 0.2],
+            mic_level_bars: None,
+        }));
+        let (_, r_narrow_rec) = status_row(&mut st, 50);
+        assert!(
+            r_narrow_rec.contains("● 00:12:34 ▃▆▂  회의-1125"),
+            "got: {r_narrow_rec}"
+        );
+        assert!(
+            r_narrow_rec.contains("번역 · 오늘 $0.03"),
+            "got: {r_narrow_rec}"
+        );
+        assert!(!r_narrow_rec.contains("영어→한국어"), "got: {r_narrow_rec}");
+    }
+
+    #[test]
+    fn lang_t5_live_hints_include_f10_lang_and_drop_ctrl_l_then_f10_when_narrow() {
+        let bottom_row = |st: &mut TuiState, w: u16| -> String {
+            let buf = render_to_buffer(st, w, 12);
+            buffer_to_text(&buf)
+                .lines()
+                .nth(10)
+                .unwrap_or("")
+                .to_string()
+        };
+
+        // Translate / Transcribe: w=80 has both, w=60 drops Ctrl+L keeping F10, w=50 drops F10 keeping Tab 화면.
+        for mode in [DisplayMode::Translate, DisplayMode::Transcribe] {
+            let mut st = TuiState::new(UtcOffset::UTC);
+            st.set_display_mode(mode);
+
+            let w80 = bottom_row(&mut st, 80);
+            assert!(
+                w80.contains("Tab 화면 · F10 언어 · Ctrl+L 비우기"),
+                "mode {mode:?} w=80: {w80}"
+            );
+
+            let w60 = bottom_row(&mut st, 60);
+            assert!(!w60.contains("Ctrl+L"), "mode {mode:?} w=60: {w60}");
+            assert!(
+                w60.contains("Tab 화면 · F10 언어"),
+                "mode {mode:?} w=60: {w60}"
+            );
+
+            let w50 = bottom_row(&mut st, 50);
+            assert!(!w50.contains("Ctrl+L"), "mode {mode:?} w=50: {w50}");
+            assert!(!w50.contains("F10"), "mode {mode:?} w=50: {w50}");
+            assert!(
+                w50.contains("Enter 답변 · F2 녹음 · F9 마이크 · Tab 화면"),
+                "mode {mode:?} w=50: {w50}"
+            );
+        }
+
+        // RecordOnly: w=80 has both, w=48 drops Ctrl+L keeping F10, w=40 drops F10 keeping Tab 화면.
+        let mut st_ro = TuiState::new(UtcOffset::UTC);
+        st_ro.set_display_mode(DisplayMode::RecordOnly);
+        let ro80 = bottom_row(&mut st_ro, 80);
+        assert!(ro80.contains("F2 녹음 · F9 마이크 · Tab 화면 · F10 언어 · Ctrl+L 비우기"));
+        let ro48 = bottom_row(&mut st_ro, 48);
+        assert!(!ro48.contains("Ctrl+L"));
+        assert!(ro48.contains("F2 녹음 · F9 마이크 · Tab 화면 · F10 언어"));
+        let ro40 = bottom_row(&mut st_ro, 40);
+        assert!(!ro40.contains("Ctrl+L"));
+        assert!(!ro40.contains("F10"));
+        assert!(ro40.contains("F2 녹음 · F9 마이크 · Tab 화면"));
+    }
+
+    #[test]
+    fn lang_t6_reply_renders_with_and_without_gloss_and_copies_text() {
+        use crate::state::TuiAction;
+
+        let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+        let t0 = Instant::now();
+
+        // 1. Glossed replies: both text and gloss lines render; key 2 copies text.
+        st.apply_update(UiUpdate::Reply(ReplyState::Done(sample_replies())));
+        let buf_glossed = render_to_buffer(&mut st, 80, 18);
+        let text_glossed = buffer_to_text(&buf_glossed);
+        assert!(text_glossed.contains("1 Doing great, thanks!"));
+        assert!(text_glossed.contains("잘 지내, 고마워!"));
+        assert_eq!(
+            st.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), t0),
+            (
+                true,
+                TuiAction::CopyToClipboard("Pretty busy this week.".to_string())
+            )
+        );
+
+        // 2. Unglossed replies (gloss: None, same-language): only reply sentences render, no blank gloss line; copy still copies text.
+        let unglossed = ReplyOutput {
+            raw: "raw".to_string(),
+            parsed: Some(ReplySet {
+                target_text: "오늘 일정 어때?".to_string(),
+                target_gloss: None,
+                replies: vec![
+                    ReplyPair {
+                        text: "오후에 잠깐 시간 돼.".to_string(),
+                        gloss: None,
+                    },
+                    ReplyPair {
+                        text: "오늘은 좀 바빠서 내일이 나아.".to_string(),
+                        gloss: None,
+                    },
+                    ReplyPair {
+                        text: "점심 이후에 이야기하자.".to_string(),
+                        gloss: None,
+                    },
+                ],
+            }),
+            usage: Usage::default(),
+        };
+        st.apply_update(UiUpdate::Reply(ReplyState::Done(unglossed)));
+        let buf_plain = render_to_buffer(&mut st, 80, 18);
+        let text_plain = buffer_to_text(&buf_plain);
+        assert!(text_plain.contains("1 오후에 잠깐 시간 돼."));
+        assert!(text_plain.contains("2 오늘은 좀 바빠서 내일이 나아."));
+        assert!(text_plain.contains("3 점심 이후에 이야기하자."));
+        // Verify lines 1, 2, 3 sit on consecutive rows (no extra blank gloss rows between them).
+        let y1 = (0..buf_plain.area.height)
+            .find(|&y| find_substr_x(&buf_plain, y, "1 오후에").is_some())
+            .expect("reply 1");
+        let y2 = (0..buf_plain.area.height)
+            .find(|&y| find_substr_x(&buf_plain, y, "2 오늘은").is_some())
+            .expect("reply 2");
+        let y3 = (0..buf_plain.area.height)
+            .find(|&y| find_substr_x(&buf_plain, y, "3 점심").is_some())
+            .expect("reply 3");
+        assert_eq!(
+            y2,
+            y1 + 1,
+            "gloss=None must not insert extra row:\n{text_plain}"
+        );
+        assert_eq!(
+            y3,
+            y2 + 1,
+            "gloss=None must not insert extra row:\n{text_plain}"
+        );
+
+        assert_eq!(
+            st.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), t0),
+            (
+                true,
+                TuiAction::CopyToClipboard("오후에 잠깐 시간 돼.".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn lang_t8_f10_panel_styling_and_single_installed_pack_hint() {
+        use rtt_core::Lang;
+        use rtt_session_core::SessionUpdate;
+
+        let t0 = Instant::now();
+        let primary_fg = Color::Rgb(0xff, 0xff, 0xff);
+        let body_fg = Color::Rgb(0xc8, 0xc8, 0xc8);
+        let muted_fg = Color::Rgb(0x8c, 0x8c, 0x8c);
+
+        // 1. Multiple installed locales: single-pack hint is NOT shown; styling matches U-L1.
+        let mut st_multi = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+        let _ = st_multi.apply_session_update(SessionUpdate::Languages(LanguageStatus {
+            caption: CaptionLocaleState::Set(CaptionLocale::EnUs),
+            installed: vec![CaptionLocale::EnUs, CaptionLocale::KoKr],
+            target: Lang::Ko,
+        }));
+        let _ = st_multi.handle_key(KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE), t0);
+
+        let buf_multi = render_to_buffer(&mut st_multi, 80, 16);
+        assert_no_dim_and_no_bg(&buf_multi);
+        let text_multi = buffer_to_text(&buf_multi);
+        assert!(
+            text_multi.contains("듣는 언어   영어(미국)"),
+            "got:\n{text_multi}"
+        );
+        assert!(
+            text_multi.contains("번역 언어   한국어"),
+            "got:\n{text_multi}"
+        );
+        assert!(
+            text_multi.contains("↑↓ 항목 · ←→ 바꾸기 · Enter 적용 · Esc 닫기"),
+            "got:\n{text_multi}"
+        );
+        assert!(
+            !text_multi.contains("음성 언어팩을 받으면 나옵니다"),
+            "multi-pack must not show single-pack hint:\n{text_multi}"
+        );
+
+        // Selected row value = primary + BOLD; other row value = body; labels = muted; keys = body; desc = muted.
+        let (x_lbl1, y_row1) = (0..buf_multi.area.height)
+            .find_map(|y| find_substr_x(&buf_multi, y, "듣는 언어").map(|x| (x, y)))
+            .expect("caption label");
+        let x_val1 = find_substr_x(&buf_multi, y_row1, "영어(미국)").expect("caption value");
+        assert_eq!(buf_multi[(x_lbl1, y_row1)].fg, muted_fg);
+        assert_eq!(buf_multi[(x_val1, y_row1)].fg, primary_fg);
+        assert!(buf_multi[(x_val1, y_row1)]
+            .modifier
+            .contains(Modifier::BOLD));
+
+        let (x_lbl2, y_row2) = (0..buf_multi.area.height)
+            .find_map(|y| find_substr_x(&buf_multi, y, "번역 언어").map(|x| (x, y)))
+            .expect("target label");
+        let x_val2 = find_substr_x(&buf_multi, y_row2, "한국어").expect("target value");
+        assert_eq!(buf_multi[(x_lbl2, y_row2)].fg, muted_fg);
+        assert_eq!(buf_multi[(x_val2, y_row2)].fg, body_fg);
+        assert!(!buf_multi[(x_val2, y_row2)]
+            .modifier
+            .contains(Modifier::BOLD));
+
+        // Key hints inside panel: key names brighter (body) than descriptions (muted),
+        // and not duplicated on the bottom frame border.
+        let (x_key, y_hint_row) = (0..buf_multi.area.height)
+            .find_map(|y| find_substr_x(&buf_multi, y, "↑↓ 항목").map(|x| (x, y)))
+            .expect("panel key hints row");
+        let x_desc = find_substr_x(&buf_multi, y_hint_row, "항목").expect("panel key desc");
+        assert_eq!(buf_multi[(x_key, y_hint_row)].fg, body_fg);
+        assert_eq!(buf_multi[(x_desc, y_hint_row)].fg, muted_fg);
+        let bottom_border = buffer_to_text(&buf_multi)
+            .lines()
+            .nth(usize::from(buf_multi.area.height - 2))
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            !bottom_border.contains("항목"),
+            "panel hints must not duplicate on bottom border: {bottom_border}"
+        );
+
+        // 2. Single installed locale (T-8): shows muted Windows speech-pack hint line.
+        let mut st_one = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+        let _ = st_one.apply_session_update(SessionUpdate::Languages(LanguageStatus {
+            caption: CaptionLocaleState::Set(CaptionLocale::EnUs),
+            installed: vec![CaptionLocale::EnUs],
+            target: Lang::Ko,
+        }));
+        let _ = st_one.handle_key(KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE), t0);
+
+        let buf_one = render_to_buffer(&mut st_one, 80, 16);
+        assert_no_dim_and_no_bg(&buf_one);
+        let text_one = buffer_to_text(&buf_one);
+        assert!(
+            text_one.contains("다른 언어는 Windows에서 그 언어의 음성 언어팩을 받으면 나옵니다"),
+            "T-8 single-pack hint missing:\n{text_one}"
+        );
+        let (x_hint, y_hint) = (0..buf_one.area.height)
+            .find_map(|y| find_substr_x(&buf_one, y, "다른 언어는 Windows에서").map(|x| (x, y)))
+            .expect("single-pack hint row");
+        assert_eq!(buf_one[(x_hint, y_hint)].fg, muted_fg);
+
+        // Also renders cleanly at 40 cols without background or panic.
+        let buf_40 = render_to_buffer(&mut st_one, 40, 14);
+        assert_no_dim_and_no_bg(&buf_40);
+        let text_40 = buffer_to_text(&buf_40);
+        assert!(
+            text_40.contains("듣는 언어   영어(미국)"),
+            "40 cols:\n{text_40}"
+        );
+        assert!(
+            text_40.contains("번역 언어   한국어"),
+            "40 cols:\n{text_40}"
+        );
     }
 }

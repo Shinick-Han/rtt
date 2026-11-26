@@ -7,10 +7,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use rtt_core::{EntryState, ReplyState, SentenceId, StatsSnapshot, Timestamp, UiCommand, UiUpdate};
+use rtt_core::{
+    CaptionLocale, EntryState, Lang, ReplyState, SentenceId, StatsSnapshot, Timestamp, UiCommand,
+    UiUpdate,
+};
 use rtt_session_core::{
-    Level, MicCaptionsState, MicMode, PlayerStatus, RecordingStatus, SessionCommand, SessionId,
-    SessionSummary, SessionUpdate, TranscriptLine, WorkMode,
+    CaptionLocaleState, LanguageStatus, Level, MicCaptionsState, MicMode, PlayerStatus,
+    RecordingStatus, SessionCommand, SessionId, SessionSummary, SessionUpdate, TranscriptLine,
+    WorkMode,
 };
 use rtt_uicommon::format::{
     format_cost_line, format_entry, format_reply_state, format_source_banner, format_status_line,
@@ -200,6 +204,30 @@ pub struct AlertLine {
     pub is_raw: bool,
 }
 
+/// Focused row in the F10 language selection panel (`lang-plan` U-L1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LangPanelRow {
+    /// Listening / Live Captions recognition locale (`CaptionLocale`, cycles `installed`).
+    Caption,
+    /// Translation and reply-gloss language (`Lang`, cycles `Lang::ALL`).
+    Target,
+}
+
+/// Open state of the F10 language selection panel (`lang-plan` U-L1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LangPanelState {
+    /// Currently focused row.
+    pub selected_row: LangPanelRow,
+    /// Currently highlighted recognition locale (`None` if `installed` is empty).
+    pub selected_caption: Option<CaptionLocale>,
+    /// Recognition locale when the panel opened (used to send only changed commands on Enter).
+    pub original_caption: Option<CaptionLocale>,
+    /// Currently highlighted translation and reply-gloss language.
+    pub selected_target: Lang,
+    /// Target language when the panel opened (used to send only changed commands on Enter).
+    pub original_target: Lang,
+}
+
 /// Side effect produced by [`TuiState::handle_key`] for the outer runner to execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiAction {
@@ -207,12 +235,32 @@ pub enum TuiAction {
     None,
     /// Send a [`UiCommand`] to the runtime pipeline.
     Command(UiCommand),
-    /// Copy the selected reply's English text to the system clipboard.
+    /// Copy the selected reply's text (`ReplyPair::text`) to the system clipboard.
     CopyToClipboard(String),
     /// Dispatch a [`SessionCommand`] to the single-threaded [`rtt_session_core::SessionBackend`].
     Session(SessionCommand),
+    /// Dispatch multiple [`SessionCommand`]s in order (e.g. F10 panel applying both caption and target).
+    Sessions(Vec<SessionCommand>),
     /// Dispatch a [`UiCommand`] first and then a [`SessionCommand`] (used by F4, L-3).
     CommandAndSession(UiCommand, SessionCommand),
+}
+
+fn korean_ro(name: &str) -> &'static str {
+    let last = name.trim_end_matches(')').chars().next_back();
+    let Some(ch) = last else {
+        return "로";
+    };
+    let code = ch as u32;
+    if (0xAC00..=0xD7A3).contains(&code) {
+        let jong = (code - 0xAC00) % 28;
+        if jong == 0 || jong == 8 {
+            "로"
+        } else {
+            "으로"
+        }
+    } else {
+        "로"
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,6 +285,9 @@ pub struct TuiState {
     display_mode: DisplayMode,
     mic_mode: MicMode,
     mic_captions_state: MicCaptionsState,
+    language_status: LanguageStatus,
+    lang_panel: Option<LangPanelState>,
+    lang_alert_active: bool,
     recording_badge: Option<RecordingBadge>,
     recording_session_id: Option<SessionId>,
     level_history: [f32; 3],
@@ -255,7 +306,7 @@ pub struct TuiState {
 
     reply_open: bool,
     reply_generating: bool,
-    reply_options: Vec<(String, String)>,
+    reply_options: Vec<(String, Option<String>)>,
     reply_plain_text: String,
     reply_plain_is_error: bool,
     reply_plain_is_raw: bool,
@@ -310,6 +361,13 @@ impl TuiState {
             display_mode: DisplayMode::Translate,
             mic_mode: MicMode::Off,
             mic_captions_state: MicCaptionsState::Off,
+            language_status: LanguageStatus {
+                caption: CaptionLocaleState::Unknown,
+                installed: Vec::new(),
+                target: Lang::Ko,
+            },
+            lang_panel: None,
+            lang_alert_active: false,
             recording_badge: None,
             recording_session_id: None,
             level_history: [0.0; 3],
@@ -494,6 +552,29 @@ impl TuiState {
         self.mic_captions_state = captions;
     }
 
+    /// Returns the latest language status driven by `SessionUpdate::Languages` (U-L1, U-L2).
+    #[must_use]
+    pub fn language_status(&self) -> &LanguageStatus {
+        &self.language_status
+    }
+
+    /// Directly sets the displayed [`LanguageStatus`] without triggering alerts (for unit tests).
+    pub fn set_language_status(&mut self, status: LanguageStatus) {
+        self.language_status = status;
+    }
+
+    /// Returns `true` when the F10 language selection panel is currently open (U-L1).
+    #[must_use]
+    pub fn is_lang_panel_open(&self) -> bool {
+        self.lang_panel.is_some()
+    }
+
+    /// Returns the open F10 language selection panel state, if open (U-L1).
+    #[must_use]
+    pub fn lang_panel(&self) -> Option<&LangPanelState> {
+        self.lang_panel.as_ref()
+    }
+
     /// Returns the active recording badge for the status bar, or `None` when idle.
     #[must_use]
     pub fn recording_badge(&self) -> Option<&RecordingBadge> {
@@ -612,9 +693,9 @@ impl TuiState {
         self.reply_generating
     }
 
-    /// Returns the currently loaded structured reply `(en, ko)` pairs.
+    /// Returns the currently loaded structured reply `(text, optional_gloss)` pairs.
     #[must_use]
-    pub fn reply_options(&self) -> &[(String, String)] {
+    pub fn reply_options(&self) -> &[(String, Option<String>)] {
         &self.reply_options
     }
 
@@ -753,14 +834,37 @@ impl TuiState {
         None
     }
 
+    fn is_same_language_in_translate(&self) -> bool {
+        self.display_mode == DisplayMode::Translate
+            && matches!(
+                self.language_status.caption,
+                CaptionLocaleState::Set(loc) if loc.lang() == self.language_status.target
+            )
+    }
+
     /// Applies a single [`SessionUpdate`] from [`rtt_session_core::SessionBackend`], returning
     /// `true` if any visible UI state changed.
     pub fn apply_session_update(&mut self, update: SessionUpdate) -> bool {
         match update {
             SessionUpdate::Mode(mode) => {
+                let prev_same = self.is_same_language_in_translate();
                 let next = DisplayMode::from(mode);
-                let changed = self.display_mode != next;
+                let mut changed = self.display_mode != next;
                 self.display_mode = next;
+                let now_same = self.is_same_language_in_translate();
+                if now_same && !prev_same {
+                    self.session_alert = Some(AlertLine {
+                        text: "듣는 언어와 번역 언어가 같아 번역하지 않습니다".to_string(),
+                        is_error: false,
+                        is_raw: false,
+                    });
+                    self.lang_alert_active = true;
+                    changed = true;
+                } else if !now_same && self.lang_alert_active {
+                    self.session_alert = None;
+                    self.lang_alert_active = false;
+                    changed = true;
+                }
                 changed
             }
             SessionUpdate::Recording(status) => match status {
@@ -915,6 +1019,7 @@ impl TuiState {
                 };
                 let changed = self.session_alert != next;
                 self.session_alert = next;
+                self.lang_alert_active = false;
                 changed
             }
             SessionUpdate::Mic { mode, captions } => {
@@ -923,7 +1028,65 @@ impl TuiState {
                 self.mic_captions_state = captions;
                 changed
             }
-            SessionUpdate::Languages(_) => false,
+            SessionUpdate::Languages(status) => {
+                let prev_same = self.is_same_language_in_translate();
+                let prev_caption = self.language_status.caption.clone();
+                let mut changed = self.language_status != status;
+                self.language_status = status;
+
+                match self.language_status.caption.clone() {
+                    CaptionLocaleState::NeedsRestart { to } => {
+                        if prev_caption != self.language_status.caption {
+                            let name = to.lang().label();
+                            let ro = korean_ro(name);
+                            self.session_alert = Some(AlertLine {
+                                text: format!("라이브 캡션을 껐다 켜면 {name}{ro} 바뀝니다"),
+                                is_error: false,
+                                is_raw: false,
+                            });
+                            self.lang_alert_active = true;
+                            changed = true;
+                        }
+                    }
+                    CaptionLocaleState::Failed { to, reason } => {
+                        if prev_caption != self.language_status.caption {
+                            let name = to.lang().label();
+                            let ro = korean_ro(name);
+                            self.session_alert = Some(AlertLine {
+                                text: format!("{name}{ro} 바꾸지 못했습니다: {reason}"),
+                                is_error: true,
+                                is_raw: false,
+                            });
+                            self.lang_alert_active = true;
+                            changed = true;
+                        }
+                    }
+                    CaptionLocaleState::Set(_) => {
+                        let now_same = self.is_same_language_in_translate();
+                        if now_same && !prev_same {
+                            self.session_alert = Some(AlertLine {
+                                text: "듣는 언어와 번역 언어가 같아 번역하지 않습니다".to_string(),
+                                is_error: false,
+                                is_raw: false,
+                            });
+                            self.lang_alert_active = true;
+                            changed = true;
+                        } else if !now_same && self.lang_alert_active {
+                            self.session_alert = None;
+                            self.lang_alert_active = false;
+                            changed = true;
+                        }
+                    }
+                    CaptionLocaleState::Applying { .. } | CaptionLocaleState::Unknown => {
+                        if self.lang_alert_active {
+                            self.session_alert = None;
+                            self.lang_alert_active = false;
+                            changed = true;
+                        }
+                    }
+                }
+                changed
+            }
             SessionUpdate::Error(text) => {
                 let next = if text.is_empty() {
                     None
@@ -936,6 +1099,7 @@ impl TuiState {
                 };
                 let changed = self.session_alert != next;
                 self.session_alert = next;
+                self.lang_alert_active = false;
                 changed
             }
         }
@@ -1237,6 +1401,7 @@ impl TuiState {
         self.reply_plain_is_raw = false;
         self.copied_index = None;
         self.copied_until = None;
+        self.lang_panel = None;
 
         self.live_floor
     }
@@ -1307,6 +1472,11 @@ impl TuiState {
             return self.handle_explorer_key(key);
         }
 
+        // F10 language panel captures all keys except Ctrl+C (U-L1, T-3).
+        if self.lang_panel.is_some() {
+            return self.handle_lang_panel_key(key);
+        }
+
         let no_ctrl_alt = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -1322,15 +1492,18 @@ impl TuiState {
             }
             KeyCode::F(2) if no_ctrl_alt => {
                 self.session_alert = None;
+                self.lang_alert_active = false;
                 self.pending_trash = None;
                 return (false, TuiAction::Session(SessionCommand::ToggleRecording));
             }
             KeyCode::F(3) if no_ctrl_alt => {
                 self.session_alert = None;
+                self.lang_alert_active = false;
                 return (false, TuiAction::Session(SessionCommand::CycleMode));
             }
             KeyCode::F(4) if no_ctrl_alt => {
                 self.session_alert = None;
+                self.lang_alert_active = false;
                 self.pending_trash = None;
                 let keep_from = self.clear_live();
                 return (
@@ -1343,6 +1516,7 @@ impl TuiState {
             }
             KeyCode::F(9) if no_ctrl_alt => {
                 self.session_alert = None;
+                self.lang_alert_active = false;
                 return (false, TuiAction::Session(SessionCommand::CycleMic));
             }
             KeyCode::Char('q' | 'Q' | 'ㅂ') if no_ctrl_alt => {
@@ -1423,6 +1597,133 @@ impl TuiState {
         }
     }
 
+    fn open_lang_panel(&mut self) {
+        // Opening the language panel closes the reply dock if it is open (U-L1, T-1).
+        self.reply_open = false;
+        self.copied_index = None;
+        self.copied_until = None;
+
+        let current_caption = match &self.language_status.caption {
+            CaptionLocaleState::Set(loc) => Some(*loc),
+            CaptionLocaleState::Applying { to }
+            | CaptionLocaleState::NeedsRestart { to }
+            | CaptionLocaleState::Failed { to, .. } => Some(*to),
+            CaptionLocaleState::Unknown => None,
+        };
+        let selected_caption = match current_caption {
+            Some(loc) if self.language_status.installed.contains(&loc) => Some(loc),
+            Some(loc) if self.language_status.installed.is_empty() => Some(loc),
+            _ => self.language_status.installed.first().copied(),
+        };
+        let original_caption = current_caption.or(selected_caption);
+
+        self.lang_panel = Some(LangPanelState {
+            selected_row: LangPanelRow::Caption,
+            selected_caption,
+            original_caption,
+            selected_target: self.language_status.target,
+            original_target: self.language_status.target,
+        });
+    }
+
+    fn cycle_lang_panel_value(&mut self, forward: bool) -> bool {
+        let Some(ref mut panel) = self.lang_panel else {
+            return false;
+        };
+        match panel.selected_row {
+            LangPanelRow::Caption => {
+                let installed = &self.language_status.installed;
+                if installed.len() <= 1 {
+                    return false;
+                }
+                let cur = panel
+                    .selected_caption
+                    .and_then(|loc| installed.iter().position(|&c| c == loc))
+                    .unwrap_or(0);
+                let next = if forward {
+                    (cur + 1) % installed.len()
+                } else {
+                    (cur + installed.len() - 1) % installed.len()
+                };
+                let next_loc = installed[next];
+                let changed = panel.selected_caption != Some(next_loc);
+                panel.selected_caption = Some(next_loc);
+                changed
+            }
+            LangPanelRow::Target => {
+                let cur = Lang::ALL
+                    .iter()
+                    .position(|&l| l == panel.selected_target)
+                    .unwrap_or(0);
+                let len = Lang::ALL.len();
+                let next = if forward {
+                    (cur + 1) % len
+                } else {
+                    (cur + len - 1) % len
+                };
+                let next_lang = Lang::ALL[next];
+                let changed = panel.selected_target != next_lang;
+                panel.selected_target = next_lang;
+                changed
+            }
+        }
+    }
+
+    fn handle_lang_panel_key(&mut self, key: KeyEvent) -> (bool, TuiAction) {
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => {
+                self.lang_panel = None;
+                (true, TuiAction::None)
+            }
+            KeyCode::Up if no_ctrl_alt => {
+                if let Some(ref mut panel) = self.lang_panel {
+                    let changed = panel.selected_row != LangPanelRow::Caption;
+                    panel.selected_row = LangPanelRow::Caption;
+                    return (changed, TuiAction::None);
+                }
+                (false, TuiAction::None)
+            }
+            KeyCode::Down if no_ctrl_alt => {
+                if let Some(ref mut panel) = self.lang_panel {
+                    let changed = panel.selected_row != LangPanelRow::Target;
+                    panel.selected_row = LangPanelRow::Target;
+                    return (changed, TuiAction::None);
+                }
+                (false, TuiAction::None)
+            }
+            KeyCode::Left if no_ctrl_alt => (self.cycle_lang_panel_value(false), TuiAction::None),
+            KeyCode::Right if no_ctrl_alt => (self.cycle_lang_panel_value(true), TuiAction::None),
+            KeyCode::Enter if no_ctrl_alt => {
+                let Some(panel) = self.lang_panel.take() else {
+                    return (false, TuiAction::None);
+                };
+                let mut cmds = Vec::new();
+                if let Some(loc) = panel.selected_caption {
+                    if panel.original_caption != Some(loc) {
+                        cmds.push(SessionCommand::SetCaptionLocale(loc));
+                    }
+                }
+                if panel.selected_target != panel.original_target {
+                    cmds.push(SessionCommand::SetTarget(panel.selected_target));
+                }
+                if !cmds.is_empty() {
+                    self.session_alert = None;
+                    self.lang_alert_active = false;
+                }
+                let action = match cmds.len() {
+                    0 => TuiAction::None,
+                    1 => TuiAction::Session(cmds.remove(0)),
+                    _ => TuiAction::Sessions(cmds),
+                };
+                (true, action)
+            }
+            _ => (false, TuiAction::None),
+        }
+    }
+
     fn handle_live_key(
         &mut self,
         key: KeyEvent,
@@ -1437,6 +1738,10 @@ impl TuiState {
         }
 
         match key.code {
+            KeyCode::F(10) if no_ctrl_alt => {
+                self.open_lang_panel();
+                (true, TuiAction::None)
+            }
             KeyCode::Enter | KeyCode::Char(' ' | 'r' | 'R' | 'ㄱ') if no_ctrl_alt => {
                 if let Some(cmd) = self.trigger_reply_request() {
                     (false, TuiAction::Command(cmd))
@@ -2934,5 +3239,277 @@ mod tests {
             recorded_summary.lines >= 1,
             "sub-floor EntryUpsert must still reach SessionBackend (L-5)"
         );
+    }
+
+    #[test]
+    fn lang_t1_f10_opens_panel_closes_reply_and_esc_closes_without_command() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        let t0 = Instant::now();
+        let _ = st.apply_session_update(SessionUpdate::Languages(LanguageStatus {
+            caption: CaptionLocaleState::Set(CaptionLocale::EnUs),
+            installed: vec![CaptionLocale::EnUs, CaptionLocale::KoKr],
+            target: Lang::Ko,
+        }));
+        st.apply_update(UiUpdate::Reply(ReplyState::Done(sample_reply_output())));
+        assert!(st.is_reply_open());
+        assert!(!st.is_lang_panel_open());
+
+        // F10 on Live tab opens language panel and closes reply dock (U-L1, T-1).
+        let (changed, action) = st.handle_key(press(KeyCode::F(10)), t0);
+        assert!(changed);
+        assert_eq!(action, TuiAction::None);
+        assert!(st.is_lang_panel_open());
+        assert!(!st.is_reply_open());
+        let panel = st.lang_panel().expect("panel open");
+        assert_eq!(panel.selected_row, LangPanelRow::Caption);
+        assert_eq!(panel.selected_caption, Some(CaptionLocale::EnUs));
+        assert_eq!(panel.selected_target, Lang::Ko);
+
+        // Change values then press Esc -> closes without emitting any command.
+        let _ = st.handle_key(press(KeyCode::Right), t0);
+        let _ = st.handle_key(press(KeyCode::Down), t0);
+        let _ = st.handle_key(press(KeyCode::Right), t0);
+        assert_eq!(
+            st.handle_key(press(KeyCode::Esc), t0),
+            (true, TuiAction::None)
+        );
+        assert!(!st.is_lang_panel_open());
+
+        // Also opens in RecordOnly mode on Live tab (U-L1).
+        st.set_display_mode(DisplayMode::RecordOnly);
+        assert_eq!(
+            st.handle_key(press(KeyCode::F(10)), t0),
+            (true, TuiAction::None)
+        );
+        assert!(st.is_lang_panel_open());
+        let _ = st.handle_key(press(KeyCode::Esc), t0);
+
+        // Does not open on Sessions or Player tabs.
+        st.set_active_tab(ActiveTab::Sessions);
+        assert_eq!(
+            st.handle_key(press(KeyCode::F(10)), t0),
+            (false, TuiAction::None)
+        );
+        assert!(!st.is_lang_panel_open());
+        st.set_player_open(true);
+        st.set_active_tab(ActiveTab::Player);
+        assert_eq!(
+            st.handle_key(press(KeyCode::F(10)), t0),
+            (false, TuiAction::None)
+        );
+        assert!(!st.is_lang_panel_open());
+    }
+
+    #[test]
+    fn lang_t2_arrows_cycle_installed_and_all_targets_enter_emits_only_changed() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        let t0 = Instant::now();
+        let installed = vec![CaptionLocale::EnUs, CaptionLocale::KoKr];
+        let _ = st.apply_session_update(SessionUpdate::Languages(LanguageStatus {
+            caption: CaptionLocaleState::Set(CaptionLocale::EnUs),
+            installed: installed.clone(),
+            target: Lang::Ko,
+        }));
+
+        // 1. Open and press Enter with no changes -> closes without sending commands.
+        let _ = st.handle_key(press(KeyCode::F(10)), t0);
+        assert_eq!(
+            st.handle_key(press(KeyCode::Enter), t0),
+            (true, TuiAction::None)
+        );
+        assert!(!st.is_lang_panel_open());
+
+        // 2. Caption row cycles ONLY installed locales (wrap-around both directions).
+        let _ = st.handle_key(press(KeyCode::F(10)), t0);
+        let _ = st.handle_key(press(KeyCode::Right), t0);
+        assert_eq!(
+            st.lang_panel().expect("panel").selected_caption,
+            Some(CaptionLocale::KoKr)
+        );
+        let _ = st.handle_key(press(KeyCode::Right), t0);
+        assert_eq!(
+            st.lang_panel().expect("panel").selected_caption,
+            Some(CaptionLocale::EnUs)
+        );
+        let _ = st.handle_key(press(KeyCode::Left), t0);
+        assert_eq!(
+            st.lang_panel().expect("panel").selected_caption,
+            Some(CaptionLocale::KoKr)
+        );
+        // Enter sends ONLY SetCaptionLocale (target unchanged).
+        assert_eq!(
+            st.handle_key(press(KeyCode::Enter), t0),
+            (
+                true,
+                TuiAction::Session(SessionCommand::SetCaptionLocale(CaptionLocale::KoKr))
+            )
+        );
+        assert!(!st.is_lang_panel_open());
+
+        // 3. Target row cycles all 14 Lang::ALL values.
+        let _ = st.handle_key(press(KeyCode::F(10)), t0);
+        let _ = st.handle_key(press(KeyCode::Down), t0);
+        assert_eq!(
+            st.lang_panel().expect("panel").selected_row,
+            LangPanelRow::Target
+        );
+        let mut seen = Vec::new();
+        for _ in 0..Lang::ALL.len() {
+            seen.push(st.lang_panel().expect("panel").selected_target);
+            let _ = st.handle_key(press(KeyCode::Right), t0);
+        }
+        assert_eq!(seen.len(), 14);
+        for lang in Lang::ALL {
+            assert!(seen.contains(&lang), "missing target lang {lang:?}");
+        }
+        // Back to original Lang::Ko after 14 steps; move 1 step right -> Ja, Enter sends ONLY SetTarget.
+        assert_eq!(st.lang_panel().expect("panel").selected_target, Lang::Ko);
+        let _ = st.handle_key(press(KeyCode::Right), t0);
+        assert_eq!(st.lang_panel().expect("panel").selected_target, Lang::Ja);
+        assert_eq!(
+            st.handle_key(press(KeyCode::Enter), t0),
+            (
+                true,
+                TuiAction::Session(SessionCommand::SetTarget(Lang::Ja))
+            )
+        );
+
+        // 4. Changing both caption and target sends both commands on Enter.
+        let _ = st.handle_key(press(KeyCode::F(10)), t0);
+        let _ = st.handle_key(press(KeyCode::Right), t0); // EnUs -> KoKr
+        let _ = st.handle_key(press(KeyCode::Down), t0);
+        let _ = st.handle_key(press(KeyCode::Left), t0); // Ko -> En
+        assert_eq!(
+            st.handle_key(press(KeyCode::Enter), t0),
+            (
+                true,
+                TuiAction::Sessions(vec![
+                    SessionCommand::SetCaptionLocale(CaptionLocale::KoKr),
+                    SessionCommand::SetTarget(Lang::En),
+                ])
+            )
+        );
+    }
+
+    #[test]
+    fn lang_t3_panel_ignores_other_keys_and_allows_ctrl_c_quit() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        let t0 = Instant::now();
+        let _ = st.apply_session_update(SessionUpdate::Languages(LanguageStatus {
+            caption: CaptionLocaleState::Set(CaptionLocale::EnUs),
+            installed: vec![CaptionLocale::EnUs, CaptionLocale::KoKr],
+            target: Lang::Ko,
+        }));
+        let _ = st.handle_key(press(KeyCode::F(10)), t0);
+        assert!(st.is_lang_panel_open());
+
+        let ignored = [
+            press(KeyCode::Char('q')),
+            press(KeyCode::Char('Q')),
+            press(KeyCode::Char('ㅂ')),
+            press(KeyCode::Char('r')),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Char('1')),
+            press(KeyCode::Char('a')),
+            press(KeyCode::Char('가')),
+            press(KeyCode::Tab),
+            press(KeyCode::BackTab),
+            press(KeyCode::F(2)),
+            press(KeyCode::F(3)),
+            press(KeyCode::F(4)),
+            press(KeyCode::F(9)),
+            press(KeyCode::F(10)),
+            press(KeyCode::PageUp),
+            press(KeyCode::PageDown),
+            press(KeyCode::End),
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+        ];
+        for key in ignored {
+            assert_eq!(
+                st.handle_key(key, t0),
+                (false, TuiAction::None),
+                "key {key:?} must be ignored while F10 panel is open"
+            );
+            assert!(st.is_lang_panel_open());
+            assert_eq!(st.active_tab(), ActiveTab::Live);
+        }
+
+        // Ctrl+C still quits even while F10 panel is open (T-3).
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(
+            st.handle_key(ctrl_c, t0),
+            (false, TuiAction::Command(UiCommand::Quit))
+        );
+    }
+
+    #[test]
+    fn lang_t4_one_shot_alerts_for_same_language_needs_restart_and_failed() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        let installed = vec![CaptionLocale::EnUs, CaptionLocale::KoKr];
+
+        // Normal En -> Ko: no alert.
+        let _ = st.apply_session_update(SessionUpdate::Languages(LanguageStatus {
+            caption: CaptionLocaleState::Set(CaptionLocale::EnUs),
+            installed: installed.clone(),
+            target: Lang::Ko,
+        }));
+        assert_eq!(st.active_alert(), None);
+
+        // Transition to same language Ko -> Ko in Translate mode -> one-shot non-error notice.
+        let same = LanguageStatus {
+            caption: CaptionLocaleState::Set(CaptionLocale::KoKr),
+            installed: installed.clone(),
+            target: Lang::Ko,
+        };
+        assert!(st.apply_session_update(SessionUpdate::Languages(same.clone())));
+        let alert = st.active_alert().expect("same-language alert");
+        assert_eq!(alert.text, "듣는 언어와 번역 언어가 같아 번역하지 않습니다");
+        assert!(!alert.is_error);
+
+        // Clear alert manually (e.g. F9) and re-send identical Languages update -> does NOT re-fire.
+        let _ = st.handle_key(press(KeyCode::F(9)), Instant::now());
+        assert_eq!(st.active_alert(), None);
+        assert!(!st.apply_session_update(SessionUpdate::Languages(same)));
+        assert_eq!(st.active_alert(), None);
+
+        // NeedsRestart -> one-shot non-error notice.
+        let needs_restart = LanguageStatus {
+            caption: CaptionLocaleState::NeedsRestart {
+                to: CaptionLocale::KoKr,
+            },
+            installed: installed.clone(),
+            target: Lang::En,
+        };
+        assert!(st.apply_session_update(SessionUpdate::Languages(needs_restart.clone())));
+        let nr_alert = st.active_alert().expect("needs-restart alert");
+        assert_eq!(nr_alert.text, "라이브 캡션을 껐다 켜면 한국어로 바뀝니다");
+        assert!(!nr_alert.is_error);
+
+        // Duplicate NeedsRestart does not re-fire after clearing.
+        let _ = st.handle_key(press(KeyCode::F(9)), Instant::now());
+        assert!(!st.apply_session_update(SessionUpdate::Languages(needs_restart)));
+        assert_eq!(st.active_alert(), None);
+
+        // Failed -> one-shot RED error alert.
+        let failed = LanguageStatus {
+            caption: CaptionLocaleState::Failed {
+                to: CaptionLocale::KoKr,
+                reason: "등록부 쓰기 실패".to_string(),
+            },
+            installed,
+            target: Lang::En,
+        };
+        assert!(st.apply_session_update(SessionUpdate::Languages(failed.clone())));
+        let fail_alert = st.active_alert().expect("failed alert");
+        assert_eq!(
+            fail_alert.text,
+            "한국어로 바꾸지 못했습니다: 등록부 쓰기 실패"
+        );
+        assert!(fail_alert.is_error);
+
+        // Duplicate Failed does not re-fire after clearing.
+        let _ = st.handle_key(press(KeyCode::F(9)), Instant::now());
+        assert!(!st.apply_session_update(SessionUpdate::Languages(failed)));
+        assert_eq!(st.active_alert(), None);
     }
 }

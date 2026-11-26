@@ -56,9 +56,11 @@ fn main() -> ExitCode {
 
     log::info!(
         target: "rtt_tui",
-        "starting rtt (mode_override={:?}, mic_override={:?}, has_play_file={})",
+        "starting rtt (mode_override={:?}, mic_override={:?}, from_override={:?}, to_override={:?}, has_play_file={})",
         cli.mode.map(|m| m.as_str()),
         cli.mic.map(|m| m.as_str()),
+        cli.from.map(|l| l.tag()),
+        cli.to.map(|l| l.code()),
         cli.play_file.is_some()
     );
 
@@ -66,6 +68,8 @@ fn main() -> ExitCode {
         theme: resolution.theme,
         mode_override: cli.mode,
         mic_override: cli.mic,
+        to_override: cli.to,
+        from_override: cli.from,
         play_file: cli.play_file,
     };
 

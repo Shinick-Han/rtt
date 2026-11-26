@@ -48,6 +48,9 @@ struct FakePlayer {
 pub struct FakeSessionBackend {
     mode: WorkMode,
     mic_mode: MicMode,
+    caption_locale: CaptionLocaleState,
+    installed_locales: Vec<CaptionLocale>,
+    target_language: Lang,
     sessions: Vec<FakeSession>,
     active_session_id: Option<SessionId>,
     recording: Option<FakeRecording>,
@@ -69,6 +72,9 @@ impl FakeSessionBackend {
         Self {
             mode: WorkMode::Translate,
             mic_mode: MicMode::Off,
+            caption_locale: CaptionLocaleState::Set(CaptionLocale::EnUs),
+            installed_locales: vec![CaptionLocale::EnUs, CaptionLocale::KoKr],
+            target_language: Lang::Ko,
             sessions: Vec::new(),
             active_session_id: None,
             recording: None,
@@ -220,6 +226,9 @@ impl FakeSessionBackend {
         Self {
             mode: WorkMode::Translate,
             mic_mode: MicMode::Off,
+            caption_locale: CaptionLocaleState::Set(CaptionLocale::EnUs),
+            installed_locales: vec![CaptionLocale::EnUs, CaptionLocale::KoKr],
+            target_language: Lang::Ko,
             sessions,
             active_session_id: None,
             recording: None,
@@ -227,6 +236,21 @@ impl FakeSessionBackend {
             next_session_seq: 1,
             tick_step_ms: FAKE_TICK_STEP_MS,
         }
+    }
+
+    /// Configures initial caption locale state, installed locale list, and target language
+    /// for offline demos and deterministic tests (U-L7).
+    #[must_use]
+    pub fn with_languages(
+        mut self,
+        caption: CaptionLocaleState,
+        installed: Vec<CaptionLocale>,
+        target: Lang,
+    ) -> Self {
+        self.caption_locale = caption;
+        self.installed_locales = installed;
+        self.target_language = target;
+        self
     }
 
     /// Creates a demo backend configured with an initial [`MicMode`] and a dialogue session
@@ -344,6 +368,14 @@ impl FakeSessionBackend {
             mode: self.mic_mode,
             captions: self.mic_captions_state(),
         }
+    }
+
+    fn languages_update(&self) -> SessionUpdate {
+        SessionUpdate::Languages(LanguageStatus {
+            caption: self.caption_locale.clone(),
+            installed: self.installed_locales.clone(),
+            target: self.target_language,
+        })
     }
 
     fn recording_status(&self) -> RecordingStatus {
@@ -533,7 +565,20 @@ impl SessionBackend for FakeSessionBackend {
                 let next = self.mic_mode.next();
                 self.apply_mic_mode(next)
             }
-            SessionCommand::SetCaptionLocale(_) | SessionCommand::SetTarget(_) => Vec::new(),
+            SessionCommand::SetCaptionLocale(loc) => {
+                if !self.installed_locales.contains(&loc) {
+                    return vec![SessionUpdate::Error(format!(
+                        "{} 음성 언어팩이 이 PC에 없습니다",
+                        loc.label()
+                    ))];
+                }
+                self.caption_locale = CaptionLocaleState::Set(loc);
+                vec![self.languages_update()]
+            }
+            SessionCommand::SetTarget(lang) => {
+                self.target_language = lang;
+                vec![self.languages_update()]
+            }
             SessionCommand::ToggleRecording => {
                 if self.player.is_some() {
                     return vec![SessionUpdate::Notice(
@@ -899,11 +944,7 @@ impl SessionBackend for FakeSessionBackend {
         vec![
             SessionUpdate::Mode(self.mode),
             self.mic_update(),
-            SessionUpdate::Languages(LanguageStatus {
-                caption: CaptionLocaleState::Set(CaptionLocale::EnUs),
-                installed: vec![CaptionLocale::EnUs],
-                target: Lang::Ko,
-            }),
+            self.languages_update(),
             SessionUpdate::Recording(self.recording_status()),
             SessionUpdate::List(self.summaries()),
             SessionUpdate::Player(self.player_status()),
@@ -1046,5 +1087,47 @@ mod tests {
             mode: MicMode::Off,
             captions: MicCaptionsState::Off,
         }));
+    }
+
+    #[test]
+    fn fake_backend_handles_set_caption_locale_set_target_and_languages_snapshot() {
+        let mut backend = FakeSessionBackend::new_demo();
+        let snap = backend.snapshot();
+        assert!(snap.contains(&SessionUpdate::Languages(LanguageStatus {
+            caption: CaptionLocaleState::Set(CaptionLocale::EnUs),
+            installed: vec![CaptionLocale::EnUs, CaptionLocale::KoKr],
+            target: Lang::Ko,
+        })));
+
+        // Installed locale switches cleanly.
+        let u_loc = backend.handle(SessionCommand::SetCaptionLocale(CaptionLocale::KoKr));
+        assert_eq!(
+            u_loc,
+            vec![SessionUpdate::Languages(LanguageStatus {
+                caption: CaptionLocaleState::Set(CaptionLocale::KoKr),
+                installed: vec![CaptionLocale::EnUs, CaptionLocale::KoKr],
+                target: Lang::Ko,
+            })]
+        );
+
+        // Uninstalled locale returns Error without mutating state.
+        let u_missing = backend.handle(SessionCommand::SetCaptionLocale(CaptionLocale::JaJp));
+        assert_eq!(
+            u_missing,
+            vec![SessionUpdate::Error(
+                "일본어 음성 언어팩이 이 PC에 없습니다".to_string()
+            )]
+        );
+
+        // SetTarget updates target language and emits Languages.
+        let u_target = backend.handle(SessionCommand::SetTarget(Lang::En));
+        assert_eq!(
+            u_target,
+            vec![SessionUpdate::Languages(LanguageStatus {
+                caption: CaptionLocaleState::Set(CaptionLocale::KoKr),
+                installed: vec![CaptionLocale::EnUs, CaptionLocale::KoKr],
+                target: Lang::En,
+            })]
+        );
     }
 }

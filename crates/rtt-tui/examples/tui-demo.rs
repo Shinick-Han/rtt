@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! Offline interactive demo for `rtt` (docs/tui-plan.md 3.8, docs/mic-plan.md MU-9).
+//! Offline interactive demo for `rtt` (docs/tui-plan.md 3.8, docs/mic-plan.md MU-9,
+//! docs/lang-plan.md U-L7).
 //!
 //! Runs without Live Captions, microphone, speaker, network access, or data directory writes.
 //! Supports `--theme auto|dark|light|plain`, `--mic off|record|transcribe` (default `transcribe`
-//! so dialogue left/right layout is immediately visible), `--recording` (starts with dual-track
-//! recording status bar active), and `--exit-after-ms <ms>`.
+//! so dialogue left/right layout is immediately visible), `--from <tag>`, `--to <code>`,
+//! `--recording` (starts with dual-track recording status bar active), and `--exit-after-ms <ms>`.
 
 use std::process::ExitCode;
 use std::sync::mpsc;
@@ -13,8 +14,9 @@ use std::thread;
 use std::time::Duration;
 
 use rtt_core::{
-    EntryState, LogEntry, ReplyOutput, ReplyPair, ReplySet, ReplyState, SentenceId, SourceStatus,
-    Speaker, StatsSnapshot, StopToken, Timestamp, UiCommand, UiSink, UiUpdate, Usage,
+    CaptionLocale, EntryState, Lang, LogEntry, ReplyOutput, ReplyPair, ReplySet, ReplyState,
+    SentenceId, SourceStatus, Speaker, StatsSnapshot, StopToken, Timestamp, UiCommand, UiSink,
+    UiUpdate, Usage,
 };
 use rtt_session_core::{MicMode, SessionBackend, SessionCommand};
 use rtt_tui::{
@@ -210,6 +212,8 @@ fn synthetic_replies() -> ReplyOutput {
 struct DemoFlags {
     exit_after_ms: Option<u64>,
     mic_mode: MicMode,
+    from: Option<CaptionLocale>,
+    to: Option<Lang>,
     start_recording: bool,
     static_scene: bool,
 }
@@ -218,6 +222,8 @@ fn parse_demo_flags(args: &[String]) -> Result<DemoFlags, String> {
     let mut flags = DemoFlags {
         exit_after_ms: None,
         mic_mode: MicMode::Transcribe,
+        from: None,
+        to: None,
         start_recording: false,
         static_scene: false,
     };
@@ -239,6 +245,30 @@ fn parse_demo_flags(args: &[String]) -> Result<DemoFlags, String> {
         } else if let Some(v) = arg.strip_prefix("--mic=") {
             flags.mic_mode =
                 MicMode::parse(v.trim()).ok_or_else(|| format!("알 수 없는 --mic 값: {v}"))?;
+        } else if arg == "--from" {
+            let Some(v) = args.get(i + 1) else {
+                return Err("--from 값이 필요합니다".to_string());
+            };
+            flags.from = Some(
+                CaptionLocale::from_tag(v.trim())
+                    .ok_or_else(|| format!("알 수 없는 --from 값: {v}"))?,
+            );
+            i += 1;
+        } else if let Some(v) = arg.strip_prefix("--from=") {
+            flags.from = Some(
+                CaptionLocale::from_tag(v.trim())
+                    .ok_or_else(|| format!("알 수 없는 --from 값: {v}"))?,
+            );
+        } else if arg == "--to" {
+            let Some(v) = args.get(i + 1) else {
+                return Err("--to 값이 필요합니다".to_string());
+            };
+            flags.to =
+                Some(Lang::from_code(v.trim()).ok_or_else(|| format!("알 수 없는 --to 값: {v}"))?);
+            i += 1;
+        } else if let Some(v) = arg.strip_prefix("--to=") {
+            flags.to =
+                Some(Lang::from_code(v.trim()).ok_or_else(|| format!("알 수 없는 --to 값: {v}"))?);
         } else if arg == "--recording" {
             flags.start_recording = true;
         } else if arg == "--static" {
@@ -463,14 +493,18 @@ fn main() -> ExitCode {
         }
         b
     };
-    let initial_session_updates = if flags.start_recording {
-        let mut u = backend.handle(SessionCommand::ToggleRecording);
-        u.extend(backend.tick());
-        u.extend(backend.tick());
-        u
-    } else {
-        Vec::new()
-    };
+    let mut initial_session_updates = Vec::new();
+    if let Some(target) = flags.to {
+        initial_session_updates.extend(backend.handle(SessionCommand::SetTarget(target)));
+    }
+    if let Some(locale) = flags.from {
+        initial_session_updates.extend(backend.handle(SessionCommand::SetCaptionLocale(locale)));
+    }
+    if flags.start_recording {
+        initial_session_updates.extend(backend.handle(SessionCommand::ToggleRecording));
+        initial_session_updates.extend(backend.tick());
+        initial_session_updates.extend(backend.tick());
+    }
 
     let cmd_stop = stop.clone();
     let options = TuiOptions {
