@@ -56,15 +56,8 @@ impl CaptionLocaleStore for Win32CaptionLocaleStore {
             .collect();
         let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
         // SAFETY: `hkey` is open for KEY_SET_VALUE and `bytes` is a null-terminated UTF-16LE buffer.
-        let set_status = unsafe {
-            RegSetValueExW(
-                hkey,
-                w!("CaptionLanguage"),
-                Some(0),
-                REG_SZ,
-                Some(&bytes),
-            )
-        };
+        let set_status =
+            unsafe { RegSetValueExW(hkey, w!("CaptionLanguage"), Some(0), REG_SZ, Some(&bytes)) };
         // SAFETY: Closing the handle opened above.
         unsafe {
             let _ = RegCloseKey(hkey);
@@ -158,6 +151,7 @@ pub struct SharedEngineGate {
     mic_switch: Arc<MicCaptionsSwitch>,
     locale_switch: Arc<CaptionLocaleSwitch>,
     locale_store: Arc<dyn CaptionLocaleStore>,
+    pending_offline_locale: Mutex<Option<CaptionLocale>>,
     target_language: Arc<Mutex<Lang>>,
     speaker: Option<SpeakerGateBinding>,
     meter_state: Mutex<MeterGateState>,
@@ -192,6 +186,7 @@ impl SharedEngineGate {
             mic_switch: Arc::new(MicCaptionsSwitch::new()),
             locale_switch: Arc::new(CaptionLocaleSwitch::new(CaptionLocaleState::Unknown)),
             locale_store: Arc::new(Win32CaptionLocaleStore),
+            pending_offline_locale: Mutex::new(None),
             target_language: Arc::new(Mutex::new(Lang::Ko)),
             speaker: None,
             meter_state: Mutex::new(MeterGateState::default()),
@@ -250,16 +245,26 @@ impl SharedEngineGate {
         self.source_running.store(running, Ordering::Release);
     }
 
-    /// Applies any pending caption locale request directly to the registry once captions are off
-    /// and no caption source thread is running (C-L8).
+    /// Applies any pending offline caption locale request directly to the registry once captions
+    /// are off and no caption source thread is running (C-L8).
+    ///
+    /// Leaves already-settled states such as `NeedsRestart` or `Failed` untouched unless a new
+    /// offline request was queued while stopping or an `Applying` switch was interrupted by stop.
     pub(crate) fn apply_pending_locale_if_offline(&self) {
         if self.captions() || self.source_running.load(Ordering::Acquire) {
             return;
         }
-        if let Some(to) = self.locale_switch.desired() {
-            if self.locale_switch.state() != CaptionLocaleState::Set(to) {
-                self.write_offline_locale(to);
-            }
+        let queued = self
+            .pending_offline_locale
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(to) = queued {
+            self.write_offline_locale(to);
+            return;
+        }
+        if let CaptionLocaleState::Applying { to } = self.locale_switch.state() {
+            self.write_offline_locale(to);
         }
     }
 
@@ -487,9 +492,26 @@ impl EngineGate for SharedEngineGate {
     fn request_caption_locale(&self, locale: CaptionLocale) {
         self.locale_switch.request(locale);
         // C-L8: When captions are off and no caption source is active, write registry directly
-        // and immediately report Set(locale).
-        if !self.captions() && !self.source_running.load(Ordering::Acquire) {
-            self.write_offline_locale(locale);
+        // and immediately report Set(locale). If captions were just turned off while the source
+        // is still stopping, queue it for `apply_pending_locale_if_offline`.
+        if !self.captions() {
+            if !self.source_running.load(Ordering::Acquire) {
+                *self
+                    .pending_offline_locale
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                self.write_offline_locale(locale);
+            } else {
+                *self
+                    .pending_offline_locale
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(locale);
+            }
+        } else {
+            *self
+                .pending_offline_locale
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
     }
 
@@ -762,7 +784,46 @@ mod tests {
             .with_locale_store(Arc::clone(&online_store) as Arc<dyn CaptionLocaleStore>);
         online_gate.request_caption_locale(CaptionLocale::KoKr);
         assert!(online_store.written.lock().unwrap().is_empty());
-        assert_eq!(online_gate.locale_switch().desired(), Some(CaptionLocale::KoKr));
-        assert_eq!(online_gate.caption_locale_state(), CaptionLocaleState::Unknown);
+        assert_eq!(
+            online_gate.locale_switch().desired(),
+            Some(CaptionLocale::KoKr)
+        );
+        assert_eq!(
+            online_gate.caption_locale_state(),
+            CaptionLocaleState::Unknown
+        );
+
+        // If source stopped while NeedsRestart was already reported, offline flush must NOT overwrite it.
+        online_gate
+            .locale_switch()
+            .set_state(CaptionLocaleState::NeedsRestart {
+                to: CaptionLocale::KoKr,
+            });
+        online_gate.set_captions(false);
+        online_gate.set_source_running(false);
+        online_gate.apply_pending_locale_if_offline();
+        assert!(online_store.written.lock().unwrap().is_empty());
+        assert_eq!(
+            online_gate.caption_locale_state(),
+            CaptionLocaleState::NeedsRestart {
+                to: CaptionLocale::KoKr
+            }
+        );
+
+        // If a request arrives while captions are off but the source thread is still stopping,
+        // it queues and flushes once `set_source_running(false)` + `apply_pending_locale_if_offline` runs.
+        online_gate.set_source_running(true);
+        online_gate.request_caption_locale(CaptionLocale::EnUs);
+        assert!(online_store.written.lock().unwrap().is_empty());
+        online_gate.set_source_running(false);
+        online_gate.apply_pending_locale_if_offline();
+        assert_eq!(
+            *online_store.written.lock().unwrap(),
+            vec![CaptionLocale::EnUs]
+        );
+        assert_eq!(
+            online_gate.caption_locale_state(),
+            CaptionLocaleState::Set(CaptionLocale::EnUs)
+        );
     }
 }

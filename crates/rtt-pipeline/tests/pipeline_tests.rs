@@ -1525,11 +1525,9 @@ fn c_rt_2_spawn_pipeline_stops_within_500ms_on_stop_token() {
 
     let wait_deadline = Instant::now() + Duration::from_secs(2);
     let translated = loop {
-        if ui
-            .entries()
-            .iter()
-            .any(|e| e.id == SentenceId(1) && e.state == EntryState::Done && e.translation.is_some())
-        {
+        if ui.entries().iter().any(|e| {
+            e.id == SentenceId(1) && e.state == EntryState::Done && e.translation.is_some()
+        }) {
             break true;
         }
         if Instant::now() >= wait_deadline {

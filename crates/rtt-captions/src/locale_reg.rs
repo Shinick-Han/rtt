@@ -25,8 +25,7 @@ pub const LIVE_CAPTIONS_UI_SUBKEY: &str = r"Software\Microsoft\LiveCaptions\UI";
 pub const CAPTION_LANGUAGE_VALUE: &str = "CaptionLanguage";
 
 /// Registry subkey under `HKEY_CURRENT_USER` listing installed per-user AppModel packages.
-pub const SPEECH_PACKAGES_SUBKEY: &str =
-    r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+pub const SPEECH_PACKAGES_SUBKEY: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
 
 /// Package key prefix identifying Windows Live Captions speech packs.
 pub const SPEECH_PACKAGE_PREFIX: &str = "MicrosoftWindows.Speech.";
@@ -105,15 +104,8 @@ impl CaptionRegistry for Win32CaptionRegistry {
         let wide: Vec<u16> = tag.encode_utf16().chain(std::iter::once(0u16)).collect();
         let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
         // SAFETY: `hkey` is open for KEY_SET_VALUE and `bytes` is a null-terminated UTF-16LE buffer.
-        let set_status = unsafe {
-            RegSetValueExW(
-                hkey,
-                w!("CaptionLanguage"),
-                Some(0),
-                REG_SZ,
-                Some(&bytes),
-            )
-        };
+        let set_status =
+            unsafe { RegSetValueExW(hkey, w!("CaptionLanguage"), Some(0), REG_SZ, Some(&bytes)) };
         // SAFETY: Closing the handle opened above.
         unsafe {
             let _ = RegCloseKey(hkey);
@@ -213,7 +205,9 @@ impl CaptionRegistry for Win32CaptionRegistry {
                 unsafe {
                     let _ = RegCloseKey(hkey);
                 }
-                return Err(format!("RegEnumKeyExW failed at index {index}: {enum_status:?}"));
+                return Err(format!(
+                    "RegEnumKeyExW failed at index {index}: {enum_status:?}"
+                ));
             }
 
             let name = String::from_utf16_lossy(&buf[..len as usize]);
@@ -286,8 +280,9 @@ fn query_reg_sz(hkey: HKEY, value_name: PCWSTR) -> Result<Option<String>, String
     let byte_count = (actual_len as usize).min(data.len());
     let wide_len = byte_count / 2;
     let mut wide = Vec::with_capacity(wide_len);
-    for chunk in data[..wide_len * 2].chunks_exact(2) {
-        wide.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+    let (chunks, _) = data[..wide_len * 2].as_chunks::<2>();
+    for chunk in chunks {
+        wide.push(u16::from_le_bytes(*chunk));
     }
     while wide.last() == Some(&0) {
         wide.pop();
@@ -419,7 +414,10 @@ mod tests {
             caption_lang: Ok(Some("en-US".to_string())),
             packages: Ok(Vec::new()),
         };
-        assert_eq!(current_caption_locale_with(&reg_en), Some(CaptionLocale::EnUs));
+        assert_eq!(
+            current_caption_locale_with(&reg_en),
+            Some(CaptionLocale::EnUs)
+        );
 
         let reg_ko_case = FakeRegistry {
             caption_lang: Ok(Some("  KO-kr  ".to_string())),

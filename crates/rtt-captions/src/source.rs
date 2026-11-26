@@ -1875,9 +1875,10 @@ mod tests {
         locale_switch.request(CaptionLocale::KoKr);
 
         assert!(wait_for(Duration::from_secs(2), || {
-            locale_switch.state() == CaptionLocaleState::NeedsRestart {
-                to: CaptionLocale::KoKr,
-            }
+            locale_switch.state()
+                == CaptionLocaleState::NeedsRestart {
+                    to: CaptionLocale::KoKr,
+                }
         }));
         assert_eq!(disconnect_count.load(Ordering::SeqCst), 0);
         assert_eq!(connect_count.load(Ordering::SeqCst), 1);
@@ -2089,9 +2090,10 @@ mod tests {
             close_settle_ms: 0,
             ..LiveCaptionsConfig::default()
         };
-        let source = LiveCaptionsSource::with_backend(cfg, Arc::new(ManualClock::from_millis(100)), backend)
-            .with_locale_switch(Arc::clone(&locale_switch))
-            .with_registry(reg);
+        let source =
+            LiveCaptionsSource::with_backend(cfg, Arc::new(ManualClock::from_millis(100)), backend)
+                .with_locale_switch(Arc::clone(&locale_switch))
+                .with_registry(reg);
 
         let emitted = Arc::new(Mutex::new(Vec::<rtt_core::SentenceUpdate>::new()));
         let emitted_sink = Arc::clone(&emitted);
@@ -2109,7 +2111,7 @@ mod tests {
         });
 
         assert!(wait_for(Duration::from_secs(2), || {
-            emitted.lock().unwrap().len() >= 1
+            !emitted.lock().unwrap().is_empty()
                 && locale_switch.state() == CaptionLocaleState::Set(CaptionLocale::EnUs)
         }));
 
