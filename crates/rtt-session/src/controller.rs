@@ -8,10 +8,10 @@ use std::sync::Arc;
 
 use rtt_core::{CaptionLocale, Clock, EntryState, Lang, LogEntry, Timestamp, UiUpdate};
 use rtt_session_core::{
-    AudioCodec, AudioError, AudioErrorKind, AudioPos, CaptureSource, EngineGate, LanguageStatus,
-    Level, MediaInfo, MicCaptionsState, MicMode, PartOrigin, Player, PlayerStatus, Recorder,
-    RecorderConfig, RecordingStatus, SessionBackend, SessionCommand, SessionId, SessionSummary,
-    SessionUpdate, TrackSpec, TranscriptLine, WorkMode,
+    AudioCodec, AudioError, AudioErrorKind, AudioPos, CaptionLocaleState, CaptureSource,
+    EngineGate, LanguageStatus, Level, MediaInfo, MicCaptionsState, MicMode, PartOrigin, Player,
+    PlayerStatus, Recorder, RecorderConfig, RecordingStatus, SessionBackend, SessionCommand,
+    SessionId, SessionSummary, SessionUpdate, TrackSpec, TranscriptLine, WorkMode,
 };
 use time::UtcOffset;
 
@@ -304,6 +304,8 @@ pub struct SessionController {
     mic_mode: MicMode,
     last_emitted_mic_mode: MicMode,
     last_emitted_mic_state: MicCaptionsState,
+    last_emitted_caption_locale: CaptionLocaleState,
+    last_emitted_target_language: Lang,
     active_session: Option<SessionId>,
     recording: Option<ActiveRecording>,
     player_state: Option<OpenPlayer>,
@@ -342,6 +344,8 @@ impl SessionController {
             mic_mode,
             last_emitted_mic_mode: mic_mode,
             last_emitted_mic_state: MicCaptionsState::Off,
+            last_emitted_caption_locale: CaptionLocaleState::Unknown,
+            last_emitted_target_language: Lang::Ko,
             active_session: None,
             recording: None,
             player_state: None,
@@ -352,8 +356,12 @@ impl SessionController {
             flac_fallback_notified: false,
             mic_primary_notice_emitted: false,
         };
+        // S-L5: apply configured target language to gate on startup.
+        ctrl.gate.set_target_language(ctrl.cfg.target_language);
         ctrl.sync_gate();
         ctrl.last_emitted_mic_state = ctrl.gate.mic_captions_state();
+        ctrl.last_emitted_caption_locale = ctrl.gate.caption_locale_state();
+        ctrl.last_emitted_target_language = ctrl.gate.target_language();
         ctrl
     }
 
@@ -427,6 +435,59 @@ impl SessionController {
                 }
             }
         }
+        // S-L3: poll caption locale state alongside mic captions state; emit Languages only on change.
+        self.poll_language_state(false, updates);
+    }
+
+    fn poll_language_state(&mut self, force_emit: bool, updates: &mut Vec<SessionUpdate>) {
+        let caption = self.gate.caption_locale_state();
+        let target = self.gate.target_language();
+        if force_emit
+            || caption != self.last_emitted_caption_locale
+            || target != self.last_emitted_target_language
+        {
+            self.last_emitted_caption_locale = caption.clone();
+            self.last_emitted_target_language = target;
+            updates.push(SessionUpdate::Languages(LanguageStatus {
+                caption,
+                installed: self.cfg.installed_caption_locales.clone(),
+                target,
+            }));
+        }
+    }
+
+    fn set_target_language(&mut self, lang: Lang) -> Vec<SessionUpdate> {
+        let mut updates = Vec::new();
+        // S-L1: update gate, persist `target_language` to tui.json, emit Languages.
+        self.gate.set_target_language(lang);
+        if let Some(data_dir) = &self.cfg.data_dir {
+            if let Err(err) = update_tui_config_key(
+                data_dir,
+                "target_language",
+                serde_json::Value::String(lang.code().to_string()),
+            ) {
+                log::warn!("failed to persist target_language in tui.json: {err}");
+            }
+        }
+        self.poll_language_state(true, &mut updates);
+        self.poll_mic_captions_state(false, &mut updates);
+        updates
+    }
+
+    fn set_caption_locale(&mut self, locale: CaptionLocale) -> Vec<SessionUpdate> {
+        let mut updates = Vec::new();
+        // S-L2: reject uninstalled locale with Error only; do not touch gate.
+        if !self.cfg.installed_caption_locales.contains(&locale) {
+            updates.push(SessionUpdate::Error(format!(
+                "{} 음성 언어팩이 이 PC에 없습니다",
+                locale.label()
+            )));
+            return updates;
+        }
+        self.gate.request_caption_locale(locale);
+        self.poll_language_state(true, &mut updates);
+        self.poll_mic_captions_state(false, &mut updates);
+        updates
     }
 
     fn current_mic_level(&self, rec: &ActiveRecording) -> Option<Level> {
@@ -1136,7 +1197,7 @@ impl SessionController {
                 source: entry.source,
                 translation,
                 speaker: entry.speaker,
-                lang: None,
+                lang: entry.lang,
             };
             self.commit_transcript_line(&session_id, line, updates);
         }
@@ -1617,7 +1678,8 @@ impl SessionBackend for SessionController {
             SessionCommand::CycleMode => return self.set_mode(self.mode.next()),
             SessionCommand::SetMic(mic) => return self.set_mic(mic),
             SessionCommand::CycleMic => return self.set_mic(self.mic_mode.next()),
-            SessionCommand::SetCaptionLocale(_) | SessionCommand::SetTarget(_) => {}
+            SessionCommand::SetCaptionLocale(locale) => return self.set_caption_locale(locale),
+            SessionCommand::SetTarget(lang) => return self.set_target_language(lang),
             SessionCommand::ToggleRecording => {
                 if self.recording.is_some() {
                     self.stop_recording(&mut updates);
@@ -1941,7 +2003,7 @@ impl SessionBackend for SessionController {
                     source: entry.source.clone(),
                     translation,
                     speaker: entry.speaker,
-                    lang: None,
+                    lang: entry.lang,
                 };
                 self.commit_transcript_line(&session_id, line, &mut updates);
             }
@@ -2139,13 +2201,17 @@ impl SessionBackend for SessionController {
     }
 
     fn wants_tick(&self) -> bool {
-        // R1-3 & MS-10: judge solely by last-reported controller state.
+        // R1-3, MS-10, S-L3: judge solely by last-reported controller state.
         self.recording.is_some()
             || self
                 .player_state
                 .as_ref()
                 .is_some_and(|p| p.playing && !p.finished)
             || self.last_emitted_mic_state == MicCaptionsState::Pending
+            || matches!(
+                self.last_emitted_caption_locale,
+                CaptionLocaleState::Applying { .. }
+            )
     }
 
     fn snapshot(&self) -> Vec<SessionUpdate> {
