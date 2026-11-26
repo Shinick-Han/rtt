@@ -635,7 +635,10 @@ fn t4_settings_tab_navigation_enter_delete_twice_envvar_and_language_commands() 
     assert!(txt_overview.contains("영어(미국)"));
     assert!(txt_overview.contains("번역 언어"));
     assert!(txt_overview.contains("한국어"));
-    assert!(txt_overview.contains(r"rtt 0.3.0 · C:\Users\user\Tools\rtt\rtt.exe"));
+    assert!(txt_overview.contains(&format!(
+        r"rtt {} · C:\Users\user\Tools\rtt\rtt.exe",
+        rtt_runtime::APP_VERSION
+    )));
     assert!(txt_overview.contains("↑↓ 줄 · Enter 바꾸기 · Del 키 지우기 · Tab 화면"));
 
     // 2. Move down to Key row, test two-step Delete confirmation.
@@ -1034,7 +1037,7 @@ fn onboard_captures_all_report_renders_without_panicking() {
         latency_ms: 800,
     });
     let r_settings = buffer_to_text(&render_tui_buffer(&mut st, 80, 16));
-    assert!(r_settings.contains("rtt 0.3.0"));
+    assert!(r_settings.contains(&format!("rtt {}", rtt_runtime::APP_VERSION)));
     assert!(r_settings.contains("시험 0.8초"));
 
     // Print only when explicitly requested via `--nocapture` for report verification.

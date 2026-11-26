@@ -1,10 +1,9 @@
 #!/usr/bin/env node
-// Sync the version from Cargo.toml ([workspace.package]) to the root and platform package.json files.
-// Ported from @bitefoundry/notion (scripts/sync-version.mjs).
+// Sync the version from Cargo.toml ([workspace.package]) to the root package.json (S-4).
 //
 // Usage:
-//   node scripts/sync-version.mjs           # update files in place
-//   node scripts/sync-version.mjs --check   # exit 1 if anything is out of date
+//   node scripts/sync-version.mjs           # update package.json in place
+//   node scripts/sync-version.mjs --check   # exit 1 if package.json is out of date
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -51,51 +50,27 @@ export function syncVersions({ rootDir = DEFAULT_ROOT, check = false } = {}) {
     throw new Error(`Cargo.toml version "${version}" is not a valid semver version`);
   }
 
-  const files = [path.join(rootDir, 'package.json')];
+  const file = path.join(rootDir, 'package.json');
+  const data = readJson(file);
+  const previous = data.version;
 
-  const npmDir = path.join(rootDir, 'npm');
-  if (fs.existsSync(npmDir)) {
-    for (const entry of fs.readdirSync(npmDir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const manifest = path.join(npmDir, entry.name, 'package.json');
-      if (fs.existsSync(manifest)) files.push(manifest);
-    }
-  }
+  data.version = version;
 
+  const stale = previous !== version ? 1 : 0;
   let changed = 0;
-  let stale = 0;
   const outOfDate = [];
 
-  for (const file of files) {
-    const data = readJson(file);
-    const previous = data.version;
-
-    data.version = version;
-
-    // The root package pins every platform package to the same version.
-    if (data.optionalDependencies) {
-      for (const name of Object.keys(data.optionalDependencies)) {
-        data.optionalDependencies[name] = version;
-      }
+  if (check) {
+    const serialized = `${JSON.stringify(data, null, 2)}\n`;
+    if (normalizeLf(fs.readFileSync(file, 'utf8')) !== serialized) {
+      outOfDate.push(path.relative(rootDir, file));
+      changed = 1;
     }
-
-    if (previous !== version) stale += 1;
-
-    if (check) {
-      const serialized = `${JSON.stringify(data, null, 2)}\n`;
-      if (normalizeLf(fs.readFileSync(file, 'utf8')) !== serialized) {
-        outOfDate.push(path.relative(rootDir, file));
-        changed += 1;
-      }
-      continue;
-    }
-
-    if (writeJson(file, data)) {
-      console.log(
-        `[sync-version] ${path.relative(rootDir, file)}: ${previous ?? '(none)'} -> ${version}`,
-      );
-      changed += 1;
-    }
+  } else if (writeJson(file, data)) {
+    console.log(
+      `[sync-version] ${path.relative(rootDir, file)}: ${previous ?? '(none)'} -> ${version}`,
+    );
+    changed = 1;
   }
 
   return { version, changed, stale, outOfDate };
@@ -115,13 +90,13 @@ function main() {
       );
       process.exitCode = 1;
     } else {
-      console.log(`[sync-version] all package versions are ${result.version}`);
+      console.log(`[sync-version] package.json version is ${result.version}`);
     }
     return;
   }
 
   if (result.changed === 0) {
-    console.log(`[sync-version] all package versions already ${result.version}`);
+    console.log(`[sync-version] package.json version already ${result.version}`);
   } else {
     console.log(
       `[sync-version] updated ${result.changed} file(s) to ${result.version} (${result.stale} version changes)`,
