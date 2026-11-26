@@ -4,8 +4,7 @@ use rtt_core::{Config, ReplySuggester, Translator, UiSink, UiUpdate};
 use rtt_llm::{KeySource, OpenAiClient};
 
 /// User-facing notice shown when no API key is configured (T0.10 / P11 / I-2 / E-2).
-pub const MISSING_KEY_NOTICE: &str =
-    "API 키가 없습니다. 설정 탭에서 키를 넣으면 번역과 답변 추천을 씁니다. 지금은 받아 적기만 합니다.";
+pub const MISSING_KEY_NOTICE: &str = rtt_pipeline::MISSING_KEY_NOTICE;
 
 /// Constructed LLM services and key availability status.
 pub struct LlmBootstrap {

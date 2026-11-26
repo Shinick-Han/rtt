@@ -133,7 +133,7 @@ pub fn load_tui_config(data_dir: &Path) -> TuiConfigLoadResult {
             log::warn!("failed to read tui.json (kind={:?})", err.kind());
             TuiConfigLoadResult {
                 config: TuiConfig::default(),
-                notices: vec!["tui.json을 읽지 못해 기본값을 사용합니다.".to_string()],
+                notices: vec!["Could not read tui.json; using defaults.".to_string()],
             }
         }
     }
@@ -147,7 +147,7 @@ pub fn parse_tui_config_str(raw: &str) -> TuiConfigLoadResult {
         Ok(v) => v,
         Err(_) => {
             log::warn!("tui.json parse error; using defaults");
-            notices.push("tui.json이 손상되어 기본값을 사용합니다.".to_string());
+            notices.push("tui.json is corrupted; using defaults.".to_string());
             return TuiConfigLoadResult {
                 config: TuiConfig::default(),
                 notices,
@@ -157,7 +157,7 @@ pub fn parse_tui_config_str(raw: &str) -> TuiConfigLoadResult {
 
     let Some(obj) = value.as_object() else {
         log::warn!("tui.json root is not a JSON object; using defaults");
-        notices.push("tui.json 형식이 올바르지 않아 기본값을 사용합니다.".to_string());
+        notices.push("tui.json has an invalid format; using defaults.".to_string());
         return TuiConfigLoadResult {
             config: TuiConfig::default(),
             notices,
@@ -278,9 +278,7 @@ fn write_tui_json_value(data_dir: &Path, value: &Value) -> Result<(), SessionErr
 
 fn push_invalid_field_notice(notices: &mut Vec<String>, key: &str) {
     log::warn!("tui.json key '{key}' is invalid; using default");
-    notices.push(format!(
-        "tui.json의 '{key}' 값이 올바르지 않아 기본값을 사용합니다."
-    ));
+    notices.push(format!("Invalid '{key}' value in tui.json; using default."));
 }
 
 fn parse_optional_path(

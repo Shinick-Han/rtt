@@ -78,7 +78,7 @@ where
                         summary
                     );
                     ui_sink.send(UiUpdate::Notice(format!(
-                        "내부 오류 ({thread_name}): {summary}"
+                        "Internal error ({thread_name}): {summary}"
                     )));
                     ThreadExit::Panicked(summary)
                 }

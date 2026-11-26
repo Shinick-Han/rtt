@@ -44,7 +44,7 @@ pub fn load_usage(data_dir: &Path) -> UsageLoadResult {
             log::warn!("failed to read usage.json: {err}");
             return UsageLoadResult {
                 days: BTreeMap::new(),
-                notices: vec![format!("usage.json 읽기 실패로 0부터 시작합니다: {err}")],
+                notices: vec![format!("Could not read usage.json; starting from 0: {err}")],
             };
         }
     };
@@ -55,7 +55,7 @@ pub fn load_usage(data_dir: &Path) -> UsageLoadResult {
             log::warn!("usage.json parse error: {err}");
             return UsageLoadResult {
                 days: BTreeMap::new(),
-                notices: vec![format!("usage.json 손상으로 0부터 시작합니다: {err}")],
+                notices: vec![format!("usage.json is corrupted; starting from 0: {err}")],
             };
         }
     };
@@ -64,7 +64,7 @@ pub fn load_usage(data_dir: &Path) -> UsageLoadResult {
         log::warn!("usage.json root is not a JSON object");
         return UsageLoadResult {
             days: BTreeMap::new(),
-            notices: vec!["usage.json 형식이 올바르지 않아 0부터 시작합니다.".to_string()],
+            notices: vec!["usage.json has an invalid format; starting from 0.".to_string()],
         };
     };
 
@@ -82,7 +82,7 @@ pub fn load_usage(data_dir: &Path) -> UsageLoadResult {
     if bad_entries > 0 {
         log::warn!("skipped {bad_entries} invalid entries in usage.json");
         notices.push(format!(
-            "usage.json에서 올바르지 않은 항목 {bad_entries}개를 건너뛰었습니다."
+            "Skipped {bad_entries} invalid entries in usage.json."
         ));
     }
 

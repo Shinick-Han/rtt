@@ -153,7 +153,7 @@ fn s_t2_set_caption_locale_requests_installed_and_rejects_uninstalled_with_error
     assert_eq!(
         err_updates,
         vec![SessionUpdate::Error(format!(
-            "{} 음성 언어팩이 이 PC에 없습니다",
+            "{} speech language pack is not installed on this PC",
             CaptionLocale::JaJp.label()
         ))]
     );

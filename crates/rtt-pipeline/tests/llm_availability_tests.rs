@@ -189,7 +189,10 @@ fn e_t2_missing_key_notices_and_reply_failures_are_provider_neutral() {
     let notices = ui.notices();
     assert_eq!(
         notices,
-        vec!["API 키가 없습니다. 설정 탭에서 키를 넣으면 번역과 답변 추천을 씁니다. 지금은 받아 적기만 합니다.".to_string()]
+        vec![
+            "No API key. Add one in the Settings tab to turn on translation and reply suggestions. Transcription only for now."
+                .to_string()
+        ]
     );
     assert!(notices.iter().all(|n| !n.contains("OPENAI_API_KEY")));
 

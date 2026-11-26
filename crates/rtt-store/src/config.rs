@@ -39,9 +39,7 @@ pub fn load_config(data_dir: &Path) -> ConfigLoadResult {
             log::warn!("failed to read config.json: {err}");
             ConfigLoadResult {
                 config: Config::default(),
-                notices: vec![format!(
-                    "config.json 읽기 실패로 기본값을 사용합니다: {err}"
-                )],
+                notices: vec![format!("Could not read config.json; using defaults: {err}")],
             }
         }
     }
@@ -59,7 +57,7 @@ pub fn parse_config_str(raw: &str) -> ConfigLoadResult {
         Err(err) => {
             log::warn!("config.json parse error: {err}");
             notices.push(format!(
-                "config.json 파싱 실패로 기본값을 사용합니다: {err}"
+                "Could not parse config.json; using defaults: {err}"
             ));
             return ConfigLoadResult {
                 config: Config::default(),
@@ -70,7 +68,7 @@ pub fn parse_config_str(raw: &str) -> ConfigLoadResult {
 
     let Some(obj) = value.as_object() else {
         log::warn!("config.json root is not a JSON object");
-        notices.push("config.json 루트가 JSON 객체가 아니어서 기본값을 사용합니다.".to_string());
+        notices.push("config.json root is not a JSON object; using defaults.".to_string());
         return ConfigLoadResult {
             config: Config::default(),
             notices,
@@ -84,7 +82,7 @@ pub fn parse_config_str(raw: &str) -> ConfigLoadResult {
         if let Some(provider) = val.as_str().and_then(Provider::from_code) {
             cfg.provider = provider;
         } else {
-            push_field_notice(&mut notices, "provider", "지원 공급자 코드");
+            push_field_notice(&mut notices, "provider", "a supported provider code");
         }
     } else if let Some(openai_default) = Provider::OpenAi.base_url() {
         if cfg.api_base.trim_end_matches('/') != openai_default {
@@ -258,7 +256,7 @@ pub fn update_config_keys(data_dir: &Path, updates: &[(&str, Value)]) -> Result<
 fn push_field_notice(notices: &mut Vec<String>, key: &str, expected: &str) {
     log::warn!("config.json key '{key}' has invalid value (expected {expected}); using default");
     notices.push(format!(
-        "config.json의 '{key}' 값이 올바르지 않아 기본값을 사용합니다({expected} 필요)."
+        "Invalid '{key}' value in config.json (expected {expected}); using default."
     ));
 }
 
@@ -272,7 +270,7 @@ fn parse_string(
         if let Some(s) = val.as_str() {
             *target = s.to_string();
         } else {
-            push_field_notice(notices, key, "문자열");
+            push_field_notice(notices, key, "a string");
         }
     }
 }
@@ -291,7 +289,7 @@ fn parse_non_empty_string(
                 return;
             }
         }
-        push_field_notice(notices, key, "비어 있지 않은 문자열");
+        push_field_notice(notices, key, "a non-empty string");
     }
 }
 
@@ -300,7 +298,7 @@ fn parse_bool(obj: &Map<String, Value>, key: &str, target: &mut bool, notices: &
         if let Some(b) = val.as_bool() {
             *target = b;
         } else {
-            push_field_notice(notices, key, "불리언");
+            push_field_notice(notices, key, "a boolean");
         }
     }
 }
@@ -310,7 +308,7 @@ fn parse_u64(obj: &Map<String, Value>, key: &str, target: &mut u64, notices: &mu
         if let Some(n) = val.as_u64() {
             *target = n;
         } else {
-            push_field_notice(notices, key, "0 이상의 정수");
+            push_field_notice(notices, key, "an integer ≥ 0");
         }
     }
 }
@@ -320,7 +318,7 @@ fn parse_u32(obj: &Map<String, Value>, key: &str, target: &mut u32, notices: &mu
         if let Some(n) = val.as_u64().and_then(|v| u32::try_from(v).ok()) {
             *target = n;
         } else {
-            push_field_notice(notices, key, "0 이상의 32비트 정수");
+            push_field_notice(notices, key, "a 32-bit integer ≥ 0");
         }
     }
 }
@@ -330,7 +328,7 @@ fn parse_usize(obj: &Map<String, Value>, key: &str, target: &mut usize, notices:
         if let Some(n) = val.as_u64().and_then(|v| usize::try_from(v).ok()) {
             *target = n;
         } else {
-            push_field_notice(notices, key, "0 이상의 정수");
+            push_field_notice(notices, key, "an integer ≥ 0");
         }
     }
 }
@@ -347,7 +345,7 @@ fn parse_optional_non_negative_f64(
         } else if let Some(n) = val.as_f64().filter(|n| n.is_finite() && *n >= 0.0) {
             *target = Some(n);
         } else {
-            push_field_notice(notices, key, "0 이상의 숫자 또는 null");
+            push_field_notice(notices, key, "a number ≥ 0 or null");
         }
     }
 }
@@ -362,7 +360,7 @@ fn parse_extra_map(
         if let Some(map) = val.as_object() {
             *target = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         } else {
-            push_field_notice(notices, key, "JSON 객체");
+            push_field_notice(notices, key, "a JSON object");
         }
     }
 }
@@ -372,7 +370,7 @@ fn parse_prices(obj: &Map<String, Value>, target: &mut PriceTable, notices: &mut
         return;
     };
     let Some(map) = val.as_object() else {
-        push_field_notice(notices, "prices", "모델별 단가 객체");
+        push_field_notice(notices, "prices", "an object of per-model prices");
         return;
     };
 
@@ -392,7 +390,7 @@ fn parse_prices(obj: &Map<String, Value>, target: &mut PriceTable, notices: &mut
             _ => {
                 log::warn!("config.json prices entry for model '{model}' is invalid; skipped");
                 notices.push(format!(
-                    "config.json의 'prices.{model}' 단가 형식이 올바르지 않아 무시합니다."
+                    "Invalid 'prices.{model}' price format in config.json; ignored."
                 ));
             }
         }

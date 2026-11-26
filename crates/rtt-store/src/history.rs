@@ -106,7 +106,7 @@ pub fn load_recent_history(data_dir: &Path, limit: usize) -> HistoryLoadResult {
             log::warn!("failed to read history directory: {err}");
             return HistoryLoadResult {
                 entries: Vec::new(),
-                notices: vec![format!("기록 폴더 읽기 실패: {err}")],
+                notices: vec![format!("Could not read history folder: {err}")],
             };
         }
     };
@@ -139,7 +139,7 @@ pub fn load_recent_history(data_dir: &Path, limit: usize) -> HistoryLoadResult {
             Err(err) => {
                 log::warn!("failed to read history file {}: {err}", path.display());
                 if notices.is_empty() {
-                    notices.push(format!("일부 기록 파일을 읽지 못했습니다: {err}"));
+                    notices.push(format!("Could not read some history files: {err}"));
                 }
             }
         }
@@ -147,9 +147,7 @@ pub fn load_recent_history(data_dir: &Path, limit: usize) -> HistoryLoadResult {
 
     if skipped_lines > 0 {
         log::warn!("skipped {skipped_lines} malformed history JSONL lines");
-        notices.push(format!(
-            "손상된 기록 줄 {skipped_lines}개를 건너뛰었습니다."
-        ));
+        notices.push(format!("Skipped {skipped_lines} corrupted history lines."));
     }
 
     // Reassemble chronologically (oldest first), then keep the last `limit`.

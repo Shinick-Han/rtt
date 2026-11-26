@@ -689,7 +689,7 @@ impl SessionStore {
                 log::warn!("failed to read sessions_dir (kind={:?})", err.kind());
                 return ScanResult {
                     summaries: Vec::new(),
-                    notice: Some("세션 폴더를 읽지 못했습니다.".to_string()),
+                    notice: Some("Could not read the sessions folder.".to_string()),
                     corrupt_manifests: 0,
                     corrupt_transcript_lines: 0,
                     recovered_parts: 0,
@@ -859,7 +859,7 @@ impl SessionStore {
                 corrupt_transcript_lines
             );
             Some(format!(
-                "손상된 세션 정보({corrupt_manifests}건) 또는 전사 줄({corrupt_transcript_lines}줄)을 건너뛰었습니다."
+                "Skipped {corrupt_manifests} corrupted session manifests or {corrupt_transcript_lines} corrupted transcript lines."
             ))
         } else {
             None
@@ -973,9 +973,9 @@ pub fn format_transcript_txt(manifest: &SessionManifest, lines: &[TranscriptLine
         let mins = (total_secs % 3_600) / 60;
         let secs = total_secs % 60;
         let speaker_prefix = match line.speaker {
-            Some(Speaker::Them) => "상대: ",
-            Some(Speaker::Me) => "나: ",
-            Some(Speaker::Unknown) => "미확인: ",
+            Some(Speaker::Them) => "Them: ",
+            Some(Speaker::Me) => "Me: ",
+            Some(Speaker::Unknown) => "Unknown: ",
             None => "",
         };
         let _ = writeln!(

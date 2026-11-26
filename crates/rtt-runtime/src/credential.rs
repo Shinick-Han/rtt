@@ -75,7 +75,7 @@ fn load_target(target: &str) -> Result<Option<StoredKey>, KeyStoreError> {
             return Ok(None);
         }
         return Err(KeyStoreError(format!(
-            "Windows 자격 증명 읽기 실패 ({})",
+            "Could not read Windows credential ({})",
             err.code()
         )));
     }
@@ -91,22 +91,20 @@ fn load_target(target: &str) -> Result<Option<StoredKey>, KeyStoreError> {
 
     if cred.UserName.is_null() {
         return Err(KeyStoreError(
-            "저장된 자격 증명에 공급자 정보가 없습니다.".to_string(),
+            "Saved credential is missing provider information.".to_string(),
         ));
     }
     // SAFETY: `cred.UserName` is a non-null, null-terminated UTF-16 string owned by the
     // `CREDENTIALW` buffer managed by `guard`.
     let user_name = unsafe { cred.UserName.to_string() }.map_err(|_| {
-        KeyStoreError("저장된 자격 증명의 공급자 정보를 읽을 수 없습니다.".to_string())
+        KeyStoreError("Could not read provider information from saved credential.".to_string())
     })?;
     let provider = Provider::from_code(&user_name).ok_or_else(|| {
-        KeyStoreError("저장된 자격 증명의 공급자 코드가 올바르지 않습니다.".to_string())
+        KeyStoreError("Saved credential has an invalid provider code.".to_string())
     })?;
 
     if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
-        return Err(KeyStoreError(
-            "저장된 자격 증명이 비어 있습니다.".to_string(),
-        ));
+        return Err(KeyStoreError("Saved credential is empty.".to_string()));
     }
     // SAFETY: `cred.CredentialBlob` is non-null and `cred.CredentialBlobSize` is the exact
     // byte length allocated by `CredReadW` inside the buffer managed by `guard`.
@@ -114,9 +112,9 @@ fn load_target(target: &str) -> Result<Option<StoredKey>, KeyStoreError> {
         std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize)
     };
     let raw_key = std::str::from_utf8(blob)
-        .map_err(|_| KeyStoreError("저장된 자격 증명 형식이 올바르지 않습니다.".to_string()))?;
+        .map_err(|_| KeyStoreError("Saved credential has an invalid format.".to_string()))?;
     let key = ApiKey::new(raw_key)
-        .ok_or_else(|| KeyStoreError("저장된 자격 증명이 비어 있습니다.".to_string()))?;
+        .ok_or_else(|| KeyStoreError("Saved credential is empty.".to_string()))?;
 
     Ok(Some(StoredKey { provider, key }))
 }
@@ -125,8 +123,8 @@ fn save_target(target: &str, stored: &StoredKey) -> Result<(), KeyStoreError> {
     let mut target_w = encode_wide(target);
     let mut user_w = encode_wide(stored.provider.code());
     let mut blob = stored.key.expose().as_bytes().to_vec();
-    let blob_len = u32::try_from(blob.len())
-        .map_err(|_| KeyStoreError("API 키 길이가 너무 깁니다.".to_string()))?;
+    let blob_len =
+        u32::try_from(blob.len()).map_err(|_| KeyStoreError("API key is too long.".to_string()))?;
 
     let cred = CREDENTIALW {
         Type: CRED_TYPE_GENERIC,
@@ -143,7 +141,12 @@ fn save_target(target: &str, stored: &StoredKey) -> Result<(), KeyStoreError> {
     let write_res = unsafe { CredWriteW(&cred, 0) };
     blob.fill(0);
 
-    write_res.map_err(|err| KeyStoreError(format!("Windows 자격 증명 저장 실패 ({})", err.code())))
+    write_res.map_err(|err| {
+        KeyStoreError(format!(
+            "Could not save Windows credential ({})",
+            err.code()
+        ))
+    })
 }
 
 fn delete_target(target: &str) -> Result<(), KeyStoreError> {
@@ -155,7 +158,7 @@ fn delete_target(target: &str) -> Result<(), KeyStoreError> {
         Ok(()) => Ok(()),
         Err(err) if err.code() == ERROR_NOT_FOUND.to_hresult() => Ok(()),
         Err(err) => Err(KeyStoreError(format!(
-            "Windows 자격 증명 삭제 실패 ({})",
+            "Could not delete Windows credential ({})",
             err.code()
         ))),
     }
