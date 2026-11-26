@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rtt_core::{Config, EntryState, Price, Provider, SentenceId, Timestamp};
 use rtt_store::{
     format_rfc3339_millis, load_config, load_recent_history, load_usage, parse_rfc3339_timestamp,
-    prune_history, round_usd_6, save_day_cost, DataStore, HISTORY_ID_BASE,
+    prune_history, round_usd_6, save_day_cost, update_config_keys, DataStore, HISTORY_ID_BASE,
 };
 use time::UtcOffset;
 
@@ -133,6 +133,137 @@ fn k3_legacy_config_with_non_default_api_base_loads_as_custom_provider() {
         loaded_explicit.config.effective_api_base(),
         "https://api.groq.com/openai/v1"
     );
+}
+
+#[test]
+fn f_t1_update_config_keys_preserves_unknown_rejects_corrupt_creates_missing_and_merges_prices() {
+    // 1. Creates missing file cleanly with F-2 keys and no API key value.
+    let dir_new = TempDir::new("cfg-update-new");
+    let cfg_path = dir_new.path().join("config.json");
+    assert!(!cfg_path.exists());
+
+    update_config_keys(
+        dir_new.path(),
+        &[
+            ("provider", serde_json::json!("openrouter")),
+            ("translate_model", serde_json::json!("openai/gpt-5.4-mini")),
+            (
+                "translate_extra",
+                serde_json::json!({"reasoning_effort": "none"}),
+            ),
+            ("reply_model", serde_json::json!("openai/gpt-5.4-mini")),
+            (
+                "reply_extra",
+                serde_json::json!({"reasoning_effort": "none"}),
+            ),
+            (
+                "prices.openai/gpt-5.4-mini",
+                serde_json::json!({"input": 0.75, "cached_input": 0.075, "output": 4.5}),
+            ),
+        ],
+    )
+    .expect("create new config.json");
+
+    assert!(cfg_path.exists());
+    let loaded = load_config(dir_new.path());
+    assert!(loaded.notices.is_empty());
+    assert_eq!(loaded.config.provider, Provider::OpenRouter);
+    assert_eq!(loaded.config.translate_model, "openai/gpt-5.4-mini");
+    assert_eq!(
+        loaded.config.prices.get("openai/gpt-5.4-mini"),
+        Some(&Price {
+            input: 0.75,
+            cached_input: 0.075,
+            output: 4.5,
+        })
+    );
+    let raw_new = fs::read_to_string(&cfg_path).expect("read created config");
+    assert!(!raw_new.contains("sk-"));
+    assert!(!raw_new.contains("api_key"));
+
+    // 2. Preserves unknown keys and existing prices entries when merging.
+    let dir_preserve = TempDir::new("cfg-update-preserve");
+    fs::write(
+        dir_preserve.path().join("config.json"),
+        r#"{
+            "custom_user_flag": "keep-me",
+            "context_pairs": 7,
+            "prices": {
+                "existing-model": {"input": 1.0, "cached_input": 0.1, "output": 2.0}
+            }
+        }"#,
+    )
+    .expect("write initial config");
+
+    update_config_keys(
+        dir_preserve.path(),
+        &[
+            ("provider", serde_json::json!("groq")),
+            ("translate_model", serde_json::json!("llama-3.1-8b-instant")),
+            (
+                "prices.new-model",
+                serde_json::json!({"input": 0.5, "cached_input": 0.5, "output": 1.5}),
+            ),
+        ],
+    )
+    .expect("merge updates");
+
+    let merged_val: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(dir_preserve.path().join("config.json")).expect("read merged"),
+    )
+    .expect("valid json");
+    assert_eq!(merged_val["custom_user_flag"], "keep-me");
+    assert_eq!(merged_val["context_pairs"], 7);
+    assert_eq!(merged_val["provider"], "groq");
+    assert_eq!(merged_val["translate_model"], "llama-3.1-8b-instant");
+    assert_eq!(merged_val["prices"]["existing-model"]["input"], 1.0);
+    assert_eq!(merged_val["prices"]["new-model"]["output"], 1.5);
+
+    // Ensure no leftover temp files.
+    let entries: Vec<_> = fs::read_dir(dir_preserve.path())
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].file_name(), "config.json");
+
+    // 3. Rejects corrupt JSON without overwriting.
+    let dir_corrupt = TempDir::new("cfg-update-corrupt");
+    let corrupt_text = "{ broken json";
+    fs::write(dir_corrupt.path().join("config.json"), corrupt_text).expect("write corrupt");
+    assert!(update_config_keys(
+        dir_corrupt.path(),
+        &[("provider", serde_json::json!("openai"))]
+    )
+    .is_err());
+    assert_eq!(
+        fs::read_to_string(dir_corrupt.path().join("config.json")).expect("read corrupt"),
+        corrupt_text
+    );
+
+    // 4. Rejects non-object JSON root without overwriting.
+    let dir_array = TempDir::new("cfg-update-array");
+    fs::write(dir_array.path().join("config.json"), "[1, 2, 3]").expect("write array");
+    assert!(update_config_keys(
+        dir_array.path(),
+        &[("provider", serde_json::json!("openai"))]
+    )
+    .is_err());
+    assert_eq!(
+        fs::read_to_string(dir_array.path().join("config.json")).expect("read array"),
+        "[1, 2, 3]"
+    );
+
+    // 5. F-3: Invalid provider value in config.json falls back to OpenAi with notice.
+    let dir_bad_prov = TempDir::new("cfg-bad-provider");
+    fs::write(
+        dir_bad_prov.path().join("config.json"),
+        r#"{"provider": "unknown-vendor"}"#,
+    )
+    .expect("write invalid provider");
+    let loaded_bad = load_config(dir_bad_prov.path());
+    assert_eq!(loaded_bad.config.provider, Provider::OpenAi);
+    assert_eq!(loaded_bad.notices.len(), 1);
 }
 
 #[test]

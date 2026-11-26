@@ -1,12 +1,17 @@
 //! Resilient configuration loader for `config.json` (implementation plan section 6.7).
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rtt_core::{Config, Price, PriceTable, Provider};
 use serde_json::{Map, Value};
+
+use crate::StoreError;
+
+static CONFIG_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Result of loading `config.json`.
 #[derive(Debug, Clone, PartialEq)]
@@ -164,6 +169,90 @@ pub fn parse_config_str(raw: &str) -> ConfigLoadResult {
         config: cfg,
         notices,
     }
+}
+
+/// Atomically updates top-level keys (or `prices.<model>` nested keys) inside
+/// `<data_dir>/config.json` while preserving all unknown keys (4.3 F-1, F-2).
+///
+/// - Creates `config.json` (and `data_dir`) if it does not exist.
+/// - Refuses to overwrite and returns an error if an existing `config.json` is malformed JSON
+///   or not a JSON object.
+/// - Writes to a temporary file, calls `sync_all`, and atomically renames into place.
+pub fn update_config_keys(data_dir: &Path, updates: &[(&str, Value)]) -> Result<(), StoreError> {
+    let final_path = data_dir.join("config.json");
+
+    let mut map = match fs::read_to_string(&final_path) {
+        Ok(raw) => match serde_json::from_str::<Value>(&raw)? {
+            Value::Object(obj) => obj,
+            _ => {
+                return Err(StoreError::Io {
+                    path: final_path,
+                    source: io::Error::new(
+                        ErrorKind::InvalidData,
+                        "config.json root must be a JSON object",
+                    ),
+                });
+            }
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => Map::new(),
+        Err(source) => {
+            return Err(StoreError::Io {
+                path: final_path,
+                source,
+            });
+        }
+    };
+
+    for (key, value) in updates {
+        if let Some(model) = key.strip_prefix("prices.") {
+            let prices_entry = map
+                .entry("prices".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !prices_entry.is_object() {
+                *prices_entry = Value::Object(Map::new());
+            }
+            if let Some(prices_map) = prices_entry.as_object_mut() {
+                prices_map.insert(model.to_string(), value.clone());
+            }
+        } else {
+            map.insert((*key).to_string(), value.clone());
+        }
+    }
+
+    fs::create_dir_all(data_dir).map_err(|source| StoreError::Io {
+        path: data_dir.to_path_buf(),
+        source,
+    })?;
+
+    let serialized = serde_json::to_string_pretty(&Value::Object(map))?;
+    let seq = CONFIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = data_dir.join(format!("config.json.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(serialized.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(source) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StoreError::Io {
+            path: tmp_path,
+            source,
+        });
+    }
+
+    if let Err(source) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StoreError::Io {
+            path: final_path,
+            source,
+        });
+    }
+
+    Ok(())
 }
 
 fn push_field_notice(notices: &mut Vec<String>, key: &str, expected: &str) {

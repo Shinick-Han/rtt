@@ -17,7 +17,7 @@ use thiserror::Error;
 use time::format_description::well_known::Rfc3339;
 use time::{Date, OffsetDateTime};
 
-pub use config::{load_config, parse_config_str, ConfigLoadResult};
+pub use config::{load_config, parse_config_str, update_config_keys, ConfigLoadResult};
 pub use history::{
     append_history, load_recent_history, prune_history, HistoryLoadResult, HistoryRecord,
     HISTORY_ID_BASE,
