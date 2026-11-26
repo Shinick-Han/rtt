@@ -14,7 +14,8 @@ pub mod speaker;
 pub use cost::CostMeter;
 pub use engine::{
     PipelineAction, PipelineEngine, PipelineInput, TranslateKind, TranslationSwitch,
-    DEFAULT_HISTORY_LOAD_LIMIT, DEFAULT_MAX_RETAINED_SENTENCES, NO_CAPTIONS_MESSAGE,
+    DEFAULT_HISTORY_LOAD_LIMIT, DEFAULT_MAX_RETAINED_SENTENCES, MISSING_KEY_NOTICE,
+    MISSING_KEY_REPLY_MESSAGE, NO_CAPTIONS_MESSAGE,
 };
 pub use runtime::{
     spawn_pipeline, spawn_pipeline_gated, spawn_pipeline_with_speaker, InlineSpawner,

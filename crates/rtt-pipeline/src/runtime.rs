@@ -400,6 +400,7 @@ pub fn spawn_pipeline_with_speaker(
         deps.llm_available.available(),
         deps.startup_notices,
     )
+    .with_llm_available(deps.llm_available)
     .with_history_load_limit(deps.history_load_limit)
     .with_translation_switch(translation_switch)
     .with_languages(deps.languages);
@@ -496,6 +497,7 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
             deps.llm_available.available(),
             deps.startup_notices,
         )
+        .with_llm_available(deps.llm_available)
         .with_history_load_limit(deps.history_load_limit)
         .with_translation_switch(translation_switch)
         .with_languages(deps.languages);
