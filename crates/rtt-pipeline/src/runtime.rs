@@ -7,8 +7,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rtt_core::{
-    CaptionEvent, CaptionSink, Clock, Config, FixedLanguages, LanguageSettings, LanguageView,
-    ReplySuggester, StopToken, SystemClock, Translator, UiCommand, UiCommandSink, UiSink,
+    CaptionEvent, CaptionSink, Clock, Config, FixedAvailability, FixedLanguages, LanguageSettings,
+    LanguageView, LlmAvailability, ReplySuggester, StopToken, SystemClock, Translator, UiCommand,
+    UiCommandSink, UiSink,
 };
 use rtt_store::{local_utc_offset, DataStore, UtcOffset};
 
@@ -222,8 +223,8 @@ pub struct PipelineDeps {
     pub utc_offset: UtcOffset,
     /// Cooperative shutdown token shared with the host application.
     pub stop: StopToken,
-    /// Whether `OPENAI_API_KEY` is present at startup (P11).
-    pub has_api_key: bool,
+    /// Dynamic LLM key availability checked before dispatching requests (`onboard-plan` 3.4).
+    pub llm_available: Arc<dyn LlmAvailability>,
     /// Notices collected before pipeline start (e.g., from `load_config`).
     pub startup_notices: Vec<String>,
     /// Number of recent history entries pushed via `UiUpdate::HistoryLoaded` (T4.6).
@@ -234,7 +235,7 @@ pub struct PipelineDeps {
 
 impl PipelineDeps {
     /// Builds [`PipelineDeps`] with production defaults (`SystemClock`, local UTC offset,
-    /// `has_api_key = true`, `history_load_limit = 300`, English -> Korean languages).
+    /// `llm_available = FixedAvailability(true)`, `history_load_limit = 300`, English -> Korean languages).
     #[must_use]
     pub fn production(
         config: Config,
@@ -254,17 +255,17 @@ impl PipelineDeps {
             clock: Arc::new(SystemClock),
             utc_offset,
             stop,
-            has_api_key: true,
+            llm_available: Arc::new(FixedAvailability(true)),
             startup_notices: Vec::new(),
             history_load_limit: DEFAULT_HISTORY_LOAD_LIMIT,
             languages: Arc::new(FixedLanguages(LanguageSettings::default())),
         }
     }
 
-    /// Convenience helper using system clock and local UTC offset with `has_api_key` flag.
+    /// Overrides the [`LlmAvailability`] probe used by the pipeline.
     #[must_use]
-    pub fn with_api_key_state(mut self, has_api_key: bool) -> Self {
-        self.has_api_key = has_api_key;
+    pub fn with_llm_available(mut self, llm_available: Arc<dyn LlmAvailability>) -> Self {
+        self.llm_available = llm_available;
         self
     }
 
@@ -396,7 +397,7 @@ pub fn spawn_pipeline_with_speaker(
         deps.ui,
         deps.store,
         deps.utc_offset,
-        deps.has_api_key,
+        deps.llm_available.available(),
         deps.startup_notices,
     )
     .with_history_load_limit(deps.history_load_limit)
@@ -492,7 +493,7 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
             deps.ui,
             deps.store,
             deps.utc_offset,
-            deps.has_api_key,
+            deps.llm_available.available(),
             deps.startup_notices,
         )
         .with_history_load_limit(deps.history_load_limit)

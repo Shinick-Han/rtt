@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rtt_core::{Config, EntryState, Price, SentenceId, Timestamp};
+use rtt_core::{Config, EntryState, Price, Provider, SentenceId, Timestamp};
 use rtt_store::{
     format_rfc3339_millis, load_config, load_recent_history, load_usage, parse_rfc3339_timestamp,
     prune_history, round_usd_6, save_day_cost, DataStore, HISTORY_ID_BASE,
@@ -89,6 +89,50 @@ fn config_ignores_unknown_keys_and_falls_back_per_invalid_field() {
     assert_eq!(loaded.config.prices.get("broken-model"), None);
     // 3 invalid items: context_pairs, poll_interval_ms, prices.broken-model
     assert_eq!(loaded.notices.len(), 3);
+}
+
+#[test]
+fn k3_legacy_config_with_non_default_api_base_loads_as_custom_provider() {
+    let dir = TempDir::new("cfg-legacy-api-base");
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"api_base": "https://proxy.example.com/v1"}"#,
+    )
+    .expect("write legacy config");
+
+    let loaded = load_config(dir.path());
+    assert!(loaded.notices.is_empty());
+    assert_eq!(loaded.config.provider, Provider::Custom);
+    assert_eq!(
+        loaded.config.effective_api_base(),
+        "https://proxy.example.com/v1"
+    );
+
+    // Default OpenAI api_base without explicit provider remains Provider::OpenAi.
+    let dir_default = TempDir::new("cfg-legacy-openai-base");
+    fs::write(
+        dir_default.path().join("config.json"),
+        r#"{"api_base": "https://api.openai.com/v1"}"#,
+    )
+    .expect("write default base config");
+    let loaded_default = load_config(dir_default.path());
+    assert!(loaded_default.notices.is_empty());
+    assert_eq!(loaded_default.config.provider, Provider::OpenAi);
+
+    // Explicit provider takes precedence and invalid provider emits a notice.
+    let dir_explicit = TempDir::new("cfg-explicit-provider");
+    fs::write(
+        dir_explicit.path().join("config.json"),
+        r#"{"provider": "groq", "api_base": "https://proxy.example.com/v1"}"#,
+    )
+    .expect("write explicit provider");
+    let loaded_explicit = load_config(dir_explicit.path());
+    assert!(loaded_explicit.notices.is_empty());
+    assert_eq!(loaded_explicit.config.provider, Provider::Groq);
+    assert_eq!(
+        loaded_explicit.config.effective_api_base(),
+        "https://api.groq.com/openai/v1"
+    );
 }
 
 #[test]

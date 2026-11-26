@@ -3,13 +3,14 @@
 //! RTT terminal executable (`rtt`).
 
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use log::LevelFilter;
 use rtt_captions::LiveCaptionsSource;
 use rtt_llm::KeySource;
 use rtt_runtime::logging::init_file_logger;
-use rtt_runtime::resolve_data_dir;
 use rtt_runtime::single_instance::{InstanceAcquire, SingleInstanceGuard};
+use rtt_runtime::{resolve_data_dir, CredentialKeyStore, APP_VERSION};
 use rtt_tui::{is_stdout_terminal, parse_cli_args, resolve_theme, run_tui_app, TuiLaunchConfig};
 
 /// Error line written to stderr when another RTT instance holds the single-instance lock.
@@ -26,6 +27,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if cli.version {
+        println!("rtt {APP_VERSION}");
+        return ExitCode::SUCCESS;
+    }
 
     if !is_stdout_terminal() {
         eprintln!("{NOT_A_TERMINAL_MESSAGE}");
@@ -75,6 +81,7 @@ fn main() -> ExitCode {
 
     match run_tui_app(
         &data_dir,
+        Arc::new(CredentialKeyStore),
         KeySource::System,
         launch,
         |config, clock, mic_switch, locale_switch| {

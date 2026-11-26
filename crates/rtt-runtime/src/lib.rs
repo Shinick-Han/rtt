@@ -4,6 +4,7 @@
 //! thread panic supervision, and startup wiring for `rtt`.
 
 pub mod assembly;
+pub mod credential;
 pub mod gate;
 pub mod logging;
 pub mod panic_guard;
@@ -11,7 +12,11 @@ pub mod runtime;
 pub mod single_instance;
 pub mod startup;
 
+pub use credential::CredentialKeyStore;
 pub use gate::{SharedEngineGate, CAPTION_GATE_DEBOUNCE};
+
+/// Workspace package version displayed in the Settings tab and `--version` output (`onboard-plan` 3.4).
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 use std::path::PathBuf;
 

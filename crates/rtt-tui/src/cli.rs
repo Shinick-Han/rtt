@@ -31,9 +31,11 @@ pub struct CliArgs {
     pub from: Option<CaptionLocale>,
     /// Optional audio file path to open immediately in the player (`play <file>`).
     pub play_file: Option<PathBuf>,
+    /// Whether `--version` was requested (`onboard-plan` B-2, U-6).
+    pub version: bool,
 }
 
-const USAGE: &str = "사용법: rtt [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <태그>] [--to <코드>] [play <파일>]";
+const USAGE: &str = "사용법: rtt [--version] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <태그>] [--to <코드>] [play <파일>]";
 
 /// Parses `rtt` command-line arguments (excluding `argv[0]`).
 pub fn parse_cli_args<I, S>(args: I) -> Result<CliArgs, String>
@@ -46,7 +48,9 @@ where
 
     while let Some(arg) = it.next() {
         let s = arg.as_ref();
-        if s == "--theme" {
+        if s == "--version" {
+            out.version = true;
+        } else if s == "--theme" {
             let Some(val) = it.next() else {
                 return Err("--theme 값이 필요합니다 (허용: auto, dark, light, plain)".to_string());
             };
@@ -175,6 +179,7 @@ mod tests {
                 to: None,
                 from: None,
                 play_file: Some(PathBuf::from("C:\\audio\\회의 녹음.flac")),
+                version: false,
             })
         );
 
@@ -188,8 +193,11 @@ mod tests {
                 to: None,
                 from: None,
                 play_file: Some(PathBuf::from("sample.wav")),
+                version: false,
             })
         );
+
+        assert_eq!(parse_cli_args(["--version"]).map(|c| c.version), Ok(true));
 
         assert_eq!(
             parse_cli_args(["--mode", "translate"]).map(|c| c.mode),

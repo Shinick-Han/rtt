@@ -29,9 +29,10 @@ pub use render::{
 };
 pub use runner::{
     prepare_tui_session, prepare_tui_session_with_deps, prepare_tui_session_with_overrides,
-    run_tui_app, run_tui_loop, run_tui_loop_with_backend, ActivityMeterFactory, NoopSessionBackend,
-    PreparedTuiSession, SessionTickScheduler, TuiError, TuiLaunchConfig, TuiOptions,
-    TuiSessionDeps, TuiSessionOverrides, TuiSink, SESSION_TICK_INTERVAL,
+    run_tui_app, run_tui_loop, run_tui_loop_with_backend, run_tui_loop_with_backends,
+    ActivityMeterFactory, NoopSessionBackend, NoopSettingsBackend, PreparedTuiSession,
+    SessionTickScheduler, TuiError, TuiLaunchConfig, TuiOptions, TuiSessionDeps,
+    TuiSessionOverrides, TuiSink, SESSION_TICK_INTERVAL,
 };
 pub use state::{
     format_duration_compact, format_elapsed_hms, format_level_meter, format_session_datetime,

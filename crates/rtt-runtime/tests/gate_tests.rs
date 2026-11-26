@@ -141,7 +141,7 @@ fn base_assembly_cfg(
         startup_notices: Vec::new(),
         translator,
         reply_suggester: Arc::new(FakeReplySuggester::new()),
-        has_api_key: true,
+        llm_available: Arc::new(rtt_core::FixedAvailability(true)),
         clock,
         utc_offset: UtcOffset::UTC,
         session_id: Some("gate-test".to_string()),

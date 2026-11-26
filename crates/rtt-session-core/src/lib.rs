@@ -11,10 +11,12 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-pub use rtt_core::{CaptionLocale, Lang, Speaker};
+pub use rtt_core::{
+    CaptionLocale, KeyOrigin, Lang, ModelInfo, ModelPurpose, Provider, SecretText, Speaker,
+};
 
 /// Monotonically incremented contract version for `rtt-session-core`.
-pub const SESSION_CONTRACT_VERSION: u32 = 3;
+pub const SESSION_CONTRACT_VERSION: u32 = 4;
 
 // ---- Mode
 
@@ -823,6 +825,155 @@ pub trait SessionBackend {
     fn shutdown(&mut self) -> Vec<SessionUpdate>;
 }
 
+// ---- Settings (`onboard-plan` section 3.3)
+
+/// Commands sent from the UI to the settings backend.
+///
+/// Intentionally omits `Serialize`/`Deserialize`; [`fmt::Debug`] is hand-written and never
+/// prints secret key material.
+#[derive(Clone, PartialEq)]
+pub enum SettingsCommand {
+    /// Validate the key and list its models. `provider: None` uses [`Provider::detect`].
+    SubmitKey {
+        /// Secret API key pasted or entered by the user.
+        key: SecretText,
+        /// Explicit provider override, or `None` to auto-detect from prefix.
+        provider: Option<Provider>,
+        /// Custom endpoint base URL when `provider == Some(Provider::Custom)`.
+        base_url: Option<String>,
+    },
+    /// Probe `model` for `purpose` with the pending key (or the active key when none is pending).
+    Choose {
+        /// Whether this model is being selected for translation or reply suggestions.
+        purpose: ModelPurpose,
+        /// Provider model identifier to probe.
+        model: String,
+    },
+    /// Persist: `config.json`, then key store, then swap the live client. All or nothing.
+    Apply,
+    /// Drop the pending key and model choices.
+    Cancel,
+    /// Delete the stored key and fall back to `OPENAI_API_KEY` if present.
+    RemoveKey,
+    /// List models again with the active key.
+    Refresh,
+}
+
+impl fmt::Debug for SettingsCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SubmitKey {
+                key: _,
+                provider,
+                base_url,
+            } => f
+                .debug_struct("SubmitKey")
+                .field("key", &"[REDACTED]")
+                .field("provider", provider)
+                .field("base_url", base_url)
+                .finish(),
+            Self::Choose { purpose, model } => f
+                .debug_struct("Choose")
+                .field("purpose", purpose)
+                .field("model", model)
+                .finish(),
+            Self::Apply => f.write_str("Apply"),
+            Self::Cancel => f.write_str("Cancel"),
+            Self::RemoveKey => f.write_str("RemoveKey"),
+            Self::Refresh => f.write_str("Refresh"),
+        }
+    }
+}
+
+/// Asynchronous settings operation currently in progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SettingsTask {
+    /// Listing available models from the selected provider.
+    Listing,
+    /// Probing a candidate model for a specific purpose.
+    Probing(ModelPurpose),
+    /// Persisting configuration/credentials and hot-swapping the live client.
+    Applying,
+    /// Removing the stored API key.
+    Removing,
+}
+
+/// Non-secret summary of the active API key shown in the Settings tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyHint {
+    /// Provider associated with this key.
+    pub provider: Provider,
+    /// Last 4 characters of the key (or `"****"` for short keys).
+    pub last4: String,
+    /// Where the active key was loaded from.
+    pub origin: KeyOrigin,
+}
+
+/// Snapshot of active API provider, key hint, and selected models.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsStatus {
+    /// Active provider.
+    pub provider: Provider,
+    /// Effective API base URL.
+    pub base_url: String,
+    /// Active key summary, if any key is available.
+    pub key: Option<KeyHint>,
+    /// Active translation model identifier.
+    pub translate_model: String,
+    /// Active reply suggestion model identifier.
+    pub reply_model: String,
+}
+
+/// Asynchronous updates produced by [`SettingsBackend`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SettingsUpdate {
+    /// Current settings status snapshot.
+    Status(SettingsStatus),
+    /// A background settings task has started.
+    Busy(SettingsTask),
+    /// Result of `SubmitKey` or `Refresh`. `pending` is `true` when the key is not applied yet.
+    Models {
+        /// Resolved provider for this model list.
+        provider: Provider,
+        /// Last 4 characters of the key used to list models.
+        last4: String,
+        /// `true` when the listed key has not been persisted via `Apply` yet.
+        pending: bool,
+        /// Chat models usable for translation and reply suggestions.
+        chat: Vec<ModelInfo>,
+        /// Speech recognition/synthesis models (shown as a count for future multilingual phase).
+        speech: Vec<ModelInfo>,
+    },
+    /// Model probe succeeded.
+    Probed {
+        /// Purpose that was probed.
+        purpose: ModelPurpose,
+        /// Model identifier that passed the probe.
+        model: String,
+        /// End-to-end probe latency in milliseconds.
+        latency_ms: u64,
+    },
+    /// Background settings task failed; `reason` is user-facing Korean and never contains the key.
+    Failed {
+        /// Task that failed.
+        task: SettingsTask,
+        /// User-facing Korean error explanation.
+        reason: String,
+    },
+    /// Settings were persisted and applied to the live runtime.
+    Applied(SettingsStatus),
+}
+
+/// Non-blocking settings backend. Network work runs off the caller's thread.
+pub trait SettingsBackend: Send {
+    /// Enqueues a settings command without blocking.
+    fn send(&mut self, cmd: SettingsCommand);
+    /// Drains all completed updates available since the last poll.
+    fn poll(&mut self) -> Vec<SettingsUpdate>;
+    /// Returns the latest known settings status snapshot.
+    fn status(&self) -> SettingsStatus;
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1111,7 +1262,7 @@ mod tests {
 
     #[test]
     fn defaults_match_contract() {
-        assert_eq!(SESSION_CONTRACT_VERSION, 3);
+        assert_eq!(SESSION_CONTRACT_VERSION, 4);
         assert_eq!(WorkMode::default(), WorkMode::Translate);
         assert_eq!(MicMode::default(), MicMode::Off);
         assert_eq!(MicCaptionsState::default(), MicCaptionsState::Off);
@@ -1128,11 +1279,26 @@ mod tests {
     }
 
     #[test]
+    fn k2_settings_command_debug_never_prints_secret() {
+        let secret = SecretText::new("sk-ant-topsecret-9876").expect("secret");
+        let cmd = SettingsCommand::SubmitKey {
+            key: secret,
+            provider: Some(Provider::Anthropic),
+            base_url: None,
+        };
+        let dbg = format!("{cmd:?}");
+        assert!(!dbg.contains("sk-ant-topsecret-9876"));
+        assert!(!dbg.contains("9876"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
     fn traits_are_object_safe() {
         fn _assert_recorder(_: Box<dyn Recorder>) {}
         fn _assert_player(_: Box<dyn Player>) {}
         fn _assert_gate(_: Arc<dyn EngineGate>) {}
         fn _assert_backend(_: &mut dyn SessionBackend) {}
         fn _assert_activity_meter(_: Arc<dyn ActivityMeter>) {}
+        fn _assert_settings_backend(_: Box<dyn SettingsBackend>) {}
     }
 }

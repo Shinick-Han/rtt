@@ -7,6 +7,7 @@
 pub mod config;
 pub mod controller;
 pub mod media_probe;
+pub mod settings;
 pub mod storage;
 pub mod testing;
 
@@ -20,6 +21,7 @@ pub use config::{
 };
 pub use controller::{current_line_index, SessionController, SessionControllerConfig};
 pub use media_probe::{probe_audio_file, ProbedAudio};
+pub use settings::SettingsController;
 pub use storage::{
     external_paths_equal, format_session_id_base, format_transcript_txt, is_valid_session_id,
     mic_part_filename, normalize_external_path, part_filename, sort_transcript_lines,

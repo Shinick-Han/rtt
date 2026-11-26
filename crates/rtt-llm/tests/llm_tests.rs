@@ -13,8 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rtt_core::{
-    CancelToken, Config, ContextPair, Lang, LlmError, PriceTable, ReplyRequest, ReplySuggester,
-    SentenceId, TranslateRequest, Translator,
+    CancelToken, Config, ContextPair, Lang, LlmError, PriceTable, Provider, ReplyRequest,
+    ReplySuggester, SentenceId, TranslateRequest, Translator,
 };
 use rtt_llm::{
     parse_reply, reply_system_prompt, translate_system_prompt, ApiKey, ClientTimeouts, KeySource,
@@ -200,6 +200,7 @@ fn write_http_chunk(stream: &mut TcpStream, data: &[u8]) {
 
 fn test_client(base_url: &str, fake_key: &str, timeouts: ClientTimeouts) -> OpenAiClient {
     let cfg = Config {
+        provider: Provider::Custom,
         api_base: base_url.to_string(),
         ..Config::default()
     };

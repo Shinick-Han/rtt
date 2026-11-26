@@ -9,12 +9,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rtt_core::{
-    CaptionEvent, CaptionSink, CaptionSource, Clock, Config, Phase, ReplySuggester, SentenceId,
-    SentenceUpdate, StopToken, SystemClock, Timestamp, Translator, UiCommand, UiCommandSink,
-    UiSink,
+    CaptionEvent, CaptionSink, CaptionSource, Clock, Config, LlmAvailability, Phase,
+    ReplySuggester, SentenceId, SentenceUpdate, StopToken, SystemClock, Timestamp, Translator,
+    UiCommand, UiCommandSink, UiSink,
 };
-use rtt_llm::{KeySource, OpenAiClient};
+use rtt_llm::{resolve_key, KeySource, KeyStore, LlmSwitch, OpenAiClient};
 use rtt_pipeline::{spawn_pipeline_with_speaker, PipelineDeps, PipelineHandle};
+use rtt_session_core::KeyHint;
 use rtt_store::{load_config, DataStore, UtcOffset};
 
 use crate::gate::{GateAction, SharedEngineGate, CAPTION_GATE_DEBOUNCE};
@@ -28,12 +29,12 @@ pub struct AssemblyConfig {
     pub config: Config,
     /// Startup notices (e.g. invalid `config.json` fields) delivered once on pipeline start.
     pub startup_notices: Vec<String>,
-    /// Translation service (`OpenAiClient` in production or fake in tests).
+    /// Translation service (`LlmSwitch` in production or fake in tests).
     pub translator: Arc<dyn Translator>,
-    /// Reply suggestion service (`OpenAiClient` in production or fake in tests).
+    /// Reply suggestion service (`LlmSwitch` in production or fake in tests).
     pub reply_suggester: Arc<dyn ReplySuggester>,
-    /// Whether an API key is configured (`false` disables LLM calls and emits a notice).
-    pub has_api_key: bool,
+    /// Dynamic LLM key availability probe (`LlmSwitch` in production or `FixedAvailability` in tests).
+    pub llm_available: Arc<dyn LlmAvailability>,
     /// Clock injected into `rtt-pipeline`.
     pub clock: Arc<dyn Clock>,
     /// Local UTC offset used for daily usage/history partitioning.
@@ -42,31 +43,67 @@ pub struct AssemblyConfig {
     pub session_id: Option<String>,
 }
 
-/// Loads `config.json` from `data_dir`, builds [`OpenAiClient`] from `key_source`,
-/// determines API key availability, and constructs an [`AssemblyConfig`] for `rtt`.
-#[must_use]
-pub fn prepare_assembly(data_dir: &Path, key_source: KeySource) -> AssemblyConfig {
-    let loaded = load_config(data_dir);
-    let client = Arc::new(OpenAiClient::new(&loaded.config, key_source));
-    let has_api_key = client.has_key();
+/// Output of [`prepare_assembly`]: runtime config plus shared [`LlmSwitch`] and initial [`KeyHint`].
+pub struct PreparedAssembly {
+    /// Assembly configuration passed to [`AssembledRuntime::start_gated`].
+    pub assembly: AssemblyConfig,
+    /// Shared hot-swappable LLM switch wired into `assembly` and [`SettingsController`].
+    pub llm_switch: Arc<LlmSwitch>,
+    /// Non-secret summary of the API key resolved at startup, if any.
+    pub initial_key: Option<KeyHint>,
+}
 
-    if !has_api_key {
+/// Loads `config.json` from `data_dir`, resolves the API key via `key_store` and `key_source`,
+/// wraps the resulting [`OpenAiClient`] in a shared [`LlmSwitch`], and constructs a
+/// [`PreparedAssembly`] for `rtt` (`onboard-plan` section 3.4).
+#[must_use]
+pub fn prepare_assembly(
+    data_dir: &Path,
+    key_store: &dyn KeyStore,
+    key_source: KeySource,
+) -> PreparedAssembly {
+    let loaded = load_config(data_dir);
+    let resolved = resolve_key(key_store, &key_source, &loaded.config);
+    let mut startup_notices = loaded.notices;
+    startup_notices.extend(resolved.notices);
+
+    let initial_key = match (&resolved.key, resolved.origin) {
+        (Some(key), Some(origin)) => Some(KeyHint {
+            provider: loaded.config.provider,
+            last4: key.last4(),
+            origin,
+        }),
+        _ => None,
+    };
+
+    let client = resolved
+        .key
+        .map(|key| OpenAiClient::new(&loaded.config, KeySource::Static(key)));
+    let llm_switch = LlmSwitch::new(client);
+
+    if !llm_switch.available() {
         log::warn!(
             target: "rtt_app::assembly",
             "OPENAI_API_KEY is not configured; running in caption-only mode"
         );
     }
 
-    AssemblyConfig {
+    let assembly = AssemblyConfig {
         data_dir: data_dir.to_path_buf(),
         config: loaded.config,
-        startup_notices: loaded.notices,
-        translator: Arc::clone(&client) as Arc<dyn Translator>,
-        reply_suggester: client as Arc<dyn ReplySuggester>,
-        has_api_key,
+        startup_notices,
+        translator: Arc::clone(&llm_switch) as Arc<dyn Translator>,
+        reply_suggester: Arc::clone(&llm_switch) as Arc<dyn ReplySuggester>,
+        llm_available: Arc::clone(&llm_switch) as Arc<dyn LlmAvailability>,
         clock: Arc::new(SystemClock),
         utc_offset: PipelineDeps::default_utc_offset(),
         session_id: None,
+    };
+
+    PreparedAssembly {
+        assembly,
+        llm_switch,
+        initial_key,
     }
 }
 
@@ -147,7 +184,7 @@ impl AssembledRuntime {
             Arc::clone(&ui_sink),
             pipeline_stop,
         )
-        .with_api_key_state(cfg.has_api_key)
+        .with_llm_available(cfg.llm_available)
         .with_startup_notices(cfg.startup_notices)
         .with_utc_offset(cfg.utc_offset)
         .with_languages(gate.language_view());
@@ -406,7 +443,7 @@ mod tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use rtt_llm::ApiKey;
+    use rtt_llm::{ApiKey, MemoryKeyStore};
 
     use super::*;
 
@@ -428,15 +465,23 @@ mod tests {
         )
         .expect("write config");
 
-        let without_key = prepare_assembly(&dir, KeySource::Missing);
-        assert_eq!(without_key.data_dir, dir);
-        assert_eq!(without_key.config.hotkey, "ctrl+shift+k");
-        assert!(!without_key.has_api_key);
-        assert!(!without_key.startup_notices.is_empty());
+        let store = MemoryKeyStore::new();
+        let without_key = prepare_assembly(&dir, &store, KeySource::Missing);
+        assert_eq!(without_key.assembly.data_dir, dir);
+        assert_eq!(without_key.assembly.config.hotkey, "ctrl+shift+k");
+        assert!(!without_key.assembly.llm_available.available());
+        assert!(!without_key.llm_switch.available());
+        assert!(without_key.initial_key.is_none());
+        assert!(!without_key.assembly.startup_notices.is_empty());
 
         let key = ApiKey::new("sk-test-placeholder").expect("valid test key");
-        let with_key = prepare_assembly(&dir, KeySource::Static(key));
-        assert!(with_key.has_api_key);
+        let with_key = prepare_assembly(&dir, &store, KeySource::Static(key));
+        assert!(with_key.assembly.llm_available.available());
+        assert!(with_key.llm_switch.available());
+        assert_eq!(
+            with_key.initial_key.as_ref().map(|k| k.last4.as_str()),
+            Some("lder")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
