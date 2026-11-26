@@ -521,3 +521,35 @@ M0 구현(자리): `CredentialKeyStore`는 `load`가 `Ok(None)`이고 `save`·`d
 - **npm 공개 확인**: M2에서 올라갈 파일 목록을 보여 드리고 확인을 받은 뒤 공개한다.
 - **P-O1**: Node.js가 있는 다른 PC나 시험용 Windows 사용자 계정에서 10분 정도 시험.
 - 선택: Gemini·Anthropic 키를 주시면 그 두 공급자도 실제 호출로 확인한다.
+
+
+## 10. 0.3.1 단일 패키지 (FIX2)
+
+0.3.0을 공개한 뒤 확인한 것: npm 11.17은 레지스트리에서 받은 패키지의 설치 스크립트(`postinstall`)를 `--allow-scripts` 없이는 실행하지 않는다. 그러면 `rtt`가 `bin/rtt.js`(Node)를 거쳐 실행된다. 반면 `bin`이 `.exe`를 직접 가리키면 npm의 shim이 그 exe를 바로 부른다(오케스트레이터가 시험용 패키지로 확인: `rtt.cmd`·`rtt.ps1` 모두 exe 직접 호출, Node 없음). rtt는 Windows x64 전용이므로 패키지를 하나로 합치고 설치 스크립트를 없앤다. 이 장은 4.1의 N-2·N-4·N-5·N-6과 7장의 npm 파일 목록 기준을 대신한다.
+
+### 10.1 규칙 (W7)
+- **S-1 패키지 하나**: `@bitefoundry/rtt` 0.3.1만 만든다. `package.json`:
+  - `"bin": { "rtt": "bin/rtt.exe" }`
+  - `"files": ["bin/rtt.exe", "README.md", "LICENSE"]`
+  - `scripts`에 `preinstall`·`install`·`postinstall`·`prepare`가 없다(개발용 `sync-version`, `build:npm`은 둬도 된다).
+  - `optionalDependencies`가 없다. `os`, `cpu`, `engines`, `license: MIT`, `description`은 그대로.
+- **S-2 지울 것**: `bin/rtt.js`, `scripts/postinstall.mjs`, `npm/rtt-win32-x64/`, `.gitignore`의 `npm/rtt-win32-x64/...` 두 줄. `.gitignore`에 `bin/rtt.exe`를 넣는다.
+- **S-3 빌드 스크립트**: `build-npm.mjs`는 `scripts/check-imports.ps1`을 통과한 `target/release/rtt.exe`를 저장소 루트의 `bin/rtt.exe`로 복사하고, 루트 `LICENSE`는 그대로 쓴다.
+- **S-4 버전**: `[workspace.package] version`을 0.3.1로 올리고 `sync-version.mjs`는 루트 `package.json` 하나만 맞춘다(`npm/`이 없어도 된다, CRLF 허용 유지). `rtt --version`은 `rtt 0.3.1`. Rust 코드는 버전 말고 바꾸지 않는다.
+- **S-5 연기 시험** `scripts/npm-smoke.ps1`: 실제 npm 전역 폴더는 건드리지 않고 스크래치 `npm_config_prefix`·`npm_config_cache`만 쓴다.
+  - ① 루트 tarball 하나를 `npm pack`해서 오프라인으로 전역 설치한다.
+  - ② `rtt.cmd`·`rtt.ps1`·`rtt` shim이 `bin\rtt.exe`를 바로 부르고 `node`·`rtt.js`를 언급하지 않는다.
+  - ③ `rtt.cmd --version`과 `rtt.ps1 --version`이 `rtt 0.3.1`, PATH에서 Node를 뺀 상태에서도 같다.
+  - ④ tarball 안 `package.json`에 설치 스크립트가 없다.
+  - ⑤ 업그레이드: 다른 스크래치 prefix에 레지스트리의 `@bitefoundry/rtt@0.3.0`을 `--allow-scripts=@bitefoundry/rtt`로 설치한 뒤(이 PC와 같은 상태), 0.3.1 tarball을 그 위에 설치한다. shim이 exe를 바로 부르고 `--version`이 `rtt 0.3.1`이며 `@bitefoundry/rtt-win32-x64`가 남지 않는다. 레지스트리는 읽기만 한다.
+  - 끝에서 스크래치 폴더를 지운다.
+- **S-6 README**: 설치는 `npm i -g @bitefoundry/rtt`(옵션 없음). 업데이트 전에 `rtt`를 닫으라는 한 줄을 넣는다(실행 중인 exe는 Windows가 잠근다). Node.js는 설치·업데이트에만 쓰인다고 적는다.
+- **S-7 공개 금지**: `npm publish`, `npm deprecate`, `npm login`, `npm access`를 하지 않는다. 공개와 `@bitefoundry/rtt-win32-x64` 폐기 표시는 오케스트레이터가 한다.
+
+### 10.2 테스트
+- **S-T1** `node --test tests/`: `package.json` 모양(S-1), `build-npm.mjs`의 복사 대상이 `bin/rtt.exe`, `sync-version --check`가 루트 하나로 통과하고 어긋나면 실패, CRLF 매니페스트 통과. 지운 postinstall 테스트는 함께 지운다.
+- **S-T2** `scripts/npm-smoke.ps1` 통과(S-5 ①~⑤). 보고서에 tarball 크기와 `npm pack --dry-run` 파일 목록.
+- **S-T3** `scripts/check.ps1` 통과.
+
+### 10.3 오케스트레이터
+검증 후 `main`에 병합 → `npm publish --access public`(파일: `LICENSE`, `README.md`, `bin/rtt.exe`, `package.json`) → 레지스트리에서 스크래치 설치로 확인 → `npm deprecate @bitefoundry/rtt-win32-x64` → 이 PC `npm i -g @bitefoundry/rtt@0.3.1` → push, GitHub 릴리스 `v0.3.1`, 부산물 정리.
