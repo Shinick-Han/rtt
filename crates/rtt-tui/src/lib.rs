@@ -28,16 +28,16 @@ pub use render::{
     SCROLLBAR_THUMB_SYMBOL,
 };
 pub use runner::{
-    prepare_tui_session, prepare_tui_session_with_deps, run_tui_app, run_tui_loop,
-    run_tui_loop_with_backend, ActivityMeterFactory, NoopSessionBackend, PreparedTuiSession,
-    SessionTickScheduler, TuiError, TuiLaunchConfig, TuiOptions, TuiSessionDeps, TuiSink,
-    SESSION_TICK_INTERVAL,
+    prepare_tui_session, prepare_tui_session_with_deps, prepare_tui_session_with_overrides,
+    run_tui_app, run_tui_loop, run_tui_loop_with_backend, ActivityMeterFactory, NoopSessionBackend,
+    PreparedTuiSession, SessionTickScheduler, TuiError, TuiLaunchConfig, TuiOptions,
+    TuiSessionDeps, TuiSessionOverrides, TuiSink, SESSION_TICK_INTERVAL,
 };
 pub use state::{
     format_duration_compact, format_elapsed_hms, format_level_meter, format_session_datetime,
-    ActiveTab, AlertLine, DisplayMode, RecordingBadge, TuiAction, TuiState, COPIED_LABEL,
-    COPY_FEEDBACK_DURATION, PLAYER_SEEK_BIG_STEP_MS, PLAYER_SEEK_STEP_MS, SPINNER_TICK_INTERVAL,
-    TRASH_CONFIRM_DURATION,
+    ActiveTab, AlertLine, DisplayMode, LangPanelRow, LangPanelState, RecordingBadge, TuiAction,
+    TuiState, COPIED_LABEL, COPY_FEEDBACK_DURATION, PLAYER_SEEK_BIG_STEP_MS, PLAYER_SEEK_STEP_MS,
+    SPINNER_TICK_INTERVAL, TRASH_CONFIRM_DURATION,
 };
 pub use terminal::{
     dispatch_panic_hook, install_panic_restore_hook, is_stdout_terminal, CrosstermOps,

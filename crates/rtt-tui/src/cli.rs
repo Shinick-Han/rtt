@@ -1,16 +1,18 @@
-//! Command-line argument parsing for `rtt` (docs/session-plan.md U-10, docs/mic-plan.md MU-6).
+//! Command-line argument parsing for `rtt` (docs/session-plan.md U-10, docs/mic-plan.md MU-6,
+//! docs/lang-plan.md U-L5).
 //!
 //! Supported invocation forms:
-//! - `rtt [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe]`
-//! - `rtt [--theme ...] [--mode ...] [--mic ...] play <file>`
+//! - `rtt [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>]`
+//! - `rtt [--theme ...] [--mode ...] [--mic ...] [--from <tag>] [--to <code>] play <file>`
 
 use std::path::PathBuf;
 
+use rtt_core::{CaptionLocale, Lang};
 use rtt_session_core::{MicMode, WorkMode};
 
 use crate::theme::ThemeChoice;
 
-/// Parsed CLI options for launching `rtt` (U-10, MU-6).
+/// Parsed CLI options for launching `rtt` (U-10, MU-6, U-L5).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CliArgs {
     /// Requested theme choice (`--theme auto|dark|light|plain`).
@@ -21,11 +23,17 @@ pub struct CliArgs {
     /// Optional microphone mode override (`--mic off|record|transcribe`, MU-6).
     /// When `None`, falls back to `default_mic` in `tui.json`.
     pub mic: Option<MicMode>,
+    /// Optional one-shot translation target language override (`--to <code>`, U-L5).
+    /// Applies to this run only and is not saved to `tui.json`.
+    pub to: Option<Lang>,
+    /// Optional initial Live Captions recognition locale (`--from <tag>`, U-L5).
+    /// Dispatches `SessionCommand::SetCaptionLocale` on startup.
+    pub from: Option<CaptionLocale>,
     /// Optional audio file path to open immediately in the player (`play <file>`).
     pub play_file: Option<PathBuf>,
 }
 
-const USAGE: &str = "사용법: rtt [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [play <파일>]";
+const USAGE: &str = "사용법: rtt [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <태그>] [--to <코드>] [play <파일>]";
 
 /// Parses `rtt` command-line arguments (excluding `argv[0]`).
 pub fn parse_cli_args<I, S>(args: I) -> Result<CliArgs, String>
@@ -61,6 +69,26 @@ where
             out.mic = Some(parse_mic_mode(val.as_ref())?);
         } else if let Some(val) = s.strip_prefix("--mic=") {
             out.mic = Some(parse_mic_mode(val)?);
+        } else if s == "--to" {
+            let Some(val) = it.next() else {
+                return Err(format!(
+                    "--to 값이 필요합니다 (허용: {})",
+                    allowed_lang_codes()
+                ));
+            };
+            out.to = Some(parse_target_lang(val.as_ref())?);
+        } else if let Some(val) = s.strip_prefix("--to=") {
+            out.to = Some(parse_target_lang(val)?);
+        } else if s == "--from" {
+            let Some(val) = it.next() else {
+                return Err(format!(
+                    "--from 값이 필요합니다 (허용: {})",
+                    allowed_locale_tags()
+                ));
+            };
+            out.from = Some(parse_caption_locale(val.as_ref())?);
+        } else if let Some(val) = s.strip_prefix("--from=") {
+            out.from = Some(parse_caption_locale(val)?);
         } else if s == "play" {
             if out.play_file.is_some() {
                 return Err(format!("play 인자가 중복되었습니다 ({USAGE})"));
@@ -92,6 +120,36 @@ fn parse_mic_mode(raw: &str) -> Result<MicMode, String> {
         .ok_or_else(|| format!("알 수 없는 --mic 값: {raw} (허용: off, record, transcribe)"))
 }
 
+fn allowed_lang_codes() -> String {
+    Lang::ALL
+        .iter()
+        .map(|l| l.code())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn allowed_locale_tags() -> String {
+    CaptionLocale::ALL
+        .iter()
+        .map(|l| l.tag())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn parse_target_lang(raw: &str) -> Result<Lang, String> {
+    Lang::from_code(raw.trim())
+        .ok_or_else(|| format!("알 수 없는 --to 값: {raw} (허용: {})", allowed_lang_codes()))
+}
+
+fn parse_caption_locale(raw: &str) -> Result<CaptionLocale, String> {
+    CaptionLocale::from_tag(raw.trim()).ok_or_else(|| {
+        format!(
+            "알 수 없는 --from 값: {raw} (허용: {})",
+            allowed_locale_tags()
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,6 +172,8 @@ mod tests {
                 theme: ThemeChoice::Dark,
                 mode: Some(WorkMode::RecordOnly),
                 mic: None,
+                to: None,
+                from: None,
                 play_file: Some(PathBuf::from("C:\\audio\\회의 녹음.flac")),
             })
         );
@@ -125,6 +185,8 @@ mod tests {
                 theme: ThemeChoice::Light,
                 mode: Some(WorkMode::Transcribe),
                 mic: None,
+                to: None,
+                from: None,
                 play_file: Some(PathBuf::from("sample.wav")),
             })
         );
@@ -151,6 +213,36 @@ mod tests {
         );
         assert!(parse_cli_args(["--mic"]).is_err());
         assert!(parse_cli_args(["--mic", "both"]).is_err());
+    }
+
+    #[test]
+    fn t7_parses_to_and_from_flags_and_reports_allowed_values_on_error() {
+        assert_eq!(
+            parse_cli_args(["--to", "ja", "--from", "ko-KR"]).map(|c| (c.to, c.from)),
+            Ok((Some(Lang::Ja), Some(CaptionLocale::KoKr)))
+        );
+        assert_eq!(
+            parse_cli_args(["--to=zh_hans", "--from=en-us"]).map(|c| (c.to, c.from)),
+            Ok((Some(Lang::ZhHans), Some(CaptionLocale::EnUs)))
+        );
+
+        let bad_to = parse_cli_args(["--to", "xx"]).expect_err("invalid --to");
+        assert!(bad_to.contains("--to"));
+        assert!(bad_to.contains("ko"));
+        assert!(bad_to.contains("zh-Hans"));
+
+        let missing_to = parse_cli_args(["--to"]).expect_err("missing --to");
+        assert!(missing_to.contains("--to"));
+        assert!(missing_to.contains("en"));
+
+        let bad_from = parse_cli_args(["--from", "xx-YY"]).expect_err("invalid --from");
+        assert!(bad_from.contains("--from"));
+        assert!(bad_from.contains("en-US"));
+        assert!(bad_from.contains("ko-KR"));
+
+        let missing_from = parse_cli_args(["--from"]).expect_err("missing --from");
+        assert!(missing_from.contains("--from"));
+        assert!(missing_from.contains("en-US"));
     }
 
     #[test]

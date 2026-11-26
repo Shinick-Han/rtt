@@ -1339,3 +1339,86 @@ fn a1_start_gated_loads_zero_history_while_start_loads_existing_history() {
     assert!(tui_recent.exists());
     let _ = fs::remove_dir_all(&tui_dir);
 }
+
+#[test]
+fn lang_t7_cli_to_and_from_exit_codes_and_to_does_not_write_tui_json() {
+    use rtt_core::{CaptionLocale, Lang};
+    use rtt_session::testing::{FakePlayer, FakeRecorder};
+    use rtt_session_core::{EngineGate, SessionBackend, SessionUpdate, WorkMode};
+    use rtt_tui::{prepare_tui_session_with_overrides, TuiSessionDeps, TuiSessionOverrides};
+
+    let bin = env!("CARGO_BIN_EXE_rtt");
+
+    // 1. Invalid --to exits with code 1 and prints one-line error listing allowed values.
+    let bad_to = Command::new(bin)
+        .args(["--to", "zz"])
+        .output()
+        .expect("spawn rtt with invalid --to");
+    assert_eq!(bad_to.status.code(), Some(1));
+    let stderr_to = String::from_utf8_lossy(&bad_to.stderr);
+    assert!(
+        stderr_to.lines().count() == 1
+            && stderr_to.contains("--to")
+            && stderr_to.contains("ko")
+            && stderr_to.contains("zh-Hans"),
+        "expected one-line --to error listing allowed values, got: {stderr_to:?}"
+    );
+
+    // 2. Invalid --from exits with code 1 and prints one-line error listing allowed tags.
+    let bad_from = Command::new(bin)
+        .args(["--from", "zz-ZZ"])
+        .output()
+        .expect("spawn rtt with invalid --from");
+    assert_eq!(bad_from.status.code(), Some(1));
+    let stderr_from = String::from_utf8_lossy(&bad_from.stderr);
+    assert!(
+        stderr_from.lines().count() == 1
+            && stderr_from.contains("--from")
+            && stderr_from.contains("en-US")
+            && stderr_from.contains("ko-KR"),
+        "expected one-line --from error listing allowed tags, got: {stderr_from:?}"
+    );
+
+    // 3. --to applies for this run only and does NOT modify tui.json on disk (T-7).
+    let data_dir = unique_temp_dir("lang_t7_cli_to");
+    let tui_json_path = data_dir.join("tui.json");
+    let initial_json = serde_json::json!({
+        "sessions_dir": data_dir.join("sessions"),
+        "target_language": "ko"
+    })
+    .to_string();
+    fs::write(&tui_json_path, &initial_json).expect("write tui.json");
+
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_795_662_000_000)));
+    let prepared = prepare_tui_session_with_overrides(
+        &data_dir,
+        TuiSessionOverrides {
+            mode: Some(WorkMode::Translate),
+            mic: None,
+            to: Some(Lang::Ja),
+            from: Some(CaptionLocale::EnUs),
+            play_file: None,
+        },
+        TuiSessionDeps {
+            recorder: Box::new(FakeRecorder::new()),
+            mic_recorder: None,
+            player: Box::new(FakePlayer::new()),
+            make_meter: None,
+            clock,
+        },
+    );
+
+    assert_eq!(prepared.gate.target_language(), Lang::Ja);
+    assert!(prepared.controller.snapshot().iter().any(|u| matches!(
+        u,
+        SessionUpdate::Languages(ls) if ls.target == Lang::Ja
+    )));
+
+    let after_json = fs::read_to_string(&tui_json_path).expect("read tui.json after startup");
+    assert_eq!(
+        after_json, initial_json,
+        "--to must never overwrite tui.json"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}

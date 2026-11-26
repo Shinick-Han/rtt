@@ -157,7 +157,7 @@ impl Default for TuiOptions {
     }
 }
 
-/// High-level launch options resolved from CLI arguments for [`run_tui_app`] (U-10, MU-6).
+/// High-level launch options resolved from CLI arguments for [`run_tui_app`] (U-10, MU-6, U-L5).
 #[derive(Debug, Clone, Default)]
 pub struct TuiLaunchConfig {
     /// Resolved color theme palette.
@@ -166,6 +166,25 @@ pub struct TuiLaunchConfig {
     pub mode_override: Option<WorkMode>,
     /// Optional microphone mode override (`--mic`, MU-6); falls back to `tui.json`'s `default_mic`.
     pub mic_override: Option<MicMode>,
+    /// Optional one-shot translation target language override (`--to`, U-L5); not saved to `tui.json`.
+    pub to_override: Option<Lang>,
+    /// Optional initial caption recognition locale (`--from`, U-L5); sent as `SetCaptionLocale`.
+    pub from_override: Option<CaptionLocale>,
+    /// Optional audio file path to open immediately in the player (`play <file>`).
+    pub play_file: Option<PathBuf>,
+}
+
+/// CLI startup overrides passed to [`prepare_tui_session_with_overrides`] (U-10, MU-6, U-L5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TuiSessionOverrides {
+    /// Optional operating mode override (`--mode`).
+    pub mode: Option<WorkMode>,
+    /// Optional microphone mode override (`--mic`).
+    pub mic: Option<MicMode>,
+    /// Optional one-shot translation target language override (`--to`), never persisted to `tui.json`.
+    pub to: Option<Lang>,
+    /// Optional initial Live Captions recognition locale (`--from`), dispatched as `SetCaptionLocale`.
+    pub from: Option<CaptionLocale>,
     /// Optional audio file path to open immediately in the player (`play <file>`).
     pub play_file: Option<PathBuf>,
 }
@@ -249,9 +268,33 @@ pub fn prepare_tui_session_with_deps(
     play_file: Option<PathBuf>,
     deps: TuiSessionDeps,
 ) -> PreparedTuiSession {
+    prepare_tui_session_with_overrides(
+        data_dir,
+        TuiSessionOverrides {
+            mode: mode_override,
+            mic: mic_override,
+            to: None,
+            from: None,
+            play_file,
+        },
+        deps,
+    )
+}
+
+/// Loads `tui.json`, applies one-shot CLI overrides (`--mode`, `--mic`, `--to`, `--from`,
+/// `play <file>`), builds [`SharedEngineGate`] and [`SessionController`], and dispatches startup
+/// `SetCaptionLocale` (`--from`) and `OpenFile` (`play <file>`) without mutating `tui.json`
+/// for `--to` (U-10, C-1, MU-7, U-L5, U-L6).
+#[must_use]
+pub fn prepare_tui_session_with_overrides(
+    data_dir: &Path,
+    overrides: TuiSessionOverrides,
+    deps: TuiSessionDeps,
+) -> PreparedTuiSession {
     let loaded_tui = load_tui_config(data_dir);
-    let initial_mode = mode_override.unwrap_or(loaded_tui.config.default_mode);
-    let initial_mic = mic_override.unwrap_or(loaded_tui.config.default_mic);
+    let initial_mode = overrides.mode.unwrap_or(loaded_tui.config.default_mode);
+    let initial_mic = overrides.mic.unwrap_or(loaded_tui.config.default_mic);
+    let initial_target = overrides.to.unwrap_or(loaded_tui.config.target_language);
     let speaker_params = loaded_tui.config.speaker;
     let user_profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
     let local_offset = current_local_offset();
@@ -264,6 +307,7 @@ pub fn prepare_tui_session_with_deps(
     );
     ctrl_cfg.initial_mode = initial_mode;
     ctrl_cfg.initial_mic = initial_mic;
+    ctrl_cfg.target_language = initial_target;
     ctrl_cfg.installed_caption_locales = installed_caption_locales();
     let sessions_dir_display = ctrl_cfg.sessions_dir.to_string_lossy().into_owned();
 
@@ -273,6 +317,7 @@ pub fn prepare_tui_session_with_deps(
         gate = gate.with_speaker(meter, speaker_params);
     }
     let gate = Arc::new(gate);
+    gate.set_target_language(initial_target);
 
     let mut controller = SessionController::new(
         ctrl_cfg,
@@ -285,10 +330,13 @@ pub fn prepare_tui_session_with_deps(
         controller = controller.with_mic_recorder(mic_recorder);
     }
 
-    let initial_session_updates = match play_file {
-        Some(path) => controller.handle(SessionCommand::OpenFile(path)),
-        None => Vec::new(),
-    };
+    let mut initial_session_updates = Vec::new();
+    if let Some(locale) = overrides.from {
+        initial_session_updates.extend(controller.handle(SessionCommand::SetCaptionLocale(locale)));
+    }
+    if let Some(path) = overrides.play_file {
+        initial_session_updates.extend(controller.handle(SessionCommand::OpenFile(path)));
+    }
 
     PreparedTuiSession {
         controller,
@@ -549,6 +597,14 @@ pub fn run_tui_loop_with_backend(
                                         dirty = true;
                                     }
                                 }
+                                TuiAction::Sessions(cmds) => {
+                                    for cmd in cmds {
+                                        let updates = backend.handle(cmd);
+                                        if state.apply_session_updates(updates) {
+                                            dirty = true;
+                                        }
+                                    }
+                                }
                                 TuiAction::CommandAndSession(cmd, session_cmd) => {
                                     if cmd == UiCommand::Quit {
                                         should_quit = true;
@@ -646,11 +702,15 @@ pub fn run_tui_app(
     let mut assembly_cfg = prepare_assembly(data_dir, key_source);
     assembly_cfg.clock = Arc::clone(&clock);
 
-    let prepared = prepare_tui_session_with_deps(
+    let prepared = prepare_tui_session_with_overrides(
         data_dir,
-        launch.mode_override,
-        launch.mic_override,
-        launch.play_file,
+        TuiSessionOverrides {
+            mode: launch.mode_override,
+            mic: launch.mic_override,
+            to: launch.to_override,
+            from: launch.from_override,
+            play_file: launch.play_file,
+        },
         TuiSessionDeps {
             recorder: Box::new(WasapiRecorder::new()),
             mic_recorder: Some(Box::new(WasapiRecorder::new())),

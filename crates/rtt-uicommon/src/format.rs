@@ -45,10 +45,10 @@ pub enum FormattedReply {
     Idle,
     /// Generating state: reply list hidden while streaming.
     Generating,
-    /// Structured parsed reply set: `(reply_text, gloss)` pairs.
+    /// Structured parsed reply set: `(reply_text, optional_gloss)` pairs.
     Structured {
-        /// Reply pairs `(text, gloss)`.
-        replies: Vec<(String, String)>,
+        /// Reply pairs `(text, gloss)` where `gloss` is `None` when omitted (U-L4).
+        replies: Vec<(String, Option<String>)>,
     },
     /// Unparsed raw model text (`ReplyState::Done(None)`): up to 3 wrapped lines in `t2`.
     Raw {
@@ -159,7 +159,15 @@ pub fn format_reply_state(state: &ReplyState) -> FormattedReply {
                 replies: parsed
                     .replies
                     .iter()
-                    .map(|pair| (pair.text.clone(), pair.gloss.clone().unwrap_or_default()))
+                    .map(|pair| {
+                        let gloss = pair
+                            .gloss
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        (pair.text.clone(), gloss)
+                    })
                     .collect(),
             },
             None => FormattedReply::Raw {
@@ -312,8 +320,36 @@ mod tests {
             FormattedReply::Structured {
                 replies: vec![(
                     "Yeah, loud and clear.".to_string(),
-                    "응, 잘 들렸어.".to_string()
+                    Some("응, 잘 들렸어.".to_string())
                 )],
+            }
+        );
+
+        let parsed_no_gloss = ReplyOutput {
+            raw: "raw".to_string(),
+            parsed: Some(ReplySet {
+                target_text: "잘 들려?".to_string(),
+                target_gloss: None,
+                replies: vec![
+                    ReplyPair {
+                        text: "응, 잘 들려.".to_string(),
+                        gloss: None,
+                    },
+                    ReplyPair {
+                        text: "조금 작게 들려.".to_string(),
+                        gloss: Some("   ".to_string()),
+                    },
+                ],
+            }),
+            usage: Usage::default(),
+        };
+        assert_eq!(
+            format_reply_state(&ReplyState::Done(parsed_no_gloss)),
+            FormattedReply::Structured {
+                replies: vec![
+                    ("응, 잘 들려.".to_string(), None),
+                    ("조금 작게 들려.".to_string(), None),
+                ],
             }
         );
 
