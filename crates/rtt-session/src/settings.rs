@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use rtt_core::{
-    Config, Destination, DestinationLister, KeyOrigin, Lang, ModelInfo, ModelPurpose, Price,
-    PriceTable, Provider, SharedNotesSettings, SharedPriceTable,
+    Config, Destination, DestinationLister, KeyOrigin, Lang, ModelInfo, ModelPurpose, NotesExport,
+    Price, PriceTable, Provider, SharedNotesSettings, SharedPriceTable,
 };
 use rtt_llm::catalog::{
     fetch_public_prices, list_models, lookup_public_price, probe_model, supports_public_prices,
@@ -108,6 +108,10 @@ enum WorkerJob {
         target: Lang,
     },
     BackfillPrices,
+    ListDestinations {
+        generation: u64,
+        lister: Arc<dyn DestinationLister>,
+    },
 }
 
 enum WorkerEvent {
@@ -131,6 +135,11 @@ enum WorkerEvent {
         reason: String,
     },
     BackfillReady(PriceTable),
+    Destinations {
+        generation: u64,
+        items: Vec<Destination>,
+        problems: Vec<String>,
+    },
 }
 
 struct PendingDraft {
@@ -145,6 +154,8 @@ struct ModelDraft {
     probed_translate: Option<(String, BTreeMap<String, Value>)>,
     chosen_reply: Option<String>,
     probed_reply: Option<(String, BTreeMap<String, Value>)>,
+    chosen_notes: Option<String>,
+    probed_notes: Option<(String, BTreeMap<String, Value>)>,
     raw_provider_prices: BTreeMap<String, Price>,
 }
 
@@ -317,8 +328,10 @@ impl SettingsController {
         let has_local_price = |model_id: &str| {
             self.config.prices.get(model_id).is_some() || default_prices.get(model_id).is_some()
         };
+        let notes_model = self.config.notes_model.trim();
         if has_local_price(&self.config.translate_model)
             && has_local_price(&self.config.reply_model)
+            && (notes_model.is_empty() || has_local_price(notes_model))
         {
             return;
         }
@@ -436,6 +449,18 @@ impl SettingsController {
     }
 
     fn handle_choose(&mut self, purpose: ModelPurpose, model: String) {
+        // N-S1: Empty notes model means "Same as translation" and requires no probe call.
+        if purpose == ModelPurpose::Notes && model.trim().is_empty() {
+            self.models.chosen_notes = Some(String::new());
+            self.models.probed_notes = Some((String::new(), BTreeMap::new()));
+            self.pending_updates.push(SettingsUpdate::Probed {
+                purpose: ModelPurpose::Notes,
+                model: String::new(),
+                latency_ms: 0,
+            });
+            return;
+        }
+
         let (provider, base_url, key) = if let Some(ref draft) = self.pending {
             (draft.provider, draft.base_url.clone(), draft.key.clone())
         } else {
@@ -463,7 +488,8 @@ impl SettingsController {
                 self.models.probed_reply = None;
             }
             ModelPurpose::Notes => {
-                return;
+                self.models.chosen_notes = Some(model.clone());
+                self.models.probed_notes = None;
             }
         }
 
@@ -485,9 +511,7 @@ impl SettingsController {
     }
 
     fn handle_apply(&mut self) {
-        // SC-3: Every chosen model must have passed its probe, and at least one probe must exist
-        // (unless we're preserving a model on the same provider — wait: any chosen/pending edit
-        // requires probe confirmation).
+        // SC-3: Every chosen model must have passed its probe, and at least one probe must exist.
         let translate_pending_unprobed =
             match (&self.models.chosen_translate, &self.models.probed_translate) {
                 (Some(chosen), Some((probed, _))) => chosen != probed,
@@ -499,10 +523,18 @@ impl SettingsController {
             (Some(_), None) => true,
             (None, _) => false,
         };
+        let notes_pending_unprobed = match (&self.models.chosen_notes, &self.models.probed_notes) {
+            (Some(chosen), Some((probed, _))) => chosen != probed,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
 
         if translate_pending_unprobed
             || reply_pending_unprobed
-            || (self.models.probed_translate.is_none() && self.models.probed_reply.is_none())
+            || notes_pending_unprobed
+            || (self.models.probed_translate.is_none()
+                && self.models.probed_reply.is_none()
+                && self.models.probed_notes.is_none())
         {
             self.pending_updates.push(SettingsUpdate::Failed {
                 task: SettingsTask::Applying,
@@ -534,6 +566,7 @@ impl SettingsController {
                 self.config.reply_extra.clone(),
             ),
         };
+        let next_notes = self.models.probed_notes.clone();
 
         // Step 1 (SC-3): Snapshot current config.json bytes for exact rollback on failure.
         let config_path = self.data_dir.join("config.json");
@@ -549,8 +582,8 @@ impl SettingsController {
             }
         };
 
-        // Step 2 (F-2): Write provider, translate_model/extra, reply_model/extra,
-        // api_base (Custom), prices.<model> (OpenRouter). NEVER write any key value!
+        // Step 2 (F-2, N-S1): Write provider, translate_model/extra, reply_model/extra,
+        // notes_model(/extra), api_base (Custom), prices.<model>. NEVER write any key value!
         let mut owned_updates: Vec<(String, Value)> = vec![
             (
                 "provider".to_string(),
@@ -584,6 +617,24 @@ impl SettingsController {
             ),
         ];
 
+        if let Some((ref notes_model, ref notes_extra)) = next_notes {
+            owned_updates.push((
+                "notes_model".to_string(),
+                Value::String(notes_model.clone()),
+            ));
+            if !notes_model.is_empty() {
+                owned_updates.push((
+                    "notes_extra".to_string(),
+                    Value::Object(
+                        notes_extra
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                    ),
+                ));
+            }
+        }
+
         if target_provider == Provider::Custom {
             owned_updates.push((
                 "api_base".to_string(),
@@ -595,6 +646,23 @@ impl SettingsController {
         let mut target_models = vec![next_translate_model.as_str()];
         if next_reply_model != next_translate_model {
             target_models.push(next_reply_model.as_str());
+        }
+        let notes_model_for_price: Option<&str> = match &next_notes {
+            Some((m, _)) if !m.is_empty() => Some(m.as_str()),
+            Some(_) => None,
+            None => {
+                let cur = self.config.notes_model.trim();
+                if cur.is_empty() {
+                    None
+                } else {
+                    Some(cur)
+                }
+            }
+        };
+        if let Some(nm) = notes_model_for_price {
+            if !target_models.contains(&nm) {
+                target_models.push(nm);
+            }
         }
 
         if target_provider == Provider::OpenRouter {
@@ -662,7 +730,7 @@ impl SettingsController {
             (existing_key, self.key_hint.clone())
         };
 
-        // Step 4 (SC-3): Update in-memory config, swap live LlmSwitch client, emit Applied.
+        // Step 4 (SC-3, N-S1): Update in-memory config, swap live LlmSwitch client, emit Applied.
         self.config.provider = target_provider;
         if target_provider == Provider::Custom {
             self.config.api_base = target_base_url;
@@ -671,6 +739,14 @@ impl SettingsController {
         self.config.translate_extra = next_translate_extra;
         self.config.reply_model = next_reply_model;
         self.config.reply_extra = next_reply_extra;
+        if let Some((notes_model, notes_extra)) = next_notes {
+            if notes_model.is_empty() {
+                self.config.notes_model.clear();
+            } else {
+                self.config.notes_model = notes_model;
+                self.config.notes_extra = notes_extra;
+            }
+        }
         self.config.prices = updated_prices;
         self.shared_prices.replace(self.config.prices.clone());
 
@@ -761,6 +837,59 @@ impl SettingsController {
         }
     }
 
+    fn handle_set_notes_enabled(&mut self, on: bool) {
+        if let Err(err) =
+            rtt_store::update_config_keys(&self.data_dir, &[("notes_enabled", Value::Bool(on))])
+        {
+            self.pending_updates.push(SettingsUpdate::Failed {
+                task: SettingsTask::SavingNotes,
+                reason: format!("Could not save notes settings: {err}"),
+            });
+            return;
+        }
+        self.config.notes_enabled = on;
+        self.notes_settings.set_enabled(on);
+        self.pending_updates
+            .push(SettingsUpdate::Status(self.status()));
+    }
+
+    fn handle_set_export(&mut self, export: NotesExport) {
+        let value = match serde_json::to_value(&export) {
+            Ok(v) => v,
+            Err(err) => {
+                self.pending_updates.push(SettingsUpdate::Failed {
+                    task: SettingsTask::SavingNotes,
+                    reason: format!("Could not save notes settings: {err}"),
+                });
+                return;
+            }
+        };
+        if let Err(err) = rtt_store::update_config_keys(&self.data_dir, &[("notes_export", value)])
+        {
+            self.pending_updates.push(SettingsUpdate::Failed {
+                task: SettingsTask::SavingNotes,
+                reason: format!("Could not save notes settings: {err}"),
+            });
+            return;
+        }
+        self.config.notes_export = export.clone();
+        self.notes_settings.set_export(export);
+        self.pending_updates
+            .push(SettingsUpdate::Status(self.status()));
+    }
+
+    fn handle_list_destinations(&mut self) {
+        let gen = self.bump_generation();
+        self.pending_updates
+            .push(SettingsUpdate::Busy(SettingsTask::ListingDestinations));
+        if let Some(ref tx) = self.job_tx {
+            let _ = tx.send(WorkerJob::ListDestinations {
+                generation: gen,
+                lister: Arc::clone(&self.destination_lister),
+            });
+        }
+    }
+
     fn apply_same_provider_model_preference(&self, provider: Provider, chat: &mut [ModelInfo]) {
         // SC-5: When replacing a key for the same provider, keep the currently configured model
         // as the suggested choice if it exists in the new catalog; otherwise keep C-3's suggestion.
@@ -795,6 +924,10 @@ impl SettingsController {
         let mut target_models = vec![self.config.translate_model.as_str()];
         if self.config.reply_model != self.config.translate_model {
             target_models.push(self.config.reply_model.as_str());
+        }
+        let notes_model = self.config.notes_model.trim();
+        if !notes_model.is_empty() && !target_models.contains(&notes_model) {
+            target_models.push(notes_model);
         }
 
         let price_updates = collect_missing_price_updates(
@@ -843,9 +976,9 @@ impl SettingsBackend for SettingsController {
             SettingsCommand::Cancel => self.handle_cancel(),
             SettingsCommand::RemoveKey => self.handle_remove_key(),
             SettingsCommand::Refresh => self.handle_refresh(),
-            SettingsCommand::SetNotesEnabled(_)
-            | SettingsCommand::ListDestinations
-            | SettingsCommand::SetExport(_) => {}
+            SettingsCommand::SetNotesEnabled(on) => self.handle_set_notes_enabled(on),
+            SettingsCommand::ListDestinations => self.handle_list_destinations(),
+            SettingsCommand::SetExport(export) => self.handle_set_export(export),
         }
     }
 
@@ -915,7 +1048,9 @@ impl SettingsBackend for SettingsController {
                         ModelPurpose::Reply => {
                             self.models.chosen_reply.as_deref() == Some(model.as_str())
                         }
-                        ModelPurpose::Notes => false,
+                        ModelPurpose::Notes => {
+                            self.models.chosen_notes.as_deref() == Some(model.as_str())
+                        }
                     };
                     if !matches_choice {
                         continue;
@@ -927,7 +1062,9 @@ impl SettingsBackend for SettingsController {
                         ModelPurpose::Reply => {
                             self.models.probed_reply = Some((model.clone(), probe.extra));
                         }
-                        ModelPurpose::Notes => {}
+                        ModelPurpose::Notes => {
+                            self.models.probed_notes = Some((model.clone(), probe.extra));
+                        }
                     }
                     self.pending_updates.push(SettingsUpdate::Probed {
                         purpose,
@@ -948,6 +1085,17 @@ impl SettingsBackend for SettingsController {
                 }
                 WorkerEvent::BackfillReady(public_prices) => {
                     self.apply_backfill_prices(&public_prices);
+                }
+                WorkerEvent::Destinations {
+                    generation,
+                    items,
+                    problems,
+                } => {
+                    if generation != current_gen {
+                        continue;
+                    }
+                    self.pending_updates
+                        .push(SettingsUpdate::Destinations { items, problems });
                 }
             }
         }
@@ -1155,6 +1303,23 @@ fn run_worker_loop(
                 {
                     let _ = event_tx.send(WorkerEvent::BackfillReady(table));
                 }
+            }
+            WorkerJob::ListDestinations {
+                generation: job_gen,
+                lister,
+            } => {
+                if job_gen != generation.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let (items, problems) = lister.list();
+                if job_gen != generation.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let _ = event_tx.send(WorkerEvent::Destinations {
+                    generation: job_gen,
+                    items,
+                    problems,
+                });
             }
         }
     }

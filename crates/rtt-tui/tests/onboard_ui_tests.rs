@@ -592,10 +592,16 @@ fn t4_settings_tab_navigation_enter_delete_twice_envvar_and_language_commands() 
     let mut backend = FakeSettingsBackend::with_stored_key().with_probe_latency_ms(800);
     st.set_settings_status(backend.status());
 
-    // 1. Tab order: 실시간 · 세션 · 설정 (without Player), 실시간 · 세션 · 재생 · 설정 (with Player).
+    // 1. Tab order: Live · Sessions · Notes · Settings (without Player),
+    //    Live · Sessions · Playback · Notes · Settings (with Player).
     assert_eq!(
         st.visible_tabs(),
-        &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Settings]
+        &[
+            ActiveTab::Live,
+            ActiveTab::Sessions,
+            ActiveTab::Notes,
+            ActiveTab::Settings,
+        ]
     );
     st.set_player_open(true);
     assert_eq!(
@@ -604,12 +610,14 @@ fn t4_settings_tab_navigation_enter_delete_twice_envvar_and_language_commands() 
             ActiveTab::Live,
             ActiveTab::Sessions,
             ActiveTab::Player,
+            ActiveTab::Notes,
             ActiveTab::Settings,
         ]
     );
     st.set_player_open(false);
 
-    // Switch to Settings tab via Tab twice: Live -> Sessions -> Settings.
+    // Switch to Settings tab via Tab three times: Live -> Sessions -> Notes -> Settings.
+    let _ = st.handle_key(press(KeyCode::Tab), t0);
     let _ = st.handle_key(press(KeyCode::Tab), t0);
     let _ = st.handle_key(press(KeyCode::Tab), t0);
     assert_eq!(st.active_tab(), ActiveTab::Settings);
@@ -625,7 +633,7 @@ fn t4_settings_tab_navigation_enter_delete_twice_envvar_and_language_commands() 
         .modifier
         .contains(Modifier::BOLD));
     let txt_overview = buffer_to_text(&buf_overview);
-    assert!(txt_overview.contains("Live · Sessions · Settings"));
+    assert!(txt_overview.contains("Live · Sessions · Notes · Settings"));
     assert!(txt_overview.contains("API"));
     assert!(txt_overview.contains("Provider"));
     assert!(txt_overview.contains("OpenAI"));

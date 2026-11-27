@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rtt_core::{
-    CaptionLocale, Config, EntryState, Lang, ModelPurpose, Provider, ReplyState, SentenceId,
-    StatsSnapshot, Timestamp, UiCommand, UiUpdate,
+    CaptionLocale, Config, EntryState, ExportState, Lang, ModelPurpose, NotesView, Provider,
+    ReplyState, SentenceId, StatsSnapshot, Timestamp, UiCommand, UiUpdate,
 };
 use rtt_session_core::{
     CaptionLocaleState, LanguageStatus, Level, MicCaptionsState, MicMode, PlayerStatus,
@@ -26,8 +26,9 @@ use time::{OffsetDateTime, UtcOffset};
 
 use crate::explorer::{AudioFileExplorer, ExplorerAction, DEFAULT_SUPPORTED_EXTENSIONS};
 use crate::settings_ui::{
-    KeyInputAction, KeyInputState, ModelPickerAction, ModelPickerState, ModelPickerUpdateResult,
-    SettingsRow, SettingsSubView, SettingsTabState,
+    DestinationPickerAction, DestinationPickerState, KeyInputAction, KeyInputState,
+    ModelPickerAction, ModelPickerState, ModelPickerUpdateResult, SettingsRow, SettingsSubView,
+    SettingsTabState,
 };
 use crate::theme::Theme;
 
@@ -52,7 +53,27 @@ pub const PLAYER_SEEK_STEP_MS: i64 = 5_000;
 /// Seek step for `Shift+←` / `Shift+→` in the Player screen (30 seconds, U-6).
 pub const PLAYER_SEEK_BIG_STEP_MS: i64 = 30_000;
 
-/// Top-level tab shown in the top border of the framed TUI (`session-plan` U-1/U-2, `onboard-plan` U-4).
+/// Empty Notes tab copy when automatic live notes are enabled (`notes-plan` N-C1).
+pub const NOTES_EMPTY_ENABLED_TEXT: &str =
+    "Key points appear here a few minutes into a conversation.";
+
+/// Empty Notes tab copy when automatic live notes are disabled (`notes-plan` N-C2).
+pub const NOTES_EMPTY_DISABLED_TEXT: &str = "Live notes are off. Press F8 for a summary.";
+
+/// Notes header export badge when export is off (`notes-plan` N-C7).
+pub const NOTES_EXPORT_LOCAL_TEXT: &str = "Saved locally";
+
+/// Notes header export badge when remote export is pending retry (`notes-plan` N-C7).
+pub const NOTES_EXPORT_PENDING_TEXT: &str = "Export pending";
+
+/// Notes summary streaming label (`notes-plan` N-C8).
+pub const NOTES_WRITING_SUMMARY_TEXT: &str = "Writing summary…";
+
+/// Notes keynote refresh label (`notes-plan` N-C8).
+pub const NOTES_UPDATING_TEXT: &str = "Updating…";
+
+/// Top-level tab shown in the top border of the framed TUI (`session-plan` U-1/U-2,
+/// `onboard-plan` U-4, `notes-plan` N-U1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveTab {
     /// Real-time caption, translation, and reply screen.
@@ -62,7 +83,9 @@ pub enum ActiveTab {
     Sessions,
     /// Audio/transcript player screen (visible only while a player session is open).
     Player,
-    /// API provider/key/model and language settings screen (`onboard-plan` U-4).
+    /// Live key points and meeting summary screen (`notes-plan` N-U1/N-U2).
+    Notes,
+    /// API provider/key/model, language, and notes settings screen (`onboard-plan` U-4, N-U5).
     Settings,
 }
 
@@ -74,6 +97,7 @@ impl ActiveTab {
             Self::Live => "Live",
             Self::Sessions => "Sessions",
             Self::Player => "Playback",
+            Self::Notes => "Notes",
             Self::Settings => "Settings",
         }
     }
@@ -184,6 +208,19 @@ pub fn format_session_datetime(ts: Timestamp, offset: UtcOffset) -> String {
             )
         }
         Err(_) => "--/-- --:--".to_string(),
+    }
+}
+
+/// Formats a UTC [`Timestamp`] into local `HH:MM` for keynotes and summary headers (`notes-plan` N-U2).
+#[must_use]
+pub fn format_note_hm(ts: Timestamp, offset: UtcOffset) -> String {
+    let nanos = i128::from(ts.as_millis()) * 1_000_000;
+    match OffsetDateTime::from_unix_timestamp_nanos(nanos) {
+        Ok(dt) => {
+            let local = dt.to_offset(offset);
+            format!("{:02}:{:02}", local.hour(), local.minute())
+        }
+        Err(_) => "--:--".to_string(),
     }
 }
 
@@ -341,6 +378,14 @@ pub struct TuiState {
     key_state_known: bool,
     settings_tab: SettingsTabState,
     exe_path_display: String,
+
+    // ---- NOTES M1 live notes and summary view state (N-U2, N-U3)
+    notes_view: NotesView,
+    notes_export: ExportState,
+    notes_follow: bool,
+    notes_scroll_top: usize,
+    notes_viewport_height: usize,
+    notes_total_lines: usize,
 }
 
 impl TuiState {
@@ -435,6 +480,12 @@ impl TuiState {
             key_state_known: false,
             settings_tab: SettingsTabState::new(),
             exe_path_display: String::new(),
+            notes_view: NotesView::default(),
+            notes_export: ExportState::Local,
+            notes_follow: true,
+            notes_scroll_top: 0,
+            notes_viewport_height: 0,
+            notes_total_lines: 0,
         }
     }
 
@@ -511,7 +562,7 @@ impl TuiState {
     }
 
     /// Returns the ordered list of currently visible tabs (omitting `Player` when closed,
-    /// `session-plan` U-2, `onboard-plan` U-4).
+    /// `session-plan` U-2, `onboard-plan` U-4, `notes-plan` N-U1).
     #[must_use]
     pub fn visible_tabs(&self) -> &'static [ActiveTab] {
         if self.player_open {
@@ -519,10 +570,16 @@ impl TuiState {
                 ActiveTab::Live,
                 ActiveTab::Sessions,
                 ActiveTab::Player,
+                ActiveTab::Notes,
                 ActiveTab::Settings,
             ]
         } else {
-            &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Settings]
+            &[
+                ActiveTab::Live,
+                ActiveTab::Sessions,
+                ActiveTab::Notes,
+                ActiveTab::Settings,
+            ]
         }
     }
 
@@ -825,6 +882,30 @@ impl TuiState {
     /// Sets the executable path string displayed at the bottom of the Settings tab (U-4).
     pub fn set_exe_path_display(&mut self, path: impl Into<String>) {
         self.exe_path_display = path.into();
+    }
+
+    /// Returns the latest [`NotesView`] snapshot pushed by the pipeline (`notes-plan` N-U2).
+    #[must_use]
+    pub fn notes_view(&self) -> &NotesView {
+        &self.notes_view
+    }
+
+    /// Returns the latest [`ExportState`] for the current note (`notes-plan` N-C7).
+    #[must_use]
+    pub fn notes_export(&self) -> &ExportState {
+        &self.notes_export
+    }
+
+    /// Returns whether the Notes tab viewport is currently following the bottom (`notes-plan` N-U3).
+    #[must_use]
+    pub fn is_notes_following(&self) -> bool {
+        self.notes_follow
+    }
+
+    /// Returns the current top scroll line offset on the Notes tab (`notes-plan` N-U3).
+    #[must_use]
+    pub fn notes_scroll_top(&self) -> usize {
+        self.notes_scroll_top
     }
 
     /// Returns whether global hotkey registration failed.
@@ -1275,7 +1356,19 @@ impl TuiState {
             UiUpdate::Notice(text) => {
                 self.notice_text = text;
             }
-            UiUpdate::Notes(_) | UiUpdate::NotesExport(_) => {}
+            UiUpdate::Notes(view) => {
+                if view.id != self.notes_view.id {
+                    self.notes_follow = true;
+                    self.notes_scroll_top = 0;
+                    if view.id.is_none() {
+                        self.notes_export = ExportState::Local;
+                    }
+                }
+                self.notes_view = view;
+            }
+            UiUpdate::NotesExport(export) => {
+                self.notes_export = export;
+            }
         }
     }
 
@@ -1395,6 +1488,22 @@ impl TuiState {
         }
         self.player_scroll_top = self.player_scroll_top.min(max_scroll);
         self.player_scroll_top
+    }
+
+    /// Updates Notes tab scroll geometry computed by the renderer and returns the effective
+    /// `notes_scroll_top` offset (`notes-plan` N-U3).
+    pub(crate) fn sync_notes_scroll_metrics(
+        &mut self,
+        total_lines: usize,
+        viewport_height: usize,
+    ) -> usize {
+        self.notes_total_lines = total_lines;
+        self.notes_viewport_height = viewport_height;
+        let max_scroll = total_lines.saturating_sub(viewport_height);
+        if self.notes_follow || self.notes_scroll_top > max_scroll {
+            self.notes_scroll_top = max_scroll;
+        }
+        self.notes_scroll_top
     }
 
     /// Advances active timers:
@@ -1536,7 +1645,13 @@ impl TuiState {
                     ModelPurpose::Reply => {
                         self.settings_tab.reply_probe = Some((model.clone(), latency_ms));
                     }
-                    ModelPurpose::Notes => {}
+                    ModelPurpose::Notes => {
+                        if model.is_empty() {
+                            self.settings_tab.notes_probe = None;
+                        } else {
+                            self.settings_tab.notes_probe = Some((model.clone(), latency_ms));
+                        }
+                    }
                 }
                 if let SettingsSubView::ModelPicker(ref mut picker) = self.settings_tab.sub_view {
                     let update_ref = SettingsUpdate::Probed {
@@ -1579,6 +1694,17 @@ impl TuiState {
                         });
                         (true, None)
                     }
+                    SettingsSubView::LoadingDestinations
+                        if task == SettingsTask::ListingDestinations =>
+                    {
+                        self.settings_tab.sub_view = SettingsSubView::Overview;
+                        self.settings_tab.alert = Some(AlertLine {
+                            text: reason,
+                            is_error: true,
+                            is_raw: false,
+                        });
+                        (true, None)
+                    }
                     SettingsSubView::ModelPicker(picker)
                         if matches!(task, SettingsTask::Probing(_) | SettingsTask::Applying) =>
                     {
@@ -1596,7 +1722,25 @@ impl TuiState {
                     }
                 }
             }
-            SettingsUpdate::Destinations { .. } => (false, None),
+            SettingsUpdate::Destinations { items, problems } => {
+                if matches!(
+                    self.settings_tab.sub_view,
+                    SettingsSubView::LoadingDestinations
+                ) {
+                    let picker = DestinationPickerState::new(
+                        items,
+                        problems,
+                        &self.settings_status.notes_export,
+                    );
+                    self.settings_tab.sub_view = SettingsSubView::DestinationPicker(picker);
+                    if !self.reply_generating {
+                        self.next_spinner_tick = None;
+                    }
+                    (true, None)
+                } else {
+                    (false, None)
+                }
+            }
         }
     }
 
@@ -1792,6 +1936,14 @@ impl TuiState {
                     ),
                 );
             }
+            KeyCode::F(8) if no_ctrl_alt => {
+                // N-U4: F8 requests a summary and switches to Notes from Live, Sessions,
+                // Playback, or Notes (ignored in Settings, onboarding, rename, explorer).
+                self.pending_trash = None;
+                let switched = self.active_tab != ActiveTab::Notes;
+                self.active_tab = ActiveTab::Notes;
+                return (switched, TuiAction::Command(UiCommand::RequestSummary));
+            }
             KeyCode::F(9) if no_ctrl_alt => {
                 self.session_alert = None;
                 self.lang_alert_active = false;
@@ -1809,6 +1961,7 @@ impl TuiState {
             ActiveTab::Live => self.handle_live_key(key, no_ctrl_alt, now),
             ActiveTab::Sessions => self.handle_sessions_key(key, no_ctrl_alt, now),
             ActiveTab::Player => self.handle_player_key(key, no_ctrl_alt),
+            ActiveTab::Notes => self.handle_notes_key(key, no_ctrl_alt),
             ActiveTab::Settings => self.handle_settings_key(key, now),
         }
     }
@@ -1866,6 +2019,33 @@ impl TuiState {
                     return (true, TuiAction::Settings(SettingsCommand::Cancel));
                 }
                 (false, TuiAction::None)
+            }
+            SettingsSubView::LoadingDestinations => {
+                if key.code == KeyCode::Esc {
+                    self.settings_tab.sub_view = SettingsSubView::Overview;
+                    if !self.reply_generating {
+                        self.next_spinner_tick = None;
+                    }
+                    return (true, TuiAction::Settings(SettingsCommand::Cancel));
+                }
+                (false, TuiAction::None)
+            }
+            SettingsSubView::DestinationPicker(picker) => {
+                let (changed, action) = picker.handle_key(key);
+                match action {
+                    DestinationPickerAction::None => (changed, TuiAction::None),
+                    DestinationPickerAction::Cancel => {
+                        self.settings_tab.sub_view = SettingsSubView::Overview;
+                        (true, TuiAction::None)
+                    }
+                    DestinationPickerAction::Select(export) => {
+                        self.settings_tab.sub_view = SettingsSubView::Overview;
+                        (
+                            true,
+                            TuiAction::Settings(SettingsCommand::SetExport(export)),
+                        )
+                    }
+                }
             }
             SettingsSubView::ModelPicker(picker) => {
                 let (changed, action) = picker.handle_key(key);
@@ -2064,7 +2244,9 @@ impl TuiState {
                                     SettingsSubView::KeyInput(KeyInputState::new());
                                 (true, TuiAction::None)
                             }
-                            SettingsRow::TranslateModel | SettingsRow::ReplyModel => {
+                            SettingsRow::TranslateModel
+                            | SettingsRow::ReplyModel
+                            | SettingsRow::NotesModel => {
                                 if self.settings_status.key.is_none() {
                                     self.settings_tab.alert = Some(AlertLine {
                                         text: "Set an API key first.".to_string(),
@@ -2073,12 +2255,10 @@ impl TuiState {
                                     });
                                     return (true, TuiAction::None);
                                 }
-                                let purpose = if self.settings_tab.selected_row
-                                    == SettingsRow::TranslateModel
-                                {
-                                    ModelPurpose::Translate
-                                } else {
-                                    ModelPurpose::Reply
+                                let purpose = match self.settings_tab.selected_row {
+                                    SettingsRow::TranslateModel => ModelPurpose::Translate,
+                                    SettingsRow::ReplyModel => ModelPurpose::Reply,
+                                    _ => ModelPurpose::Notes,
                                 };
                                 self.settings_tab.sub_view =
                                     SettingsSubView::LoadingModels { purpose };
@@ -2106,6 +2286,18 @@ impl TuiState {
                                     original_target: self.language_status.target,
                                 };
                                 (true, TuiAction::None)
+                            }
+                            SettingsRow::NotesEnabled => {
+                                let next = !self.settings_status.notes_enabled;
+                                (
+                                    true,
+                                    TuiAction::Settings(SettingsCommand::SetNotesEnabled(next)),
+                                )
+                            }
+                            SettingsRow::NotesExport => {
+                                self.settings_tab.sub_view = SettingsSubView::LoadingDestinations;
+                                self.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
+                                (true, TuiAction::Settings(SettingsCommand::ListDestinations))
                             }
                         }
                     }
@@ -2616,6 +2808,83 @@ impl TuiState {
         moved || cleared_trash
     }
 
+    fn handle_notes_key(&mut self, key: KeyEvent, no_ctrl_alt: bool) -> (bool, TuiAction) {
+        if !no_ctrl_alt {
+            return (false, TuiAction::None);
+        }
+        match key.code {
+            KeyCode::Up => (self.notes_scroll_up(1), TuiAction::None),
+            KeyCode::PageUp => {
+                let page = self.notes_viewport_height.saturating_sub(1).max(1);
+                (self.notes_scroll_up(page), TuiAction::None)
+            }
+            KeyCode::Down => (self.notes_scroll_down(1), TuiAction::None),
+            KeyCode::PageDown => {
+                let page = self.notes_viewport_height.saturating_sub(1).max(1);
+                (self.notes_scroll_down(page), TuiAction::None)
+            }
+            KeyCode::Home => {
+                let max_scroll = self
+                    .notes_total_lines
+                    .saturating_sub(self.notes_viewport_height);
+                let prev_top = if self.notes_follow {
+                    max_scroll
+                } else {
+                    self.notes_scroll_top.min(max_scroll)
+                };
+                let next_follow = max_scroll == 0;
+                let changed = prev_top != 0 || self.notes_follow != next_follow;
+                self.notes_scroll_top = 0;
+                self.notes_follow = next_follow;
+                (changed, TuiAction::None)
+            }
+            KeyCode::End => {
+                let max_scroll = self
+                    .notes_total_lines
+                    .saturating_sub(self.notes_viewport_height);
+                let changed = !self.notes_follow || self.notes_scroll_top != max_scroll;
+                self.notes_follow = true;
+                self.notes_scroll_top = max_scroll;
+                (changed, TuiAction::None)
+            }
+            _ => (false, TuiAction::None),
+        }
+    }
+
+    fn notes_scroll_up(&mut self, delta: usize) -> bool {
+        let max_scroll = self
+            .notes_total_lines
+            .saturating_sub(self.notes_viewport_height);
+        let prev_top = if self.notes_follow {
+            max_scroll
+        } else {
+            self.notes_scroll_top.min(max_scroll)
+        };
+        let next_top = prev_top.saturating_sub(delta);
+        let was_follow = self.notes_follow;
+        self.notes_scroll_top = next_top;
+        if next_top < max_scroll {
+            self.notes_follow = false;
+        }
+        next_top != prev_top || self.notes_follow != was_follow
+    }
+
+    fn notes_scroll_down(&mut self, delta: usize) -> bool {
+        if self.notes_follow {
+            return false;
+        }
+        let max_scroll = self
+            .notes_total_lines
+            .saturating_sub(self.notes_viewport_height);
+        let prev_top = self.notes_scroll_top.min(max_scroll);
+        let next_top = prev_top.saturating_add(delta).min(max_scroll);
+        self.notes_scroll_top = next_top;
+        if next_top >= max_scroll {
+            self.notes_follow = true;
+        }
+        next_top != prev_top || self.notes_follow
+    }
+
     fn scroll_up(&mut self, delta: usize) -> bool {
         let max_scroll = self
             .last_total_lines
@@ -2996,10 +3265,15 @@ mod tests {
         assert_eq!(st.active_tab(), ActiveTab::Live);
         assert_eq!(
             st.visible_tabs(),
-            &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Settings]
+            &[
+                ActiveTab::Live,
+                ActiveTab::Sessions,
+                ActiveTab::Notes,
+                ActiveTab::Settings,
+            ]
         );
 
-        // Tab cycles Live -> Sessions -> Settings -> Live when player is closed
+        // Tab cycles Live -> Sessions -> Notes -> Settings -> Live when player is closed
         assert_eq!(
             st.handle_key(press(KeyCode::Tab), now),
             (true, TuiAction::None)
@@ -3019,6 +3293,11 @@ mod tests {
             st.handle_key(press(KeyCode::Tab), now),
             (true, TuiAction::None)
         );
+        assert_eq!(st.active_tab(), ActiveTab::Notes);
+        assert_eq!(
+            st.handle_key(press(KeyCode::Tab), now),
+            (true, TuiAction::None)
+        );
         assert_eq!(st.active_tab(), ActiveTab::Settings);
         assert_eq!(
             st.handle_key(press(KeyCode::Tab), now),
@@ -3026,7 +3305,7 @@ mod tests {
         );
         assert_eq!(st.active_tab(), ActiveTab::Live);
 
-        // Open player -> 4 tabs visible; Shift+Tab (BackTab) moves backward Live -> Settings -> Player -> Sessions
+        // Open player -> 5 tabs visible; Shift+Tab (BackTab) moves backward Live -> Settings -> Notes -> Player -> Sessions
         st.set_player_open(true);
         assert_eq!(
             st.visible_tabs(),
@@ -3034,6 +3313,7 @@ mod tests {
                 ActiveTab::Live,
                 ActiveTab::Sessions,
                 ActiveTab::Player,
+                ActiveTab::Notes,
                 ActiveTab::Settings,
             ]
         );
@@ -3042,6 +3322,11 @@ mod tests {
             (true, TuiAction::None)
         );
         assert_eq!(st.active_tab(), ActiveTab::Settings);
+        assert_eq!(
+            st.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT), now),
+            (true, TuiAction::None)
+        );
+        assert_eq!(st.active_tab(), ActiveTab::Notes);
         assert_eq!(
             st.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT), now),
             (true, TuiAction::None)

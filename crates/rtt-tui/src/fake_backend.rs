@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use rtt_captions::first_run::{ConsentProgress, LiveCaptionsAvailability};
 use rtt_core::{
-    CaptionLocale, Config, EntryState, KeyOrigin, Lang, ModelInfo, ModelKind, ModelPurpose, Price,
-    Provider, Speaker, Timestamp, UiUpdate,
+    CaptionLocale, Config, Destination, EntryState, KeyOrigin, Lang, ModelInfo, ModelKind,
+    ModelPurpose, Price, Provider, Speaker, Timestamp, UiUpdate,
 };
 use rtt_session_core::{
     AudioPos, CaptionLocaleState, KeyHint, LanguageStatus, Level, MicCaptionsState, MicMode,
@@ -1003,12 +1003,16 @@ pub struct FakeSettingsBackend {
     list_error: Option<String>,
     probe_error: Option<String>,
     apply_error: Option<String>,
+    save_notes_error: Option<String>,
     env_fallback_key: Option<KeyHint>,
+    destinations: Vec<Destination>,
+    destination_problems: Vec<String>,
     pending_provider: Option<Provider>,
     pending_base_url: Option<String>,
     pending_last4: Option<String>,
     pending_translate: Option<String>,
     pending_reply: Option<String>,
+    pending_notes: Option<String>,
     commands: Vec<SettingsCommand>,
     queue: Vec<SettingsUpdate>,
 }
@@ -1061,12 +1065,16 @@ impl FakeSettingsBackend {
             list_error: None,
             probe_error: None,
             apply_error: None,
+            save_notes_error: None,
             env_fallback_key: None,
+            destinations: Vec::new(),
+            destination_problems: Vec::new(),
             pending_provider: None,
             pending_base_url: None,
             pending_last4: None,
             pending_translate: None,
             pending_reply: None,
+            pending_notes: None,
             commands: Vec::new(),
             queue: Vec::new(),
         }
@@ -1143,6 +1151,24 @@ impl FakeSettingsBackend {
         self.env_fallback_key = fallback;
     }
 
+    /// Configures synthetic export destinations and non-selectable problem lines returned by
+    /// `SettingsCommand::ListDestinations` (`notes-plan` N-U5).
+    #[must_use]
+    pub fn with_destinations(
+        mut self,
+        destinations: Vec<Destination>,
+        problems: Vec<String>,
+    ) -> Self {
+        self.destinations = destinations;
+        self.destination_problems = problems;
+        self
+    }
+
+    /// Forces `SetNotesEnabled` / `SetExport` to fail with `reason`.
+    pub fn set_save_notes_error(&mut self, reason: Option<String>) {
+        self.save_notes_error = reason;
+    }
+
     /// Returns all [`SettingsCommand`]s received so far.
     #[must_use]
     pub fn commands(&self) -> &[SettingsCommand] {
@@ -1181,6 +1207,7 @@ impl SettingsBackend for FakeSettingsBackend {
                 self.pending_last4 = Some(last4.clone());
                 self.pending_translate = None;
                 self.pending_reply = None;
+                self.pending_notes = None;
                 self.queue.push(SettingsUpdate::Models {
                     provider: resolved,
                     last4,
@@ -1213,6 +1240,15 @@ impl SettingsBackend for FakeSettingsBackend {
                 });
             }
             SettingsCommand::Choose { purpose, model } => {
+                if purpose == ModelPurpose::Notes && model.trim().is_empty() {
+                    self.pending_notes = Some(String::new());
+                    self.queue.push(SettingsUpdate::Probed {
+                        purpose,
+                        model: String::new(),
+                        latency_ms: 0,
+                    });
+                    return;
+                }
                 self.queue
                     .push(SettingsUpdate::Busy(SettingsTask::Probing(purpose)));
                 if let Some(ref reason) = self.probe_error {
@@ -1225,7 +1261,7 @@ impl SettingsBackend for FakeSettingsBackend {
                 match purpose {
                     ModelPurpose::Translate => self.pending_translate = Some(model.clone()),
                     ModelPurpose::Reply => self.pending_reply = Some(model.clone()),
-                    ModelPurpose::Notes => {}
+                    ModelPurpose::Notes => self.pending_notes = Some(model.clone()),
                 }
                 self.queue.push(SettingsUpdate::Probed {
                     purpose,
@@ -1262,6 +1298,9 @@ impl SettingsBackend for FakeSettingsBackend {
                 if let Some(rm) = self.pending_reply.take() {
                     self.status.reply_model = rm;
                 }
+                if let Some(nm) = self.pending_notes.take() {
+                    self.status.notes_model = nm;
+                }
                 self.queue
                     .push(SettingsUpdate::Applied(self.status.clone()));
             }
@@ -1271,6 +1310,7 @@ impl SettingsBackend for FakeSettingsBackend {
                 self.pending_last4 = None;
                 self.pending_translate = None;
                 self.pending_reply = None;
+                self.pending_notes = None;
             }
             SettingsCommand::RemoveKey => {
                 self.queue
@@ -1278,9 +1318,36 @@ impl SettingsBackend for FakeSettingsBackend {
                 self.status.key = self.env_fallback_key.clone();
                 self.queue.push(SettingsUpdate::Status(self.status.clone()));
             }
-            SettingsCommand::SetNotesEnabled(_)
-            | SettingsCommand::ListDestinations
-            | SettingsCommand::SetExport(_) => {}
+            SettingsCommand::SetNotesEnabled(on) => {
+                if let Some(ref reason) = self.save_notes_error {
+                    self.queue.push(SettingsUpdate::Failed {
+                        task: SettingsTask::SavingNotes,
+                        reason: reason.clone(),
+                    });
+                    return;
+                }
+                self.status.notes_enabled = on;
+                self.queue.push(SettingsUpdate::Status(self.status.clone()));
+            }
+            SettingsCommand::ListDestinations => {
+                self.queue
+                    .push(SettingsUpdate::Busy(SettingsTask::ListingDestinations));
+                self.queue.push(SettingsUpdate::Destinations {
+                    items: self.destinations.clone(),
+                    problems: self.destination_problems.clone(),
+                });
+            }
+            SettingsCommand::SetExport(export) => {
+                if let Some(ref reason) = self.save_notes_error {
+                    self.queue.push(SettingsUpdate::Failed {
+                        task: SettingsTask::SavingNotes,
+                        reason: reason.clone(),
+                    });
+                    return;
+                }
+                self.status.notes_export = export;
+                self.queue.push(SettingsUpdate::Status(self.status.clone()));
+            }
         }
     }
 

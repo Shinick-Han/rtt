@@ -9,8 +9,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rtt_core::{
-    Config, KeyOrigin, Lang, LlmAvailability, ModelInfo, ModelKind, ModelPurpose, Price,
-    PriceTable, Provider, SecretText, SharedPriceTable,
+    Config, Destination, DestinationLister, KeyOrigin, Lang, LlmAvailability, ModelInfo, ModelKind,
+    ModelPurpose, NotesExport, NotesSettings, Price, PriceTable, Provider, SecretText,
+    SharedNotesSettings, SharedPriceTable,
 };
 use rtt_llm::catalog::{CatalogError, ModelCatalog, Probe};
 use rtt_llm::{
@@ -1147,4 +1148,443 @@ fn pt6_startup_backfill_runs_once_updates_live_prices_and_saves_nothing_on_failu
     assert_eq!(ops_fail.public_fetch_count(), 1);
     assert!(!dir_fail.path().join("config.json").exists());
     assert_eq!(shared_fail.get("gpt-4o-mini"), None);
+}
+
+struct FakeDestinationLister {
+    delay: Duration,
+    items: Vec<Destination>,
+    problems: Vec<String>,
+    calls: AtomicUsize,
+}
+
+impl FakeDestinationLister {
+    fn new(items: Vec<Destination>, problems: Vec<String>, delay: Duration) -> Self {
+        Self {
+            delay,
+            items,
+            problems,
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl DestinationLister for FakeDestinationLister {
+    fn list(&self) -> (Vec<Destination>, Vec<String>) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if !self.delay.is_zero() {
+            thread::sleep(self.delay);
+        }
+        (self.items.clone(), self.problems.clone())
+    }
+}
+
+#[test]
+fn nt8_ns1_choose_notes_model_probes_or_resets_same_as_translation_without_probing() {
+    let dir = TempDir::new("nt8-ns1");
+    let raw_key = "sk-notes-secret-never-save-4321";
+    let api_key = ApiKey::new(raw_key).unwrap();
+    let store = Arc::new(MemoryKeyStore::with_key(StoredKey {
+        provider: Provider::OpenAi,
+        key: api_key.clone(),
+    }));
+    let switch = LlmSwitch::new(Some(OpenAiClient::new(
+        &Config::default(),
+        KeySource::Static(api_key.clone()),
+    )));
+    let ops = Arc::new(FakeCatalogOps::new(vec![ModelInfo {
+        id: "gpt-6-luna".to_string(),
+        kind: ModelKind::Chat,
+        price: None,
+        suggested: true,
+    }]));
+
+    let mut ctrl = SettingsController::with_catalog_ops(
+        dir.path(),
+        Config::default(),
+        store as Arc<dyn KeyStore>,
+        KeySource::Missing,
+        Arc::clone(&switch),
+        Some(KeyHint {
+            provider: Provider::OpenAi,
+            last4: api_key.last4(),
+            origin: KeyOrigin::Stored,
+        }),
+        Arc::clone(&ops) as Arc<dyn CatalogOps>,
+    );
+
+    // 1. Choose a concrete notes model -> probes ModelPurpose::Notes, Apply writes notes_model & notes_extra.
+    ctrl.send(SettingsCommand::Choose {
+        purpose: ModelPurpose::Notes,
+        model: "gpt-6-luna".to_string(),
+    });
+    let probe_updates = poll_until(&mut ctrl, Duration::from_secs(2), |u| {
+        u.iter().any(|x| matches!(x, SettingsUpdate::Probed { .. }))
+    });
+    assert!(probe_updates.iter().any(|u| matches!(
+        u,
+        SettingsUpdate::Busy(SettingsTask::Probing(ModelPurpose::Notes))
+    )));
+    assert!(probe_updates.iter().any(|u| matches!(
+        u,
+        SettingsUpdate::Probed {
+            purpose: ModelPurpose::Notes,
+            model,
+            latency_ms: 420,
+        } if model == "gpt-6-luna"
+    )));
+    assert_eq!(ops.probe_calls.load(Ordering::SeqCst), 1);
+
+    ctrl.send(SettingsCommand::Apply);
+    let applied = ctrl.poll();
+    assert!(applied.iter().any(|u| matches!(
+        u,
+        SettingsUpdate::Applied(st) if st.notes_model == "gpt-6-luna"
+    )));
+    assert!(switch.available());
+
+    let raw_after_set = fs::read_to_string(dir.path().join("config.json")).expect("read config");
+    assert!(!raw_after_set.contains(raw_key));
+    let loaded_set = load_config(&dir.path()).config;
+    assert_eq!(loaded_set.notes_model, "gpt-6-luna");
+    assert_eq!(
+        loaded_set.notes_extra.get("reasoning_effort"),
+        Some(&Value::String("minimal".to_string()))
+    );
+
+    // 2. Choose empty string ("Same as translation") -> ZERO probe calls; Apply writes ONLY notes_model: "".
+    ctrl.send(SettingsCommand::Choose {
+        purpose: ModelPurpose::Notes,
+        model: String::new(),
+    });
+    let same_updates = ctrl.poll();
+    assert!(!same_updates
+        .iter()
+        .any(|u| matches!(u, SettingsUpdate::Busy(_))));
+    assert!(same_updates.iter().any(|u| matches!(
+        u,
+        SettingsUpdate::Probed {
+            purpose: ModelPurpose::Notes,
+            model,
+            ..
+        } if model.is_empty()
+    )));
+    assert_eq!(ops.probe_calls.load(Ordering::SeqCst), 1);
+
+    ctrl.send(SettingsCommand::Apply);
+    let applied_same = ctrl.poll();
+    assert!(applied_same.iter().any(|u| matches!(
+        u,
+        SettingsUpdate::Applied(st) if st.notes_model.is_empty()
+    )));
+    assert_eq!(ctrl.status().notes_model, "");
+
+    let raw_after_reset = fs::read_to_string(dir.path().join("config.json")).expect("read config");
+    assert!(!raw_after_reset.contains(raw_key));
+    let loaded_reset = load_config(&dir.path()).config;
+    assert_eq!(loaded_reset.notes_model, "");
+    // Previous notes_extra stays untouched because empty selection only writes notes_model: "".
+    assert_eq!(
+        loaded_reset.notes_extra.get("reasoning_effort"),
+        Some(&Value::String("minimal".to_string()))
+    );
+
+    // 3. Failed probe on notes model rejects Apply.
+    ops.probe_fail.store(true, Ordering::Release);
+    ctrl.send(SettingsCommand::Choose {
+        purpose: ModelPurpose::Notes,
+        model: "missing-notes-model".to_string(),
+    });
+    let fail_updates = poll_until(&mut ctrl, Duration::from_secs(2), |u| {
+        u.iter().any(|x| matches!(x, SettingsUpdate::Failed { .. }))
+    });
+    assert!(fail_updates.iter().any(|u| matches!(
+        u,
+        SettingsUpdate::Failed {
+            task: SettingsTask::Probing(ModelPurpose::Notes),
+            ..
+        }
+    )));
+    ctrl.send(SettingsCommand::Apply);
+    let reject = ctrl.poll();
+    assert!(reject.iter().any(|u| matches!(
+        u,
+        SettingsUpdate::Failed {
+            task: SettingsTask::Applying,
+            reason,
+        } if reason == "Pass the model test first."
+    )));
+}
+
+#[test]
+fn nt8_ns2_set_notes_enabled_and_export_persist_only_target_key_and_preserve_memory_on_failure() {
+    let dir = TempDir::new("nt8-ns2");
+    fs::write(
+        dir.path().join("config.json"),
+        "{\n  \"custom_keep\": 42\n}\n",
+    )
+    .expect("seed config");
+
+    let shared_notes = SharedNotesSettings::new(NotesSettings {
+        enabled: true,
+        auto_summary: true,
+        export: NotesExport::Off,
+    });
+    let raw_key = "sk-ns2-secret-never-write-9999";
+    let api_key = ApiKey::new(raw_key).unwrap();
+    let store = Arc::new(MemoryKeyStore::with_key(StoredKey {
+        provider: Provider::OpenAi,
+        key: api_key.clone(),
+    }));
+    let ops = Arc::new(FakeCatalogOps::new(Vec::new()));
+
+    let mut ctrl = SettingsController::with_catalog_ops(
+        dir.path(),
+        Config::default(),
+        store as Arc<dyn KeyStore>,
+        KeySource::Missing,
+        LlmSwitch::new(None),
+        Some(KeyHint {
+            provider: Provider::OpenAi,
+            last4: api_key.last4(),
+            origin: KeyOrigin::Stored,
+        }),
+        Arc::clone(&ops) as Arc<dyn CatalogOps>,
+    )
+    .with_notes_settings(shared_notes.clone());
+
+    // 1. SetNotesEnabled(false) -> updates config.json, SharedNotesSettings, emits Status, 0 probes.
+    ctrl.send(SettingsCommand::SetNotesEnabled(false));
+    let u1 = ctrl.poll();
+    assert!(u1
+        .iter()
+        .any(|u| matches!(u, SettingsUpdate::Status(st) if !st.notes_enabled)));
+    assert!(!shared_notes.snapshot().enabled);
+    assert_eq!(ops.probe_calls.load(Ordering::SeqCst), 0);
+
+    // 2. SetExport(Obsidian) -> updates config.json, SharedNotesSettings, emits Status, preserves custom_keep.
+    let obsidian = NotesExport::Obsidian {
+        vault: "v-personal".to_string(),
+        vault_name: "Personal".to_string(),
+        folder: "RTT".to_string(),
+    };
+    ctrl.send(SettingsCommand::SetExport(obsidian.clone()));
+    let u2 = ctrl.poll();
+    assert!(u2
+        .iter()
+        .any(|u| matches!(u, SettingsUpdate::Status(st) if st.notes_export == obsidian)));
+    assert_eq!(shared_notes.snapshot().export, obsidian);
+
+    let raw_cfg = fs::read_to_string(dir.path().join("config.json")).expect("read config");
+    assert!(!raw_cfg.contains(raw_key));
+    assert!(raw_cfg.contains("\"custom_keep\": 42"));
+    let loaded = load_config(&dir.path()).config;
+    assert!(!loaded.notes_enabled);
+    assert_eq!(loaded.notes_export, obsidian);
+
+    // 3. Failure (corrupt config.json) -> Failed(SavingNotes), in-memory values unchanged!
+    fs::write(dir.path().join("config.json"), "{ not valid json").expect("corrupt config");
+    ctrl.send(SettingsCommand::SetNotesEnabled(true));
+    let err_en = ctrl.poll();
+    assert!(err_en.iter().any(|u| matches!(
+        u,
+        SettingsUpdate::Failed {
+            task: SettingsTask::SavingNotes,
+            ..
+        }
+    )));
+    assert!(!shared_notes.snapshot().enabled);
+    assert!(!ctrl.status().notes_enabled);
+
+    ctrl.send(SettingsCommand::SetExport(NotesExport::Off));
+    let err_ex = ctrl.poll();
+    assert!(err_ex.iter().any(|u| matches!(
+        u,
+        SettingsUpdate::Failed {
+            task: SettingsTask::SavingNotes,
+            ..
+        }
+    )));
+    assert_eq!(shared_notes.snapshot().export, obsidian);
+    assert_eq!(ctrl.status().notes_export, obsidian);
+}
+
+#[test]
+fn nt8_ns3_list_destinations_runs_off_thread_and_cancel_discards_stale_result() {
+    let dir = TempDir::new("nt8-ns3");
+    let items = vec![
+        Destination {
+            export: NotesExport::Obsidian {
+                vault: "v1".to_string(),
+                vault_name: "Vault".to_string(),
+                folder: "RTT".to_string(),
+            },
+            label: "Obsidian · Vault".to_string(),
+        },
+        Destination {
+            export: NotesExport::Notion {
+                parent: "p1".to_string(),
+                parent_title: "Notes Hub".to_string(),
+            },
+            label: "Notion · Notes Hub".to_string(),
+        },
+    ];
+    let problems = vec!["Notion CLI not found".to_string()];
+    let lister = Arc::new(FakeDestinationLister::new(
+        items.clone(),
+        problems.clone(),
+        Duration::from_millis(180),
+    ));
+
+    let mut ctrl = SettingsController::with_catalog_ops(
+        dir.path(),
+        Config::default(),
+        Arc::new(MemoryKeyStore::new()) as Arc<dyn KeyStore>,
+        KeySource::Missing,
+        LlmSwitch::new(None),
+        None,
+        Arc::new(FakeCatalogOps::new(Vec::new())),
+    )
+    .with_destination_lister(Arc::clone(&lister) as Arc<dyn DestinationLister>);
+
+    let started = Instant::now();
+    ctrl.send(SettingsCommand::ListDestinations);
+    assert!(
+        started.elapsed() < Duration::from_millis(80),
+        "ListDestinations must not block caller thread"
+    );
+
+    let updates = poll_until(&mut ctrl, Duration::from_secs(2), |u| {
+        u.iter()
+            .any(|x| matches!(x, SettingsUpdate::Destinations { .. }))
+    });
+    assert!(updates
+        .iter()
+        .any(|u| matches!(u, SettingsUpdate::Busy(SettingsTask::ListingDestinations))));
+    assert!(updates.iter().any(|u| matches!(
+        u,
+        SettingsUpdate::Destinations {
+            items: got_items,
+            problems: got_problems,
+        } if *got_items == items && *got_problems == problems
+    )));
+    assert_eq!(lister.call_count(), 1);
+
+    // Cancel discards an in-flight destination listing result.
+    ctrl.send(SettingsCommand::ListDestinations);
+    thread::sleep(Duration::from_millis(30));
+    ctrl.send(SettingsCommand::Cancel);
+    let _ = ctrl.poll();
+    thread::sleep(Duration::from_millis(240));
+    let stale = ctrl.poll();
+    assert!(!stale
+        .iter()
+        .any(|u| matches!(u, SettingsUpdate::Destinations { .. })));
+}
+
+#[test]
+fn nt8_ns4_notes_model_follows_price_persistence_and_backfill_rules() {
+    let dir = TempDir::new("nt8-ns4");
+    let pub_notes_price = Price {
+        input: 0.10,
+        cached_input: 0.025,
+        output: 0.50,
+    };
+    let mut pub_table = PriceTable::new();
+    pub_table.insert("openai/gpt-6-luna", pub_notes_price);
+
+    let raw_key = "sk-ns4-secret-never-write-7654";
+    let api_key = ApiKey::new(raw_key).unwrap();
+    let store = Arc::new(MemoryKeyStore::with_key(StoredKey {
+        provider: Provider::OpenAi,
+        key: api_key.clone(),
+    }));
+    let ops = Arc::new(PriceFakeCatalogOps::new(
+        vec![ModelInfo {
+            id: "gpt-6-luna".to_string(),
+            kind: ModelKind::Chat,
+            price: None,
+            suggested: false,
+        }],
+        Ok(pub_table.clone()),
+    ));
+    let shared_prices = SharedPriceTable::new(PriceTable::with_defaults());
+
+    let mut ctrl = SettingsController::with_catalog_ops(
+        dir.path(),
+        Config::default(),
+        store as Arc<dyn KeyStore>,
+        KeySource::Missing,
+        LlmSwitch::new(None),
+        Some(KeyHint {
+            provider: Provider::OpenAi,
+            last4: api_key.last4(),
+            origin: KeyOrigin::Stored,
+        }),
+        Arc::clone(&ops) as Arc<dyn CatalogOps>,
+    )
+    .with_shared_prices(shared_prices.clone());
+
+    // Refresh populates public_prices_cache, then Choose + Apply for Notes saves missing prices.gpt-6-luna.
+    ctrl.send(SettingsCommand::Refresh);
+    let _ = poll_until(&mut ctrl, Duration::from_secs(2), |u| {
+        u.iter().any(|x| matches!(x, SettingsUpdate::Models { .. }))
+    });
+    ctrl.send(SettingsCommand::Choose {
+        purpose: ModelPurpose::Notes,
+        model: "gpt-6-luna".to_string(),
+    });
+    let _ = poll_until(&mut ctrl, Duration::from_secs(2), |u| {
+        u.iter().any(|x| matches!(x, SettingsUpdate::Probed { .. }))
+    });
+    ctrl.send(SettingsCommand::Apply);
+    let _ = ctrl.poll();
+
+    let raw_cfg = fs::read_to_string(dir.path().join("config.json")).expect("read config");
+    assert!(!raw_cfg.contains(raw_key));
+    assert_eq!(shared_prices.get("gpt-6-luna"), Some(pub_notes_price));
+    let reloaded = load_config(&dir.path()).config;
+    assert_eq!(reloaded.prices.get("gpt-6-luna"), Some(&pub_notes_price));
+
+    // Startup backfill also triggers when only custom notes_model lacks a local price.
+    let dir_bf = TempDir::new("nt8-ns4-backfill");
+    let cfg_bf = Config {
+        provider: Provider::OpenAi,
+        notes_model: "gpt-6-luna".to_string(),
+        ..Config::default()
+    };
+    let shared_bf = SharedPriceTable::new(cfg_bf.prices.clone());
+    let ops_bf = Arc::new(PriceFakeCatalogOps::new(Vec::new(), Ok(pub_table)));
+    let mut ctrl_bf = SettingsController::with_catalog_ops(
+        dir_bf.path(),
+        cfg_bf,
+        Arc::new(MemoryKeyStore::with_key(StoredKey {
+            provider: Provider::OpenAi,
+            key: api_key.clone(),
+        })) as Arc<dyn KeyStore>,
+        KeySource::Missing,
+        LlmSwitch::new(None),
+        Some(KeyHint {
+            provider: Provider::OpenAi,
+            last4: api_key.last4(),
+            origin: KeyOrigin::Stored,
+        }),
+        Arc::clone(&ops_bf) as Arc<dyn CatalogOps>,
+    )
+    .with_shared_prices(shared_bf.clone());
+
+    ctrl_bf.start_price_backfill();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && shared_bf.get("gpt-6-luna").is_none() {
+        let _ = ctrl_bf.poll();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(shared_bf.get("gpt-6-luna"), Some(pub_notes_price));
+    assert_eq!(
+        load_config(&dir_bf.path()).config.prices.get("gpt-6-luna"),
+        Some(&pub_notes_price)
+    );
 }

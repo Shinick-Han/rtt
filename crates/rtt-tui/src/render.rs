@@ -6,7 +6,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
 use ratatui::Frame;
-use rtt_core::{CaptionLocale, Speaker};
+use rtt_core::{CaptionLocale, ExportState, Speaker, SummaryState};
 use rtt_runtime::APP_VERSION;
 use rtt_session_core::{
     CaptionLocaleState, LanguageStatus, MicCaptionsState, MicMode, PlayerStatus,
@@ -17,9 +17,11 @@ use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 use crate::current_renderer::{CurrentSentenceInput, CurrentSentenceRenderer};
 use crate::settings_ui::render_settings_tab_content;
 use crate::state::{
-    format_duration_compact, format_elapsed_hms, format_level_meter, format_session_datetime,
-    ActiveTab, AlertLine, DisplayMode, LangPanelRow, LangPanelState, RecordingBadge, TuiState,
-    COPIED_LABEL,
+    format_duration_compact, format_elapsed_hms, format_level_meter, format_note_hm,
+    format_session_datetime, ActiveTab, AlertLine, DisplayMode, LangPanelRow, LangPanelState,
+    RecordingBadge, TuiState, COPIED_LABEL, NOTES_EMPTY_DISABLED_TEXT, NOTES_EMPTY_ENABLED_TEXT,
+    NOTES_EXPORT_LOCAL_TEXT, NOTES_EXPORT_PENDING_TEXT, NOTES_UPDATING_TEXT,
+    NOTES_WRITING_SUMMARY_TEXT,
 };
 use crate::theme::Theme;
 use crate::wrap::{
@@ -169,6 +171,14 @@ fn render_framed<R: CurrentSentenceRenderer>(
         }
         ActiveTab::Player => {
             render_player_content(
+                Rect::new(content_x, content_y, content_w, content_h),
+                Rect::new(sb_x, content_y, 1, content_h),
+                state,
+                buf,
+            );
+        }
+        ActiveTab::Notes => {
+            render_notes_content(
                 Rect::new(content_x, content_y, content_w, content_h),
                 Rect::new(sb_x, content_y, 1, content_h),
                 state,
@@ -691,6 +701,23 @@ fn render_bottom_border_hints(
                 (" Close", false),
             ],
             &[("Space", true), (" · ", false), ("Esc", true)],
+        ],
+        ActiveTab::Notes => &[
+            &[
+                ("F8", true),
+                (" Summary · ", false),
+                ("↑↓", true),
+                (" Scroll · ", false),
+                ("Tab", true),
+                (" Next tab", false),
+            ],
+            &[
+                ("F8", true),
+                (" Summary · ", false),
+                ("Tab", true),
+                (" Next tab", false),
+            ],
+            &[("F8", true), (" · ", false), ("Tab", true)],
         ],
         ActiveTab::Settings => &[
             &[
@@ -1227,6 +1254,268 @@ fn render_player_progress_bar(
 
     let lx = area.x.saturating_add(width.saturating_sub(label_w) as u16);
     buf.set_stringn(lx, area.y, &label, label_w, muted);
+}
+
+/// Renders the Notes tab (`notes-plan` N-U2, N-U3, N-C1, N-C2, N-C7, N-C8) inside `text_area`.
+fn render_notes_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, buf: &mut Buffer) {
+    let theme = state.theme();
+    if text_area.width == 0 || text_area.height == 0 {
+        state.sync_notes_scroll_metrics(0, 0);
+        return;
+    }
+
+    let width = usize::from(text_area.width);
+    let primary_bold = theme.primary_bold();
+    let body = theme.body();
+    let muted = theme.muted();
+    let rule = theme.rule();
+    let danger = theme.danger();
+
+    let local_offset = state.local_offset();
+    let notes_enabled = state.settings_status().notes_enabled;
+    let notes = state.notes_view().clone();
+    let export_state = state.notes_export().clone();
+
+    let mut cur_y = text_area.y;
+    let mut rem_h = text_area.height;
+
+    // Header row (only when a note segment has started).
+    if notes.id.is_some() {
+        let count_label = format!(" · {} lines", notes.lines);
+        let left_spans: StyledSpanLine = vec![
+            (notes.title.clone(), primary_bold),
+            (count_label.clone(), muted),
+        ];
+        let left_w = display_width(&notes.title).saturating_add(display_width(&count_label));
+
+        let export_label = match &export_state {
+            ExportState::Local => NOTES_EXPORT_LOCAL_TEXT.to_string(),
+            ExportState::Saved { target } => format!("Saved to {target}"),
+            ExportState::Pending { .. } => NOTES_EXPORT_PENDING_TEXT.to_string(),
+        };
+        let right_text = if notes.updating {
+            format!("{export_label} · {NOTES_UPDATING_TEXT}")
+        } else {
+            export_label
+        };
+        let right_w = display_width(&right_text);
+
+        if left_w.saturating_add(2).saturating_add(right_w) <= width {
+            render_span_line_clipped(text_area.x, cur_y, width, &left_spans, buf);
+            let rx = text_area
+                .x
+                .saturating_add(width.saturating_sub(right_w) as u16);
+            buf.set_stringn(rx, cur_y, &right_text, right_w, muted);
+            cur_y = cur_y.saturating_add(1);
+            rem_h = rem_h.saturating_sub(1);
+        } else {
+            // Narrow layout (e.g. 52x16 with a long export target): stack export/updating status on row 1
+            // so neither the title nor N-C7/N-C8 gets clipped.
+            render_span_line_clipped(text_area.x, cur_y, width, &left_spans, buf);
+            cur_y = cur_y.saturating_add(1);
+            rem_h = rem_h.saturating_sub(1);
+            if rem_h > 0 {
+                let clipped_right = truncate_to_width(&right_text, width);
+                let rw = display_width(&clipped_right);
+                let rx = text_area.x.saturating_add(width.saturating_sub(rw) as u16);
+                buf.set_stringn(rx, cur_y, &clipped_right, rw, muted);
+                cur_y = cur_y.saturating_add(1);
+                rem_h = rem_h.saturating_sub(1);
+            }
+        }
+
+        // Blank spacer below header when height allows.
+        if rem_h >= 3 {
+            cur_y = cur_y.saturating_add(1);
+            rem_h = rem_h.saturating_sub(1);
+        }
+    }
+
+    let list_h = usize::from(rem_h);
+    if list_h == 0 {
+        state.sync_notes_scroll_metrics(0, 0);
+        return;
+    }
+
+    let mut lines: Vec<StyledSpanLine> = Vec::new();
+
+    if notes.id.is_none() {
+        let empty_copy = if notes_enabled {
+            NOTES_EMPTY_ENABLED_TEXT
+        } else {
+            NOTES_EMPTY_DISABLED_TEXT
+        };
+        for wrapped in wrap_text(empty_copy, width) {
+            lines.push(vec![(wrapped, muted)]);
+        }
+    } else {
+        // Keynotes: "HH:MM  text" (timestamp muted, body wrapped with hanging indent).
+        for kn in &notes.keynotes {
+            let hm = format_note_hm(kn.at, local_offset);
+            let prefix = format!("{hm}  ");
+            let prefix_w = display_width(&prefix);
+            let indent_w = if width > prefix_w + 4 { prefix_w } else { 0 };
+            let text_w = width.saturating_sub(indent_w).max(1);
+            let wrapped = wrap_text(&kn.text, text_w);
+            if wrapped.is_empty() {
+                lines.push(vec![(prefix, muted)]);
+            } else {
+                for (idx, chunk) in wrapped.into_iter().enumerate() {
+                    if idx == 0 {
+                        lines.push(vec![(prefix.clone(), muted), (chunk, body)]);
+                    } else if indent_w > 0 {
+                        lines.push(vec![(" ".repeat(indent_w), muted), (chunk, body)]);
+                    } else {
+                        lines.push(vec![(chunk, body)]);
+                    }
+                }
+            }
+        }
+
+        if notes.keynotes.is_empty() && matches!(notes.summary, SummaryState::Idle) {
+            let empty_copy = if notes_enabled {
+                NOTES_EMPTY_ENABLED_TEXT
+            } else {
+                NOTES_EMPTY_DISABLED_TEXT
+            };
+            for wrapped in wrap_text(empty_copy, width) {
+                lines.push(vec![(wrapped, muted)]);
+            }
+        }
+    }
+
+    // Summary section (idle / generating / done / failed).
+    match &notes.summary {
+        SummaryState::Idle => {}
+        SummaryState::Generating { text } => {
+            if !lines.is_empty() {
+                lines.push(Vec::new());
+            }
+            lines.push(vec![(NOTES_WRITING_SUMMARY_TEXT.to_string(), muted)]);
+            if !text.trim().is_empty() {
+                lines.push(Vec::new());
+                lines.extend(build_notes_markdown_lines(text, width, theme));
+            }
+        }
+        SummaryState::Done { at, markdown } => {
+            if !lines.is_empty() {
+                lines.push(Vec::new());
+            }
+            let hm = format_note_hm(*at, local_offset);
+            let label = format!("Summary · {hm}");
+            let label_w = display_width(&label);
+            let mut divider: StyledSpanLine = vec![(label, muted)];
+            if label_w.saturating_add(2) < width {
+                let rule_w = width.saturating_sub(label_w.saturating_add(1));
+                divider.push((" ".to_string(), muted));
+                divider.push(("─".repeat(rule_w), rule));
+            }
+            lines.push(divider);
+            if !markdown.trim().is_empty() {
+                lines.push(Vec::new());
+                lines.extend(build_notes_markdown_lines(markdown, width, theme));
+            }
+        }
+        SummaryState::Failed { message } => {
+            if !lines.is_empty() {
+                lines.push(Vec::new());
+            }
+            for wrapped in wrap_text(message, width) {
+                lines.push(vec![(wrapped, danger)]);
+            }
+        }
+    }
+
+    let total_lines = lines.len();
+    let scroll_top = state.sync_notes_scroll_metrics(total_lines, list_h);
+
+    for (row_offset, spans) in lines.iter().skip(scroll_top).take(list_h).enumerate() {
+        let y = cur_y.saturating_add(row_offset as u16);
+        if !spans.is_empty() {
+            render_span_line_clipped(text_area.x, y, width, spans, buf);
+        }
+    }
+
+    if total_lines > list_h {
+        render_scrollbar(
+            Rect::new(sb_area.x, cur_y, 1, rem_h),
+            total_lines,
+            list_h,
+            scroll_top,
+            theme,
+            buf,
+        );
+    }
+}
+
+/// Renders Markdown summary lines for the Notes tab (`notes-plan` N-U2):
+/// `#` headings are bold with leading `#` markers hidden; bullet/list lines keep their markers.
+fn build_notes_markdown_lines(markdown: &str, width: usize, theme: Theme) -> Vec<StyledSpanLine> {
+    let primary_bold = theme.primary_bold();
+    let body = theme.body();
+    let mut out: Vec<StyledSpanLine> = Vec::new();
+
+    for raw_line in markdown.lines() {
+        let trimmed_end = raw_line.trim_end();
+        let trimmed = trimmed_end.trim_start();
+        if trimmed.is_empty() {
+            if !out.is_empty() && !out.last().is_some_and(Vec::is_empty) {
+                out.push(Vec::new());
+            }
+            continue;
+        }
+
+        // Markdown heading: 1..=6 leading `#` followed by space (or end of line).
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) {
+            let rest = &trimmed[hashes..];
+            if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+                let heading_text = rest.trim();
+                if !heading_text.is_empty() {
+                    for wrapped in wrap_text(heading_text, width) {
+                        out.push(vec![(wrapped, primary_bold)]);
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Preserve bullet prefix (`- `, `* `, `• `) with a clean hanging indent on wrapped lines.
+        let bullet_prefix = trimmed
+            .strip_prefix("- ")
+            .map(|r| ("- ", r))
+            .or_else(|| trimmed.strip_prefix("* ").map(|r| ("* ", r)))
+            .or_else(|| trimmed.strip_prefix("• ").map(|r| ("• ", r)));
+
+        if let Some((marker, item_text)) = bullet_prefix {
+            let marker_w = display_width(marker);
+            let indent_w = if width > marker_w + 4 { marker_w } else { 0 };
+            let text_w = width.saturating_sub(indent_w).max(1);
+            let wrapped = wrap_text(item_text, text_w);
+            if wrapped.is_empty() {
+                out.push(vec![(marker.to_string(), body)]);
+            } else {
+                for (idx, chunk) in wrapped.into_iter().enumerate() {
+                    if idx == 0 {
+                        out.push(vec![(format!("{marker}{chunk}"), body)]);
+                    } else if indent_w > 0 {
+                        out.push(vec![(format!("{}{chunk}", " ".repeat(indent_w)), body)]);
+                    } else {
+                        out.push(vec![(chunk, body)]);
+                    }
+                }
+            }
+        } else {
+            for wrapped in wrap_text(trimmed, width) {
+                out.push(vec![(wrapped, body)]);
+            }
+        }
+    }
+
+    while out.last().is_some_and(Vec::is_empty) {
+        out.pop();
+    }
+    out
 }
 
 fn render_scrollbar(
@@ -3146,14 +3435,14 @@ mod tests {
             mic_level_bars: None,
         }));
 
-        // Player closed -> Live · Sessions · Settings only.
+        // Player closed -> Live · Sessions · Notes · Settings.
         let buf_closed = render_to_buffer(&mut st, 80, 12);
         let top_closed = buffer_to_text(&buf_closed)
             .lines()
             .next()
             .unwrap_or("")
             .to_string();
-        assert!(top_closed.contains("Live · Sessions · Settings"));
+        assert!(top_closed.contains("Live · Sessions · Notes · Settings"));
         assert!(!top_closed.contains("Playback"));
 
         // Player open -> Playback tab shown, switching to Sessions highlights Sessions tab.
@@ -3165,7 +3454,7 @@ mod tests {
             .next()
             .unwrap_or("")
             .to_string();
-        assert!(top_open.contains("Live · Sessions · Playback · Settings"));
+        assert!(top_open.contains("Live · Sessions · Playback · Notes · Settings"));
         let x_sess = find_substr_x(&buf_open, 0, "Sessions").expect("sessions tab");
         assert!(buf_open[(x_sess, 0)].modifier.contains(Modifier::BOLD));
 
