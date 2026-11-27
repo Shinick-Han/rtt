@@ -1375,9 +1375,11 @@ fn ni2_real_obsidian_temp_vault_create_append_and_registry_invariant() {
     );
 
     let id = NoteId("20261127-160000".to_string());
+    let title = "RTT 2026-11-27 16:00";
+    let expected_create_title = filename_safe_title(title);
     svc.send(NoteEvent::Started {
         id: id.clone(),
-        title: "RTT 2026-11-27 16:00".to_string(),
+        title: title.to_string(),
         started_at: ts_utc(16, 0),
     });
     svc.send(NoteEvent::Keynotes {
@@ -1422,9 +1424,8 @@ fn ni2_real_obsidian_temp_vault_create_append_and_registry_invariant() {
     let vault_file = temp_vault.path().join(rel_path);
     let vault_raw = fs::read_to_string(&vault_file)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", vault_file.display()));
-    let vault_body = strip_yaml_frontmatter(&vault_raw);
 
-    // Check vault registration list BEFORE dropping or asserting body so registry mutation
+    // Check vault registration list BEFORE asserting content so registry mutation
     // is always detected.
     drop(temp_vault);
     drop(temp_data);
@@ -1446,19 +1447,84 @@ fn ni2_real_obsidian_temp_vault_create_append_and_registry_invariant() {
             target: "Obsidian · TempNI2".to_string()
         })
     );
+
+    let (vault_heading_title, vault_body) =
+        extract_obsidian_heading_and_body(&vault_raw).expect("parse Obsidian note heading/body");
+    assert_eq!(vault_heading_title, expected_create_title);
     assert_eq!(vault_body, local_body);
 }
 
-fn strip_yaml_frontmatter(raw: &str) -> String {
+fn extract_obsidian_heading_and_body(raw: &str) -> Result<(String, String), String> {
     let normalized = raw.replace("\r\n", "\n");
-    let body = if let Some(rest) = normalized.strip_prefix("---\n") {
-        if let Some((_, after)) = rest.split_once("\n---\n") {
-            after
+    let after_frontmatter = if let Some(rest) = normalized.strip_prefix("---\n") {
+        if let Some(after) = rest.strip_prefix("---\n") {
+            after.trim_start_matches('\n')
+        } else if let Some((_, after)) = rest.split_once("\n---\n") {
+            after.trim_start_matches('\n')
         } else {
             normalized.as_str()
         }
     } else {
         normalized.as_str()
     };
-    body.trim().to_string()
+
+    let (heading_line, rest_after_heading) = after_frontmatter
+        .split_once('\n')
+        .ok_or_else(|| format!("missing newline after heading line: {after_frontmatter:?}"))?;
+    let heading_title = heading_line
+        .strip_prefix("# ")
+        .ok_or_else(|| format!("expected '# <title>' heading line, got: {heading_line:?}"))?;
+    let body = rest_after_heading.strip_prefix('\n').ok_or_else(|| {
+        format!(
+            "expected a blank line after heading line {heading_line:?}, got: {rest_after_heading:?}"
+        )
+    })?;
+
+    Ok((
+        heading_title.to_string(),
+        body.trim_end_matches('\n').to_string(),
+    ))
+}
+
+#[test]
+fn nt7_extract_obsidian_heading_and_body_handles_frontmatter_and_single_heading() {
+    // Matches the real `bitefoundry-obsidian notes create` output format.
+    let probe = "---\ncreated: 2026-11-27\n---\n\n# Probe 1600\n\n## Key points\n- a";
+    assert_eq!(
+        extract_obsidian_heading_and_body(probe),
+        Ok(("Probe 1600".to_string(), "## Key points\n- a".to_string()))
+    );
+
+    // Frontmatter with tags and CRLF line endings.
+    let with_tags =
+        "---\r\ncreated: 2026-11-27\r\ntags:\r\n  - rtt\r\n---\r\n\r\n# RTT 2026-11-27 1600\r\n\r\n## Key points\r\n- 16:01 Item\r\n";
+    assert_eq!(
+        extract_obsidian_heading_and_body(with_tags),
+        Ok((
+            "RTT 2026-11-27 1600".to_string(),
+            "## Key points\n- 16:01 Item".to_string()
+        ))
+    );
+
+    // Without frontmatter.
+    let no_fm = "# RTT 2026-11-27 1600\n\n## Key points\n- 16:01 Item\n";
+    assert_eq!(
+        extract_obsidian_heading_and_body(no_fm),
+        Ok((
+            "RTT 2026-11-27 1600".to_string(),
+            "## Key points\n- 16:01 Item".to_string()
+        ))
+    );
+
+    // Missing blank line after heading must fail.
+    assert!(extract_obsidian_heading_and_body("# Probe 1600\n## Key points\n- a").is_err());
+
+    // Duplicate heading or extra blank line leaves remainder different from local body.
+    let dup = "---\ncreated: 2026-11-27\n---\n\n# Probe 1600\n\n# Probe 1600\n\n## Key points\n- a";
+    let (_, dup_body) = extract_obsidian_heading_and_body(dup).unwrap();
+    assert_ne!(dup_body, "## Key points\n- a");
+
+    let extra_blank = "---\ncreated: 2026-11-27\n---\n\n# Probe 1600\n\n\n## Key points\n- a";
+    let (_, extra_body) = extract_obsidian_heading_and_body(extra_blank).unwrap();
+    assert_ne!(extra_body, "## Key points\n- a");
 }
