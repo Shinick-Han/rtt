@@ -4,9 +4,9 @@
 use std::sync::{Arc, RwLock};
 
 use rtt_core::{
-    CancelToken, KeynoteOutput, KeynoteRequest, LlmAvailability, LlmError, NoteTaker, ReplyOutput,
-    ReplyRequest, ReplySuggester, SummaryOutput, SummaryRequest, TranslateOutput, TranslateRequest,
-    Translator,
+    BriefOutput, BriefRequest, CancelToken, KeynoteOutput, KeynoteRequest, LlmAvailability,
+    LlmError, NoteTaker, ReplyOutput, ReplyRequest, ReplySuggester, SummaryOutput, SummaryRequest,
+    TranslateOutput, TranslateRequest, Translator,
 };
 
 use crate::OpenAiClient;
@@ -96,6 +96,13 @@ impl NoteTaker for LlmSwitch {
             return Err(LlmError::MissingKey);
         };
         client.summarize(req, on_delta, cancel)
+    }
+
+    fn brief(&self, req: &BriefRequest) -> Result<BriefOutput, LlmError> {
+        let Some(client) = self.current() else {
+            return Err(LlmError::MissingKey);
+        };
+        client.brief(req)
     }
 }
 

@@ -283,6 +283,7 @@ impl PipelineDeps {
                 enabled: false,
                 auto_summary: false,
                 export: NotesExport::Off,
+                review: false,
             }),
         }
     }

@@ -1093,6 +1093,7 @@ impl FakeSettingsBackend {
             notes_enabled: cfg.notes_enabled,
             notes_model: cfg.notes_model,
             notes_export: cfg.notes_export,
+            notes_review: cfg.notes_review,
         })
     }
 
@@ -1113,6 +1114,7 @@ impl FakeSettingsBackend {
             notes_enabled: cfg.notes_enabled,
             notes_model: cfg.notes_model,
             notes_export: cfg.notes_export,
+            notes_review: cfg.notes_review,
         })
     }
 
@@ -1347,6 +1349,12 @@ impl SettingsBackend for FakeSettingsBackend {
                 }
                 self.status.notes_export = export;
                 self.queue.push(SettingsUpdate::Status(self.status.clone()));
+            }
+            SettingsCommand::SetReview(_)
+            | SettingsCommand::SetReviewDatabase { .. }
+            | SettingsCommand::ListReviewDatabases
+            | SettingsCommand::CheckReviews => {
+                // M0 stub: W3 extends FakeSettingsBackend for review UI tests in M1.
             }
         }
     }

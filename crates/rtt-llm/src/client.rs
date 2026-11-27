@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rtt_core::{
-    CancelToken, Config, KeynoteOutput, KeynoteRequest, LlmError, NoteLine, NoteTaker, ReplyOutput,
-    ReplyRequest, ReplySuggester, Speaker, SummaryOutput, SummaryRequest, TranslateOutput,
-    TranslateRequest, Translator, Usage,
+    BriefOutput, BriefRequest, CancelToken, Config, KeynoteOutput, KeynoteRequest, LlmError,
+    NoteLine, NoteTaker, ReplyOutput, ReplyRequest, ReplySuggester, Speaker, SummaryOutput,
+    SummaryRequest, TranslateOutput, TranslateRequest, Translator, Usage,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -780,6 +780,11 @@ impl NoteTaker for OpenAiClient {
         );
 
         Ok(SummaryOutput { markdown, usage })
+    }
+
+    fn brief(&self, _req: &BriefRequest) -> Result<BriefOutput, LlmError> {
+        // M0 stub: W1 implements brief() and brief_system.txt in M1.
+        Err(LlmError::MissingKey)
     }
 }
 

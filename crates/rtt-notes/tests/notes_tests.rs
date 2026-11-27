@@ -270,6 +270,7 @@ fn nt5_local_markdown_json_and_remote_body_parity() {
     let settings = SharedNotesSettings::new(NotesSettings {
         enabled: true,
         auto_summary: true,
+        review: true,
         export: NotesExport::Obsidian {
             vault: "vault-1".to_string(),
             vault_name: "Personal".to_string(),
@@ -393,6 +394,7 @@ fn nt5_empty_note_with_no_keynotes_or_summary_writes_no_files() {
     let settings = SharedNotesSettings::new(NotesSettings {
         enabled: true,
         auto_summary: true,
+        review: true,
         export: NotesExport::Off,
     });
     let ui = Arc::new(RecordingUiSink::default());
@@ -462,6 +464,7 @@ fn nt6_obsidian_collision_fallback_handle_and_8000_char_split() {
     let settings = SharedNotesSettings::new(NotesSettings {
         enabled: true,
         auto_summary: true,
+        review: true,
         export: NotesExport::Obsidian {
             vault: "v-work".to_string(),
             vault_name: "Work".to_string(),
@@ -621,9 +624,12 @@ fn nt6_notion_args_handle_fallbacks_and_temp_file_cleanup() {
         let settings = SharedNotesSettings::new(NotesSettings {
             enabled: true,
             auto_summary: true,
+            review: true,
             export: NotesExport::Notion {
                 parent: "parent-99".to_string(),
                 parent_title: "Meeting Hub".to_string(),
+                review_db: None,
+                review_db_title: None,
             },
         });
         let ui = Arc::new(RecordingUiSink::default());
@@ -768,6 +774,7 @@ fn nt6_retry_preserves_cursor_no_duplicates_single_nc6_and_mid_note_target_pinni
     let settings = SharedNotesSettings::new(NotesSettings {
         enabled: true,
         auto_summary: true,
+        review: true,
         export: NotesExport::Obsidian {
             vault: "v1".to_string(),
             vault_name: "MainVault".to_string(),
@@ -928,6 +935,7 @@ fn nt6_startup_retry_replays_recent_pending_and_skips_notes_older_than_7_days() 
     let settings = SharedNotesSettings::new(NotesSettings {
         enabled: true,
         auto_summary: true,
+        review: true,
         export: NotesExport::Off,
     });
     let ui = Arc::new(RecordingUiSink::default());
@@ -1053,6 +1061,7 @@ fn nt7_cli_cache_reuses_verified_path_and_reprobes_if_removed() {
     let settings = SharedNotesSettings::new(NotesSettings {
         enabled: true,
         auto_summary: true,
+        review: true,
         export: NotesExport::Obsidian {
             vault: "v1".to_string(),
             vault_name: "Personal".to_string(),
@@ -1136,6 +1145,7 @@ fn nt5_summary_first_and_repeated_summaries_match_local_body() {
     let settings = SharedNotesSettings::new(NotesSettings {
         enabled: false,
         auto_summary: true,
+        review: true,
         export: NotesExport::Obsidian {
             vault: "v1".to_string(),
             vault_name: "Docs".to_string(),
@@ -1234,6 +1244,7 @@ fn nt6_shutdown_flushes_all_local_writes_before_export_deadline() {
     let settings = SharedNotesSettings::new(NotesSettings {
         enabled: true,
         auto_summary: true,
+        review: true,
         export: NotesExport::Obsidian {
             vault: "v1".to_string(),
             vault_name: "Personal".to_string(),
@@ -1314,6 +1325,7 @@ fn nt7_destination_lister_filters_and_formats_nc12_problems() {
     let settings = SharedNotesSettings::new(NotesSettings {
         enabled: true,
         auto_summary: true,
+        review: true,
         export: NotesExport::Off,
     });
     let svc = NotesService::start_with_runner(
@@ -1350,7 +1362,9 @@ fn nt7_destination_lister_filters_and_formats_nc12_problems() {
         items[2].export,
         NotesExport::Notion {
             parent: "p-1".to_string(),
-            parent_title: "Weekly Notes".to_string()
+            parent_title: "Weekly Notes".to_string(),
+            review_db: None,
+            review_db_title: None,
         }
     );
     assert_eq!(items[2].label, "Notion · Weekly Notes");
@@ -1358,7 +1372,9 @@ fn nt7_destination_lister_filters_and_formats_nc12_problems() {
         items[3].export,
         NotesExport::Notion {
             parent: "p-2".to_string(),
-            parent_title: "Project Log".to_string()
+            parent_title: "Project Log".to_string(),
+            review_db: None,
+            review_db_title: None,
         }
     );
 
@@ -1511,6 +1527,7 @@ fn ni2_real_obsidian_temp_vault_create_append_and_registry_invariant() {
     let settings = SharedNotesSettings::new(NotesSettings {
         enabled: true,
         auto_summary: true,
+        review: true,
         export: NotesExport::Obsidian {
             vault: temp_vault.path().to_string_lossy().into_owned(),
             vault_name: "TempNI2".to_string(),

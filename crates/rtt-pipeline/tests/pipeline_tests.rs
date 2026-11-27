@@ -104,6 +104,7 @@ fn make_deps(
             enabled: false,
             auto_summary: false,
             export: rtt_core::NotesExport::Off,
+            review: false,
         }),
     }
 }
@@ -1117,6 +1118,7 @@ fn r4_reply_deltas_throttled_to_at_most_once_per_100ms() {
             enabled: false,
             auto_summary: false,
             export: rtt_core::NotesExport::Off,
+            review: false,
         }),
     };
 
@@ -1224,6 +1226,7 @@ fn r5_reply_runs_on_separate_thread_without_blocking_translation() {
             enabled: false,
             auto_summary: false,
             export: rtt_core::NotesExport::Off,
+            review: false,
         }),
     };
 

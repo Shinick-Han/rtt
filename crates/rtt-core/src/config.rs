@@ -11,6 +11,15 @@ use crate::{NotesExport, NotesSettings, PriceTable, Provider};
 /// Minimum allowed interval in seconds between automatic keynote updates (`notes-plan` 4.2).
 pub const MIN_NOTES_INTERVAL_S: u64 = 30;
 
+/// Default polling interval in seconds for checking pending brief reviews (`review-plan` 4.1).
+pub const DEFAULT_REVIEW_POLL_S: u64 = 300;
+
+/// Minimum allowed polling interval in seconds for brief review checks (`review-plan` 4.1).
+pub const MIN_REVIEW_POLL_S: u64 = 60;
+
+/// Maximum allowed polling interval in seconds for brief review checks (`review-plan` 4.1).
+pub const MAX_REVIEW_POLL_S: u64 = 3_600;
+
 /// Application configuration loaded from `%LOCALAPPDATA%\RTT\config.json`.
 ///
 /// All fields are optional in JSON and fall back to their documented defaults.
@@ -69,6 +78,10 @@ pub struct Config {
     pub notes_auto_summary: bool,
     /// Export destination for newly started notes.
     pub notes_export: NotesExport,
+    /// Whether automatic meeting brief generation and review workflow are enabled (`review-plan` 4.1).
+    pub notes_review: bool,
+    /// Polling interval in seconds for checking pending brief reviews (60..=3600, `review-plan` 4.1).
+    pub review_poll_s: u64,
 }
 
 impl Default for Config {
@@ -106,6 +119,8 @@ impl Default for Config {
             notes_interval_s: 120,
             notes_auto_summary: true,
             notes_export: NotesExport::Off,
+            notes_review: true,
+            review_poll_s: DEFAULT_REVIEW_POLL_S,
         }
     }
 }
@@ -141,6 +156,7 @@ impl Config {
             enabled: self.notes_enabled,
             auto_summary: self.notes_auto_summary,
             export: self.notes_export.clone(),
+            review: self.notes_review,
         }
     }
 }
@@ -209,6 +225,8 @@ mod tests {
         assert_eq!(cfg.notes_interval_s, 120);
         assert!(cfg.notes_auto_summary);
         assert_eq!(cfg.notes_export, NotesExport::Off);
+        assert!(cfg.notes_review);
+        assert_eq!(cfg.review_poll_s, DEFAULT_REVIEW_POLL_S);
     }
 
     #[test]
@@ -249,9 +267,12 @@ mod tests {
         let dest = NotesExport::Notion {
             parent: "page-1".to_string(),
             parent_title: "Notes".to_string(),
+            review_db: None,
+            review_db_title: None,
         };
         cfg.notes_enabled = false;
         cfg.notes_auto_summary = false;
+        cfg.notes_review = false;
         cfg.notes_export = dest.clone();
         assert_eq!(
             cfg.notes_settings(),
@@ -259,6 +280,7 @@ mod tests {
                 enabled: false,
                 auto_summary: false,
                 export: dest,
+                review: false,
             }
         );
     }

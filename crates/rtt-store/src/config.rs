@@ -6,7 +6,7 @@ use std::io::{self, ErrorKind, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rtt_core::config::MIN_NOTES_INTERVAL_S;
+use rtt_core::config::{MAX_REVIEW_POLL_S, MIN_NOTES_INTERVAL_S, MIN_REVIEW_POLL_S};
 use rtt_core::{Config, NotesExport, Price, PriceTable, Provider};
 use serde_json::{Map, Value};
 
@@ -180,6 +180,15 @@ pub fn parse_config_str(raw: &str) -> ConfigLoadResult {
         &mut notices,
     );
     parse_notes_export(obj, &mut cfg.notes_export, &mut notices);
+    parse_bool(obj, "notes_review", &mut cfg.notes_review, &mut notices);
+    parse_u64_clamped(
+        obj,
+        "review_poll_s",
+        MIN_REVIEW_POLL_S,
+        MAX_REVIEW_POLL_S,
+        &mut cfg.review_poll_s,
+        &mut notices,
+    );
 
     ConfigLoadResult {
         config: cfg,
@@ -318,6 +327,23 @@ fn parse_u64_min(
     if let Some(val) = obj.get(key) {
         if let Some(n) = val.as_u64() {
             *target = n.max(min);
+        } else {
+            push_field_notice(notices, key, "an integer ≥ 0");
+        }
+    }
+}
+
+fn parse_u64_clamped(
+    obj: &Map<String, Value>,
+    key: &str,
+    min: u64,
+    max: u64,
+    target: &mut u64,
+    notices: &mut Vec<String>,
+) {
+    if let Some(val) = obj.get(key) {
+        if let Some(n) = val.as_u64() {
+            *target = n.clamp(min, max);
         } else {
             push_field_notice(notices, key, "an integer ≥ 0");
         }

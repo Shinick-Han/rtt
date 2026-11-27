@@ -6,19 +6,22 @@
 pub mod cli;
 pub mod exporter;
 pub mod format;
+pub mod review;
 pub mod storage;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
+use rtt_core::config::{DEFAULT_REVIEW_POLL_S, MAX_REVIEW_POLL_S, MIN_REVIEW_POLL_S};
 use rtt_core::{
     Destination, DestinationLister, ExportState, NoteEvent, NoteId, NoteSink, NotesExport,
-    SharedNotesSettings, UiSink, UiUpdate,
+    ReviewDatabase, ReviewDbLister, ReviewTrigger, SharedNotesSettings, UiSink, UiUpdate,
 };
 pub use time::UtcOffset;
 
@@ -38,6 +41,11 @@ pub use format::{
     NoteBlock, NoteExportRecord, NoteRecord, KEY_POINTS_HEADING, OBSIDIAN_MAX_CHUNK_CHARS,
     SUMMARY_HEADING_PREFIX,
 };
+pub use review::{
+    note_brief_md_path, render_brief_markdown, send_review_state, send_review_status,
+    send_review_update, Proposal, ProposalBackend, ProposalStatus, ReviewQueue, ReviewStore,
+    REVIEWS_FILE_NAME, REVIEWS_LOCK_FILE_NAME,
+};
 pub use storage::{
     load_note_from_path, note_json_path, note_md_path, notes_dir, safe_note_stem, save_note,
     save_note_json, scan_recent_note_json_files, NotesStorageError, STARTUP_RETRY_MAX_AGE,
@@ -53,6 +61,7 @@ enum QueuedItem {
         target: NotesExport,
     },
     Other(NoteEvent),
+    CheckReviews,
 }
 
 struct QueueState {
@@ -72,6 +81,7 @@ pub struct NotesService {
     settings: SharedNotesSettings,
     runner: Arc<dyn CliRunner>,
     path_override: Option<OsString>,
+    review_poll_s: Arc<AtomicU64>,
     queue: Arc<(Mutex<QueueState>, Condvar)>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -127,6 +137,14 @@ impl NotesService {
             Condvar::new(),
         ));
 
+        let review_poll_s = Arc::new(AtomicU64::new(DEFAULT_REVIEW_POLL_S));
+        let review_queue = ReviewQueue::with_runner(
+            Arc::clone(&runner),
+            ReviewStore::new(data_dir.clone()),
+            settings.clone(),
+            path_override.clone(),
+        );
+
         let worker_ctx = WorkerContext {
             data_dir: data_dir.clone(),
             ui,
@@ -134,6 +152,8 @@ impl NotesService {
             runner: Arc::clone(&runner),
             path_override: path_override.clone(),
             cli_cache: CliCache::default(),
+            review_queue,
+            review_poll_s: Arc::clone(&review_poll_s),
             queue: Arc::clone(&queue),
             notes: BTreeMap::new(),
             current_note_id: None,
@@ -160,9 +180,35 @@ impl NotesService {
             settings,
             runner,
             path_override,
+            review_poll_s,
             queue,
             worker: Mutex::new(handle),
         })
+    }
+
+    /// Configures the periodic review polling interval in seconds (clamped to `60..=3600`).
+    pub fn set_review_poll_s(&self, seconds: u64) {
+        self.review_poll_s.store(
+            seconds.clamp(MIN_REVIEW_POLL_S, MAX_REVIEW_POLL_S),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Returns the configured periodic review polling interval in seconds.
+    #[must_use]
+    pub fn review_poll_s(&self) -> u64 {
+        self.review_poll_s.load(Ordering::Relaxed)
+    }
+
+    /// Constructs a [`ReviewQueue`] bound to this service's data directory, settings, and CLI runner.
+    #[must_use]
+    pub fn review_queue(&self) -> ReviewQueue {
+        ReviewQueue::with_runner(
+            Arc::clone(&self.runner),
+            ReviewStore::new(self.data_dir.clone()),
+            self.settings.clone(),
+            self.path_override.clone(),
+        )
     }
 
     /// Waits up to `timeout` for startup retries and all currently queued events to finish
@@ -274,6 +320,28 @@ impl DestinationLister for NotesService {
     }
 }
 
+impl ReviewDbLister for NotesService {
+    fn list(&self) -> (Vec<ReviewDatabase>, Vec<String>) {
+        // M0 stub: W2 implements Notion database discovery and Status schema validation in M1.
+        (Vec::new(), Vec::new())
+    }
+}
+
+impl ReviewTrigger for NotesService {
+    fn check_now(&self) {
+        let (lock, cvar) = &*self.queue;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.shutdown_deadline.is_some() {
+            return;
+        }
+        guard.enqueued_seq = guard.enqueued_seq.saturating_add(1);
+        guard.events.push_back(QueuedItem::CheckReviews);
+        cvar.notify_all();
+    }
+}
+
 struct WorkerContext {
     data_dir: PathBuf,
     ui: Arc<dyn UiSink>,
@@ -281,6 +349,10 @@ struct WorkerContext {
     runner: Arc<dyn CliRunner>,
     path_override: Option<OsString>,
     cli_cache: CliCache,
+    #[allow(dead_code)]
+    review_queue: ReviewQueue,
+    #[allow(dead_code)]
+    review_poll_s: Arc<AtomicU64>,
     queue: Arc<(Mutex<QueueState>, Condvar)>,
     notes: BTreeMap<NoteId, NoteRecord>,
     current_note_id: Option<NoteId>,
@@ -469,6 +541,12 @@ impl WorkerContext {
                 if run_export_now {
                     self.export_note(&id, None);
                 }
+            }
+            QueuedItem::Other(NoteEvent::Brief { .. }) => {
+                // M0 stub: W2 implements local brief saving, ReviewQueue::propose, and UI push in M1.
+            }
+            QueuedItem::CheckReviews => {
+                // M0 stub: W2 implements ReviewQueue::sync and UI push in M1.
             }
             QueuedItem::Other(NoteEvent::Ended { id }) => {
                 let has_content = self

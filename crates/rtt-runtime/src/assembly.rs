@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use rtt_core::{
     CaptionEvent, CaptionSink, CaptionSource, Clock, Config, DestinationLister, LlmAvailability,
-    NoteSink, NoteTaker, Phase, ReplySuggester, SentenceId, SentenceUpdate, SharedNotesSettings,
-    SharedPriceTable, StopToken, SystemClock, Timestamp, Translator, UiCommand, UiCommandSink,
-    UiSink,
+    NoteSink, NoteTaker, Phase, ReplySuggester, ReviewDbLister, ReviewTrigger, SentenceId,
+    SentenceUpdate, SharedNotesSettings, SharedPriceTable, StopToken, SystemClock, Timestamp,
+    Translator, UiCommand, UiCommandSink, UiSink,
 };
 use rtt_llm::{resolve_key, KeySource, KeyStore, LlmSwitch, OpenAiClient};
 use rtt_notes::NotesService;
@@ -211,12 +211,14 @@ impl AssembledRuntime {
         let pipeline_stop = StopToken::new();
         let session_id = cfg.session_id.unwrap_or_else(generate_session_id);
         let store = DataStore::with_offset(&cfg.data_dir, session_id, cfg.utc_offset);
+        let review_poll_s = cfg.config.review_poll_s;
         let notes_service = NotesService::start(
             cfg.data_dir.clone(),
             cfg.notes_settings.clone(),
             Arc::clone(&ui_sink),
             cfg.utc_offset,
         );
+        notes_service.set_review_poll_s(review_poll_s);
 
         let mut deps = PipelineDeps::production(
             cfg.config,
@@ -308,6 +310,18 @@ impl AssembledRuntime {
     #[must_use]
     pub fn destination_lister(&self) -> Arc<dyn DestinationLister> {
         Arc::clone(&self.notes_service) as Arc<dyn DestinationLister>
+    }
+
+    /// Returns the [`ReviewDbLister`] backed by this runtime's [`NotesService`] (`review-plan` 4.3).
+    #[must_use]
+    pub fn review_db_lister(&self) -> Arc<dyn ReviewDbLister> {
+        Arc::clone(&self.notes_service) as Arc<dyn ReviewDbLister>
+    }
+
+    /// Returns the [`ReviewTrigger`] backed by this runtime's [`NotesService`] (`review-plan` 4.3).
+    #[must_use]
+    pub fn review_trigger(&self) -> Arc<dyn ReviewTrigger> {
+        Arc::clone(&self.notes_service) as Arc<dyn ReviewTrigger>
     }
 
     /// Returns a clone of the shared cooperative [`StopToken`].

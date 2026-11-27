@@ -118,6 +118,7 @@ impl SettingsBackend for NoopSettingsBackend {
             notes_enabled: cfg.notes_enabled,
             notes_model: cfg.notes_model,
             notes_export: cfg.notes_export,
+            notes_review: cfg.notes_review,
         }
     }
 }
@@ -1173,8 +1174,10 @@ pub fn run_tui_app(
             return Err(TuiError::Io(err));
         }
     };
-    let settings_controller =
-        settings_controller.with_destination_lister(runtime.destination_lister());
+    let settings_controller = settings_controller
+        .with_destination_lister(runtime.destination_lister())
+        .with_review_db_lister(runtime.review_db_lister())
+        .with_review_trigger(runtime.review_trigger());
     if let Ok(mut guard) = cmd_slot.lock() {
         *guard = Some(command_sink);
     }

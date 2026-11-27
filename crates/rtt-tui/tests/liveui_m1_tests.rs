@@ -102,6 +102,7 @@ fn sample_notes_view(count: usize, summary: SummaryState) -> NotesView {
         keynotes: sample_keynotes(count),
         updating: false,
         summary,
+        ..NotesView::default()
     }
 }
 

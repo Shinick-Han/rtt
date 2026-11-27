@@ -310,6 +310,7 @@ fn nt9_notes_tab_scroll_follow_and_markdown_rendering() {
         keynotes: keynotes.clone(),
         updating: false,
         summary: SummaryState::Idle,
+        ..NotesView::default()
     }));
 
     // Initial render follows the bottom (item 20 visible, item 01 scrolled off).
@@ -338,6 +339,7 @@ fn nt9_notes_tab_scroll_follow_and_markdown_rendering() {
         keynotes: keynotes.clone(),
         updating: false,
         summary: SummaryState::Idle,
+        ..NotesView::default()
     }));
     let txt_held = render_tui_text(&mut st, 80, 24);
     assert!(!st.is_notes_following());
@@ -362,6 +364,7 @@ fn nt9_notes_tab_scroll_follow_and_markdown_rendering() {
             at: Timestamp::from_millis(base_ms + 900_000),
             markdown: sample_summary_markdown(),
         },
+        ..NotesView::default()
     }));
     // Render once at 80x36 (12-row notes pane) to sync scroll metrics, then scroll up 4 rows so
     // Summary header, bold Overview heading, and Decisions bullet all appear in view together.
@@ -394,6 +397,7 @@ fn nt9_notes_tab_scroll_follow_and_markdown_rendering() {
         summary: SummaryState::Failed {
             message: "No captions to summarize yet.".to_string(),
         },
+        ..NotesView::default()
     }));
     let buf_fail = render_tui_buffer(&mut st, 80, 24);
     let fail_y = (0..buf_fail.area.height)
@@ -425,6 +429,8 @@ fn nt9_settings_notes_section_pickers_and_52x16_scrolling() {
                     export: NotesExport::Notion {
                         parent: "p-hub".to_string(),
                         parent_title: "Team Hub".to_string(),
+                        review_db: None,
+                        review_db_title: None,
                     },
                     label: "Notion · Team Hub".to_string(),
                 },
@@ -648,6 +654,7 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
             keynotes: sample_keynotes(),
             updating: true,
             summary: SummaryState::Idle,
+            ..NotesView::default()
         }));
         st.apply_update(UiUpdate::NotesExport(ExportState::Local));
         let screen = render_tui_text(&mut st, w, h);
@@ -678,6 +685,7 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
             summary: SummaryState::Generating {
                 text: "## Overview\nThe team reviewed the v0.5 release checklist and agreed on a two-day QA buffer.".to_string(),
             },
+            ..NotesView::default()
         }));
         let screen = render_tui_text(&mut st, w, h);
         if w >= 80 {
@@ -703,6 +711,7 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
                 at: Timestamp::from_millis(base_ms + 900_000),
                 markdown: sample_summary_markdown(),
             },
+            ..NotesView::default()
         }));
         st.apply_update(UiUpdate::NotesExport(ExportState::Saved {
             target: "Obsidian · Vault".to_string(),
@@ -736,6 +745,7 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
                 at: Timestamp::from_millis(base_ms + 900_000),
                 markdown: sample_summary_markdown(),
             },
+            ..NotesView::default()
         }));
         st.apply_update(UiUpdate::NotesExport(ExportState::Pending {
             target: "Obsidian · Vault".to_string(),
@@ -779,4 +789,89 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
             .join("W3-notes-captures.md");
         fs::write(&out_path, &report).expect("write reports/W3-notes-captures.md");
     }
+}
+
+#[test]
+fn m0_review_ui_delivery_updates_state_and_preserves_across_pipeline_refresh() {
+    let mut st = make_base_state(true);
+    let id1 = NoteId("20261127-143000".to_string());
+    let id2 = NoteId("20261127-150000".to_string());
+
+    // 1. Pipeline sets Drafting for active note.
+    st.apply_update(UiUpdate::Notes(NotesView {
+        id: Some(id1.clone()),
+        title: "RTT 2026-11-27 14:30".to_string(),
+        lines: 10,
+        keynotes: Vec::new(),
+        updating: false,
+        summary: SummaryState::Done {
+            at: Timestamp::from_millis(1_000),
+            markdown: "## Overview\nDone.".to_string(),
+        },
+        review: rtt_core::ReviewState::Drafting,
+    }));
+    assert_eq!(st.notes_view().review, rtt_core::ReviewState::Drafting);
+
+    // 2. NotesService pushes NotesReview(Proposed) and ReviewStatus(pending = 2).
+    st.apply_update(UiUpdate::NotesReview {
+        id: id1.clone(),
+        state: rtt_core::ReviewState::Proposed {
+            target: "Obsidian · RTT/Review".to_string(),
+        },
+    });
+    st.apply_update(UiUpdate::ReviewStatus(rtt_core::ReviewStatus {
+        pending: 2,
+    }));
+    assert_eq!(
+        st.notes_view().review,
+        rtt_core::ReviewState::Proposed {
+            target: "Obsidian · RTT/Review".to_string(),
+        }
+    );
+    assert_eq!(st.review_status().pending, 2);
+
+    // 3. Subsequent pipeline refresh with unchanged pipeline review preserves Proposed.
+    st.apply_update(UiUpdate::Notes(NotesView {
+        id: Some(id1.clone()),
+        title: "RTT 2026-11-27 14:30".to_string(),
+        lines: 12,
+        keynotes: Vec::new(),
+        updating: false,
+        summary: SummaryState::Done {
+            at: Timestamp::from_millis(1_000),
+            markdown: "## Overview\nDone.".to_string(),
+        },
+        review: rtt_core::ReviewState::Drafting,
+    }));
+    assert_eq!(
+        st.notes_view().review,
+        rtt_core::ReviewState::Proposed {
+            target: "Obsidian · RTT/Review".to_string(),
+        }
+    );
+
+    // 4. Stale NotesReview for another note does not overwrite current note.
+    st.apply_update(UiUpdate::NotesReview {
+        id: id2.clone(),
+        state: rtt_core::ReviewState::Rejected,
+    });
+    assert_eq!(
+        st.notes_view().review,
+        rtt_core::ReviewState::Proposed {
+            target: "Obsidian · RTT/Review".to_string(),
+        }
+    );
+
+    // 5. Switching to a new note resets review state.
+    st.apply_update(UiUpdate::Notes(NotesView {
+        id: Some(id2),
+        title: "RTT 2026-11-27 15:00".to_string(),
+        lines: 1,
+        keynotes: Vec::new(),
+        updating: false,
+        summary: SummaryState::Idle,
+        review: rtt_core::ReviewState::Idle,
+    }));
+    assert_eq!(st.notes_view().review, rtt_core::ReviewState::Idle);
+    assert_eq!(st.review_status().pending, 2);
 }

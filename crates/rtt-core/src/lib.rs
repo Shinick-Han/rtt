@@ -41,7 +41,7 @@ pub use ui::{
 };
 
 /// Monotonically incremented contract version for `rtt-core`.
-pub const CONTRACT_VERSION: u32 = 6;
+pub const CONTRACT_VERSION: u32 = 7;
 
 /// Identifier of a caption sentence, incrementing from 1 within a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -203,8 +203,8 @@ mod tests {
     }
 
     #[test]
-    fn contract_version_is_six_and_speaker_and_clear_live_roundtrip() {
-        assert_eq!(CONTRACT_VERSION, 6);
+    fn contract_version_is_seven_and_speaker_and_clear_live_roundtrip() {
+        assert_eq!(CONTRACT_VERSION, 7);
 
         let clear_cmd = UiCommand::ClearLive {
             keep_from: SentenceId(7),

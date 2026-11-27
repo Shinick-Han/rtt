@@ -906,6 +906,7 @@ fn ut3_f8_switches_to_live_and_temporary_notes_pane_renders_in_live() {
         }],
         updating: false,
         summary: rtt_core::SummaryState::Idle,
+        ..rtt_core::NotesView::default()
     }));
     st.apply_update(UiUpdate::EntryUpsert(LogEntry {
         id: SentenceId(1),
