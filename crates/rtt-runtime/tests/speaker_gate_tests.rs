@@ -164,6 +164,10 @@ fn rt1_rt2_start_gated_wires_speaker_attribution_and_skips_me_translation() {
         startup_notices: Vec::new(),
         translator: translator.clone(),
         reply_suggester: Arc::new(FakeReplySuggester::new()),
+        note_taker: Arc::new(rtt_core::NullNoteTaker),
+        notes_settings: rtt_core::SharedNotesSettings::new(
+            rtt_core::Config::default().notes_settings(),
+        ),
         llm_available: Arc::new(rtt_core::FixedAvailability(true)),
         clock: Arc::new(ManualClock::from_millis(1_795_700_000_000)),
         utc_offset: UtcOffset::UTC,
@@ -231,6 +235,10 @@ fn rt2_without_speaker_meter_leaves_attribution_off_and_translates_normally() {
         startup_notices: Vec::new(),
         translator: translator.clone(),
         reply_suggester: Arc::new(FakeReplySuggester::new()),
+        note_taker: Arc::new(rtt_core::NullNoteTaker),
+        notes_settings: rtt_core::SharedNotesSettings::new(
+            rtt_core::Config::default().notes_settings(),
+        ),
         llm_available: Arc::new(rtt_core::FixedAvailability(true)),
         clock: Arc::new(ManualClock::from_millis(1_795_700_000_000)),
         utc_offset: UtcOffset::UTC,
@@ -312,6 +320,10 @@ fn rt1_g6_debounce_preserves_caption_source_and_reconciles_meter() {
         startup_notices: Vec::new(),
         translator: Arc::new(FakeTranslator::new()),
         reply_suggester: Arc::new(FakeReplySuggester::new()),
+        note_taker: Arc::new(rtt_core::NullNoteTaker),
+        notes_settings: rtt_core::SharedNotesSettings::new(
+            rtt_core::Config::default().notes_settings(),
+        ),
         llm_available: Arc::new(rtt_core::FixedAvailability(true)),
         clock: Arc::new(ManualClock::from_millis(1_795_700_000_000)),
         utc_offset: UtcOffset::UTC,

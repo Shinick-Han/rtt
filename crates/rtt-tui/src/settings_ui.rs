@@ -513,12 +513,13 @@ impl ModelPickerState {
         self.probe_both_then_apply
     }
 
-    /// Returns the English label for this picker's purpose (`"Translation model"` or `"Reply model"`).
+    /// Returns the English label for this picker's purpose.
     #[must_use]
     pub const fn purpose_label(&self) -> &'static str {
         match self.purpose {
             ModelPurpose::Translate => "Translation model",
             ModelPurpose::Reply => "Reply model",
+            ModelPurpose::Notes => "Notes model",
         }
     }
 

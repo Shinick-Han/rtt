@@ -141,6 +141,10 @@ fn base_assembly_cfg(
         startup_notices: Vec::new(),
         translator,
         reply_suggester: Arc::new(FakeReplySuggester::new()),
+        note_taker: Arc::new(rtt_core::NullNoteTaker),
+        notes_settings: rtt_core::SharedNotesSettings::new(
+            rtt_core::Config::default().notes_settings(),
+        ),
         llm_available: Arc::new(rtt_core::FixedAvailability(true)),
         clock,
         utc_offset: UtcOffset::UTC,

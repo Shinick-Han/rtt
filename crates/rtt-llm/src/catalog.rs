@@ -310,7 +310,7 @@ pub fn probe_model(
 
     let ladder: [Option<&str>; 4] = [Some("none"), Some("minimal"), Some("low"), None];
     let timeout = match purpose {
-        ModelPurpose::Translate => PROBE_TRANSLATE_TIMEOUT,
+        ModelPurpose::Translate | ModelPurpose::Notes => PROBE_TRANSLATE_TIMEOUT,
         ModelPurpose::Reply => PROBE_REPLY_TIMEOUT,
     };
 
@@ -339,7 +339,9 @@ pub fn probe_model(
         let status = resp.status().as_u16();
         if (200..300).contains(&status) {
             let non_empty = match purpose {
-                ModelPurpose::Translate => read_probe_translate_non_empty(resp, key)?,
+                ModelPurpose::Translate | ModelPurpose::Notes => {
+                    read_probe_translate_non_empty(resp, key)?
+                }
                 ModelPurpose::Reply => read_probe_reply_non_empty(resp, key)?,
             };
             if non_empty {
@@ -772,7 +774,7 @@ fn build_probe_body(
     root.insert("model".to_string(), Value::String(model.to_string()));
 
     match purpose {
-        ModelPurpose::Translate => {
+        ModelPurpose::Translate | ModelPurpose::Notes => {
             let system = translate_system_prompt(Some(Lang::En), target);
             let user = format!("{TRANSLATE_MARKER} {PROBE_SENTENCE} {TRANSLATE_MARKER}");
             root.insert(

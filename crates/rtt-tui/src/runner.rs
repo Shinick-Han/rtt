@@ -114,6 +114,9 @@ impl SettingsBackend for NoopSettingsBackend {
             key: None,
             translate_model: cfg.translate_model,
             reply_model: cfg.reply_model,
+            notes_enabled: cfg.notes_enabled,
+            notes_model: cfg.notes_model,
+            notes_export: cfg.notes_export,
         }
     }
 }
@@ -938,7 +941,8 @@ pub fn run_tui_app(
         Arc::clone(&prepared_asm.llm_switch),
         prepared_asm.initial_key,
     )
-    .with_shared_prices(prepared_asm.shared_prices.clone());
+    .with_shared_prices(prepared_asm.shared_prices.clone())
+    .with_notes_settings(prepared_asm.notes_settings.clone());
     settings_controller.start_price_backfill();
 
     // 2.2 / U-1: run only needed first-run steps BEFORE starting AssembledRuntime so Live Captions
@@ -1051,6 +1055,8 @@ pub fn run_tui_app(
             return Err(TuiError::Io(err));
         }
     };
+    let settings_controller =
+        settings_controller.with_destination_lister(runtime.destination_lister());
     if let Ok(mut guard) = cmd_slot.lock() {
         *guard = Some(command_sink);
     }

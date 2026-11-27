@@ -4,8 +4,9 @@
 use std::sync::{Arc, RwLock};
 
 use rtt_core::{
-    CancelToken, LlmAvailability, LlmError, ReplyOutput, ReplyRequest, ReplySuggester,
-    TranslateOutput, TranslateRequest, Translator,
+    CancelToken, KeynoteOutput, KeynoteRequest, LlmAvailability, LlmError, NoteTaker, ReplyOutput,
+    ReplyRequest, ReplySuggester, SummaryOutput, SummaryRequest, TranslateOutput, TranslateRequest,
+    Translator,
 };
 
 use crate::OpenAiClient;
@@ -73,6 +74,31 @@ impl ReplySuggester for LlmSwitch {
     }
 }
 
+impl NoteTaker for LlmSwitch {
+    fn keynotes(
+        &self,
+        req: &KeynoteRequest,
+        cancel: &CancelToken,
+    ) -> Result<KeynoteOutput, LlmError> {
+        let Some(client) = self.current() else {
+            return Err(LlmError::MissingKey);
+        };
+        client.keynotes(req, cancel)
+    }
+
+    fn summarize(
+        &self,
+        req: &SummaryRequest,
+        on_delta: &mut dyn FnMut(&str),
+        cancel: &CancelToken,
+    ) -> Result<SummaryOutput, LlmError> {
+        let Some(client) = self.current() else {
+            return Err(LlmError::MissingKey);
+        };
+        client.summarize(req, on_delta, cancel)
+    }
+}
+
 impl LlmAvailability for LlmSwitch {
     fn available(&self) -> bool {
         let guard = self
@@ -80,5 +106,48 @@ impl LlmAvailability for LlmSwitch {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.as_ref().is_some_and(OpenAiClient::has_key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ApiKey, KeySource};
+    use rtt_core::{Config, Lang};
+
+    #[test]
+    fn nt1_llm_switch_note_taker_returns_missing_key_or_forwards_to_client() {
+        let cancel = CancelToken::new();
+        let kn_req = KeynoteRequest {
+            existing: Vec::new(),
+            lines: Vec::new(),
+            target: Lang::Ko,
+        };
+        let sum_req = SummaryRequest {
+            title: "RTT 2026-11-27 12:00".to_string(),
+            keynotes: Vec::new(),
+            lines: Vec::new(),
+            truncated: false,
+            target: Lang::Ko,
+        };
+
+        let empty = LlmSwitch::new(None);
+        assert_eq!(empty.keynotes(&kn_req, &cancel), Err(LlmError::MissingKey));
+        assert_eq!(
+            empty.summarize(&sum_req, &mut |_| {}, &cancel),
+            Err(LlmError::MissingKey)
+        );
+
+        let key = ApiKey::new("sk-test-placeholder").expect("key");
+        let client = OpenAiClient::new(&Config::default(), KeySource::Static(key));
+        let wired = LlmSwitch::new(Some(client));
+        assert_eq!(
+            wired.keynotes(&kn_req, &cancel),
+            Err(LlmError::BadResponse("notes not implemented".into()))
+        );
+        assert_eq!(
+            wired.summarize(&sum_req, &mut |_| {}, &cancel),
+            Err(LlmError::BadResponse("notes not implemented".into()))
+        );
     }
 }

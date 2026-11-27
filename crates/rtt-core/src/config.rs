@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{PriceTable, Provider};
+use crate::{NotesExport, NotesSettings, PriceTable, Provider};
+
+/// Minimum allowed interval in seconds between automatic keynote updates (`notes-plan` 4.2).
+pub const MIN_NOTES_INTERVAL_S: u64 = 30;
 
 /// Application configuration loaded from `%LOCALAPPDATA%\RTT\config.json`.
 ///
@@ -54,6 +57,18 @@ pub struct Config {
     pub history_retention_days: u32,
     /// Whether the RTT window stays always on top.
     pub always_on_top: bool,
+    /// Whether automatic live keynotes are enabled.
+    pub notes_enabled: bool,
+    /// Model name used for notes and summaries (`""` means same as `translate_model`).
+    pub notes_model: String,
+    /// Extra JSON fields merged into notes requests when `notes_model` is non-empty.
+    pub notes_extra: BTreeMap<String, serde_json::Value>,
+    /// Minimum interval in seconds between automatic keynote updates (clamped to at least 30).
+    pub notes_interval_s: u64,
+    /// Whether clearing the live view triggers an automatic summary when eligible.
+    pub notes_auto_summary: bool,
+    /// Export destination for newly started notes.
+    pub notes_export: NotesExport,
 }
 
 impl Default for Config {
@@ -70,7 +85,7 @@ impl Default for Config {
             translate_model: "gpt-5.4-mini".to_string(),
             translate_extra: extra.clone(),
             reply_model: "gpt-5.4-mini".to_string(),
-            reply_extra: extra,
+            reply_extra: extra.clone(),
             prices: PriceTable::with_defaults(),
             hotkey: "ctrl+alt+r".to_string(),
             context_pairs: 3,
@@ -85,6 +100,12 @@ impl Default for Config {
             history_enabled: true,
             history_retention_days: 30,
             always_on_top: true,
+            notes_enabled: true,
+            notes_model: String::new(),
+            notes_extra: extra,
+            notes_interval_s: 120,
+            notes_auto_summary: true,
+            notes_export: NotesExport::Off,
         }
     }
 }
@@ -96,6 +117,30 @@ impl Config {
         match self.provider.base_url() {
             Some(url) => url.to_string(),
             None => self.api_base.clone(),
+        }
+    }
+
+    /// Returns the effective notes model and its extra request body fields (`notes-plan` 4.2).
+    ///
+    /// When `notes_model` is empty (or whitespace-only), falls back to `translate_model`
+    /// and `translate_extra`.
+    #[must_use]
+    pub fn effective_notes_model(&self) -> (&str, &BTreeMap<String, serde_json::Value>) {
+        let trimmed = self.notes_model.trim();
+        if trimmed.is_empty() {
+            (&self.translate_model, &self.translate_extra)
+        } else {
+            (trimmed, &self.notes_extra)
+        }
+    }
+
+    /// Extracts the hot-swappable [`NotesSettings`] snapshot from this configuration.
+    #[must_use]
+    pub fn notes_settings(&self) -> NotesSettings {
+        NotesSettings {
+            enabled: self.notes_enabled,
+            auto_summary: self.notes_auto_summary,
+            export: self.notes_export.clone(),
         }
     }
 }
@@ -155,6 +200,67 @@ mod tests {
         assert!(cfg.history_enabled);
         assert_eq!(cfg.history_retention_days, 30);
         assert!(cfg.always_on_top);
+        assert!(cfg.notes_enabled);
+        assert_eq!(cfg.notes_model, "");
+        assert_eq!(
+            cfg.notes_extra.get("reasoning_effort"),
+            Some(&serde_json::Value::String("none".to_string()))
+        );
+        assert_eq!(cfg.notes_interval_s, 120);
+        assert!(cfg.notes_auto_summary);
+        assert_eq!(cfg.notes_export, NotesExport::Off);
+    }
+
+    #[test]
+    fn nt1_effective_notes_model_and_notes_settings() {
+        let mut cfg = Config {
+            translate_model: "gpt-6-luna".to_string(),
+            ..Config::default()
+        };
+        cfg.translate_extra.insert(
+            "reasoning_effort".to_string(),
+            serde_json::Value::String("low".to_string()),
+        );
+        cfg.notes_extra.insert(
+            "reasoning_effort".to_string(),
+            serde_json::Value::String("none".to_string()),
+        );
+
+        // Empty (or whitespace) notes_model falls back to translate_model and translate_extra.
+        let (model, extra) = cfg.effective_notes_model();
+        assert_eq!(model, "gpt-6-luna");
+        assert_eq!(
+            extra.get("reasoning_effort"),
+            Some(&serde_json::Value::String("low".to_string()))
+        );
+
+        cfg.notes_model = "   ".to_string();
+        assert_eq!(cfg.effective_notes_model().0, "gpt-6-luna");
+
+        // Explicit notes_model uses notes_model and notes_extra.
+        cfg.notes_model = "gpt-5.4-mini".to_string();
+        let (model, extra) = cfg.effective_notes_model();
+        assert_eq!(model, "gpt-5.4-mini");
+        assert_eq!(
+            extra.get("reasoning_effort"),
+            Some(&serde_json::Value::String("none".to_string()))
+        );
+
+        let dest = NotesExport::Notion {
+            parent: "page-1".to_string(),
+            parent_title: "Notes".to_string(),
+        };
+        cfg.notes_enabled = false;
+        cfg.notes_auto_summary = false;
+        cfg.notes_export = dest.clone();
+        assert_eq!(
+            cfg.notes_settings(),
+            NotesSettings {
+                enabled: false,
+                auto_summary: false,
+                export: dest,
+            }
+        );
     }
 
     #[test]

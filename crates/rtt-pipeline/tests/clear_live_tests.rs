@@ -83,6 +83,13 @@ fn make_deps(
         languages: Arc::new(rtt_core::FixedLanguages(
             rtt_core::LanguageSettings::default(),
         )),
+        note_taker: Arc::new(rtt_core::NullNoteTaker),
+        note_sink: Arc::new(rtt_core::NullNoteSink),
+        notes: rtt_core::SharedNotesSettings::new(rtt_core::NotesSettings {
+            enabled: false,
+            auto_summary: false,
+            export: rtt_core::NotesExport::Off,
+        }),
     }
 }
 

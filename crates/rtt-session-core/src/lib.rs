@@ -12,11 +12,15 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 pub use rtt_core::{
-    CaptionLocale, KeyOrigin, Lang, ModelInfo, ModelPurpose, Provider, SecretText, Speaker,
+    CaptionLocale, Destination, DestinationLister, ExportState, KeyOrigin, Keynote, KeynoteOutput,
+    KeynoteRequest, Lang, ModelInfo, ModelPurpose, NoteEvent, NoteId, NoteLine, NoteSink,
+    NoteTaker, NotesExport, NotesSettings, NotesView, NullNoteSink, NullNoteTaker, Provider,
+    SecretText, SharedNotesSettings, Speaker, SummaryOutput, SummaryRequest, SummaryState,
+    NOTES_MAX_TRANSCRIPT_CHARS,
 };
 
 /// Monotonically incremented contract version for `rtt-session-core`.
-pub const SESSION_CONTRACT_VERSION: u32 = 4;
+pub const SESSION_CONTRACT_VERSION: u32 = 5;
 
 // ---- Mode
 
@@ -843,10 +847,12 @@ pub enum SettingsCommand {
         base_url: Option<String>,
     },
     /// Probe `model` for `purpose` with the pending key (or the active key when none is pending).
+    ///
+    /// For [`ModelPurpose::Notes`], an empty `model` means "Same as translation" and skips probing.
     Choose {
-        /// Whether this model is being selected for translation or reply suggestions.
+        /// Whether this model is being selected for translation, reply suggestions, or notes.
         purpose: ModelPurpose,
-        /// Provider model identifier to probe.
+        /// Provider model identifier to probe (empty string resets `Notes` to same-as-translation).
         model: String,
     },
     /// Persist: `config.json`, then key store, then swap the live client. All or nothing.
@@ -857,6 +863,12 @@ pub enum SettingsCommand {
     RemoveKey,
     /// List models again with the active key.
     Refresh,
+    /// Enable or disable automatic live keynotes (`notes_enabled`).
+    SetNotesEnabled(bool),
+    /// Discover available Obsidian and Notion export destinations off the UI thread.
+    ListDestinations,
+    /// Set the notes export destination (`notes_export`).
+    SetExport(NotesExport),
 }
 
 impl fmt::Debug for SettingsCommand {
@@ -881,6 +893,9 @@ impl fmt::Debug for SettingsCommand {
             Self::Cancel => f.write_str("Cancel"),
             Self::RemoveKey => f.write_str("RemoveKey"),
             Self::Refresh => f.write_str("Refresh"),
+            Self::SetNotesEnabled(on) => f.debug_tuple("SetNotesEnabled").field(on).finish(),
+            Self::ListDestinations => f.write_str("ListDestinations"),
+            Self::SetExport(export) => f.debug_tuple("SetExport").field(export).finish(),
         }
     }
 }
@@ -896,6 +911,10 @@ pub enum SettingsTask {
     Applying,
     /// Removing the stored API key.
     Removing,
+    /// Listing available notes export destinations via external CLIs.
+    ListingDestinations,
+    /// Saving notes configuration (`notes_enabled` or `notes_export`).
+    SavingNotes,
 }
 
 /// Non-secret summary of the active API key shown in the Settings tab.
@@ -909,7 +928,7 @@ pub struct KeyHint {
     pub origin: KeyOrigin,
 }
 
-/// Snapshot of active API provider, key hint, and selected models.
+/// Snapshot of active API provider, key hint, selected models, and notes preferences.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsStatus {
     /// Active provider.
@@ -922,6 +941,12 @@ pub struct SettingsStatus {
     pub translate_model: String,
     /// Active reply suggestion model identifier.
     pub reply_model: String,
+    /// Whether automatic live keynotes are enabled.
+    pub notes_enabled: bool,
+    /// Active notes model identifier (`""` = same as translation).
+    pub notes_model: String,
+    /// Active notes export destination.
+    pub notes_export: NotesExport,
 }
 
 /// Asynchronous updates produced by [`SettingsBackend`].
@@ -953,15 +978,22 @@ pub enum SettingsUpdate {
         /// End-to-end probe latency in milliseconds.
         latency_ms: u64,
     },
-    /// Background settings task failed; `reason` is user-facing Korean and never contains the key.
+    /// Background settings task failed; `reason` is user-facing and never contains the key.
     Failed {
         /// Task that failed.
         task: SettingsTask,
-        /// User-facing Korean error explanation.
+        /// User-facing error explanation.
         reason: String,
     },
     /// Settings were persisted and applied to the live runtime.
     Applied(SettingsStatus),
+    /// Result of [`SettingsCommand::ListDestinations`].
+    Destinations {
+        /// Discovered export destinations.
+        items: Vec<Destination>,
+        /// Short user-facing problems reported while discovering destinations (N-C12).
+        problems: Vec<String>,
+    },
 }
 
 /// Non-blocking settings backend. Network work runs off the caller's thread.
@@ -1262,7 +1294,7 @@ mod tests {
 
     #[test]
     fn defaults_match_contract() {
-        assert_eq!(SESSION_CONTRACT_VERSION, 4);
+        assert_eq!(SESSION_CONTRACT_VERSION, 5);
         assert_eq!(WorkMode::default(), WorkMode::Translate);
         assert_eq!(MicMode::default(), MicMode::Off);
         assert_eq!(MicCaptionsState::default(), MicCaptionsState::Off);
@@ -1300,5 +1332,63 @@ mod tests {
         fn _assert_backend(_: &mut dyn SessionBackend) {}
         fn _assert_activity_meter(_: Arc<dyn ActivityMeter>) {}
         fn _assert_settings_backend(_: Box<dyn SettingsBackend>) {}
+        fn _assert_note_taker(_: Arc<dyn NoteTaker>) {}
+        fn _assert_note_sink(_: Arc<dyn NoteSink>) {}
+        fn _assert_destination_lister(_: Arc<dyn DestinationLister>) {}
+    }
+
+    #[test]
+    fn nt1_session_notes_settings_contract_roundtrip() {
+        assert_eq!(SESSION_CONTRACT_VERSION, 5);
+
+        let status = SettingsStatus {
+            provider: Provider::OpenAi,
+            base_url: "https://api.openai.com/v1".to_string(),
+            key: None,
+            translate_model: "gpt-6-luna".to_string(),
+            reply_model: "gpt-6-luna".to_string(),
+            notes_enabled: true,
+            notes_model: String::new(),
+            notes_export: NotesExport::Obsidian {
+                vault: "v1".to_string(),
+                vault_name: "Vault".to_string(),
+                folder: "RTT".to_string(),
+            },
+        };
+        let status_json = serde_json::to_string(&status).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SettingsStatus>(&status_json).unwrap(),
+            status
+        );
+
+        let upd = SettingsUpdate::Destinations {
+            items: vec![Destination {
+                export: NotesExport::Off,
+                label: "Off".to_string(),
+            }],
+            problems: vec!["Obsidian CLI not found".to_string()],
+        };
+        let upd_json = serde_json::to_string(&upd).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SettingsUpdate>(&upd_json).unwrap(),
+            upd
+        );
+
+        for task in [SettingsTask::ListingDestinations, SettingsTask::SavingNotes] {
+            let task_json = serde_json::to_string(&task).unwrap();
+            assert_eq!(
+                serde_json::from_str::<SettingsTask>(&task_json).unwrap(),
+                task
+            );
+        }
+
+        let cmds = [
+            SettingsCommand::SetNotesEnabled(false),
+            SettingsCommand::ListDestinations,
+            SettingsCommand::SetExport(NotesExport::Off),
+        ];
+        assert!(format!("{:?}", cmds[0]).contains("SetNotesEnabled"));
+        assert_eq!(format!("{:?}", cmds[1]), "ListDestinations");
+        assert!(format!("{:?}", cmds[2]).contains("SetExport"));
     }
 }

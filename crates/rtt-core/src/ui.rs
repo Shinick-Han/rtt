@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Lang, ReplyOutput, SentenceId, SourceStatus, Timestamp};
+use crate::{ExportState, Lang, NotesView, ReplyOutput, SentenceId, SourceStatus, Timestamp};
 
 /// Display state of a single caption log entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -108,6 +108,10 @@ pub enum UiUpdate {
     Source(SourceStatus),
     /// One-line user notice (e.g., hotkey registration failure or budget guard).
     Notice(String),
+    /// Snapshot of the current note for the Notes tab.
+    Notes(NotesView),
+    /// Export status of the current note.
+    NotesExport(ExportState),
 }
 
 /// User-initiated command sent from the UI to the pipeline.
@@ -115,6 +119,8 @@ pub enum UiUpdate {
 pub enum UiCommand {
     /// Trigger reply suggestion generation.
     RequestReply,
+    /// Trigger summary generation for the current note (F8).
+    RequestSummary,
     /// Request graceful application shutdown.
     Quit,
     /// Clears the live view. Sentences with `id < keep_from` leave the reply and

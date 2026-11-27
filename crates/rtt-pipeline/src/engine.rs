@@ -7,8 +7,9 @@ use std::sync::Arc;
 use rtt_core::{
     CancelToken, CaptionEvent, Clock, Config, ContextPair, EntryState, FixedAvailability,
     FixedLanguages, Lang, LanguageSettings, LanguageView, LlmAvailability, LlmError, LogEntry,
-    Phase, ReplyOutput, ReplyRequest, ReplyState, SentenceId, SentenceUpdate, SharedPriceTable,
-    Speaker, Timestamp, TranslateOutput, TranslateRequest, UiCommand, UiSink, UiUpdate,
+    NoteSink, NotesExport, NotesSettings, NullNoteSink, Phase, ReplyOutput, ReplyRequest,
+    ReplyState, SentenceId, SentenceUpdate, SharedNotesSettings, SharedPriceTable, Speaker,
+    Timestamp, TranslateOutput, TranslateRequest, UiCommand, UiSink, UiUpdate,
 };
 use rtt_session_core::{CaptureSource, MicCaptionsState};
 use rtt_store::{local_date_string, DataStore, UtcOffset};
@@ -302,6 +303,9 @@ pub struct PipelineEngine {
 
     history_write_error_notified: bool,
     usage_write_error_notified: bool,
+
+    _note_sink: Arc<dyn NoteSink>,
+    _notes: SharedNotesSettings,
 }
 
 impl PipelineEngine {
@@ -361,6 +365,12 @@ impl PipelineEngine {
             last_usage_save_at: now,
             history_write_error_notified: false,
             usage_write_error_notified: false,
+            _note_sink: Arc::new(NullNoteSink),
+            _notes: SharedNotesSettings::new(NotesSettings {
+                enabled: false,
+                auto_summary: false,
+                export: NotesExport::Off,
+            }),
         }
     }
 
@@ -419,6 +429,20 @@ impl PipelineEngine {
     #[must_use]
     pub fn with_speaker_attribution(mut self, attribution: SpeakerAttribution) -> Self {
         self.speaker_attribution = Some(attribution);
+        self
+    }
+
+    /// Attaches a [`NoteSink`] for receiving note lifecycle events (`notes-plan` 4.6).
+    #[must_use]
+    pub fn with_note_sink(mut self, note_sink: Arc<dyn NoteSink>) -> Self {
+        self._note_sink = note_sink;
+        self
+    }
+
+    /// Attaches hot-swappable [`SharedNotesSettings`] (`notes-plan` 4.6).
+    #[must_use]
+    pub fn with_notes_settings(mut self, notes: SharedNotesSettings) -> Self {
+        self._notes = notes;
         self
     }
 
@@ -929,6 +953,7 @@ impl PipelineEngine {
     fn on_ui_command(&mut self, cmd: UiCommand, actions: &mut Vec<PipelineAction>) {
         match cmd {
             UiCommand::RequestReply => self.on_request_reply(actions),
+            UiCommand::RequestSummary => {}
             UiCommand::Quit => {
                 self.shutdown();
                 actions.push(PipelineAction::Shutdown);

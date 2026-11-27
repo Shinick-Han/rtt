@@ -9,6 +9,7 @@ publish.workspace = true
 log = { workspace = true, features = ["std"] }
 rtt-core.workspace = true
 rtt-llm.workspace = true
+rtt-notes.workspace = true
 rtt-pipeline.workspace = true
 rtt-session-core.workspace = true
 rtt-store.workspace = true

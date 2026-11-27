@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use rtt_core::{
-    Config, KeyOrigin, Lang, ModelInfo, ModelPurpose, Price, PriceTable, Provider, SharedPriceTable,
+    Config, Destination, DestinationLister, KeyOrigin, Lang, ModelInfo, ModelPurpose, Price,
+    PriceTable, Provider, SharedNotesSettings, SharedPriceTable,
 };
 use rtt_llm::catalog::{
     fetch_public_prices, list_models, lookup_public_price, probe_model, supports_public_prices,
@@ -147,6 +148,14 @@ struct ModelDraft {
     raw_provider_prices: BTreeMap<String, Price>,
 }
 
+struct EmptyDestinationLister;
+
+impl DestinationLister for EmptyDestinationLister {
+    fn list(&self) -> (Vec<Destination>, Vec<String>) {
+        (Vec::new(), Vec::new())
+    }
+}
+
 /// Non-blocking settings controller holding the shared [`LlmSwitch`], [`KeyStore`], and `data_dir`.
 pub struct SettingsController {
     data_dir: PathBuf,
@@ -155,6 +164,8 @@ pub struct SettingsController {
     key_source: KeySource,
     llm_switch: Arc<LlmSwitch>,
     shared_prices: SharedPriceTable,
+    notes_settings: SharedNotesSettings,
+    destination_lister: Arc<dyn DestinationLister>,
     public_prices_cache: Arc<Mutex<Option<PriceTable>>>,
     backfill_started: bool,
     key_hint: Option<KeyHint>,
@@ -210,6 +221,8 @@ impl SettingsController {
         let generation = Arc::new(AtomicU64::new(0));
         let public_prices_cache: Arc<Mutex<Option<PriceTable>>> = Arc::new(Mutex::new(None));
         let shared_prices = SharedPriceTable::new(config.prices.clone());
+        let notes_settings = SharedNotesSettings::new(config.notes_settings());
+        let destination_lister: Arc<dyn DestinationLister> = Arc::new(EmptyDestinationLister);
         let (job_tx, job_rx) = mpsc::channel::<WorkerJob>();
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
 
@@ -229,6 +242,8 @@ impl SettingsController {
             key_source,
             llm_switch,
             shared_prices,
+            notes_settings,
+            destination_lister,
             public_prices_cache,
             backfill_started: false,
             key_hint: initial_key,
@@ -256,6 +271,34 @@ impl SettingsController {
     #[must_use]
     pub fn shared_prices(&self) -> &SharedPriceTable {
         &self.shared_prices
+    }
+
+    /// Attaches the shared live [`SharedNotesSettings`] updated by `SetNotesEnabled` and `SetExport`
+    /// (`notes-plan` 4.6).
+    #[must_use]
+    pub fn with_notes_settings(mut self, notes_settings: SharedNotesSettings) -> Self {
+        self.notes_settings = notes_settings;
+        self
+    }
+
+    /// Attaches the [`DestinationLister`] (typically [`rtt_notes::NotesService`]) used by
+    /// `ListDestinations` (`notes-plan` 4.6).
+    #[must_use]
+    pub fn with_destination_lister(mut self, lister: Arc<dyn DestinationLister>) -> Self {
+        self.destination_lister = lister;
+        self
+    }
+
+    /// Returns a reference to the shared live [`SharedNotesSettings`].
+    #[must_use]
+    pub fn notes_settings(&self) -> &SharedNotesSettings {
+        &self.notes_settings
+    }
+
+    /// Returns a reference to the attached [`DestinationLister`].
+    #[must_use]
+    pub fn destination_lister(&self) -> &Arc<dyn DestinationLister> {
+        &self.destination_lister
     }
 
     /// Starts a one-time non-blocking background fetch of the public OpenRouter price catalog
@@ -418,6 +461,9 @@ impl SettingsController {
             ModelPurpose::Reply => {
                 self.models.chosen_reply = Some(model.clone());
                 self.models.probed_reply = None;
+            }
+            ModelPurpose::Notes => {
+                return;
             }
         }
 
@@ -797,6 +843,9 @@ impl SettingsBackend for SettingsController {
             SettingsCommand::Cancel => self.handle_cancel(),
             SettingsCommand::RemoveKey => self.handle_remove_key(),
             SettingsCommand::Refresh => self.handle_refresh(),
+            SettingsCommand::SetNotesEnabled(_)
+            | SettingsCommand::ListDestinations
+            | SettingsCommand::SetExport(_) => {}
         }
     }
 
@@ -866,6 +915,7 @@ impl SettingsBackend for SettingsController {
                         ModelPurpose::Reply => {
                             self.models.chosen_reply.as_deref() == Some(model.as_str())
                         }
+                        ModelPurpose::Notes => false,
                     };
                     if !matches_choice {
                         continue;
@@ -877,6 +927,7 @@ impl SettingsBackend for SettingsController {
                         ModelPurpose::Reply => {
                             self.models.probed_reply = Some((model.clone(), probe.extra));
                         }
+                        ModelPurpose::Notes => {}
                     }
                     self.pending_updates.push(SettingsUpdate::Probed {
                         purpose,
@@ -905,12 +956,16 @@ impl SettingsBackend for SettingsController {
     }
 
     fn status(&self) -> SettingsStatus {
+        let notes = self.notes_settings.snapshot();
         SettingsStatus {
             provider: self.config.provider,
             base_url: self.config.effective_api_base(),
             key: self.key_hint.clone(),
             translate_model: self.config.translate_model.clone(),
             reply_model: self.config.reply_model.clone(),
+            notes_enabled: notes.enabled,
+            notes_model: self.config.notes_model.clone(),
+            notes_export: notes.export,
         }
     }
 }

@@ -212,6 +212,8 @@ pub enum ModelPurpose {
     Translate,
     /// Conversational reply suggestion.
     Reply,
+    /// Live keynotes and meeting summaries.
+    Notes,
 }
 
 /// Metadata for a single model returned by a provider catalog.
