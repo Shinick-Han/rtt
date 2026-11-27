@@ -21,9 +21,9 @@ use crate::settings_ui::render_settings_tab_content;
 use crate::state::{
     format_duration_compact, format_elapsed_hms, format_level_meter, format_note_hm,
     format_session_datetime, ActiveTab, AlertLine, DisplayMode, LangPanelRow, LangPanelState,
-    RecordingBadge, TuiState, COPIED_LABEL, NOTES_EMPTY_DISABLED_TEXT, NOTES_EMPTY_ENABLED_TEXT,
-    NOTES_EXPORT_LOCAL_TEXT, NOTES_EXPORT_PENDING_TEXT, NOTES_UPDATING_TEXT,
-    NOTES_WRITING_SUMMARY_TEXT,
+    LiveFocus, RecordingBadge, TuiState, COPIED_LABEL, NOTES_EMPTY_DISABLED_TEXT,
+    NOTES_EMPTY_ENABLED_TEXT, NOTES_EXPORT_LOCAL_TEXT, NOTES_EXPORT_PENDING_TEXT,
+    NOTES_UPDATING_TEXT, NOTES_WRITING_SUMMARY_TEXT,
 };
 use crate::theme::Theme;
 use crate::wrap::{
@@ -131,12 +131,17 @@ fn render_framed<R: CurrentSentenceRenderer>(
         buf,
     );
 
-    // 4. Outer status bar below the frame (U-3, MU-2, MU-3, U-L2, onboard U-5).
+    // 4. Outer status bar below the frame (U-3, MU-2, MU-3, U-L2, onboard U-5, liveui M-7).
     let cost_text = state.status_bar_cost_text();
     let mic_mode = state.mic_mode();
     let mic_captions = state.mic_captions_state().clone();
     let languages = state.language_status().clone();
     let recording = state.recording_badge().cloned();
+    let status_hit_map = if active_tab == ActiveTab::Live {
+        Some(state.hit_map_mut())
+    } else {
+        None
+    };
     render_status_bar(
         Rect::new(
             left_x.saturating_add(1),
@@ -151,6 +156,7 @@ fn render_framed<R: CurrentSentenceRenderer>(
         &mic_captions,
         &cost_text,
         theme,
+        status_hit_map,
         buf,
     );
 
@@ -159,62 +165,153 @@ fn render_framed<R: CurrentSentenceRenderer>(
     let content_h = bottom_border_y.saturating_sub(content_y);
     let content_x = left_x.saturating_add(2);
     let content_w = area.width.saturating_sub(4);
+    let inner_w = area.width.saturating_sub(2);
     let sb_x = right_x.saturating_sub(1);
 
     match active_tab {
         ActiveTab::Live => {
-            // LIVEUI M0 (5.6): temporary stacked Notes pane at the bottom of Live using the L-3
-            // height formula (replaced by full L-2..L-10 layout in M1).
-            let notes_h = ((usize::from(content_h) * 35) / 100).clamp(5, 12) as u16;
-            let stacked_needed = notes_h.saturating_add(1);
-            let live_h_with_notes = content_h.saturating_sub(stacked_needed);
-            let show_notes =
-                live_h_with_notes >= 6 && !state.is_lang_panel_open() && !state.is_reply_open();
-            if show_notes {
-                render_live_content(
-                    Rect::new(content_x, content_y, content_w, live_h_with_notes),
-                    Rect::new(sb_x, content_y, 1, live_h_with_notes),
-                    state,
-                    current_renderer,
-                    buf,
-                );
-                let sep_y = content_y.saturating_add(live_h_with_notes);
-                let sep_w = usize::from(area.width.saturating_sub(2));
-                if sep_w > 0 {
-                    buf.set_stringn(
-                        left_x.saturating_add(1),
-                        sep_y,
-                        "─".repeat(sep_w),
-                        sep_w,
-                        rule,
+            // LIVEUI M1 (L-2..L-7): side-by-side when frame inner width >= 100, stacked below 100.
+            let wants_notes = state.should_show_notes_pane();
+            if inner_w >= 100 {
+                if wants_notes {
+                    let notes_box_w = ((usize::from(inner_w) * 40) / 100).max(36) as u16;
+                    let left_box_w = inner_w.saturating_sub(notes_box_w.saturating_add(1));
+                    let sep_x = left_x.saturating_add(1).saturating_add(left_box_w);
+                    let left_text_x = left_x.saturating_add(2);
+                    let left_text_w = left_box_w.saturating_sub(2);
+                    let left_sb_x = sep_x.saturating_sub(1);
+                    let notes_box_x = sep_x.saturating_add(1);
+                    let notes_text_x = sep_x.saturating_add(2);
+                    let notes_text_w = notes_box_w.saturating_sub(2);
+
+                    state.set_notes_pane_rendered(true);
+                    state.hit_map_mut().push(
+                        Rect::new(left_x.saturating_add(1), content_y, left_box_w, content_h),
+                        HitTarget::LivePane,
                     );
-                    let label = " Notes ";
-                    let label_w = display_width(label);
-                    if sep_w >= label_w.saturating_add(2) {
-                        buf.set_stringn(
-                            left_x.saturating_add(2),
-                            sep_y,
-                            label,
-                            label_w,
-                            theme.muted(),
-                        );
+                    state.hit_map_mut().push(
+                        Rect::new(notes_box_x, content_y, notes_box_w, content_h),
+                        HitTarget::NotesPane,
+                    );
+
+                    render_live_content(
+                        Rect::new(left_text_x, content_y, left_text_w, content_h),
+                        Rect::new(left_sb_x, content_y, 1, content_h),
+                        state,
+                        current_renderer,
+                        buf,
+                    );
+
+                    for y in content_y..content_y.saturating_add(content_h) {
+                        buf.set_stringn(sep_x, y, "│", 1, rule);
                     }
+
+                    render_notes_content(
+                        Rect::new(notes_text_x, content_y, notes_text_w, content_h),
+                        Rect::new(sb_x, content_y, 1, content_h),
+                        true,
+                        state,
+                        buf,
+                    );
+                } else {
+                    state.set_notes_pane_rendered(false);
+                    state.hit_map_mut().push(
+                        Rect::new(left_x.saturating_add(1), content_y, inner_w, content_h),
+                        HitTarget::LivePane,
+                    );
+                    render_live_content(
+                        Rect::new(content_x, content_y, content_w, content_h),
+                        Rect::new(sb_x, content_y, 1, content_h),
+                        state,
+                        current_renderer,
+                        buf,
+                    );
                 }
-                let notes_y = sep_y.saturating_add(1);
-                render_notes_content(
-                    Rect::new(content_x, notes_y, content_w, notes_h),
-                    Rect::new(sb_x, notes_y, 1, notes_h),
-                    state,
-                    buf,
-                );
             } else {
-                render_live_content(
-                    Rect::new(content_x, content_y, content_w, content_h),
-                    Rect::new(sb_x, content_y, 1, content_h),
-                    state,
-                    current_renderer,
-                    buf,
-                );
+                let notes_h = ((usize::from(content_h) * 35) / 100).clamp(5, 12) as u16;
+                let stacked_needed = notes_h.saturating_add(1);
+                let live_h_with_notes = content_h.saturating_sub(stacked_needed);
+                let show_notes = wants_notes
+                    && live_h_with_notes >= 6
+                    && !state.is_lang_panel_open()
+                    && !state.is_reply_open();
+                if show_notes {
+                    state.set_notes_pane_rendered(true);
+                    let notes_focused = state.live_focus() == LiveFocus::Notes;
+                    state.hit_map_mut().push(
+                        Rect::new(
+                            left_x.saturating_add(1),
+                            content_y,
+                            inner_w,
+                            live_h_with_notes,
+                        ),
+                        HitTarget::LivePane,
+                    );
+                    render_live_content(
+                        Rect::new(content_x, content_y, content_w, live_h_with_notes),
+                        Rect::new(sb_x, content_y, 1, live_h_with_notes),
+                        state,
+                        current_renderer,
+                        buf,
+                    );
+                    let sep_y = content_y.saturating_add(live_h_with_notes);
+                    let sep_w = usize::from(inner_w);
+                    if sep_w > 0 {
+                        buf.set_stringn(
+                            left_x.saturating_add(1),
+                            sep_y,
+                            "─".repeat(sep_w),
+                            sep_w,
+                            rule,
+                        );
+                        let label = " Notes ";
+                        let label_w = display_width(label);
+                        if sep_w >= label_w.saturating_add(2) {
+                            let label_style = if notes_focused {
+                                theme.primary_bold()
+                            } else {
+                                theme.muted()
+                            };
+                            buf.set_stringn(
+                                left_x.saturating_add(2),
+                                sep_y,
+                                label,
+                                label_w,
+                                label_style,
+                            );
+                        }
+                    }
+                    state.hit_map_mut().push(
+                        Rect::new(
+                            left_x.saturating_add(1),
+                            sep_y,
+                            inner_w,
+                            notes_h.saturating_add(1),
+                        ),
+                        HitTarget::NotesPane,
+                    );
+                    let notes_y = sep_y.saturating_add(1);
+                    render_notes_content(
+                        Rect::new(content_x, notes_y, content_w, notes_h),
+                        Rect::new(sb_x, notes_y, 1, notes_h),
+                        false,
+                        state,
+                        buf,
+                    );
+                } else {
+                    state.set_notes_pane_rendered(false);
+                    state.hit_map_mut().push(
+                        Rect::new(left_x.saturating_add(1), content_y, inner_w, content_h),
+                        HitTarget::LivePane,
+                    );
+                    render_live_content(
+                        Rect::new(content_x, content_y, content_w, content_h),
+                        Rect::new(sb_x, content_y, 1, content_h),
+                        state,
+                        current_renderer,
+                        buf,
+                    );
+                }
             }
         }
         ActiveTab::Sessions => {
@@ -254,12 +351,13 @@ fn render_framed<R: CurrentSentenceRenderer>(
     }
 }
 
-/// Frameless narrow-window fallback (R3b layout) used when `width < 40` or `height < 10` (U-4).
+/// Frameless narrow-window fallback (R3b layout) used when `width < 40` or `height < 10` (U-4, L-10).
 fn render_frameless_live<R: CurrentSentenceRenderer>(
     frame: &mut Frame<'_>,
     state: &mut TuiState,
     current_renderer: &R,
 ) {
+    state.set_notes_pane_rendered(false);
     let area = frame.area();
     let footer_spacer_h: u16 = u16::from(area.height >= MIN_HEIGHT_FOR_FOOTER_SPACER);
     if area.width <= 2 || area.height == 0 {
@@ -304,6 +402,10 @@ fn render_frameless_live<R: CurrentSentenceRenderer>(
         return;
     }
 
+    state.hit_map_mut().push(
+        Rect::new(inner_x, area.y, inner_w, remaining_h),
+        HitTarget::LivePane,
+    );
     render_live_content(
         Rect::new(inner_x, area.y, inner_w, remaining_h),
         Rect::new(scrollbar_x, area.y, 1, remaining_h),
@@ -357,14 +459,11 @@ fn render_live_content<R: CurrentSentenceRenderer>(
         return;
     }
 
-    // F10 language selection panel or structured reply dock above alert (U-L1).
-    if let Some(panel) = state.lang_panel() {
-        let panel_lines = build_lang_panel_lines(
-            panel,
-            &state.language_status().installed,
-            usize::from(text_area.width),
-            theme,
-        );
+    // F10 language selection panel or structured reply dock above alert (U-L1, liveui 4.1).
+    if let Some(panel) = state.lang_panel().cloned() {
+        let installed = state.language_status().installed.clone();
+        let (panel_lines, hint_segments) =
+            build_lang_panel_lines(&panel, &installed, usize::from(text_area.width), theme);
         let panel_h = (panel_lines.len() as u16).min(remaining_h);
         if panel_h > 0 {
             let panel_y = text_area
@@ -375,6 +474,30 @@ fn render_live_content<R: CurrentSentenceRenderer>(
                 &panel_lines[..usize::from(panel_h)],
                 buf,
             );
+            state.set_lang_panel_value_x(text_area.x.saturating_add(19));
+            let hit_map = state.hit_map_mut();
+            if panel_h > 1 {
+                hit_map.push(
+                    Rect::new(text_area.x, panel_y.saturating_add(1), text_area.width, 1),
+                    HitTarget::LangPanelRow(LangPanelRow::Caption),
+                );
+            }
+            if panel_h > 2 {
+                hit_map.push(
+                    Rect::new(text_area.x, panel_y.saturating_add(2), text_area.width, 1),
+                    HitTarget::LangPanelRow(LangPanelRow::Target),
+                );
+            }
+            if usize::from(panel_h) == panel_lines.len() {
+                let hint_y = panel_y.saturating_add(panel_h.saturating_sub(1));
+                register_hint_segment_hits(
+                    text_area.x,
+                    hint_y,
+                    usize::from(text_area.width),
+                    hint_segments,
+                    hit_map,
+                );
+            }
             remaining_h = remaining_h.saturating_sub(panel_h);
         }
     } else if state.is_reply_open() {
@@ -389,11 +512,20 @@ fn render_live_content<R: CurrentSentenceRenderer>(
             let reply_y = text_area
                 .y
                 .saturating_add(remaining_h.saturating_sub(reply_h));
-            render_span_lines(
-                Rect::new(text_area.x, reply_y, text_area.width, reply_h),
-                &reply_lines[..usize::from(reply_h)],
-                buf,
-            );
+            let max_width = usize::from(text_area.width);
+            let hit_map = state.hit_map_mut();
+            for (idx, (spans, option_idx)) in
+                reply_lines.iter().take(usize::from(reply_h)).enumerate()
+            {
+                let y = reply_y.saturating_add(idx as u16);
+                render_span_line_clipped(text_area.x, y, max_width, spans, buf);
+                if let Some(opt) = *option_idx {
+                    hit_map.push(
+                        Rect::new(text_area.x, y, text_area.width, 1),
+                        HitTarget::ReplyOption(opt),
+                    );
+                }
+            }
             remaining_h = remaining_h.saturating_sub(reply_h);
         }
     }
@@ -600,6 +732,7 @@ fn render_bottom_border_hints(
     const K_UP: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Up));
     const K_DOWN: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Down));
     const K_Q: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Char('q')));
+    const K_N: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Char('n')));
     const K_F2: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(2)));
     const K_F5: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(5)));
     const K_F6: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(6)));
@@ -678,6 +811,46 @@ fn render_bottom_border_hints(
                 ("Esc", true, K_ESC),
             ],
         ],
+        ActiveTab::Live if display_mode == DisplayMode::RecordOnly && inner_w >= 100 => &[
+            &[
+                ("F2", true, K_F2),
+                (" Record", false, K_F2),
+                (" · ", false, None),
+                ("F9", true, K_F9),
+                (" Mic", false, K_F9),
+                (" · ", false, None),
+                ("Tab", true, K_TAB),
+                (" Next tab", false, K_TAB),
+                (" · ", false, None),
+                ("F10", true, K_F10),
+                (" Lang", false, K_F10),
+                (" · ", false, None),
+                ("Ctrl+L", true, K_CTRL_L),
+                (" Clear", false, K_CTRL_L),
+                (" · ", false, None),
+                ("F8", true, K_F8),
+                (" Summary", false, K_F8),
+                (" · ", false, None),
+                ("n", true, K_N),
+                (" Notes", false, K_N),
+            ],
+            &[
+                ("F2", true, K_F2),
+                (" Record", false, K_F2),
+                (" · ", false, None),
+                ("F9", true, K_F9),
+                (" Mic", false, K_F9),
+                (" · ", false, None),
+                ("Tab", true, K_TAB),
+                (" Next tab", false, K_TAB),
+                (" · ", false, None),
+                ("F10", true, K_F10),
+                (" Lang", false, K_F10),
+                (" · ", false, None),
+                ("Ctrl+L", true, K_CTRL_L),
+                (" Clear", false, K_CTRL_L),
+            ],
+        ],
         ActiveTab::Live if display_mode == DisplayMode::RecordOnly => &[
             &[
                 ("F2", true, K_F2),
@@ -729,6 +902,52 @@ fn render_bottom_border_hints(
                 ("F2", true, K_F2),
                 (" · ", false, None),
                 ("Tab", true, K_TAB),
+            ],
+        ],
+        ActiveTab::Live if inner_w >= 100 => &[
+            &[
+                ("Enter", true, K_ENTER),
+                (" Reply", false, K_ENTER),
+                (" · ", false, None),
+                ("F2", true, K_F2),
+                (" Record", false, K_F2),
+                (" · ", false, None),
+                ("F9", true, K_F9),
+                (" Mic", false, K_F9),
+                (" · ", false, None),
+                ("Tab", true, K_TAB),
+                (" Next tab", false, K_TAB),
+                (" · ", false, None),
+                ("F10", true, K_F10),
+                (" Lang", false, K_F10),
+                (" · ", false, None),
+                ("Ctrl+L", true, K_CTRL_L),
+                (" Clear", false, K_CTRL_L),
+                (" · ", false, None),
+                ("F8", true, K_F8),
+                (" Summary", false, K_F8),
+                (" · ", false, None),
+                ("n", true, K_N),
+                (" Notes", false, K_N),
+            ],
+            &[
+                ("Enter", true, K_ENTER),
+                (" Reply", false, K_ENTER),
+                (" · ", false, None),
+                ("F2", true, K_F2),
+                (" Record", false, K_F2),
+                (" · ", false, None),
+                ("F9", true, K_F9),
+                (" Mic", false, K_F9),
+                (" · ", false, None),
+                ("Tab", true, K_TAB),
+                (" Next tab", false, K_TAB),
+                (" · ", false, None),
+                ("F10", true, K_F10),
+                (" Lang", false, K_F10),
+                (" · ", false, None),
+                ("Ctrl+L", true, K_CTRL_L),
+                (" Clear", false, K_CTRL_L),
             ],
         ],
         ActiveTab::Live => &[
@@ -1457,8 +1676,15 @@ fn render_player_progress_bar(
     buf.set_stringn(lx, area.y, &label, label_w, muted);
 }
 
-/// Renders the Notes tab (`notes-plan` N-U2, N-U3, N-C1, N-C2, N-C7, N-C8) inside `text_area`.
-fn render_notes_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, buf: &mut Buffer) {
+/// Renders the embedded Live notes pane (`notes-plan` N-U2/N-U3/N-C1/N-C2/N-C7/N-C8,
+/// `liveui-plan` L-5, L-7) inside `text_area`.
+fn render_notes_content(
+    text_area: Rect,
+    sb_area: Rect,
+    side_by_side: bool,
+    state: &mut TuiState,
+    buf: &mut Buffer,
+) {
     let theme = state.theme();
     if text_area.width == 0 || text_area.height == 0 {
         state.sync_notes_scroll_metrics(0, 0);
@@ -1474,17 +1700,28 @@ fn render_notes_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, bu
 
     let local_offset = state.local_offset();
     let notes_enabled = state.settings_status().notes_enabled;
+    let notes_focused = state.live_focus() == LiveFocus::Notes;
     let notes = state.notes_view().clone();
     let export_state = state.notes_export().clone();
 
     let mut cur_y = text_area.y;
     let mut rem_h = text_area.height;
 
-    // Header row (only when a note segment has started).
+    // Header row: when a note segment has started, show title + line count + export status;
+    // in side-by-side layout when empty, show a compact "Notes" header so L-7 focus bolding is visible.
     if notes.id.is_some() {
+        let title_style = if side_by_side {
+            if notes_focused {
+                primary_bold
+            } else {
+                body
+            }
+        } else {
+            primary_bold
+        };
         let count_label = format!(" · {} lines", notes.lines);
         let left_spans: StyledSpanLine = vec![
-            (notes.title.clone(), primary_bold),
+            (notes.title.clone(), title_style),
             (count_label.clone(), muted),
         ];
         let left_w = display_width(&notes.title).saturating_add(display_width(&count_label));
@@ -1526,6 +1763,15 @@ fn render_notes_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, bu
         }
 
         // Blank spacer below header when height allows.
+        if rem_h >= 3 {
+            cur_y = cur_y.saturating_add(1);
+            rem_h = rem_h.saturating_sub(1);
+        }
+    } else if side_by_side {
+        let header_style = if notes_focused { primary_bold } else { muted };
+        buf.set_stringn(text_area.x, cur_y, "Notes", width, header_style);
+        cur_y = cur_y.saturating_add(1);
+        rem_h = rem_h.saturating_sub(1);
         if rem_h >= 3 {
             cur_y = cur_y.saturating_add(1);
             rem_h = rem_h.saturating_sub(1);
@@ -1743,11 +1989,58 @@ fn render_scrollbar(
     StatefulWidget::render(scrollbar, sb_area, buf, &mut sb_state);
 }
 
+type HitStyledSpanLine = Vec<(String, Style, Option<HitTarget>)>;
+
+fn render_hit_span_line_clipped(
+    x: u16,
+    y: u16,
+    max_width: usize,
+    spans: &[(String, Style, Option<HitTarget>)],
+    mut hit_map: Option<&mut HitMap>,
+    buf: &mut Buffer,
+) {
+    let mut cursor = 0usize;
+    let mut active_hit: Option<(u16, u16, HitTarget)> = None;
+    for (text, style, target) in spans {
+        if cursor >= max_width {
+            break;
+        }
+        let rem = max_width.saturating_sub(cursor);
+        let clipped = truncate_to_width(text, rem);
+        let w = display_width(&clipped);
+        if w > 0 {
+            let cell_x = x.saturating_add(cursor as u16);
+            buf.set_stringn(cell_x, y, &clipped, w, *style);
+            if let Some(ref mut map) = hit_map {
+                let w_u16 = w as u16;
+                match (active_hit, *target) {
+                    (Some((hx, hw, ht)), Some(t)) if ht == t && hx.saturating_add(hw) == cell_x => {
+                        active_hit = Some((hx, hw.saturating_add(w_u16), ht));
+                    }
+                    (prev, next) => {
+                        if let Some((hx, hw, ht)) = prev {
+                            map.push(Rect::new(hx, y, hw, 1), ht);
+                        }
+                        active_hit = next.map(|t| (cell_x, w_u16, t));
+                    }
+                }
+            }
+            cursor = cursor.saturating_add(w);
+        }
+    }
+    if let (Some(map), Some((hx, hw, ht))) = (hit_map, active_hit) {
+        map.push(Rect::new(hx, y, hw, 1), ht);
+    }
+}
+
 fn build_mode_with_lang_spans(
     mode: DisplayMode,
     languages: &LanguageStatus,
     theme: Theme,
-) -> Option<(StyledSpanLine, usize)> {
+) -> Option<(HitStyledSpanLine, usize)> {
+    const K_MODE: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(3)));
+    const K_LANG: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(10)));
+
     if mode == DisplayMode::RecordOnly {
         return None;
     }
@@ -1755,63 +2048,108 @@ fn build_mode_with_lang_spans(
     let body = theme.body();
     let muted = theme.muted();
     let mode_label = mode.label();
+    let mode_w = display_width(mode_label);
 
     match &languages.caption {
         CaptionLocaleState::Unknown => None,
         CaptionLocaleState::Set(loc) => match mode {
             DisplayMode::Translate => {
-                let text = format!(
-                    "{mode_label} {}→{}",
-                    loc.lang().label(),
-                    languages.target.label()
-                );
+                let lang_text = format!("{}→{}", loc.lang().label(), languages.target.label());
                 let style = if loc.lang() == languages.target {
                     muted
                 } else {
                     body
                 };
-                let w = display_width(&text);
-                Some((vec![(text, style)], w))
+                let w = mode_w
+                    .saturating_add(1)
+                    .saturating_add(display_width(&lang_text));
+                Some((
+                    vec![
+                        (mode_label.to_string(), style, K_MODE),
+                        (" ".to_string(), style, None),
+                        (lang_text, style, K_LANG),
+                    ],
+                    w,
+                ))
             }
             DisplayMode::Transcribe => {
-                let text = format!("{mode_label} {}", loc.lang().label());
-                let w = display_width(&text);
-                Some((vec![(text, body)], w))
+                let lang_text = loc.lang().label().to_string();
+                let w = mode_w
+                    .saturating_add(1)
+                    .saturating_add(display_width(&lang_text));
+                Some((
+                    vec![
+                        (mode_label.to_string(), body, K_MODE),
+                        (" ".to_string(), body, None),
+                        (lang_text, body, K_LANG),
+                    ],
+                    w,
+                ))
             }
             DisplayMode::RecordOnly => None,
         },
         CaptionLocaleState::Applying { to } => {
-            let p1 = format!("{mode_label} ");
             let p2 = format!("{}…", to.lang().label());
             match mode {
                 DisplayMode::Translate => {
                     let p3 = format!("→{}", languages.target.label());
-                    let w = display_width(&p1)
+                    let w = mode_w
+                        .saturating_add(1)
                         .saturating_add(display_width(&p2))
                         .saturating_add(display_width(&p3));
-                    Some((vec![(p1, body), (p2, muted), (p3, body)], w))
+                    Some((
+                        vec![
+                            (mode_label.to_string(), body, K_MODE),
+                            (" ".to_string(), body, None),
+                            (p2, muted, K_LANG),
+                            (p3, body, K_LANG),
+                        ],
+                        w,
+                    ))
                 }
                 DisplayMode::Transcribe => {
-                    let w = display_width(&p1).saturating_add(display_width(&p2));
-                    Some((vec![(p1, body), (p2, muted)], w))
+                    let w = mode_w.saturating_add(1).saturating_add(display_width(&p2));
+                    Some((
+                        vec![
+                            (mode_label.to_string(), body, K_MODE),
+                            (" ".to_string(), body, None),
+                            (p2, muted, K_LANG),
+                        ],
+                        w,
+                    ))
                 }
                 DisplayMode::RecordOnly => None,
             }
         }
         CaptionLocaleState::NeedsRestart { to } | CaptionLocaleState::Failed { to, .. } => {
-            let p1 = format!("{mode_label} ");
             let p2 = to.lang().label().to_string();
             match mode {
                 DisplayMode::Translate => {
                     let p3 = format!("→{}", languages.target.label());
-                    let w = display_width(&p1)
+                    let w = mode_w
+                        .saturating_add(1)
                         .saturating_add(display_width(&p2))
                         .saturating_add(display_width(&p3));
-                    Some((vec![(p1, body), (p2, muted), (p3, body)], w))
+                    Some((
+                        vec![
+                            (mode_label.to_string(), body, K_MODE),
+                            (" ".to_string(), body, None),
+                            (p2, muted, K_LANG),
+                            (p3, body, K_LANG),
+                        ],
+                        w,
+                    ))
                 }
                 DisplayMode::Transcribe => {
-                    let w = display_width(&p1).saturating_add(display_width(&p2));
-                    Some((vec![(p1, body), (p2, muted)], w))
+                    let w = mode_w.saturating_add(1).saturating_add(display_width(&p2));
+                    Some((
+                        vec![
+                            (mode_label.to_string(), body, K_MODE),
+                            (" ".to_string(), body, None),
+                            (p2, muted, K_LANG),
+                        ],
+                        w,
+                    ))
                 }
                 DisplayMode::RecordOnly => None,
             }
@@ -1819,12 +2157,14 @@ fn build_mode_with_lang_spans(
     }
 }
 
-/// Renders the outer status bar (U-3, MU-2, MU-3, U-L2):
+/// Renders the outer status bar (U-3, MU-2, MU-3, U-L2, liveui M-7):
 /// - Left (only while recording): `●` (`recording`), `HH:MM:SS` (`body`), level meter(s) (`muted`),
 ///   session name (`muted`). With a mic track: `Them ▃▅▂ Me ▂▁▁`.
 /// - Right: `mode [lang]` (`body`/`muted`) · optional mic state (MU-2) · `cost` (`muted`).
 /// - Shrinks in strict priority: language part FIRST (U-L2) -> session name -> mic level ->
 ///   system level -> cost -> mic label, always keeping `● HH:MM:SS` and `mode`.
+/// - When `hit_map` is `Some` (Live tab, M-7), registers mode (`F3`), mic (`F9`), and language
+///   (`F10`) hit targets while leaving cost non-interactive.
 #[allow(clippy::too_many_arguments)]
 fn render_status_bar(
     area: Rect,
@@ -1835,8 +2175,12 @@ fn render_status_bar(
     mic_captions: &MicCaptionsState,
     cost_text: &str,
     theme: Theme,
+    hit_map: Option<&mut HitMap>,
     buf: &mut Buffer,
 ) {
+    const K_MODE: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(3)));
+    const K_MIC: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(9)));
+
     let width = usize::from(area.width);
     if width == 0 || area.height == 0 {
         return;
@@ -1868,25 +2212,25 @@ fn render_status_bar(
         }
     };
 
-    let right_mode_only: StyledSpanLine = vec![(mode_label.to_string(), body)];
+    let right_mode_only: HitStyledSpanLine = vec![(mode_label.to_string(), body, K_MODE)];
     let right_mode_only_w = mode_w;
 
     let mode_lang = build_mode_with_lang_spans(mode, languages, theme);
     let cost_w = display_width(cost_text);
 
-    type MeasuredSpans = (StyledSpanLine, usize);
+    type MeasuredSpans = (HitStyledSpanLine, usize);
     let (right_full_with_lang, right_full, right_full_w, right_no_cost): (
         Option<MeasuredSpans>,
-        StyledSpanLine,
+        HitStyledSpanLine,
         usize,
         Option<MeasuredSpans>,
     ) = if let Some((mic_label, mic_style)) = mic_segment {
         let mic_w = display_width(mic_label);
         let full_with_lang = mode_lang.map(|(mut ml_spans, ml_w)| {
-            ml_spans.push((" · ".to_string(), muted));
-            ml_spans.push((mic_label.to_string(), mic_style));
-            ml_spans.push((" · ".to_string(), muted));
-            ml_spans.push((cost_text.to_string(), muted));
+            ml_spans.push((" · ".to_string(), muted, None));
+            ml_spans.push((mic_label.to_string(), mic_style, K_MIC));
+            ml_spans.push((" · ".to_string(), muted, None));
+            ml_spans.push((cost_text.to_string(), muted, None));
             let w = ml_w
                 .saturating_add(3)
                 .saturating_add(mic_w)
@@ -1895,11 +2239,11 @@ fn render_status_bar(
             (ml_spans, w)
         });
         let full = vec![
-            (mode_label.to_string(), body),
-            (" · ".to_string(), muted),
-            (mic_label.to_string(), mic_style),
-            (" · ".to_string(), muted),
-            (cost_text.to_string(), muted),
+            (mode_label.to_string(), body, K_MODE),
+            (" · ".to_string(), muted, None),
+            (mic_label.to_string(), mic_style, K_MIC),
+            (" · ".to_string(), muted, None),
+            (cost_text.to_string(), muted, None),
         ];
         let full_w = mode_w
             .saturating_add(3)
@@ -1907,23 +2251,23 @@ fn render_status_bar(
             .saturating_add(3)
             .saturating_add(cost_w);
         let no_cost = vec![
-            (mode_label.to_string(), body),
-            (" · ".to_string(), muted),
-            (mic_label.to_string(), mic_style),
+            (mode_label.to_string(), body, K_MODE),
+            (" · ".to_string(), muted, None),
+            (mic_label.to_string(), mic_style, K_MIC),
         ];
         let no_cost_w = mode_w.saturating_add(3).saturating_add(mic_w);
         (full_with_lang, full, full_w, Some((no_cost, no_cost_w)))
     } else {
         let full_with_lang = mode_lang.map(|(mut ml_spans, ml_w)| {
-            ml_spans.push((" · ".to_string(), muted));
-            ml_spans.push((cost_text.to_string(), muted));
+            ml_spans.push((" · ".to_string(), muted, None));
+            ml_spans.push((cost_text.to_string(), muted, None));
             let w = ml_w.saturating_add(3).saturating_add(cost_w);
             (ml_spans, w)
         });
         let full = vec![
-            (mode_label.to_string(), body),
-            (" · ".to_string(), muted),
-            (cost_text.to_string(), muted),
+            (mode_label.to_string(), body, K_MODE),
+            (" · ".to_string(), muted, None),
+            (cost_text.to_string(), muted, None),
         ];
         let full_w = mode_w.saturating_add(3).saturating_add(cost_w);
         (full_with_lang, full, full_w, None)
@@ -1957,7 +2301,7 @@ fn render_status_bar(
             (&right_mode_only, right_mode_only_w.min(width))
         };
         let rx = area.x.saturating_add(width.saturating_sub(right_w) as u16);
-        render_span_line_clipped(rx, area.y, right_w, right_spans, buf);
+        render_hit_span_line_clipped(rx, area.y, right_w, right_spans, hit_map, buf);
         return;
     };
 
@@ -2007,7 +2351,7 @@ fn render_status_bar(
         .saturating_add(best_meter_w)
         .saturating_add(full_name_extra);
 
-    let (chosen_right, chosen_right_w): (&StyledSpanLine, usize) =
+    let (chosen_right, chosen_right_w): (&HitStyledSpanLine, usize) =
         if let Some((ref fl_spans, fl_w)) = right_full_with_lang
             .as_ref()
             .filter(|(_, fl_w)| full_left_w.saturating_add(1).saturating_add(*fl_w) <= width)
@@ -2086,7 +2430,7 @@ fn render_status_bar(
     let rx = area
         .x
         .saturating_add(width.saturating_sub(chosen_right_w) as u16);
-    render_span_line_clipped(rx, area.y, chosen_right_w, chosen_right, buf);
+    render_hit_span_line_clipped(rx, area.y, chosen_right_w, chosen_right, hit_map, buf);
 }
 
 fn render_styled_lines(area: Rect, lines: &[(String, Style)], buf: &mut Buffer) {
@@ -2160,9 +2504,16 @@ fn build_lang_panel_lines(
     installed: &[CaptionLocale],
     width: usize,
     theme: Theme,
-) -> Vec<StyledSpanLine> {
+) -> (Vec<StyledSpanLine>, &'static [HintSegment]) {
+    const K_UP: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Up));
+    const K_DOWN: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Down));
+    const K_LEFT: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Left));
+    const K_RIGHT: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Right));
+    const K_ENTER: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Enter));
+    const K_ESC: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Esc));
+
     if width == 0 {
-        return Vec::new();
+        return (Vec::new(), &[]);
     }
 
     let primary_bold = theme.primary_bold();
@@ -2205,41 +2556,53 @@ fn build_lang_panel_lines(
 
     out.push(Vec::new());
 
-    let hint_candidates: &[&[(&str, bool)]] = &[
+    let hint_candidates: &[&[HintSegment]] = &[
         &[
-            ("↑↓", true),
-            (" Move · ", false),
-            ("←→", true),
-            (" Change · ", false),
-            ("Enter", true),
-            (" Apply · ", false),
-            ("Esc", true),
-            (" Close", false),
+            ("↑", true, K_UP),
+            ("↓", true, K_DOWN),
+            (" Move · ", false, None),
+            ("←", true, K_LEFT),
+            ("→", true, K_RIGHT),
+            (" Change · ", false, None),
+            ("Enter", true, K_ENTER),
+            (" Apply", false, K_ENTER),
+            (" · ", false, None),
+            ("Esc", true, K_ESC),
+            (" Close", false, K_ESC),
         ],
         &[
-            ("↑↓←→", true),
-            (" · ", false),
-            ("Enter", true),
-            (" Apply · ", false),
-            ("Esc", true),
-            (" Close", false),
+            ("↑", true, K_UP),
+            ("↓", true, K_DOWN),
+            ("←", true, K_LEFT),
+            ("→", true, K_RIGHT),
+            (" · ", false, None),
+            ("Enter", true, K_ENTER),
+            (" Apply", false, K_ENTER),
+            (" · ", false, None),
+            ("Esc", true, K_ESC),
+            (" Close", false, K_ESC),
         ],
         &[
-            ("Enter", true),
-            (" Apply · ", false),
-            ("Esc", true),
-            (" Close", false),
+            ("Enter", true, K_ENTER),
+            (" Apply", false, K_ENTER),
+            (" · ", false, None),
+            ("Esc", true, K_ESC),
+            (" Close", false, K_ESC),
         ],
-        &[("Enter", true), (" · ", false), ("Esc", true)],
+        &[
+            ("Enter", true, K_ENTER),
+            (" · ", false, None),
+            ("Esc", true, K_ESC),
+        ],
     ];
     let chosen = hint_candidates
         .iter()
         .copied()
-        .find(|segs| hint_segments_width(segs) <= width)
+        .find(|segs| border_hint_segments_width(segs) <= width)
         .unwrap_or(hint_candidates[hint_candidates.len() - 1]);
-    out.push(hint_segments_to_spans(chosen, theme));
+    out.push(border_hint_segments_to_spans(chosen, theme));
 
-    out
+    (out, chosen)
 }
 
 fn build_reply_lines(
@@ -2247,18 +2610,18 @@ fn build_reply_lines(
     copied_index: Option<usize>,
     width: usize,
     theme: Theme,
-) -> Vec<StyledSpanLine> {
+) -> Vec<(StyledSpanLine, Option<usize>)> {
     if width == 0 {
         return Vec::new();
     }
 
-    let mut out: Vec<StyledSpanLine> = Vec::new();
+    let mut out: Vec<(StyledSpanLine, Option<usize>)> = Vec::new();
     let primary = theme.primary();
     let muted = theme.muted();
     let rule = theme.rule();
 
     // Single horizontal divider spanning the inner padded width.
-    out.push(vec![("─".repeat(width), rule)]);
+    out.push((vec![("─".repeat(width), rule)], None));
 
     let content_width = width.saturating_sub(2).max(1);
     let copied_suffix_w = 1usize.saturating_add(display_width(COPIED_LABEL));
@@ -2275,7 +2638,7 @@ fn build_reply_lines(
             if is_copied {
                 spans.push((COPIED_LABEL.to_string(), muted));
             }
-            out.push(spans);
+            out.push((spans, Some(idx)));
         } else {
             for (line_idx, line) in text_wrapped.into_iter().enumerate() {
                 let lead = if line_idx == 0 {
@@ -2290,20 +2653,20 @@ fn build_reply_lines(
                     spans.push((format!(" {COPIED_LABEL}"), muted));
                     copied_placed = true;
                 }
-                out.push(spans);
+                out.push((spans, Some(idx)));
             }
             if is_copied && !copied_placed {
-                out.push(vec![
-                    ("  ".to_string(), muted),
-                    (COPIED_LABEL.to_string(), muted),
-                ]);
+                out.push((
+                    vec![("  ".to_string(), muted), (COPIED_LABEL.to_string(), muted)],
+                    Some(idx),
+                ));
             }
         }
 
         if let Some(gloss_text) = gloss {
             let gloss_wrapped = wrap_text(gloss_text, content_width);
             for line in gloss_wrapped {
-                out.push(vec![("  ".to_string(), muted), (line, muted)]);
+                out.push((vec![("  ".to_string(), muted), (line, muted)], Some(idx)));
             }
         }
     }
@@ -3304,8 +3667,15 @@ mod tests {
 
         for width in [40u16, 80u16, 120u16] {
             let height = 14u16;
-            // Framed: top@0, content rows 1..=11, bottom@12, status@13; scrollbar column at W-2.
-            let sb_col = width - 2;
+            // Framed: top@0, content rows 1..=11, bottom@12, status@13;
+            // at w >= 102 (inner_w >= 100, L-2) side-by-side places Live scrollbar left of divider.
+            let inner_w = width - 2;
+            let sb_col = if inner_w >= 100 {
+                let notes_box_w = ((usize::from(inner_w) * 40) / 100).max(36) as u16;
+                1 + inner_w - notes_box_w - 2
+            } else {
+                width - 2
+            };
             let mut st = TuiState::new(UtcOffset::UTC);
             st.apply_update(UiUpdate::HistoryLoaded(entries.clone()));
 
@@ -4248,8 +4618,14 @@ mod tests {
             assert_no_dim_and_no_bg(&buf);
             assert_no_background_colors(&buf);
 
-            // Content interior is x = 2 .. (w - 2), so rightmost content cell is `w - 3`.
-            let right_edge_x = w - 2;
+            // Content interior is x = 2 .. right_edge_x (left of side-by-side divider at w=120, L-2).
+            let inner_w = w - 2;
+            let right_edge_x = if inner_w >= 100 {
+                let notes_box_w = ((usize::from(inner_w) * 40) / 100).max(36) as u16;
+                1 + inner_w - notes_box_w - 2
+            } else {
+                w - 2
+            };
 
             // Find highlighted last non-Me entry (id=3, Unknown) and trailing newest Me entry (id=4).
             let (x_unk, y_unk) = (1..22u16)

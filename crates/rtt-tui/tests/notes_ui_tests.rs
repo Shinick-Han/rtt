@@ -619,11 +619,17 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
         push_capture(&mut report, "Notes — Empty (Live notes On)", w, h, &screen);
     }
 
-    // 2. Notes in Live — empty, live notes disabled (N-C2)
+    // 2. Notes in Live — empty, live notes disabled (N-C2, L-6: hidden until toggled with `n`)
     report.push_str("## 2. Notes — Empty (Live notes Off)\n\n");
     for &(w, h) in &sizes {
         let mut st = make_base_state(false);
         st.set_active_tab(ActiveTab::Live);
+        let hidden_screen = render_tui_text(&mut st, w, h);
+        assert!(
+            !inner_collapsed_text(&hidden_screen).contains(NOTES_EMPTY_DISABLED_TEXT),
+            "Live notes Off with empty notes must take no space before pressing n:\n{hidden_screen}"
+        );
+        let _ = st.handle_key(press(KeyCode::Char('n')), Instant::now());
         let screen = render_tui_text(&mut st, w, h);
         let collapsed = inner_collapsed_text(&screen);
         assert!(collapsed.contains(NOTES_EMPTY_DISABLED_TEXT), "{screen}");

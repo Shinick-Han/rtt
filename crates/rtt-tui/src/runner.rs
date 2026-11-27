@@ -19,7 +19,8 @@ use rtt_llm::{KeySource, KeyStore};
 use rtt_runtime::assembly::{prepare_assembly, AssembledRuntime};
 use rtt_runtime::SharedEngineGate;
 use rtt_session::{
-    load_tui_config, SessionController, SessionControllerConfig, SettingsController,
+    load_tui_config, save_tui_config, SessionController, SessionControllerConfig,
+    SettingsController,
 };
 use rtt_session_core::{
     ActivityMeter, CaptionLocaleState, CaptionLocaleSwitch, EngineGate, LanguageStatus,
@@ -528,7 +529,20 @@ pub fn run_tui_loop_with_backends(
         settings_backend,
         true,
         true,
+        None,
     )
+}
+
+/// Persists the `notes_pane` visibility flag to `<data_dir>/tui.json` using the existing
+/// resilient config loader/writer, refusing to overwrite a corrupt `tui.json` (L-6).
+pub fn persist_notes_pane_config(data_dir: &Path, visible: bool) {
+    let loaded = load_tui_config(data_dir);
+    if !loaded.notices.is_empty() && data_dir.join("tui.json").exists() {
+        return;
+    }
+    let mut cfg = loaded.config;
+    cfg.notes_pane = visible;
+    let _ = save_tui_config(data_dir, &cfg);
 }
 
 fn apply_onboarding_action(
@@ -764,6 +778,7 @@ fn run_tui_loop_on_terminal(
     mut settings_backend: Box<dyn SettingsBackend>,
     mouse_enabled: bool,
     notes_pane: bool,
+    tui_config_dir: Option<PathBuf>,
 ) -> Result<(), TuiError> {
     let mut state = TuiState::with_theme(current_local_offset(), options.theme);
     state.set_mouse_enabled(mouse_enabled);
@@ -905,6 +920,11 @@ fn run_tui_loop_on_terminal(
                             if changed {
                                 dirty = true;
                             }
+                            if let Some(visible) = state.take_pending_notes_pane_save() {
+                                if let Some(ref dir) = tui_config_dir {
+                                    persist_notes_pane_config(dir, visible);
+                                }
+                            }
                             apply_tui_action(
                                 action,
                                 &mut state,
@@ -919,6 +939,11 @@ fn run_tui_loop_on_terminal(
                             let (changed, action) = state.handle_mouse(mouse, Instant::now());
                             if changed {
                                 dirty = true;
+                            }
+                            if let Some(visible) = state.take_pending_notes_pane_save() {
+                                if let Some(ref dir) = tui_config_dir {
+                                    persist_notes_pane_config(dir, visible);
+                                }
                             }
                             apply_tui_action(
                                 action,
@@ -1165,6 +1190,7 @@ pub fn run_tui_app(
         Box::new(settings_controller),
         prepared.mouse_enabled,
         prepared.notes_pane,
+        Some(data_dir.to_path_buf()),
     );
 
     if let Ok(mut guard) = cmd_slot.lock() {

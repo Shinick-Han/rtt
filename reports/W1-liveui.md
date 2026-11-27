@@ -108,3 +108,50 @@ state.hit_map_mut().push(Rect::new(row_x, row_y, row_w, 1), HitTarget::SessionRo
 2. **`render_bottom_border_hints`의 화살표 쌍(`←→`, `↑↓`)**: 단일 키로 누를 수 있도록 `←`/`→`(Playback), `↑`/`↓`(Settings·Onboarding ModelSelect)를 각각 1칸 `Key(Left/Right/Up/Down)` 버튼으로 등록했다. 화면 글자와 스타일은 기존과 완전히 같다.
 3. **`TuiState::handle_mouse`에서 모달 거르기 위치**: M-8("그 상태가 등록한 대상과 안내 줄 버튼만 받는다")을 지키기 위해 `modal_allows_target` 검사를 `HitTarget::Tab` 처리 전에 두어, 모달이 열려 있을 때 상단 탭 클릭을 차단하도록 했다. `Key`/`KeyWith`는 모달에서도 허용되어 `handle_key`로 전달된다.
 4. **5.6 임시 배치에서 답변 후보·언어 패널 열림 시 노트 숨김**: L-4 규칙과 동일하게 답변 후보·F10 언어 패널이 열려 있을 때는 임시 하단 노트 영역을 숨겨 기존 80×20 답변/언어 패널 테스트 및 화면 겹침을 방지했다.
+
+---
+
+## M1: Live 노트 영역 배치(L-2~L-11)·Live 마우스(M-3·M-7·`mouse_live.rs`)·UT-4·캡처
+
+### 바꾼 파일
+
+- **새 파일**
+  - `crates/rtt-tui/tests/liveui_m1_tests.rs`: UT-4 테스트 6개(120×30 나란히, 80×24·52×16 위아래, 6줄 규칙·`<40×10` frameless, `n`/`ㅜ` 숨기기·저장, Live notes Off 자동 숨김, `←`/`→` 초점·굵은 표시·키/휠 스크롤, F8 임시 표시·따라가기, 답변 후보 클릭 복사, F10 언어 패널 클릭/휠, 상태 줄 M-7, L-11 안내 줄, 12종 화면 캡처 생성)
+  - `reports/W1-liveui-captures.md`: `TestBackend` 지어낸 글자 캡처 12종(노트 없음·키노트 여러 개·요약 중·답변 후보 열림 × 120×30·80×24·52×16)
+- **수정한 파일**
+  - `crates/rtt-tui/src/mouse_live.rs`: `TuiState::mouse_live` 구현(`LivePane`/`NotesPane` 클릭 초점·휠 `WHEEL_STEP=3`줄 포인터 아래 스크롤(초점 유지), `ReplyOption(0..3)` 클릭 복사, `LangPanelRow` 줄 이동·값 영역 클릭 `→`·휠 `↑`/`↓`)
+  - `crates/rtt-tui/src/state.rs`: `LiveFocus`, `has_notes_content`, `should_show_notes_pane`, `is_notes_pane_visible`, `live_focus`/`set_live_focus`, `toggle_notes_pane`(`n`/`N`/`ㅜ` + `pending_notes_pane_save`), `take_pending_notes_pane_save`, F8(임시 표시·`notes_pane` 미저장·요약 따라가기·초점 유지), Live `←`/`→`/`↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End` 초점 영역 스크롤
+  - `crates/rtt-tui/src/render.rs`: L-2(안쪽 폭 ≥100 나란히 배치, 노트 폭 `max(36, 40%)`, 세로선 `│`)·L-3(미만 위아래 배치, 6줄 규칙, ` Notes ` 굵은 초점 표시)·L-4(위아래 배치에서 답변/언어 패널 시 노트 숨김, 나란히 배치에서는 유지)·L-7(나란히 배치 노트 머리줄 제목 굵기 토글)·L-10(frameless 노트 없음)·L-11(안쪽 폭 ≥100일 때만 Live 안내 줄에 `F8 Summary · n Notes` 추가 및 버튼 등록), 답변 후보 `ReplyOption`·F10 언어 패널 줄/내부 안내 줄 버튼·상태 줄 M-7(`Live` 탭에서만 모드=`F3`, 마이크=`F9`, 언어=`F10`, 비용 제외) 등록, `w=120` 나란히 분할을 반영한 기존 단위 테스트 2개 갱신
+  - `crates/rtt-tui/src/runner.rs`: `persist_notes_pane_config` 추가 및 `n` 토글 시 `tui.json`의 `notes_pane` 저장 연결
+  - `crates/rtt-tui/src/lib.rs`: `LiveFocus`, `persist_notes_pane_config` 재내보내기
+  - `crates/rtt-tui/tests/notes_ui_tests.rs`: Case 2(`Live notes Off`)를 L-6 규칙(기본 숨김 → `n`으로 N-C2 표시)에 맞게 갱신
+
+### 새 `pub` 항목
+
+- `rtt_tui::LiveFocus` (`Translation`, `Notes`)
+- `rtt_tui::TuiState`: `has_notes_content`, `should_show_notes_pane`, `is_notes_pane_visible`, `live_focus`, `set_live_focus`, `toggle_notes_pane`, `take_pending_notes_pane_save`
+- `rtt_tui::persist_notes_pane_config` (`runner::persist_notes_pane_config`)
+
+### 테스트 결과 (`scripts/check.ps1`)
+
+실행 명령: `.\scripts\check.ps1` (2026-11-27)
+
+- `cargo fmt --check`: 통과
+- `cargo clippy --workspace --all-targets -- -D warnings`: 통과 (경고 0)
+- `cargo test --workspace`: **519 passed, 0 failed, 15 ignored** (총 61 스위트)
+  - `rtt-tui` unit tests: 84 passed
+  - `liveui_m0_tests` (UT-1~UT-3): 9 passed
+  - `liveui_m1_tests` (UT-4 + 캡처 검증): 6 passed
+  - `notes_ui_tests`: 4 passed
+  - `onboard_ui_tests`: 8 passed
+  - `en_ui_tests`: 4 passed
+  - `integration_tests`: 14 passed, 1 ignored
+- `node scripts/sync-version.mjs --check`: 통과 (`0.5.0`)
+- `node scripts/check-hangul.mjs`: 통과 (`no Hangul in 118 files`)
+- **미검증**: 실제 터미널 창에서 실마우스 클릭·휠·종료 후 선택 복구(창·소리 금지 규칙; `TestBackend` 글자 캡처 `reports/W1-liveui-captures.md` 및 단위/통합 테스트로 검증).
+
+### 계획과 다르게 한 것
+
+1. **`notes_pane` 저장 경로 (`runner.rs`)**: 다른 crate(`rtt-session-core`)를 건드리지 않고 새 의존성도 추가하지 않기 위해 `TuiState::take_pending_notes_pane_save()`로 토글 결과를 전달하고, `runner.rs`의 `persist_notes_pane_config`가 기존 `rtt_session::{load_tui_config, save_tui_config}` 경로로 저장한다(손상된 `tui.json`은 덮어쓰지 않음).
+2. **나란히 배치에서 노트가 비어 있을 때 머리줄**: `notes.id.is_none()`인 빈 노트 상태에서 나란히 배치(안쪽 폭 ≥100)일 때 오른쪽 영역 맨 위에 `Notes` 한 줄 머리줄을 표시해(비초점 `muted`, 초점 `primary_bold`), 빈 상태에서도 L-7 초점 굵기 표시가 보이도록 했다.
+3. **F10 언어 패널 내부 안내 줄 버튼**: F10 언어 패널이 열리면 아래 테두리 안내 줄이 비고 패널 자체 안내 줄(`↑↓ Move · ←→ Change · Enter Apply · Esc Close`)이 표시되므로, 패널 내부 안내 줄의 각 키도 `HitTarget::Key` 버튼으로 함께 등록했다.

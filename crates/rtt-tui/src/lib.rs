@@ -45,11 +45,11 @@ pub use render::{
     SCROLLBAR_THUMB_SYMBOL,
 };
 pub use runner::{
-    prepare_tui_session, prepare_tui_session_with_deps, prepare_tui_session_with_overrides,
-    run_tui_app, run_tui_loop, run_tui_loop_with_backend, run_tui_loop_with_backends,
-    ActivityMeterFactory, NoopSessionBackend, NoopSettingsBackend, PreparedTuiSession,
-    SessionTickScheduler, TuiError, TuiLaunchConfig, TuiOptions, TuiSessionDeps,
-    TuiSessionOverrides, TuiSink, SESSION_TICK_INTERVAL,
+    persist_notes_pane_config, prepare_tui_session, prepare_tui_session_with_deps,
+    prepare_tui_session_with_overrides, run_tui_app, run_tui_loop, run_tui_loop_with_backend,
+    run_tui_loop_with_backends, ActivityMeterFactory, NoopSessionBackend, NoopSettingsBackend,
+    PreparedTuiSession, SessionTickScheduler, TuiError, TuiLaunchConfig, TuiOptions,
+    TuiSessionDeps, TuiSessionOverrides, TuiSink, SESSION_TICK_INTERVAL,
 };
 pub use settings_ui::{
     format_model_price, format_probe_seconds, render_destination_picker, render_key_input_rows,
@@ -61,7 +61,7 @@ pub use settings_ui::{
 pub use state::{
     format_duration_compact, format_elapsed_hms, format_level_meter, format_note_hm,
     format_session_datetime, ActiveTab, AlertLine, DisplayMode, LangPanelRow, LangPanelState,
-    RecordingBadge, TuiAction, TuiState, COPIED_LABEL, COPY_FEEDBACK_DURATION,
+    LiveFocus, RecordingBadge, TuiAction, TuiState, COPIED_LABEL, COPY_FEEDBACK_DURATION,
     NOTES_EMPTY_DISABLED_TEXT, NOTES_EMPTY_ENABLED_TEXT, NOTES_EXPORT_LOCAL_TEXT,
     NOTES_EXPORT_PENDING_TEXT, NOTES_UPDATING_TEXT, NOTES_WRITING_SUMMARY_TEXT,
     NO_API_KEY_STATUS_TEXT, PLAYER_SEEK_BIG_STEP_MS, PLAYER_SEEK_STEP_MS, SPINNER_TICK_INTERVAL,
