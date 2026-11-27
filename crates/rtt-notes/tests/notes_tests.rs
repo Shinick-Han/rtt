@@ -5,8 +5,11 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Generous hang guard timeout for deterministic synchronization waits.
+const TEST_HANG_GUARD: Duration = Duration::from_secs(30);
 
 use rtt_core::{
     DestinationLister, ExportState, Keynote, NoteEvent, NoteId, NoteSink, NotesExport,
@@ -52,6 +55,7 @@ impl Drop for TempDir {
 #[derive(Default)]
 struct RecordingUiSink {
     updates: Mutex<Vec<UiUpdate>>,
+    notify: Condvar,
 }
 
 impl RecordingUiSink {
@@ -78,11 +82,47 @@ impl RecordingUiSink {
             })
             .collect()
     }
+
+    fn wait_for<F>(&self, predicate: F, timeout: Duration) -> bool
+    where
+        F: Fn(&[UiUpdate]) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.updates.lock().unwrap();
+        while !predicate(&guard) {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .notify
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap();
+            guard = next;
+        }
+        true
+    }
+
+    fn wait_for_export_state<F>(&self, predicate: F, timeout: Duration) -> bool
+    where
+        F: Fn(&ExportState) -> bool,
+    {
+        self.wait_for(
+            |updates| {
+                updates.iter().any(|u| match u {
+                    UiUpdate::NotesExport(state) => predicate(state),
+                    _ => false,
+                })
+            },
+            timeout,
+        )
+    }
 }
 
 impl UiSink for RecordingUiSink {
     fn send(&self, update: UiUpdate) {
         self.updates.lock().unwrap().push(update);
+        self.notify.notify_all();
     }
 }
 
@@ -289,8 +329,12 @@ fn nt5_local_markdown_json_and_remote_body_parity() {
         }],
     });
     svc.send(NoteEvent::Ended { id: id.clone() });
-    assert!(svc.wait_idle(Duration::from_secs(5)));
-    svc.shutdown(Duration::from_secs(5));
+    assert!(svc.wait_idle(TEST_HANG_GUARD));
+    assert!(ui.wait_for_export_state(
+        |s| matches!(s, ExportState::Saved { target } if target == "Obsidian · Personal"),
+        TEST_HANG_GUARD
+    ));
+    svc.shutdown(TEST_HANG_GUARD);
 
     let md = fs::read_to_string(note_md_path(data.path(), &id)).expect("read local md");
     let expected_md = "\
@@ -373,7 +417,8 @@ fn nt5_empty_note_with_no_keynotes_or_summary_writes_no_files() {
         items: vec![],
     });
     svc.send(NoteEvent::Ended { id: id.clone() });
-    svc.shutdown(Duration::from_secs(2));
+    assert!(svc.wait_idle(TEST_HANG_GUARD));
+    svc.shutdown(TEST_HANG_GUARD);
 
     assert!(!note_json_path(data.path(), &id).exists());
     assert!(!note_md_path(data.path(), &id).exists());
@@ -468,8 +513,12 @@ fn nt6_obsidian_collision_fallback_handle_and_8000_char_split() {
         markdown: big_summary,
     });
     svc.send(NoteEvent::Ended { id: id.clone() });
-    assert!(svc.wait_idle(Duration::from_secs(5)));
-    svc.shutdown(Duration::from_secs(5));
+    assert!(svc.wait_idle(TEST_HANG_GUARD));
+    assert!(ui.wait_for_export_state(
+        |s| matches!(s, ExportState::Saved { target } if target == "Obsidian · Work"),
+        TEST_HANG_GUARD
+    ));
+    svc.shutdown(TEST_HANG_GUARD);
 
     let calls = runner.calls();
     let create_calls: Vec<&RecordedCall> = calls
@@ -606,7 +655,12 @@ fn nt6_notion_args_handle_fallbacks_and_temp_file_cleanup() {
             markdown: "## Overview\nAll settled.".to_string(),
         });
         svc.send(NoteEvent::Ended { id: id.clone() });
-        svc.shutdown(Duration::from_secs(5));
+        assert!(svc.wait_idle(TEST_HANG_GUARD));
+        assert!(ui.wait_for_export_state(
+            |s| matches!(s, ExportState::Saved { target } if target == "Notion · Meeting Hub"),
+            TEST_HANG_GUARD
+        ));
+        svc.shutdown(TEST_HANG_GUARD);
 
         let calls = runner.calls();
         let create_calls: Vec<&RecordedCall> = calls
@@ -762,8 +816,12 @@ fn nt6_retry_preserves_cursor_no_duplicates_single_nc6_and_mid_note_target_pinni
     });
     // Triggers retry on Ended -> sends remaining Batch two AND Summary with zero duplicates -> Saved
     svc.send(NoteEvent::Ended { id: id.clone() });
-    assert!(svc.wait_idle(Duration::from_secs(5)));
-    svc.shutdown(Duration::from_secs(5));
+    assert!(svc.wait_idle(TEST_HANG_GUARD));
+    assert!(ui.wait_for_export_state(
+        |s| matches!(s, ExportState::Saved { target } if target == "Obsidian · MainVault"),
+        TEST_HANG_GUARD
+    ));
+    svc.shutdown(TEST_HANG_GUARD);
 
     // Exactly one N-C6 notice for this note.
     let notices = ui.notices();
@@ -881,7 +939,8 @@ fn nt6_startup_retry_replays_recent_pending_and_skips_notes_older_than_7_days() 
         runner,
         Some(OsString::from(fake_path_dir.path())),
     );
-    svc.shutdown(Duration::from_secs(5));
+    assert!(svc.wait_idle(TEST_HANG_GUARD));
+    svc.shutdown(TEST_HANG_GUARD);
 
     // Recent note was exported on startup; old note (>7 days) was skipped.
     assert_eq!(
@@ -966,6 +1025,90 @@ fn nt7_cli_discovery_npm_layout_order_and_version_rejection() {
 }
 
 #[test]
+fn nt7_cli_cache_reuses_verified_path_and_reprobes_if_removed() {
+    let data = TempDir::new("nt7-cache-data");
+    let dir_first = TempDir::new("nt7-cache-first");
+    let dir_second = TempDir::new("nt7-cache-second");
+    let first_bin = create_fake_npm_cli_dir(dir_first.path(), CliKind::Obsidian);
+    let second_bin = create_fake_npm_cli_dir(dir_second.path(), CliKind::Obsidian);
+    let joined_path = std::env::join_paths([dir_first.path(), dir_second.path()]).unwrap();
+
+    let version_calls = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let version_calls_c = Arc::clone(&version_calls);
+
+    let runner = FakeCliRunner::new(move |prog, args, _file| {
+        if args == ["--version"] {
+            version_calls_c.lock().unwrap().push(prog.to_path_buf());
+            return ok_out("bitefoundry-obsidian 0.4.8\n");
+        }
+        if args.starts_with(&["notes".to_string(), "create".to_string()]) {
+            return ok_out(r#"{"ok":true,"rel_path":"RTT/RTT 2026-11-27 1800.md"}"#);
+        }
+        if args.starts_with(&["notes".to_string(), "append".to_string()]) {
+            return ok_out(r#"{"ok":true}"#);
+        }
+        panic!("unexpected args: {args:?}");
+    });
+
+    let settings = SharedNotesSettings::new(NotesSettings {
+        enabled: true,
+        auto_summary: true,
+        export: NotesExport::Obsidian {
+            vault: "v1".to_string(),
+            vault_name: "Personal".to_string(),
+            folder: "RTT".to_string(),
+        },
+    });
+    let svc = NotesService::start_with_runner(
+        data.path().to_path_buf(),
+        settings,
+        Arc::new(RecordingUiSink::default()),
+        UtcOffset::UTC,
+        Arc::clone(&runner) as Arc<dyn CliRunner>,
+        Some(joined_path),
+    );
+
+    let id = NoteId("20261127-180000".to_string());
+    svc.send(NoteEvent::Started {
+        id: id.clone(),
+        title: "RTT 2026-11-27 18:00".to_string(),
+        started_at: ts_utc(18, 0),
+    });
+    svc.send(NoteEvent::Keynotes {
+        id: id.clone(),
+        items: vec![Keynote {
+            at: ts_utc(18, 1),
+            text: "Point one".to_string(),
+        }],
+    });
+    svc.send(NoteEvent::Keynotes {
+        id: id.clone(),
+        items: vec![Keynote {
+            at: ts_utc(18, 2),
+            text: "Point two".to_string(),
+        }],
+    });
+    assert!(svc.wait_idle(TEST_HANG_GUARD));
+    // Two export events should only have probed `--version` once.
+    assert_eq!(*version_calls.lock().unwrap(), vec![first_bin.clone()]);
+
+    // Remove the cached binary: the next export must re-probe and pick `second_bin`.
+    fs::remove_file(&first_bin).unwrap();
+    svc.send(NoteEvent::Keynotes {
+        id: id.clone(),
+        items: vec![Keynote {
+            at: ts_utc(18, 3),
+            text: "Point three".to_string(),
+        }],
+    });
+    svc.send(NoteEvent::Ended { id: id.clone() });
+    assert!(svc.wait_idle(TEST_HANG_GUARD));
+    svc.shutdown(TEST_HANG_GUARD);
+
+    assert_eq!(*version_calls.lock().unwrap(), vec![first_bin, second_bin]);
+}
+
+#[test]
 fn nt5_summary_first_and_repeated_summaries_match_local_body() {
     let data = TempDir::new("nt5-sumfirst");
     let fake_path = TempDir::new("nt5-sumfirst-path");
@@ -999,10 +1142,11 @@ fn nt5_summary_first_and_repeated_summaries_match_local_body() {
             folder: "RTT".to_string(),
         },
     });
+    let ui = Arc::new(RecordingUiSink::default());
     let svc = NotesService::start_with_runner(
         data.path().to_path_buf(),
         settings,
-        Arc::new(RecordingUiSink::default()),
+        Arc::clone(&ui) as Arc<dyn UiSink>,
         UtcOffset::UTC,
         runner,
         Some(OsString::from(fake_path.path())),
@@ -1025,8 +1169,12 @@ fn nt5_summary_first_and_repeated_summaries_match_local_body() {
         markdown: "## Overview\nSecond summary.".to_string(),
     });
     svc.send(NoteEvent::Ended { id: id.clone() });
-    assert!(svc.wait_idle(Duration::from_secs(5)));
-    svc.shutdown(Duration::from_secs(5));
+    assert!(svc.wait_idle(TEST_HANG_GUARD));
+    assert!(ui.wait_for_export_state(
+        |s| matches!(s, ExportState::Saved { target } if target == "Obsidian · Docs"),
+        TEST_HANG_GUARD
+    ));
+    svc.shutdown(TEST_HANG_GUARD);
 
     let local_md = fs::read_to_string(note_md_path(data.path(), &id)).unwrap();
     let expected = "\
@@ -1080,7 +1228,6 @@ fn nt6_shutdown_flushes_all_local_writes_before_export_deadline() {
         if args == ["--version"] {
             return ok_out("bitefoundry-obsidian 0.4.8\n");
         }
-        std::thread::sleep(Duration::from_millis(80));
         ok_out(r#"{"ok":true,"rel_path":"RTT/RTT 2026-11-27 1700.md"}"#)
     });
 
@@ -1116,10 +1263,13 @@ fn nt6_shutdown_flushes_all_local_writes_before_export_deadline() {
         }],
     });
     svc.send(NoteEvent::Ended { id: id.clone() });
-    svc.shutdown(Duration::from_secs(2));
+    // Even with a zero export deadline, shutdown must flush every queued local write first.
+    svc.shutdown(Duration::ZERO);
 
     let md = fs::read_to_string(note_md_path(data.path(), &id)).expect("local md flushed");
     assert!(md.contains("Saved locally even during fast shutdown"));
+    let rec = load_note_from_path(&note_json_path(data.path(), &id)).expect("local json flushed");
+    assert!(rec.ended);
 }
 
 #[test]
@@ -1175,7 +1325,7 @@ fn nt7_destination_lister_filters_and_formats_nc12_problems() {
         Some(OsString::from(fake_path.path())),
     );
     let (items, problems) = svc.list();
-    svc.shutdown(Duration::from_secs(2));
+    svc.shutdown(TEST_HANG_GUARD);
 
     assert!(problems.is_empty());
     assert_eq!(items.len(), 4);
@@ -1223,7 +1373,7 @@ fn nt7_destination_lister_filters_and_formats_nc12_problems() {
         Some(OsString::from(empty_dir.path())),
     );
     let (items_missing, problems_missing) = svc_missing.list();
-    svc_missing.shutdown(Duration::from_secs(2));
+    svc_missing.shutdown(TEST_HANG_GUARD);
     assert!(items_missing.is_empty());
     assert_eq!(
         problems_missing,
@@ -1264,7 +1414,7 @@ fn nt7_destination_lister_filters_and_formats_nc12_problems() {
         Some(OsString::from(fake_path.path())),
     );
     let (items_fail, problems_fail) = svc_fail.list();
-    svc_fail.shutdown(Duration::from_secs(2));
+    svc_fail.shutdown(TEST_HANG_GUARD);
     assert!(items_fail.is_empty());
     assert_eq!(
         problems_fail[0],
@@ -1307,7 +1457,7 @@ fn nt7_system_cli_runner_success_and_timeout_without_window() {
         .run(
             Path::new("where.exe"),
             &["where.exe".to_string()],
-            Duration::from_secs(5),
+            TEST_HANG_GUARD,
         )
         .expect("where.exe should succeed");
     assert_eq!(out.exit_code, Some(0));
@@ -1318,11 +1468,12 @@ fn nt7_system_cli_runner_success_and_timeout_without_window() {
     );
 
     // 2. Timeout case with Windows system binary `waitfor.exe` (local signal wait, no network).
+    // Give waitfor.exe a 30s wait so it never exits naturally before the 200ms runner timeout.
     let signal_name = format!("RttNotesTimeoutTest{}", std::process::id());
     let err = runner
         .run(
             Path::new("waitfor.exe"),
-            &["/T".to_string(), "10".to_string(), signal_name],
+            &["/T".to_string(), "30".to_string(), signal_name],
             Duration::from_millis(200),
         )
         .expect_err("waitfor.exe should hit timeout");
@@ -1410,7 +1561,8 @@ fn ni2_real_obsidian_temp_vault_create_append_and_registry_invariant() {
                 .to_string(),
     });
     svc.send(NoteEvent::Ended { id: id.clone() });
-    svc.shutdown(Duration::from_secs(15));
+    assert!(svc.wait_idle(TEST_HANG_GUARD));
+    svc.shutdown(TEST_HANG_GUARD);
 
     let rec = load_note_from_path(&note_json_path(temp_data.path(), &id)).expect("load local json");
     let rel_path = rec

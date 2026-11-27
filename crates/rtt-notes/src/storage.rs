@@ -64,7 +64,7 @@ pub fn note_md_path(data_dir: &Path, id: &NoteId) -> PathBuf {
     notes_dir(data_dir).join(format!("{}.md", safe_note_stem(id)))
 }
 
-/// Writes `bytes` atomically to `final_path` via a sibling temporary file + `sync_all` + `rename`.
+/// Writes `bytes` atomically to `final_path` via a sibling temporary file + `flush` + `rename`.
 pub fn write_atomic(final_path: &Path, bytes: &[u8]) -> Result<(), NotesStorageError> {
     if let Some(parent) = final_path.parent() {
         fs::create_dir_all(parent).map_err(|source| NotesStorageError::Io {
@@ -84,7 +84,7 @@ pub fn write_atomic(final_path: &Path, bytes: &[u8]) -> Result<(), NotesStorageE
     let write_res = (|| -> std::io::Result<()> {
         let mut file = File::create(&tmp_path)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        file.flush()?;
         Ok(())
     })();
 
@@ -97,10 +97,10 @@ pub fn write_atomic(final_path: &Path, bytes: &[u8]) -> Result<(), NotesStorageE
     }
 
     let mut last_err = None;
-    for attempt in 0..3 {
+    for attempt in 0..5 {
         match fs::rename(&tmp_path, final_path) {
             Ok(()) => return Ok(()),
-            Err(err) if attempt < 2 && err.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(err) if attempt < 4 && err.kind() == std::io::ErrorKind::PermissionDenied => {
                 last_err = Some(err);
                 std::thread::sleep(Duration::from_millis(5));
             }
