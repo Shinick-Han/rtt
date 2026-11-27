@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
 use rtt_core::{
     CaptionLocale, Config, EntryState, ExportState, Lang, ModelPurpose, NotesView, Provider,
-    ReplyState, SentenceId, StatsSnapshot, Timestamp, UiCommand, UiUpdate,
+    ReplyState, SentenceId, StatsSnapshot, SummaryState, Timestamp, UiCommand, UiUpdate,
 };
 use rtt_session_core::{
     CaptionLocaleState, LanguageStatus, Level, MicCaptionsState, MicMode, PlayerStatus,
@@ -249,6 +249,16 @@ pub struct AlertLine {
     pub is_raw: bool,
 }
 
+/// Focused pane inside the Live tab (`liveui-plan` L-7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiveFocus {
+    /// Translation and caption history pane.
+    #[default]
+    Translation,
+    /// Embedded live notes and summary pane.
+    Notes,
+}
+
 /// Focused row in the F10 language selection panel (`lang-plan` U-L1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LangPanelRow {
@@ -385,9 +395,14 @@ pub struct TuiState {
     notes_viewport_height: usize,
     notes_total_lines: usize,
 
-    // ---- LIVEUI M0 mouse hit-testing and pane visibility state (M-2..M-10, L-6)
+    // ---- LIVEUI M0/M1 mouse hit-testing and Live notes pane state (M-2..M-10, L-2..L-11)
     mouse_enabled: bool,
     notes_pane: bool,
+    notes_pane_temp_shown: bool,
+    notes_pane_rendered: Option<bool>,
+    pending_notes_pane_save: Option<bool>,
+    live_focus: LiveFocus,
+    lang_panel_value_x: u16,
     hit_map: HitMap,
     mouse_tracker: MouseTracker,
 }
@@ -492,6 +507,11 @@ impl TuiState {
             notes_total_lines: 0,
             mouse_enabled: true,
             notes_pane: true,
+            notes_pane_temp_shown: false,
+            notes_pane_rendered: None,
+            pending_notes_pane_save: None,
+            live_focus: LiveFocus::Translation,
+            lang_panel_value_x: 0,
             hit_map: HitMap::new(),
             mouse_tracker: MouseTracker::new(),
         }
@@ -653,6 +673,103 @@ impl TuiState {
     /// Sets whether the Live notes pane preference is enabled (`tui.json` `notes_pane`, L-6).
     pub fn set_notes_pane(&mut self, visible: bool) {
         self.notes_pane = visible;
+        if !visible {
+            self.notes_pane_temp_shown = false;
+            self.live_focus = LiveFocus::Translation;
+        }
+    }
+
+    /// Returns `true` when `notes_view` contains at least one keynote or a non-idle summary.
+    #[must_use]
+    pub fn has_notes_content(&self) -> bool {
+        !self.notes_view.keynotes.is_empty()
+            || !matches!(self.notes_view.summary, SummaryState::Idle)
+    }
+
+    /// Returns `true` when the Live notes pane should be shown if terminal space permits (L-6, L-8).
+    ///
+    /// When automatic live notes are disabled (`Live notes Off`) and there are no keynotes or
+    /// summary to show yet, the pane takes no space even if `notes_pane == true`, unless revealed
+    /// explicitly via `n` or `F8`.
+    #[must_use]
+    pub fn should_show_notes_pane(&self) -> bool {
+        if self.notes_pane_temp_shown {
+            return true;
+        }
+        if !self.notes_pane {
+            return false;
+        }
+        self.settings_status.notes_enabled || self.has_notes_content()
+    }
+
+    /// Returns `true` when the Live notes pane is currently visible on screen (L-7).
+    #[must_use]
+    pub fn is_notes_pane_visible(&self) -> bool {
+        self.should_show_notes_pane() && self.notes_pane_rendered.unwrap_or(true)
+    }
+
+    /// Records whether the latest frame actually rendered the Live notes pane (L-3, L-4, L-7, L-10).
+    ///
+    /// Resets [`LiveFocus`] to [`LiveFocus::Translation`] whenever the pane is hidden.
+    pub(crate) fn set_notes_pane_rendered(&mut self, rendered: bool) {
+        self.notes_pane_rendered = Some(rendered);
+        if !rendered {
+            self.live_focus = LiveFocus::Translation;
+        }
+    }
+
+    /// Returns the effective focus inside the Live tab (always `Translation` if notes are hidden, L-7).
+    #[must_use]
+    pub fn live_focus(&self) -> LiveFocus {
+        if self.is_notes_pane_visible() {
+            self.live_focus
+        } else {
+            LiveFocus::Translation
+        }
+    }
+
+    /// Updates the focused pane inside the Live tab (`LiveFocus::Notes` ignored when hidden, L-7).
+    pub fn set_live_focus(&mut self, focus: LiveFocus) -> bool {
+        let target = if focus == LiveFocus::Notes && !self.is_notes_pane_visible() {
+            LiveFocus::Translation
+        } else {
+            focus
+        };
+        let changed = self.live_focus != target;
+        self.live_focus = target;
+        changed
+    }
+
+    /// Toggles the Live notes pane (`n` / Korean IME `n`-key alias) and schedules saving
+    /// `notes_pane` to `tui.json` (L-6).
+    pub fn toggle_notes_pane(&mut self) -> bool {
+        if self.should_show_notes_pane() {
+            self.notes_pane = false;
+            self.notes_pane_temp_shown = false;
+            self.live_focus = LiveFocus::Translation;
+        } else {
+            self.notes_pane = true;
+            // When Live notes is Off and empty, temp_shown reveals the N-C2 notice (L-6).
+            self.notes_pane_temp_shown =
+                !self.settings_status.notes_enabled && !self.has_notes_content();
+        }
+        self.pending_notes_pane_save = Some(self.notes_pane);
+        true
+    }
+
+    /// Takes a pending `notes_pane` value to persist into `tui.json`, if toggled via `n` (L-6).
+    pub fn take_pending_notes_pane_save(&mut self) -> Option<bool> {
+        self.pending_notes_pane_save.take()
+    }
+
+    /// Records the starting column of the value text inside the F10 language panel.
+    pub(crate) fn set_lang_panel_value_x(&mut self, x: u16) {
+        self.lang_panel_value_x = x;
+    }
+
+    /// Returns the starting column of the value text inside the F10 language panel.
+    pub(crate) fn lang_panel_value_x(&self) -> u16 {
+        self.lang_panel_value_x
     }
 
     /// Returns `true` when terminal mouse capture should be active (M-9, M-10).
@@ -2068,12 +2185,19 @@ impl TuiState {
                 );
             }
             KeyCode::F(8) if no_ctrl_alt => {
-                // L-8 / 5.6: F8 requests a summary and switches to Live from Live, Sessions,
-                // or Playback (ignored in Settings, onboarding, rename, explorer).
+                // L-8: F8 requests a summary, temporarily shows the notes pane for this run
+                // (without saving notes_pane), re-engages notes follow, keeps focus unchanged,
+                // and switches to Live from Sessions/Playback.
                 self.pending_trash = None;
                 let switched = self.active_tab != ActiveTab::Live;
                 self.active_tab = ActiveTab::Live;
-                return (switched, TuiAction::Command(UiCommand::RequestSummary));
+                let revealed = !self.should_show_notes_pane();
+                self.notes_pane_temp_shown = true;
+                let followed = self.notes_scroll_end();
+                return (
+                    switched || revealed || followed,
+                    TuiAction::Command(UiCommand::RequestSummary),
+                );
             }
             KeyCode::F(9) if no_ctrl_alt => {
                 self.session_alert = None;
@@ -2667,6 +2791,17 @@ impl TuiState {
                 }
                 (false, TuiAction::None)
             }
+            // hangul-ok-begin: Korean IME key alias for n (liveui-plan L-6)
+            KeyCode::Char('n' | 'N' | 'ㅜ') if no_ctrl_alt => {
+                // hangul-ok-end
+                (self.toggle_notes_pane(), TuiAction::None)
+            }
+            KeyCode::Left if no_ctrl_alt && !self.is_reply_open() => {
+                (self.set_live_focus(LiveFocus::Translation), TuiAction::None)
+            }
+            KeyCode::Right if no_ctrl_alt && !self.is_reply_open() => {
+                (self.set_live_focus(LiveFocus::Notes), TuiAction::None)
+            }
             KeyCode::Esc => {
                 if self.is_reply_open() {
                     self.reply_open = false;
@@ -2677,24 +2812,58 @@ impl TuiState {
                     (false, TuiAction::None)
                 }
             }
-            KeyCode::Up => (self.scroll_up(1), TuiAction::None),
-            KeyCode::PageUp => {
-                let page = self.last_viewport_height.saturating_sub(1).max(1);
-                (self.scroll_up(page), TuiAction::None)
+            KeyCode::Up => {
+                if self.live_focus() == LiveFocus::Notes {
+                    (self.notes_scroll_up(1), TuiAction::None)
+                } else {
+                    (self.scroll_up(1), TuiAction::None)
+                }
             }
-            KeyCode::Down => (self.scroll_down(1), TuiAction::None),
+            KeyCode::PageUp => {
+                if self.live_focus() == LiveFocus::Notes {
+                    let page = self.notes_viewport_height.saturating_sub(1).max(1);
+                    (self.notes_scroll_up(page), TuiAction::None)
+                } else {
+                    let page = self.last_viewport_height.saturating_sub(1).max(1);
+                    (self.scroll_up(page), TuiAction::None)
+                }
+            }
+            KeyCode::Down => {
+                if self.live_focus() == LiveFocus::Notes {
+                    (self.notes_scroll_down(1), TuiAction::None)
+                } else {
+                    (self.scroll_down(1), TuiAction::None)
+                }
+            }
             KeyCode::PageDown => {
-                let page = self.last_viewport_height.saturating_sub(1).max(1);
-                (self.scroll_down(page), TuiAction::None)
+                if self.live_focus() == LiveFocus::Notes {
+                    let page = self.notes_viewport_height.saturating_sub(1).max(1);
+                    (self.notes_scroll_down(page), TuiAction::None)
+                } else {
+                    let page = self.last_viewport_height.saturating_sub(1).max(1);
+                    (self.scroll_down(page), TuiAction::None)
+                }
+            }
+            KeyCode::Home if no_ctrl_alt => {
+                // L-7: Home scrolls to top only when the notes pane is focused.
+                if self.live_focus() == LiveFocus::Notes {
+                    (self.notes_scroll_home(), TuiAction::None)
+                } else {
+                    (false, TuiAction::None)
+                }
             }
             KeyCode::End => {
-                let max_scroll = self
-                    .last_total_lines
-                    .saturating_sub(self.last_viewport_height);
-                let changed = !self.follow || self.scroll_top != max_scroll;
-                self.follow = true;
-                self.scroll_top = max_scroll;
-                (changed, TuiAction::None)
+                if self.live_focus() == LiveFocus::Notes {
+                    (self.notes_scroll_end(), TuiAction::None)
+                } else {
+                    let max_scroll = self
+                        .last_total_lines
+                        .saturating_sub(self.last_viewport_height);
+                    let changed = !self.follow || self.scroll_top != max_scroll;
+                    self.follow = true;
+                    self.scroll_top = max_scroll;
+                    (changed, TuiAction::None)
+                }
             }
             _ => (false, TuiAction::None),
         }
@@ -3029,7 +3198,7 @@ impl TuiState {
         next_top != prev_top || self.notes_follow
     }
 
-    fn scroll_up(&mut self, delta: usize) -> bool {
+    pub(crate) fn scroll_up(&mut self, delta: usize) -> bool {
         let max_scroll = self
             .last_total_lines
             .saturating_sub(self.last_viewport_height);
@@ -3047,7 +3216,7 @@ impl TuiState {
         next_top != prev_top || self.follow != was_follow
     }
 
-    fn scroll_down(&mut self, delta: usize) -> bool {
+    pub(crate) fn scroll_down(&mut self, delta: usize) -> bool {
         if self.follow {
             return false;
         }
