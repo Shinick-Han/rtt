@@ -9,6 +9,7 @@ use ratatui::layout::Rect;
 use ratatui::widgets::WidgetRef;
 use ratatui_explorer::{File, FileExplorer, FileExplorerBuilder, Input, Theme as ExplorerTheme};
 
+use crate::hit::{HitMap, HitTarget};
 use crate::theme::Theme;
 use crate::wrap::{display_width, middle_truncate_path, truncate_to_width};
 
@@ -135,6 +136,53 @@ impl AudioFileExplorer {
             return None;
         }
         Some(exp.current())
+    }
+
+    /// Returns the highlighted file/directory index when not in drive-picker mode,
+    /// or `None` if the list is empty.
+    #[must_use]
+    pub fn selected_idx(&self) -> Option<usize> {
+        let exp = self.explorer.as_ref()?;
+        if exp.files().is_empty() {
+            return None;
+        }
+        Some(exp.selected_idx())
+    }
+
+    /// Returns `true` when `idx` refers to a valid row in the currently displayed list
+    /// (drives when picking a drive, files/directories otherwise).
+    #[must_use]
+    pub(crate) fn is_valid_index(&self, idx: usize) -> bool {
+        if self.picking_drive {
+            idx < self.drives.len()
+        } else {
+            self.explorer
+                .as_ref()
+                .is_some_and(|e| idx < e.files().len())
+        }
+    }
+
+    /// Selects row `idx` in the active list (drives when picking a drive, files otherwise).
+    ///
+    /// Returns `true` when the highlighted row changed. Out-of-bounds indices are ignored.
+    pub fn select_index(&mut self, idx: usize) -> bool {
+        if self.picking_drive {
+            if idx >= self.drives.len() {
+                return false;
+            }
+            let changed = self.drive_selected != idx;
+            self.drive_selected = idx;
+            return changed;
+        }
+        let Some(ref mut exp) = self.explorer else {
+            return false;
+        };
+        if idx >= exp.files().len() {
+            return false;
+        }
+        let changed = exp.selected_idx() != idx;
+        exp.set_selected_idx(idx);
+        changed
     }
 
     /// Returns the last directory-read error message, if any.
@@ -348,6 +396,28 @@ impl AudioFileExplorer {
 
     /// Renders the explorer (path header + file list or drive picker) inside `area`.
     pub fn render(&mut self, area: Rect, theme: Theme, buf: &mut Buffer) {
+        self.render_inner(area, theme, None, buf);
+    }
+
+    /// Renders the explorer inside `area` and registers visible list rows into `hit_map`
+    /// (`liveui-plan` section 4.1).
+    pub fn render_with_hits(
+        &mut self,
+        area: Rect,
+        theme: Theme,
+        hit_map: &mut HitMap,
+        buf: &mut Buffer,
+    ) {
+        self.render_inner(area, theme, Some(hit_map), buf);
+    }
+
+    fn render_inner(
+        &mut self,
+        area: Rect,
+        theme: Theme,
+        mut hit_map: Option<&mut HitMap>,
+        buf: &mut Buffer,
+    ) {
         if area.width == 0 || area.height == 0 {
             return;
         }
@@ -411,6 +481,7 @@ impl AudioFileExplorer {
                 self.drive_selected,
                 body,
                 selected,
+                hit_map,
                 buf,
             );
             return;
@@ -423,6 +494,22 @@ impl AudioFileExplorer {
             } else {
                 exp.set_theme(build_explorer_theme(theme));
                 exp.widget().render_ref(list_area, buf);
+                if let Some(ref mut map) = hit_map {
+                    // `ratatui-explorer` 0.3.0 renders with a fresh `ListState` (offset=0,
+                    // scroll_padding=0, 1-line items), so the first visible row matches:
+                    let vis_h = usize::from(list_area.height);
+                    let sel = exp.selected_idx();
+                    let scroll = if sel >= vis_h { sel + 1 - vis_h } else { 0 };
+                    let visible = exp.files().len().saturating_sub(scroll).min(vis_h);
+                    for row_offset in 0..visible {
+                        let idx = scroll + row_offset;
+                        let y = list_area.y.saturating_add(row_offset as u16);
+                        map.push(
+                            Rect::new(list_area.x, y, list_area.width, 1),
+                            HitTarget::ExplorerRow(idx),
+                        );
+                    }
+                }
             }
         } else {
             let msg = truncate_to_width("Could not display folder", width);
@@ -437,6 +524,7 @@ fn render_drive_list(
     selected_idx: usize,
     body: ratatui::style::Style,
     selected: ratatui::style::Style,
+    mut hit_map: Option<&mut HitMap>,
     buf: &mut Buffer,
 ) {
     let width = usize::from(area.width);
@@ -467,6 +555,12 @@ fn render_drive_list(
         }
         let label = truncate_to_width(&drive.to_string_lossy(), width);
         buf.set_stringn(area.x, y, &label, width, style);
+        if let Some(ref mut map) = hit_map {
+            map.push(
+                Rect::new(area.x, y, area.width, 1),
+                HitTarget::ExplorerRow(idx),
+            );
+        }
     }
 }
 

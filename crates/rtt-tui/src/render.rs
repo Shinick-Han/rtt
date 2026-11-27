@@ -971,8 +971,11 @@ fn render_sessions_content(text_area: Rect, sb_area: Rect, state: &mut TuiState,
     }
 
     // If the file explorer overlay is open (F7), it occupies the full Sessions content area (U-9).
-    if let Some(explorer) = state.explorer_mut() {
-        explorer.render(text_area, theme, buf);
+    if state.is_explorer_open() {
+        let (explorer, hit_map) = state.explorer_and_hit_map_mut();
+        if let Some(explorer) = explorer {
+            explorer.render_with_hits(text_area, theme, hit_map, buf);
+        }
         return;
     }
 
@@ -1115,6 +1118,19 @@ fn render_sessions_content(text_area: Rect, sb_area: Rect, state: &mut TuiState,
         render_span_line_clipped(text_area.x, y, width, &spans, buf);
     }
 
+    let visible_rows = total.saturating_sub(scroll_top).min(list_h);
+    {
+        let hit_map = state.hit_map_mut();
+        for row_offset in 0..visible_rows {
+            let idx = scroll_top + row_offset;
+            let y = cur_y.saturating_add(row_offset as u16);
+            hit_map.push(
+                Rect::new(text_area.x, y, text_area.width, 1),
+                HitTarget::SessionRow(idx),
+            );
+        }
+    }
+
     if total > list_h {
         render_scrollbar(
             Rect::new(sb_area.x, cur_y, 1, rem_h),
@@ -1209,6 +1225,7 @@ fn render_player_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, b
         body,
         rule,
         muted,
+        state.hit_map_mut(),
         buf,
     );
     rem_h = rem_h.saturating_sub(1);
@@ -1233,6 +1250,7 @@ fn render_player_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, b
 
     // Build virtual wrapped transcript lines and track line spans for focus scrolling (U-8, MU-5).
     struct RenderedPlayerLine {
+        item_idx: Option<usize>,
         text: String,
         x_offset: usize,
         style: Style,
@@ -1267,6 +1285,7 @@ fn render_player_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, b
     for (idx, item) in state.player_transcript().iter().enumerate() {
         if idx > 0 {
             lines.push(RenderedPlayerLine {
+                item_idx: None,
                 text: String::new(),
                 x_offset: 0,
                 style: Style::default(),
@@ -1281,6 +1300,7 @@ fn render_player_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, b
             // MU-4 / MU-5: Me lines right-aligned; English on top in body, optional Korean below in muted, no bold.
             for aligned in wrap_right_aligned(&item.source, width) {
                 lines.push(RenderedPlayerLine {
+                    item_idx: Some(idx),
                     text: aligned.text,
                     x_offset: aligned.x_offset,
                     style: body,
@@ -1291,6 +1311,7 @@ fn render_player_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, b
                 if !ko.is_empty() {
                     for aligned in wrap_right_aligned(ko, width) {
                         lines.push(RenderedPlayerLine {
+                            item_idx: Some(idx),
                             text: aligned.text,
                             x_offset: aligned.x_offset,
                             style: muted,
@@ -1306,6 +1327,7 @@ fn render_player_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, b
                     let ko_style = if is_current { primary_bold } else { body };
                     for wrapped in wrap_text(ko, left_item_w) {
                         lines.push(RenderedPlayerLine {
+                            item_idx: Some(idx),
                             text: wrapped,
                             x_offset: 0,
                             style: ko_style,
@@ -1322,6 +1344,7 @@ fn render_player_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, b
             };
             for wrapped in wrap_text(&item.source, left_item_w) {
                 lines.push(RenderedPlayerLine {
+                    item_idx: Some(idx),
                     text: wrapped,
                     x_offset: 0,
                     style: en_style,
@@ -1371,6 +1394,12 @@ fn render_player_content(text_area: Rect, sb_area: Rect, state: &mut TuiState, b
                 draw_style,
             );
         }
+        if let Some(item_idx) = line.item_idx {
+            state.hit_map_mut().push(
+                Rect::new(text_area.x, y, text_area.width, 1),
+                HitTarget::PlayerLine(item_idx),
+            );
+        }
     }
 
     if total_lines > list_h {
@@ -1395,6 +1424,7 @@ fn render_player_progress_bar(
     body: Style,
     rule: Style,
     muted: Style,
+    hit_map: &mut HitMap,
     buf: &mut Buffer,
 ) {
     let width = usize::from(area.width);
@@ -1451,6 +1481,15 @@ fn render_player_progress_bar(
                 rule,
             );
         }
+
+        let bar_w_u16 = bar_w as u16;
+        hit_map.push(
+            Rect::new(area.x, area.y, bar_w_u16, 1),
+            HitTarget::PlayerProgress {
+                x0: area.x,
+                width: bar_w_u16,
+            },
+        );
     }
 
     let lx = area.x.saturating_add(width.saturating_sub(label_w) as u16);
