@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
 use rtt_core::{
     CaptionLocale, Config, EntryState, ExportState, Lang, ModelPurpose, NotesView, Provider,
-    ReplyState, SentenceId, StatsSnapshot, SummaryState, Timestamp, UiCommand, UiUpdate,
+    ReplyState, ReviewState, ReviewStatus, SentenceId, StatsSnapshot, SummaryState, Timestamp,
+    UiCommand, UiUpdate,
 };
 use rtt_session_core::{
     CaptionLocaleState, LanguageStatus, Level, MicCaptionsState, MicMode, PlayerStatus,
@@ -390,6 +391,8 @@ pub struct TuiState {
     // ---- NOTES M1 live notes and summary view state (N-U2, N-U3)
     notes_view: NotesView,
     notes_export: ExportState,
+    last_pipeline_review: ReviewState,
+    review_status: ReviewStatus,
     notes_follow: bool,
     notes_scroll_top: usize,
     notes_viewport_height: usize,
@@ -494,6 +497,7 @@ impl TuiState {
                     notes_enabled: cfg.notes_enabled,
                     notes_model: cfg.notes_model,
                     notes_export: cfg.notes_export,
+                    notes_review: cfg.notes_review,
                 }
             },
             key_state_known: false,
@@ -501,6 +505,8 @@ impl TuiState {
             exe_path_display: String::new(),
             notes_view: NotesView::default(),
             notes_export: ExportState::Local,
+            last_pipeline_review: ReviewState::Idle,
+            review_status: ReviewStatus::default(),
             notes_follow: true,
             notes_scroll_top: 0,
             notes_viewport_height: 0,
@@ -1144,6 +1150,12 @@ impl TuiState {
         &self.notes_export
     }
 
+    /// Returns the latest pending-review count pushed to the UI (`review-plan` 4.1, R-18).
+    #[must_use]
+    pub fn review_status(&self) -> ReviewStatus {
+        self.review_status
+    }
+
     /// Returns whether the Notes tab viewport is currently following the bottom (`notes-plan` N-U3).
     #[must_use]
     pub fn is_notes_following(&self) -> bool {
@@ -1604,18 +1616,33 @@ impl TuiState {
             UiUpdate::Notice(text) => {
                 self.notice_text = text;
             }
-            UiUpdate::Notes(view) => {
+            UiUpdate::Notes(mut view) => {
                 if view.id != self.notes_view.id {
                     self.notes_follow = true;
                     self.notes_scroll_top = 0;
                     if view.id.is_none() {
                         self.notes_export = ExportState::Local;
                     }
+                    self.last_pipeline_review = view.review.clone();
+                } else if view.review != self.last_pipeline_review {
+                    self.last_pipeline_review = view.review.clone();
+                } else {
+                    // Preserve any asynchronous NotesReview state pushed by NotesService
+                    // when pipeline refreshes lines/keynotes without changing review state.
+                    view.review = self.notes_view.review.clone();
                 }
                 self.notes_view = view;
             }
             UiUpdate::NotesExport(export) => {
                 self.notes_export = export;
+            }
+            UiUpdate::NotesReview { id, state } => {
+                if self.notes_view.id.as_ref() == Some(&id) {
+                    self.notes_view.review = state;
+                }
+            }
+            UiUpdate::ReviewStatus(status) => {
+                self.review_status = status;
             }
         }
     }
@@ -1988,6 +2015,10 @@ impl TuiState {
                 } else {
                     (false, None)
                 }
+            }
+            SettingsUpdate::ReviewDatabases { .. } => {
+                // M0 stub: W3 wires the review database picker in M1.
+                (false, None)
             }
         }
     }

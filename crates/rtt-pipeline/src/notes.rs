@@ -7,9 +7,9 @@ use std::sync::Arc;
 use rtt_core::config::MIN_NOTES_INTERVAL_S;
 use rtt_core::{
     CancelToken, Keynote, KeynoteOutput, KeynoteRequest, Lang, LlmError, NoteEvent, NoteId,
-    NoteLine, NoteSink, NotesExport, NotesSettings, NotesView, NullNoteSink, SentenceId,
-    SharedNotesSettings, Speaker, SummaryOutput, SummaryRequest, SummaryState, Timestamp, UiSink,
-    UiUpdate, Usage, NOTES_MAX_TRANSCRIPT_CHARS,
+    NoteLine, NoteSink, NotesExport, NotesSettings, NotesView, NullNoteSink, ReviewState,
+    SentenceId, SharedNotesSettings, Speaker, SummaryOutput, SummaryRequest, SummaryState,
+    Timestamp, UiSink, UiUpdate, Usage, NOTES_MAX_TRANSCRIPT_CHARS,
 };
 use rtt_store::{format_rfc3339_millis, UtcOffset};
 
@@ -291,6 +291,7 @@ impl ActiveNote {
             keynotes: self.keynotes.clone(),
             updating: self.in_flight_keynotes.is_some(),
             summary: self.summary.clone(),
+            review: ReviewState::Idle,
         }
     }
 }
@@ -364,6 +365,7 @@ impl NotesManager {
                 enabled: false,
                 auto_summary: false,
                 export: NotesExport::Off,
+                review: false,
             }),
             utc_offset,
             interval_ms: clamped_s.saturating_mul(1_000),

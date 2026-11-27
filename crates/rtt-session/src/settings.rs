@@ -17,7 +17,8 @@ use std::thread::{self, JoinHandle};
 
 use rtt_core::{
     Config, Destination, DestinationLister, KeyOrigin, Lang, ModelInfo, ModelPurpose, NotesExport,
-    Price, PriceTable, Provider, SharedNotesSettings, SharedPriceTable,
+    NullReviewTrigger, Price, PriceTable, Provider, ReviewDatabase, ReviewDbLister, ReviewTrigger,
+    SharedNotesSettings, SharedPriceTable,
 };
 use rtt_llm::catalog::{
     fetch_public_prices, list_models, lookup_public_price, probe_model, supports_public_prices,
@@ -167,6 +168,14 @@ impl DestinationLister for EmptyDestinationLister {
     }
 }
 
+struct EmptyReviewDbLister;
+
+impl ReviewDbLister for EmptyReviewDbLister {
+    fn list(&self) -> (Vec<ReviewDatabase>, Vec<String>) {
+        (Vec::new(), Vec::new())
+    }
+}
+
 /// Non-blocking settings controller holding the shared [`LlmSwitch`], [`KeyStore`], and `data_dir`.
 pub struct SettingsController {
     data_dir: PathBuf,
@@ -177,6 +186,8 @@ pub struct SettingsController {
     shared_prices: SharedPriceTable,
     notes_settings: SharedNotesSettings,
     destination_lister: Arc<dyn DestinationLister>,
+    review_db_lister: Arc<dyn ReviewDbLister>,
+    review_trigger: Arc<dyn ReviewTrigger>,
     public_prices_cache: Arc<Mutex<Option<PriceTable>>>,
     backfill_started: bool,
     key_hint: Option<KeyHint>,
@@ -234,6 +245,8 @@ impl SettingsController {
         let shared_prices = SharedPriceTable::new(config.prices.clone());
         let notes_settings = SharedNotesSettings::new(config.notes_settings());
         let destination_lister: Arc<dyn DestinationLister> = Arc::new(EmptyDestinationLister);
+        let review_db_lister: Arc<dyn ReviewDbLister> = Arc::new(EmptyReviewDbLister);
+        let review_trigger: Arc<dyn ReviewTrigger> = Arc::new(NullReviewTrigger);
         let (job_tx, job_rx) = mpsc::channel::<WorkerJob>();
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
 
@@ -255,6 +268,8 @@ impl SettingsController {
             shared_prices,
             notes_settings,
             destination_lister,
+            review_db_lister,
+            review_trigger,
             public_prices_cache,
             backfill_started: false,
             key_hint: initial_key,
@@ -310,6 +325,34 @@ impl SettingsController {
     #[must_use]
     pub fn destination_lister(&self) -> &Arc<dyn DestinationLister> {
         &self.destination_lister
+    }
+
+    /// Attaches the [`ReviewDbLister`] (typically [`rtt_notes::NotesService`]) used by
+    /// `ListReviewDatabases` (`review-plan` 4.3).
+    #[must_use]
+    pub fn with_review_db_lister(mut self, lister: Arc<dyn ReviewDbLister>) -> Self {
+        self.review_db_lister = lister;
+        self
+    }
+
+    /// Returns a reference to the attached [`ReviewDbLister`].
+    #[must_use]
+    pub fn review_db_lister(&self) -> &Arc<dyn ReviewDbLister> {
+        &self.review_db_lister
+    }
+
+    /// Attaches the [`ReviewTrigger`] (typically [`rtt_notes::NotesService`]) used by
+    /// `CheckReviews` (`review-plan` 4.3).
+    #[must_use]
+    pub fn with_review_trigger(mut self, trigger: Arc<dyn ReviewTrigger>) -> Self {
+        self.review_trigger = trigger;
+        self
+    }
+
+    /// Returns a reference to the attached [`ReviewTrigger`].
+    #[must_use]
+    pub fn review_trigger(&self) -> &Arc<dyn ReviewTrigger> {
+        &self.review_trigger
     }
 
     /// Starts a one-time non-blocking background fetch of the public OpenRouter price catalog
@@ -979,6 +1022,12 @@ impl SettingsBackend for SettingsController {
             SettingsCommand::SetNotesEnabled(on) => self.handle_set_notes_enabled(on),
             SettingsCommand::ListDestinations => self.handle_list_destinations(),
             SettingsCommand::SetExport(export) => self.handle_set_export(export),
+            SettingsCommand::SetReview(_)
+            | SettingsCommand::SetReviewDatabase { .. }
+            | SettingsCommand::ListReviewDatabases
+            | SettingsCommand::CheckReviews => {
+                // M0 stub: W3 implements review settings commands in M1.
+            }
         }
     }
 
@@ -1114,6 +1163,7 @@ impl SettingsBackend for SettingsController {
             notes_enabled: notes.enabled,
             notes_model: self.config.notes_model.clone(),
             notes_export: notes.export,
+            notes_review: notes.review,
         }
     }
 }

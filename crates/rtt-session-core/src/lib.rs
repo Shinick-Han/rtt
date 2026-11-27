@@ -12,15 +12,16 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 pub use rtt_core::{
-    CaptionLocale, Destination, DestinationLister, ExportState, KeyOrigin, Keynote, KeynoteOutput,
-    KeynoteRequest, Lang, ModelInfo, ModelPurpose, NoteEvent, NoteId, NoteLine, NoteSink,
-    NoteTaker, NotesExport, NotesSettings, NotesView, NullNoteSink, NullNoteTaker, Provider,
-    SecretText, SharedNotesSettings, Speaker, SummaryOutput, SummaryRequest, SummaryState,
-    NOTES_MAX_TRANSCRIPT_CHARS,
+    ActionItem, BriefOutput, BriefRequest, CaptionLocale, Destination, DestinationLister,
+    ExportState, KeyOrigin, Keynote, KeynoteOutput, KeynoteRequest, Lang, ModelInfo, ModelPurpose,
+    NoteEvent, NoteId, NoteLine, NoteSink, NoteTaker, NotesExport, NotesSettings, NotesView,
+    NullNoteSink, NullNoteTaker, NullReviewTrigger, Provider, ReviewDatabase, ReviewDbLister,
+    ReviewState, ReviewStatus, ReviewTrigger, SecretText, SharedNotesSettings, Speaker,
+    SummaryOutput, SummaryRequest, SummaryState, NOTES_MAX_TRANSCRIPT_CHARS,
 };
 
 /// Monotonically incremented contract version for `rtt-session-core`.
-pub const SESSION_CONTRACT_VERSION: u32 = 5;
+pub const SESSION_CONTRACT_VERSION: u32 = 6;
 
 // ---- Mode
 
@@ -869,6 +870,19 @@ pub enum SettingsCommand {
     ListDestinations,
     /// Set the notes export destination (`notes_export`).
     SetExport(NotesExport),
+    /// Enable or disable automatic meeting brief review (`notes_review`, `review-plan` 4.3).
+    SetReview(bool),
+    /// Select a Notion review database and persist it inside `notes_export` (`review-plan` 4.3).
+    SetReviewDatabase {
+        /// Notion database identifier.
+        id: String,
+        /// Human-readable Notion database title.
+        title: String,
+    },
+    /// Discover available Notion review databases off the UI thread (`review-plan` 4.3, R-19).
+    ListReviewDatabases,
+    /// Trigger an immediate background check of pending brief reviews (`review-plan` 4.3, R-10).
+    CheckReviews,
 }
 
 impl fmt::Debug for SettingsCommand {
@@ -896,6 +910,14 @@ impl fmt::Debug for SettingsCommand {
             Self::SetNotesEnabled(on) => f.debug_tuple("SetNotesEnabled").field(on).finish(),
             Self::ListDestinations => f.write_str("ListDestinations"),
             Self::SetExport(export) => f.debug_tuple("SetExport").field(export).finish(),
+            Self::SetReview(on) => f.debug_tuple("SetReview").field(on).finish(),
+            Self::SetReviewDatabase { id, title } => f
+                .debug_struct("SetReviewDatabase")
+                .field("id", id)
+                .field("title", title)
+                .finish(),
+            Self::ListReviewDatabases => f.write_str("ListReviewDatabases"),
+            Self::CheckReviews => f.write_str("CheckReviews"),
         }
     }
 }
@@ -913,8 +935,14 @@ pub enum SettingsTask {
     Removing,
     /// Listing available notes export destinations via external CLIs.
     ListingDestinations,
-    /// Saving notes configuration (`notes_enabled` or `notes_export`).
+    /// Listing available Notion review databases via external CLIs (`review-plan` 4.3).
+    ListingReviewDatabases,
+    /// Saving notes configuration (`notes_enabled`, `notes_export`, or `notes_review`).
     SavingNotes,
+}
+
+const fn default_notes_review() -> bool {
+    true
 }
 
 /// Non-secret summary of the active API key shown in the Settings tab.
@@ -947,6 +975,9 @@ pub struct SettingsStatus {
     pub notes_model: String,
     /// Active notes export destination.
     pub notes_export: NotesExport,
+    /// Whether automatic meeting brief review is enabled (`review-plan` 4.1, R-19).
+    #[serde(default = "default_notes_review")]
+    pub notes_review: bool,
 }
 
 /// Asynchronous updates produced by [`SettingsBackend`].
@@ -992,6 +1023,13 @@ pub enum SettingsUpdate {
         /// Discovered export destinations.
         items: Vec<Destination>,
         /// Short user-facing problems reported while discovering destinations (N-C12).
+        problems: Vec<String>,
+    },
+    /// Result of [`SettingsCommand::ListReviewDatabases`] (`review-plan` 4.3, R-19).
+    ReviewDatabases {
+        /// Discovered Notion database candidates.
+        items: Vec<ReviewDatabase>,
+        /// Short user-facing problems reported while discovering databases.
         problems: Vec<String>,
     },
 }
@@ -1294,7 +1332,7 @@ mod tests {
 
     #[test]
     fn defaults_match_contract() {
-        assert_eq!(SESSION_CONTRACT_VERSION, 5);
+        assert_eq!(SESSION_CONTRACT_VERSION, 6);
         assert_eq!(WorkMode::default(), WorkMode::Translate);
         assert_eq!(MicMode::default(), MicMode::Off);
         assert_eq!(MicCaptionsState::default(), MicCaptionsState::Off);
@@ -1335,11 +1373,13 @@ mod tests {
         fn _assert_note_taker(_: Arc<dyn NoteTaker>) {}
         fn _assert_note_sink(_: Arc<dyn NoteSink>) {}
         fn _assert_destination_lister(_: Arc<dyn DestinationLister>) {}
+        fn _assert_review_db_lister(_: Arc<dyn ReviewDbLister>) {}
+        fn _assert_review_trigger(_: Arc<dyn ReviewTrigger>) {}
     }
 
     #[test]
     fn nt1_session_notes_settings_contract_roundtrip() {
-        assert_eq!(SESSION_CONTRACT_VERSION, 5);
+        assert_eq!(SESSION_CONTRACT_VERSION, 6);
 
         let status = SettingsStatus {
             provider: Provider::OpenAi,
@@ -1354,6 +1394,7 @@ mod tests {
                 vault_name: "Vault".to_string(),
                 folder: "RTT".to_string(),
             },
+            notes_review: true,
         };
         let status_json = serde_json::to_string(&status).unwrap();
         assert_eq!(
@@ -1374,7 +1415,25 @@ mod tests {
             upd
         );
 
-        for task in [SettingsTask::ListingDestinations, SettingsTask::SavingNotes] {
+        let db_upd = SettingsUpdate::ReviewDatabases {
+            items: vec![ReviewDatabase {
+                id: "db-1".to_string(),
+                title: "Reviews".to_string(),
+                valid: true,
+            }],
+            problems: Vec::new(),
+        };
+        let db_upd_json = serde_json::to_string(&db_upd).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SettingsUpdate>(&db_upd_json).unwrap(),
+            db_upd
+        );
+
+        for task in [
+            SettingsTask::ListingDestinations,
+            SettingsTask::ListingReviewDatabases,
+            SettingsTask::SavingNotes,
+        ] {
             let task_json = serde_json::to_string(&task).unwrap();
             assert_eq!(
                 serde_json::from_str::<SettingsTask>(&task_json).unwrap(),
@@ -1386,9 +1445,20 @@ mod tests {
             SettingsCommand::SetNotesEnabled(false),
             SettingsCommand::ListDestinations,
             SettingsCommand::SetExport(NotesExport::Off),
+            SettingsCommand::SetReview(true),
+            SettingsCommand::SetReviewDatabase {
+                id: "db-1".to_string(),
+                title: "Reviews".to_string(),
+            },
+            SettingsCommand::ListReviewDatabases,
+            SettingsCommand::CheckReviews,
         ];
         assert!(format!("{:?}", cmds[0]).contains("SetNotesEnabled"));
         assert_eq!(format!("{:?}", cmds[1]), "ListDestinations");
         assert!(format!("{:?}", cmds[2]).contains("SetExport"));
+        assert!(format!("{:?}", cmds[3]).contains("SetReview"));
+        assert!(format!("{:?}", cmds[4]).contains("SetReviewDatabase"));
+        assert_eq!(format!("{:?}", cmds[5]), "ListReviewDatabases");
+        assert_eq!(format!("{:?}", cmds[6]), "CheckReviews");
     }
 }

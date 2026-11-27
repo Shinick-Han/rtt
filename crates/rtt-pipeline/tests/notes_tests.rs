@@ -160,6 +160,10 @@ impl NoteTaker for ScriptedNoteTaker {
         }
         res
     }
+
+    fn brief(&self, _req: &rtt_core::BriefRequest) -> Result<rtt_core::BriefOutput, LlmError> {
+        Err(LlmError::MissingKey)
+    }
 }
 
 struct ToggleAvailability(AtomicBool);
@@ -240,6 +244,7 @@ fn nt3_auto_keynotes_respects_all_3_2_conditions_and_thresholds() {
         enabled: true,
         auto_summary: true,
         export: NotesExport::Off,
+        review: false,
     });
     let avail = Arc::new(ToggleAvailability::new(true));
     let switch = TranslationSwitch::enabled();
@@ -348,6 +353,7 @@ fn nt3_keynote_three_consecutive_failures_notify_once_and_reset_on_success() {
         enabled: true,
         auto_summary: true,
         export: NotesExport::Off,
+        review: false,
     });
 
     let cfg = Config {
@@ -431,6 +437,7 @@ fn nt3_f8_summary_empty_missing_key_in_flight_ignore_reappend_and_delta_throttle
         enabled: false,
         auto_summary: false,
         export: NotesExport::Off,
+        review: false,
     });
     let avail = Arc::new(ToggleAvailability::new(true));
     let switch = TranslationSwitch::new(false);
@@ -541,6 +548,7 @@ fn nt3_clear_live_auto_summary_boundary_already_summarized_and_late_results() {
         enabled: true,
         auto_summary: true,
         export: NotesExport::Off,
+        review: false,
     });
 
     let deps = make_deps(
@@ -662,6 +670,7 @@ fn nt3_late_keynote_for_ended_note_emits_events_without_changing_ui_and_shutdown
         enabled: true,
         auto_summary: false,
         export: NotesExport::Off,
+        review: false,
     });
 
     let deps = make_deps(
@@ -735,6 +744,7 @@ fn nt3_and_nt4_cost_meter_records_notes_usage_and_300k_truncation_works() {
         enabled: false,
         auto_summary: false,
         export: NotesExport::Off,
+        review: false,
     });
 
     let mut cfg = Config {
@@ -877,6 +887,10 @@ fn nt3_notes_lane_does_not_block_translation_on_thread_spawner() {
                 usage: Usage::default(),
             })
         }
+
+        fn brief(&self, _req: &rtt_core::BriefRequest) -> Result<rtt_core::BriefOutput, LlmError> {
+            Err(LlmError::MissingKey)
+        }
     }
 
     let base = Timestamp::from_millis(1_795_700_000_000);
@@ -913,6 +927,7 @@ fn nt3_notes_lane_does_not_block_translation_on_thread_spawner() {
             enabled: false,
             auto_summary: false,
             export: NotesExport::Off,
+            review: false,
         }),
     };
 

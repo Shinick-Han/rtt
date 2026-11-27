@@ -604,6 +604,8 @@ fn nt1_load_config_notes_keys_valid_clamped_and_invalid_with_notices() {
         NotesExport::Notion {
             parent: "p-9".to_string(),
             parent_title: "Team Notes".to_string(),
+            review_db: None,
+            review_db_title: None,
         }
     );
 
@@ -653,4 +655,87 @@ fn nt1_load_config_notes_keys_valid_clamped_and_invalid_with_notices() {
     let loaded_bad_export = load_config(dir_bad_export.path());
     assert_eq!(loaded_bad_export.config.notes_export, NotesExport::Off);
     assert_eq!(loaded_bad_export.notices.len(), 1);
+}
+
+#[test]
+fn m0_review_config_keys_clamping_and_legacy_notion_compat() {
+    // 1. Legacy Notion config without review_db/review_db_title + missing review keys uses defaults.
+    let dir_legacy = TempDir::new("m0-review-legacy");
+    fs::write(
+        dir_legacy.path().join("config.json"),
+        r#"{
+            "notes_export": {
+                "target": "notion",
+                "parent": "p-1",
+                "parent_title": "Hub"
+            }
+        }"#,
+    )
+    .expect("write legacy config");
+    let loaded_legacy = load_config(dir_legacy.path());
+    assert!(loaded_legacy.notices.is_empty());
+    assert!(loaded_legacy.config.notes_review);
+    assert_eq!(loaded_legacy.config.review_poll_s, 300);
+    assert_eq!(
+        loaded_legacy.config.notes_export,
+        NotesExport::Notion {
+            parent: "p-1".to_string(),
+            parent_title: "Hub".to_string(),
+            review_db: None,
+            review_db_title: None,
+        }
+    );
+
+    // 2. Explicit values + clamping lower bound (60) and upper bound (3600).
+    let dir_low = TempDir::new("m0-review-low");
+    fs::write(
+        dir_low.path().join("config.json"),
+        r#"{
+            "notes_review": false,
+            "review_poll_s": 10,
+            "notes_export": {
+                "target": "notion",
+                "parent": "p-1",
+                "parent_title": "Hub",
+                "review_db": "db-7",
+                "review_db_title": "Briefs"
+            }
+        }"#,
+    )
+    .expect("write low poll config");
+    let loaded_low = load_config(dir_low.path());
+    assert!(loaded_low.notices.is_empty());
+    assert!(!loaded_low.config.notes_review);
+    assert_eq!(loaded_low.config.review_poll_s, 60);
+    assert_eq!(
+        loaded_low.config.notes_export,
+        NotesExport::Notion {
+            parent: "p-1".to_string(),
+            parent_title: "Hub".to_string(),
+            review_db: Some("db-7".to_string()),
+            review_db_title: Some("Briefs".to_string()),
+        }
+    );
+
+    let dir_high = TempDir::new("m0-review-high");
+    fs::write(
+        dir_high.path().join("config.json"),
+        r#"{"review_poll_s": 99999}"#,
+    )
+    .expect("write high poll config");
+    let loaded_high = load_config(dir_high.path());
+    assert!(loaded_high.notices.is_empty());
+    assert_eq!(loaded_high.config.review_poll_s, 3_600);
+
+    // 3. Invalid types fall back to defaults and emit notices.
+    let dir_bad = TempDir::new("m0-review-bad");
+    fs::write(
+        dir_bad.path().join("config.json"),
+        r#"{"notes_review": "on", "review_poll_s": -10}"#,
+    )
+    .expect("write invalid review config");
+    let loaded_bad = load_config(dir_bad.path());
+    assert!(loaded_bad.config.notes_review);
+    assert_eq!(loaded_bad.config.review_poll_s, 300);
+    assert_eq!(loaded_bad.notices.len(), 2);
 }

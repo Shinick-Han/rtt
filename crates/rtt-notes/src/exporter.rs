@@ -190,6 +190,8 @@ fn parse_notion_pages(value: &Value) -> Result<Vec<Destination>, String> {
         let export = NotesExport::Notion {
             parent: id.to_string(),
             parent_title: title.to_string(),
+            review_db: None,
+            review_db_title: None,
         };
         let label = export.label();
         out.push(Destination { export, label });

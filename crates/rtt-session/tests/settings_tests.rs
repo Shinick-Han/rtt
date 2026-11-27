@@ -1332,6 +1332,7 @@ fn nt8_ns2_set_notes_enabled_and_export_persist_only_target_key_and_preserve_mem
         enabled: true,
         auto_summary: true,
         export: NotesExport::Off,
+        review: true,
     });
     let raw_key = "sk-ns2-secret-never-write-9999";
     let api_key = ApiKey::new(raw_key).unwrap();
@@ -1428,6 +1429,8 @@ fn nt8_ns3_list_destinations_runs_off_thread_and_cancel_discards_stale_result() 
             export: NotesExport::Notion {
                 parent: "p1".to_string(),
                 parent_title: "Notes Hub".to_string(),
+                review_db: None,
+                review_db_title: None,
             },
             label: "Notion · Notes Hub".to_string(),
         },

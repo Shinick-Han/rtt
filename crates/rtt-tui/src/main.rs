@@ -38,6 +38,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if cli.merge_reviews {
+        // M0 stub: W2 wires ReviewQueue::sync and RV-12 output here in M1 (review-plan R-16).
+        return ExitCode::SUCCESS;
+    }
+
     if !is_stdout_terminal() {
         eprintln!("{NOT_A_TERMINAL_MESSAGE}");
         return ExitCode::FAILURE;

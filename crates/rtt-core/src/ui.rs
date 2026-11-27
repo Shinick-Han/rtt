@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ExportState, Lang, NotesView, ReplyOutput, SentenceId, SourceStatus, Timestamp};
+use crate::{
+    ExportState, Lang, NoteId, NotesView, ReplyOutput, ReviewState, ReviewStatus, SentenceId,
+    SourceStatus, Timestamp,
+};
 
 /// Display state of a single caption log entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -112,6 +115,15 @@ pub enum UiUpdate {
     Notes(NotesView),
     /// Export status of the current note.
     NotesExport(ExportState),
+    /// Brief review state update for a specific note (`review-plan` 4.1, 4.2).
+    NotesReview {
+        /// Identifier of the note whose brief review state changed.
+        id: NoteId,
+        /// Latest review state produced off the pipeline thread.
+        state: ReviewState,
+    },
+    /// Pending-review count update for the Live status bar (`review-plan` 4.1, R-18).
+    ReviewStatus(ReviewStatus),
 }
 
 /// User-initiated command sent from the UI to the pipeline.

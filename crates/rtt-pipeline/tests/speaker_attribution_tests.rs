@@ -98,6 +98,7 @@ fn make_deps(
             enabled: false,
             auto_summary: false,
             export: rtt_core::NotesExport::Off,
+            review: false,
         }),
     }
 }
