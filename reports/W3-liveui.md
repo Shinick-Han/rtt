@@ -60,3 +60,32 @@
 
 1. **`crates/rtt-tui/src/render.rs`의 `ActiveTab::Settings` 분기 2줄 수정**: M0 시점의 `render_framed`는 `render_settings_tab_content`에 `hit_map`을 넘기지 않고 있었으므로, `ActiveTab::Settings` 분기 안에서만 W1 M0이 추가해 둔 `state.throbber_and_hit_map_mut()`을 사용해 `hit_map`을 전달하도록 2줄 수정했다(`ActiveTab::Live`·`Sessions`·`Player` 및 나머지 함수는 수정하지 않음).
 2. **`state.rs` 미수정**: `TuiState::handle_key`가 이미 `pub`이고 `ActiveTab::Settings`일 때 `handle_settings_key`로 바로 위임하므로 `mouse_settings.rs`가 `self.handle_key(...)`를 호출하도록 구현해 `state.rs`를 건드리지 않았다(병합 충돌 여지 제거).
+
+---
+
+## M2: README 갱신 및 버전 0.6.0
+
+### 바꾼 파일
+
+- `README.md`:
+  - `## Notes`: 기존 `Notes` 탭 언급을 `Live` 탭 안 노트 영역으로 수정하고, Live 노트 영역 배치(안쪽 폭 100칸 이상 나란히 / 미만 위아래)·`n`(표시/숨김, `tui.json`의 `notes_pane` 저장)·`←`/`→`(번역/노트 스크롤 초점 전환)·`F8`(요약 생성 및 이번 실행 동안 노트 영역 표시, `Sessions`/`Playback`에서는 `Live`로 복귀) 단락을 추가.
+  - `## Key bindings`: 탭 목록에서 `Notes`를 제거(`Live`, `Sessions`, `Playback`, `Settings`), `F8` 설명을 `Live` 노트 영역 기준으로 수정, `n`과 `←`/`→` 행 추가 및 스크롤 설명에 노트 영역 `Home` 반영.
+  - `## Mouse`: 마우스 기본 활성화(왼쪽 클릭·더블클릭·휠), 클릭·스크롤 가능한 대상 요약(W1·W2·W3 M1 실제 동작 반영), 키 입력 화면 자동 일시 해제(M-9), Windows Terminal에서 글자 선택 시 `Shift`+드래그, `%LOCALAPPDATA%\RTT\tui.json`에서 `"mouse": false`로 끄는 방법 단락 추가.
+- `Cargo.toml`: `[workspace.package]` 버전을 `0.5.0` → `0.6.0`으로 변경.
+- `package.json`: `node scripts/sync-version.mjs` 실행으로 `0.6.0` 동기화.
+- `Cargo.lock`: 워크스페이스 내부 크레이트 13개 버전 `0.6.0` 반영.
+
+### 테스트 결과 (`scripts/check.ps1`)
+
+실행 명령: `node scripts/sync-version.mjs` 후 `.\scripts\check.ps1` (2026-11-27, `git merge main` 반영 커밋 `bec1b28` 위에서 실행)
+
+- `cargo fmt --check`: 통과
+- `cargo clippy --workspace --all-targets -- -D warnings`: 통과 (경고 0)
+- `cargo test --workspace`: **531 passed, 0 failed, 15 ignored** (총 63 스위트 — UT-1~UT-6 전체 포함)
+- `node scripts/sync-version.mjs --check`: 통과 (`0.6.0`)
+- `node scripts/check-hangul.mjs`: 통과 (`no Hangul in 118 files`)
+- **미검증**: 실제 터미널 창에서의 실마우스 동작·릴리스 빌드·npm 패키징/배포(지시서 금지 규칙 및 9장 3번에 따라 오케스트레이터·사용자 확인 단계).
+
+### 계획과 다르게 한 것
+
+- `Cargo.toml`을 `0.6.0`으로 올린 뒤 `cargo clippy`/`cargo test` 실행 시 워크스페이스 내부 크레이트 13개 버전이 갱신된 `Cargo.lock`을 함께 커밋했다(외부 의존성 변경 없음).

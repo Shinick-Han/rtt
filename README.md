@@ -63,7 +63,9 @@ Press `F10` (or open the `Settings` tab) to change `Caption language` and `Trans
 
 ## Notes
 
-While captions run in `Translate` mode with an API key, RTT periodically extracts live key points into the `Notes` tab (every 2 minutes by default once at least 5 new closed sentences arrive, or every 40 new sentences). Press `F8` at any time to generate a streaming one-page summary of the current note and open the `Notes` tab. Clearing the live view (`Ctrl+L`) also summarizes an ending note automatically when it has at least 20 sentences and no summary yet (`notes_auto_summary`). Configure `Live notes`, `Notes model` (defaults to `Same as translation`), and `Export to` under `Settings` -> `Notes`.
+While captions run in `Translate` mode with an API key, RTT periodically extracts live key points into the notes pane inside the `Live` tab (every 2 minutes by default once at least 5 new closed sentences arrive, or every 40 new sentences). Clearing the live view (`Ctrl+L`) also summarizes an ending note automatically when it has at least 20 sentences and no summary yet (`notes_auto_summary`). Configure `Live notes`, `Notes model` (defaults to `Same as translation`), and `Export to` under `Settings` -> `Notes`.
+
+In the `Live` tab, the notes pane appears beside the translation stream on wide terminals (100+ inner columns) or stacked below it on narrower windows. Press `n` to show or hide the notes pane (saved as `notes_pane` in `tui.json`), `←` / `→` to switch scroll focus between the translation and notes panes (scroll with `↑` / `↓` / `PgUp` / `PgDn` / `End`, plus `Home` in notes), and `F8` to generate a streaming one-page summary—showing the notes pane for the current run and returning to `Live` from `Sessions` or `Playback`.
 
 Notes are always saved locally as Markdown and JSON state files under `%LOCALAPPDATA%\RTT\notes\` (`<id>.md` and `<id>.json`) and are not automatically deleted.
 
@@ -94,19 +96,25 @@ Notes configuration keys in `%LOCALAPPDATA%\RTT\config.json`:
 
 | Key | Action |
 |---|---|
-| `Tab` | Switch tabs (`Live`, `Sessions`, `Playback`, `Notes`, `Settings`) |
+| `Tab` | Switch tabs (`Live`, `Sessions`, `Playback`, `Settings`) |
 | `Enter` / `Space` / `r` | Request reply suggestions for recent captions |
 | `Ctrl+Alt+R` | Global hotkey for reply suggestions (change via `hotkey` in `config.json`) |
 | `1`, `2`, `3` | Copy a suggested reply |
 | `Esc` | Close the reply panel or active overlay |
 | `F2` | Start or stop recording |
 | `F3` | Switch mode (`Translate` / `Transcribe` / `Record only`) |
-| `F8` | Summarize the current note and open the `Notes` tab |
+| `F8` | Summarize the current note in the `Live` notes pane |
 | `F9` | Switch mic mode (`Mic off` / `Mic record` / `Mic transcribe`) |
 | `F10` | Open the language panel (`Caption language` and `Translate to`) |
+| `n` | Show or hide the `Live` notes pane |
+| `←` / `→` | Switch scroll focus between the `Live` translation and notes panes |
 | `Ctrl+L` | Clear the `Live` screen |
-| `↑` / `↓` / `PgUp` / `PgDn` / `End` | Scroll history and return to the latest line |
+| `↑` / `↓` / `PgUp` / `PgDn` / `End` | Scroll the focused pane and return to the latest line (`Home` jumps to the top in notes) |
 | `q` / `Ctrl+C` | Quit |
+
+## Mouse
+
+Mouse input is enabled by default (left click, double-click, and scroll wheel). You can click top tabs, bottom key hints, `Live` status-bar controls (mode, mic, and language), `Live` translation/notes panes to focus, reply suggestions (`1`–`3`) to copy, `F10` language panel rows and values, the `Playback` progress bar to seek, and rows in `Sessions`, the file explorer, `Playback` transcripts, `Settings`, language editors, model/export pickers, and first-run setup (double-click opens, seeks, or selects; clicking an already-selected `Settings` row also opens it; the wheel scrolls the pane or moves the list selection under the pointer). Mouse capture pauses automatically on API key entry screens so right-click paste works natively; elsewhere, hold `Shift` and drag to select text in Windows Terminal, or set `"mouse": false` in `%LOCALAPPDATA%\RTT\tui.json` to disable mouse capture.
 
 ## Data locations
 
