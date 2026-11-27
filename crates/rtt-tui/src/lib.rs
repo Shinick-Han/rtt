@@ -45,16 +45,20 @@ pub use runner::{
     TuiSessionOverrides, TuiSink, SESSION_TICK_INTERVAL,
 };
 pub use settings_ui::{
-    format_model_price, format_probe_seconds, render_key_input_rows, render_model_picker,
-    render_settings_tab_content, KeyInputAction, KeyInputFocus, KeyInputState, ModelPickerAction,
+    format_model_price, format_probe_seconds, render_destination_picker, render_key_input_rows,
+    render_model_picker, render_settings_tab_content, DestinationPickerAction,
+    DestinationPickerState, KeyInputAction, KeyInputFocus, KeyInputState, ModelPickerAction,
     ModelPickerState, ModelPickerUpdateResult, SettingsRow, SettingsSubView, SettingsTabState,
-    ALL_PROVIDERS, KEY_REMOVE_CONFIRM_TEXT, NON_ASCII_KEY_HINT,
+    ALL_PROVIDERS, KEY_REMOVE_CONFIRM_TEXT, NON_ASCII_KEY_HINT, SAME_AS_TRANSLATION_LABEL,
 };
 pub use state::{
-    format_duration_compact, format_elapsed_hms, format_level_meter, format_session_datetime,
-    ActiveTab, AlertLine, DisplayMode, LangPanelRow, LangPanelState, RecordingBadge, TuiAction,
-    TuiState, COPIED_LABEL, COPY_FEEDBACK_DURATION, NO_API_KEY_STATUS_TEXT,
-    PLAYER_SEEK_BIG_STEP_MS, PLAYER_SEEK_STEP_MS, SPINNER_TICK_INTERVAL, TRASH_CONFIRM_DURATION,
+    format_duration_compact, format_elapsed_hms, format_level_meter, format_note_hm,
+    format_session_datetime, ActiveTab, AlertLine, DisplayMode, LangPanelRow, LangPanelState,
+    RecordingBadge, TuiAction, TuiState, COPIED_LABEL, COPY_FEEDBACK_DURATION,
+    NOTES_EMPTY_DISABLED_TEXT, NOTES_EMPTY_ENABLED_TEXT, NOTES_EXPORT_LOCAL_TEXT,
+    NOTES_EXPORT_PENDING_TEXT, NOTES_UPDATING_TEXT, NOTES_WRITING_SUMMARY_TEXT,
+    NO_API_KEY_STATUS_TEXT, PLAYER_SEEK_BIG_STEP_MS, PLAYER_SEEK_STEP_MS, SPINNER_TICK_INTERVAL,
+    TRASH_CONFIRM_DURATION,
 };
 pub use terminal::{
     dispatch_panic_hook, install_panic_restore_hook, is_stdout_terminal, CrosstermOps,

@@ -9,7 +9,10 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
-use rtt_core::{CaptionLocale, Lang, ModelInfo, ModelPurpose, Price, Provider, SecretText};
+use rtt_core::{
+    CaptionLocale, Destination, Lang, ModelInfo, ModelPurpose, NotesExport, Price, Provider,
+    SecretText,
+};
 use rtt_session_core::{
     CaptionLocaleState, KeyOrigin, LanguageStatus, SettingsCommand, SettingsStatus, SettingsTask,
     SettingsUpdate,
@@ -37,6 +40,9 @@ pub const NON_ASCII_KEY_HINT: &str = "Switch the keyboard to English input and p
 
 /// Confirmation prompt shown after pressing `Delete` once on the API key row in Settings (U-4).
 pub const KEY_REMOVE_CONFIRM_TEXT: &str = "Press Delete again to remove the saved key.";
+
+/// Option label for using the translation model for notes (`notes-plan` N-C10, N-U5).
+pub const SAME_AS_TRANSLATION_LABEL: &str = "Same as translation";
 
 /// Currently focused input field inside [`KeyInputState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -459,6 +465,7 @@ pub enum ModelPickerUpdateResult {
 pub struct ModelPickerState {
     purpose: ModelPurpose,
     probe_both_then_apply: bool,
+    include_same_as_translation: bool,
     chat: Vec<ModelInfo>,
     speech_count: usize,
     filter: String,
@@ -481,13 +488,25 @@ impl ModelPickerState {
         speech_count: usize,
         initial_model: Option<&str>,
     ) -> Self {
-        let selected = initial_model
-            .and_then(|target| chat.iter().position(|m| m.id == target))
-            .or_else(|| chat.iter().position(|m| m.suggested))
-            .unwrap_or(0);
+        let include_same_as_translation = purpose == ModelPurpose::Notes;
+        let selected = if include_same_as_translation {
+            match initial_model.map(str::trim) {
+                None | Some("") => 0,
+                Some(target) => chat
+                    .iter()
+                    .position(|m| m.id == target)
+                    .map_or(0, |pos| pos + 1),
+            }
+        } else {
+            initial_model
+                .and_then(|target| chat.iter().position(|m| m.id == target))
+                .or_else(|| chat.iter().position(|m| m.suggested))
+                .unwrap_or(0)
+        };
         Self {
             purpose,
             probe_both_then_apply,
+            include_same_as_translation,
             chat,
             speech_count,
             filter: String::new(),
@@ -571,6 +590,32 @@ impl ModelPickerState {
         self.error.as_deref()
     }
 
+    /// Returns `true` when the `"Same as translation"` row is currently visible at index 0.
+    #[must_use]
+    pub fn has_same_as_translation_row(&self) -> bool {
+        if !self.include_same_as_translation {
+            return false;
+        }
+        if self.filter.is_empty() {
+            return true;
+        }
+        SAME_AS_TRANSLATION_LABEL
+            .to_ascii_lowercase()
+            .contains(&self.filter.to_ascii_lowercase())
+    }
+
+    /// Returns `true` when the `"Same as translation"` option is currently highlighted.
+    #[must_use]
+    pub fn is_same_as_translation_selected(&self) -> bool {
+        self.has_same_as_translation_row() && self.selected == 0
+    }
+
+    /// Returns total visible selectable rows (including `"Same as translation"` when shown).
+    #[must_use]
+    pub fn total_filtered_rows(&self) -> usize {
+        usize::from(self.has_same_as_translation_row()) + self.filtered_models().len()
+    }
+
     /// Returns chat models matching `self.filter` (case-insensitive substring match, U-3).
     #[must_use]
     pub fn filtered_models(&self) -> Vec<&ModelInfo> {
@@ -584,11 +629,19 @@ impl ModelPickerState {
             .collect()
     }
 
-    /// Returns the currently highlighted model, if the filtered list is non-empty.
+    /// Returns the currently highlighted model, if a concrete model is selected.
     #[must_use]
     pub fn selected_model(&self) -> Option<&ModelInfo> {
         let filtered = self.filtered_models();
-        filtered.get(self.selected).copied()
+        if self.has_same_as_translation_row() {
+            if self.selected == 0 {
+                None
+            } else {
+                filtered.get(self.selected - 1).copied()
+            }
+        } else {
+            filtered.get(self.selected).copied()
+        }
     }
 
     /// Synchronizes scroll offset so `self.selected` stays inside `viewport_height`.
@@ -659,7 +712,7 @@ impl ModelPickerState {
             return (true, ModelPickerAction::None);
         }
 
-        let filtered_len = self.filtered_models().len();
+        let filtered_len = self.total_filtered_rows();
 
         match key.code {
             KeyCode::Up if no_ctrl_alt => {
@@ -730,6 +783,19 @@ impl ModelPickerState {
                 (popped, ModelPickerAction::None)
             }
             KeyCode::Enter if no_ctrl_alt => {
+                if self.is_same_as_translation_selected() {
+                    self.probing = None;
+                    self.last_probed = None;
+                    self.applying = true;
+                    self.error = None;
+                    return (
+                        true,
+                        ModelPickerAction::Send(SettingsCommand::Choose {
+                            purpose: self.purpose,
+                            model: String::new(),
+                        }),
+                    );
+                }
                 let Some(model) = self.selected_model() else {
                     return (false, ModelPickerAction::None);
                 };
@@ -777,7 +843,11 @@ impl ModelPickerState {
                 model,
                 latency_ms,
             } => {
-                self.last_probed = Some((model.clone(), *latency_ms));
+                if !model.is_empty() {
+                    self.last_probed = Some((model.clone(), *latency_ms));
+                } else {
+                    self.last_probed = None;
+                }
                 if self.probe_both_then_apply && *purpose == ModelPurpose::Translate {
                     self.probing = Some((ModelPurpose::Reply, model.clone()));
                     (
@@ -828,7 +898,176 @@ pub fn format_probe_seconds(latency_ms: u64) -> String {
     format!("Test {:.1}s", (latency_ms as f64) / 1_000.0)
 }
 
-/// Focusable row inside the Settings tab (`onboard-plan` U-4).
+/// Side effect returned by [`DestinationPickerState::handle_key`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum DestinationPickerAction {
+    /// No backend command needed.
+    None,
+    /// Send [`SettingsCommand::SetExport`] for the selected destination.
+    Select(NotesExport),
+    /// User pressed `Esc` to close the destination picker.
+    Cancel,
+}
+
+/// Pure state for the Notes `Export to` destination selector (`notes-plan` N-U5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestinationPickerState {
+    items: Vec<Destination>,
+    problems: Vec<String>,
+    selected: usize,
+    scroll_top: usize,
+    viewport_height: usize,
+}
+
+impl DestinationPickerState {
+    /// Creates a new destination picker prepending `"Off"` above discovered destinations.
+    #[must_use]
+    pub fn new(discovered: Vec<Destination>, problems: Vec<String>, current: &NotesExport) -> Self {
+        let mut items = Vec::with_capacity(discovered.len() + 1);
+        items.push(Destination {
+            export: NotesExport::Off,
+            label: NotesExport::Off.label(),
+        });
+        for dest in discovered {
+            if dest.export != NotesExport::Off {
+                items.push(dest);
+            }
+        }
+        let selected = items.iter().position(|d| d.export == *current).unwrap_or(0);
+        Self {
+            items,
+            problems,
+            selected,
+            scroll_top: 0,
+            viewport_height: 0,
+        }
+    }
+
+    /// Returns the selectable destinations (`Off` first, followed by discovered targets).
+    #[must_use]
+    pub fn items(&self) -> &[Destination] {
+        &self.items
+    }
+
+    /// Returns non-selectable discovery problem lines shown below the list in muted text.
+    #[must_use]
+    pub fn problems(&self) -> &[String] {
+        &self.problems
+    }
+
+    /// Returns the currently highlighted destination index within [`Self::items`].
+    #[must_use]
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    /// Returns the currently highlighted [`NotesExport`] value.
+    #[must_use]
+    pub fn selected_export(&self) -> NotesExport {
+        self.items
+            .get(self.selected)
+            .map_or(NotesExport::Off, |d| d.export.clone())
+    }
+
+    /// Synchronizes scroll offset so `self.selected` stays inside `viewport_height`.
+    pub fn sync_scroll(&mut self, viewport_height: usize) -> usize {
+        self.viewport_height = viewport_height;
+        let total = self.items.len();
+        if viewport_height == 0 || total == 0 {
+            self.scroll_top = 0;
+            return 0;
+        }
+        if self.selected >= total {
+            self.selected = total - 1;
+        }
+        let max_scroll = total.saturating_sub(viewport_height);
+        if self.selected < self.scroll_top {
+            self.scroll_top = self.selected;
+        } else if self.selected >= self.scroll_top.saturating_add(viewport_height) {
+            self.scroll_top = self
+                .selected
+                .saturating_add(1)
+                .saturating_sub(viewport_height);
+        }
+        self.scroll_top = self.scroll_top.min(max_scroll);
+        self.scroll_top
+    }
+
+    /// Handles a key press inside the destination picker (never selects problem lines).
+    pub fn handle_key(&mut self, key: KeyEvent) -> (bool, DestinationPickerAction) {
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+        if key.code == KeyCode::Esc {
+            return (true, DestinationPickerAction::Cancel);
+        }
+        if !no_ctrl_alt {
+            return (false, DestinationPickerAction::None);
+        }
+
+        let len = self.items.len();
+        match key.code {
+            KeyCode::Up => {
+                if len == 0 || self.selected == 0 {
+                    return (false, DestinationPickerAction::None);
+                }
+                self.selected -= 1;
+                (true, DestinationPickerAction::None)
+            }
+            KeyCode::Down => {
+                if len == 0 || self.selected + 1 >= len {
+                    return (false, DestinationPickerAction::None);
+                }
+                self.selected += 1;
+                (true, DestinationPickerAction::None)
+            }
+            KeyCode::PageUp => {
+                if len == 0 || self.selected == 0 {
+                    return (false, DestinationPickerAction::None);
+                }
+                let step = self.viewport_height.saturating_sub(1).max(1);
+                self.selected = self.selected.saturating_sub(step);
+                (true, DestinationPickerAction::None)
+            }
+            KeyCode::PageDown => {
+                if len == 0 {
+                    return (false, DestinationPickerAction::None);
+                }
+                let step = self.viewport_height.saturating_sub(1).max(1);
+                let next = self.selected.saturating_add(step).min(len - 1);
+                let changed = next != self.selected;
+                self.selected = next;
+                (changed, DestinationPickerAction::None)
+            }
+            KeyCode::Home => {
+                if self.selected == 0 {
+                    return (false, DestinationPickerAction::None);
+                }
+                self.selected = 0;
+                (true, DestinationPickerAction::None)
+            }
+            KeyCode::End => {
+                if len == 0 {
+                    return (false, DestinationPickerAction::None);
+                }
+                let last = len - 1;
+                if self.selected == last {
+                    return (false, DestinationPickerAction::None);
+                }
+                self.selected = last;
+                (true, DestinationPickerAction::None)
+            }
+            KeyCode::Enter => (
+                true,
+                DestinationPickerAction::Select(self.selected_export()),
+            ),
+            _ => (false, DestinationPickerAction::None),
+        }
+    }
+}
+
+/// Focusable row inside the Settings tab (`onboard-plan` U-4, `notes-plan` N-U5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsRow {
     /// API provider (`Provider`).
@@ -843,17 +1082,26 @@ pub enum SettingsRow {
     CaptionLocale,
     /// Translation and reply-gloss language (`Translate to`).
     TargetLang,
+    /// Automatic live keynotes toggle (`Live notes`, N-U5).
+    NotesEnabled,
+    /// Notes and summary model (`Notes model`, N-U5).
+    NotesModel,
+    /// Notes export destination (`Export to`, N-U5).
+    NotesExport,
 }
 
 impl SettingsRow {
-    /// All six selectable rows in display order.
-    pub const ALL: [SettingsRow; 6] = [
+    /// All nine selectable rows in display order.
+    pub const ALL: [SettingsRow; 9] = [
         Self::Provider,
         Self::Key,
         Self::TranslateModel,
         Self::ReplyModel,
         Self::CaptionLocale,
         Self::TargetLang,
+        Self::NotesEnabled,
+        Self::NotesModel,
+        Self::NotesExport,
     ];
 
     /// Moves to the next or previous row (clamped at top/bottom).
@@ -873,7 +1121,7 @@ impl SettingsRow {
 /// Active inline editor inside the Settings tab.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SettingsSubView {
-    /// Top-level overview of API, language, and version rows.
+    /// Top-level overview of API, language, notes, and version rows.
     Overview,
     /// U-2 API key input (opened by `Enter` on `Provider` or `Key`).
     KeyInput(KeyInputState),
@@ -897,14 +1145,19 @@ pub enum SettingsSubView {
         /// Original target language when edit opened.
         original_target: Lang,
     },
+    /// Waiting for `SettingsUpdate::Destinations` after `Enter` on `Export to` (N-U5).
+    LoadingDestinations,
+    /// Selectable `Export to` destination list with muted non-selectable problems (N-U5).
+    DestinationPicker(DestinationPickerState),
 }
 
-/// State owned by [`crate::TuiState`] for the Settings tab (`onboard-plan` U-4).
+/// State owned by [`crate::TuiState`] for the Settings tab (`onboard-plan` U-4, `notes-plan` N-U5/N-U6).
 #[derive(Debug, Clone)]
 pub struct SettingsTabState {
     /// Currently selected top-level settings row.
     pub selected_row: SettingsRow,
-    /// Active sub-view (`Overview`, `KeyInput`, `LoadingModels`, `ModelPicker`, or `LangEdit`).
+    /// Active sub-view (`Overview`, `KeyInput`, `LoadingModels`, `ModelPicker`, `LangEdit`,
+    /// `LoadingDestinations`, or `DestinationPicker`).
     pub sub_view: SettingsSubView,
     /// Two-step `Delete` confirmation expiry on the `Key` row.
     pub pending_key_remove: Option<Instant>,
@@ -912,6 +1165,10 @@ pub struct SettingsTabState {
     pub translate_probe: Option<(String, u64)>,
     /// Last successful probe result for the reply model (`(model_id, latency_ms)`).
     pub reply_probe: Option<(String, u64)>,
+    /// Last successful probe result for a custom notes model (`(model_id, latency_ms)`).
+    pub notes_probe: Option<(String, u64)>,
+    /// Vertical scroll offset for the Overview rows on short viewports such as 52x16 (N-U6).
+    pub overview_scroll_top: usize,
     /// Transient notice or error displayed on the Settings tab.
     pub alert: Option<AlertLine>,
 }
@@ -932,17 +1189,22 @@ impl SettingsTabState {
             pending_key_remove: None,
             translate_probe: None,
             reply_probe: None,
+            notes_probe: None,
+            overview_scroll_top: 0,
             alert: None,
         }
     }
 
-    /// Returns `true` when an async operation (listing, probing, applying) requires spinner ticks.
+    /// Returns `true` when an async operation (listing, probing, applying, destination lookup)
+    /// requires spinner ticks.
     #[must_use]
     pub fn is_busy(&self) -> bool {
         match &self.sub_view {
-            SettingsSubView::Overview | SettingsSubView::LangEdit { .. } => false,
+            SettingsSubView::Overview
+            | SettingsSubView::LangEdit { .. }
+            | SettingsSubView::DestinationPicker(_) => false,
             SettingsSubView::KeyInput(input) => input.is_busy(),
-            SettingsSubView::LoadingModels { .. } => true,
+            SettingsSubView::LoadingModels { .. } | SettingsSubView::LoadingDestinations => true,
             SettingsSubView::ModelPicker(picker) => picker.is_busy(),
         }
     }
@@ -1209,13 +1471,20 @@ pub fn render_model_picker(
     let list_h_u16 = rem_after_header.saturating_sub(reserved);
     let list_y = header_y.saturating_add(1);
 
-    // Build filtered view and sync scroll.
-    let filtered_ids: Vec<(String, bool, Option<Price>)> = picker
-        .filtered_models()
-        .into_iter()
-        .map(|m| (m.id.clone(), m.suggested, m.price))
-        .collect();
-    let total = filtered_ids.len();
+    // Build filtered view (including optional "Same as translation" row for Notes) and sync scroll.
+    enum PickerEntry {
+        SameAsTranslation,
+        Model(String, bool, Option<Price>),
+    }
+
+    let mut entries: Vec<PickerEntry> = Vec::new();
+    if picker.has_same_as_translation_row() {
+        entries.push(PickerEntry::SameAsTranslation);
+    }
+    for m in picker.filtered_models() {
+        entries.push(PickerEntry::Model(m.id.clone(), m.suggested, m.price));
+    }
+    let total = entries.len();
     let list_h = usize::from(list_h_u16);
     let scroll_top = picker.sync_scroll(list_h, total);
     let selected = picker.selected();
@@ -1227,65 +1496,78 @@ pub fn render_model_picker(
             let empty_msg = truncate_to_width("  No matching models", width);
             buf.set_stringn(area.x, list_y, &empty_msg, width, muted);
         } else {
-            let visible = &filtered_ids[scroll_top..total.min(scroll_top.saturating_add(list_h))];
+            let visible = &entries[scroll_top..total.min(scroll_top.saturating_add(list_h))];
             let max_id_w = visible
                 .iter()
-                .map(|(id, _, _)| display_width(id))
+                .map(|entry| match entry {
+                    PickerEntry::SameAsTranslation => display_width(SAME_AS_TRANSLATION_LABEL),
+                    PickerEntry::Model(id, _, _) => display_width(id),
+                })
                 .max()
                 .unwrap_or(12)
                 .clamp(16, width.saturating_sub(6).max(16));
 
-            for (row_offset, (id, suggested, price)) in visible.iter().enumerate() {
+            for (row_offset, entry) in visible.iter().enumerate() {
                 let idx = scroll_top + row_offset;
                 let y = list_y.saturating_add(row_offset as u16);
                 let is_selected = idx == selected;
                 let id_style = if is_selected { primary_bold } else { body };
 
-                let is_probing_this = probing_id.as_deref() == Some(id.as_str());
-                let probed_ms = last_probed
-                    .as_ref()
-                    .filter(|(m, _)| m == id)
-                    .map(|(_, ms)| *ms);
-
-                let id_w = display_width(id);
-                let pad_after_id = max_id_w.saturating_sub(id_w).saturating_add(4);
-
-                let mut spans: StyledSpanLine =
-                    vec![("  ".to_string(), muted), (id.clone(), id_style)];
-
-                let mut meta_parts: Vec<String> = Vec::new();
-                if *suggested {
-                    meta_parts.push("Default".to_string());
-                }
-                if let Some(p) = price {
-                    meta_parts.push(format_model_price(p));
-                }
-
-                if is_probing_this {
-                    // Render id first, then inline spinner + "Testing…"
-                    let prefix_w = 2usize.saturating_add(id_w);
-                    render_span_line_clipped(area.x, y, width, &spans, buf);
-                    let spin_offset = prefix_w.saturating_add(3);
-                    if spin_offset < width {
-                        render_spinner_line(
-                            area.x.saturating_add(spin_offset as u16),
-                            y,
-                            width.saturating_sub(spin_offset),
-                            "Testing…",
-                            theme,
-                            throbber_state,
-                            buf,
-                        );
+                match entry {
+                    PickerEntry::SameAsTranslation => {
+                        let spans: StyledSpanLine = vec![
+                            ("  ".to_string(), muted),
+                            (SAME_AS_TRANSLATION_LABEL.to_string(), id_style),
+                        ];
+                        render_span_line_clipped(area.x, y, width, &spans, buf);
                     }
-                } else {
-                    if let Some(ms) = probed_ms {
-                        meta_parts.push(format_probe_seconds(ms));
+                    PickerEntry::Model(id, suggested, price) => {
+                        let is_probing_this = probing_id.as_deref() == Some(id.as_str());
+                        let probed_ms = last_probed
+                            .as_ref()
+                            .filter(|(m, _)| m == id)
+                            .map(|(_, ms)| *ms);
+
+                        let id_w = display_width(id);
+                        let pad_after_id = max_id_w.saturating_sub(id_w).saturating_add(4);
+
+                        let mut spans: StyledSpanLine =
+                            vec![("  ".to_string(), muted), (id.clone(), id_style)];
+
+                        let mut meta_parts: Vec<String> = Vec::new();
+                        if *suggested {
+                            meta_parts.push("Default".to_string());
+                        }
+                        if let Some(p) = price {
+                            meta_parts.push(format_model_price(p));
+                        }
+
+                        if is_probing_this {
+                            let prefix_w = 2usize.saturating_add(id_w);
+                            render_span_line_clipped(area.x, y, width, &spans, buf);
+                            let spin_offset = prefix_w.saturating_add(3);
+                            if spin_offset < width {
+                                render_spinner_line(
+                                    area.x.saturating_add(spin_offset as u16),
+                                    y,
+                                    width.saturating_sub(spin_offset),
+                                    "Testing…",
+                                    theme,
+                                    throbber_state,
+                                    buf,
+                                );
+                            }
+                        } else {
+                            if let Some(ms) = probed_ms {
+                                meta_parts.push(format_probe_seconds(ms));
+                            }
+                            if !meta_parts.is_empty() {
+                                spans.push((" ".repeat(pad_after_id), muted));
+                                spans.push((meta_parts.join("      "), muted));
+                            }
+                            render_span_line_clipped(area.x, y, width, &spans, buf);
+                        }
                     }
-                    if !meta_parts.is_empty() {
-                        spans.push((" ".repeat(pad_after_id), muted));
-                        spans.push((meta_parts.join("      "), muted));
-                    }
-                    render_span_line_clipped(area.x, y, width, &spans, buf);
                 }
             }
 
@@ -1370,7 +1652,136 @@ pub fn render_model_picker(
     }
 }
 
-/// Renders the Settings tab content (`onboard-plan` U-4) inside the frame content area.
+/// Renders the Notes `Export to` destination picker (`notes-plan` N-U5) inside `area`.
+pub fn render_destination_picker(
+    area: Rect,
+    sb_area: Option<Rect>,
+    picker: &mut DestinationPickerState,
+    theme: Theme,
+    buf: &mut Buffer,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let width = usize::from(area.width);
+    let primary_bold = theme.primary_bold();
+    let body = theme.body();
+    let muted = theme.muted();
+
+    // Row 0: title
+    let header_y = area.y;
+    let clipped_title = truncate_to_width("Export to", width);
+    buf.set_stringn(area.x, header_y, &clipped_title, width, primary_bold);
+
+    let rem_after_header = area.height.saturating_sub(1);
+    if rem_after_header == 0 {
+        return;
+    }
+
+    // Reserve bottom row for key hints.
+    let hint_y = area.y.saturating_add(area.height.saturating_sub(1));
+    let hint_rows = u16::from(rem_after_header >= 2);
+    let avail_h = rem_after_header.saturating_sub(hint_rows);
+
+    // Pre-wrap non-selectable problem lines shown in muted style below the selectable items.
+    let mut wrapped_problems: Vec<String> = Vec::new();
+    let problem_w = width.saturating_sub(2).max(1);
+    for problem in picker.problems() {
+        for line in wrap_text(problem, problem_w) {
+            wrapped_problems.push(format!("  {line}"));
+        }
+    }
+
+    // Ensure at least 1 row for selectable items; allocate remaining space to problems below.
+    let min_list_h = (picker.items().len().min(avail_h as usize)).max(1) as u16;
+    let max_problem_block = avail_h.saturating_sub(min_list_h.min(avail_h));
+    let (problem_spacer, problem_rows) = if wrapped_problems.is_empty() || max_problem_block == 0 {
+        (0u16, 0u16)
+    } else if max_problem_block >= 2 {
+        let rows = (wrapped_problems.len() as u16).min(max_problem_block.saturating_sub(1));
+        (1u16, rows)
+    } else {
+        (0u16, 1u16)
+    };
+
+    let list_h_u16 = avail_h
+        .saturating_sub(problem_spacer)
+        .saturating_sub(problem_rows);
+    let list_y = header_y.saturating_add(1);
+    let list_h = usize::from(list_h_u16);
+    let total = picker.items().len();
+    let scroll_top = picker.sync_scroll(list_h);
+    let selected = picker.selected();
+
+    for (row_offset, dest) in picker
+        .items()
+        .iter()
+        .skip(scroll_top)
+        .take(list_h)
+        .enumerate()
+    {
+        let idx = scroll_top + row_offset;
+        let y = list_y.saturating_add(row_offset as u16);
+        let style = if idx == selected { primary_bold } else { body };
+        let spans: StyledSpanLine = vec![("  ".to_string(), muted), (dest.label.clone(), style)];
+        render_span_line_clipped(area.x, y, width, &spans, buf);
+    }
+
+    if total > list_h {
+        if let Some(sb) = sb_area {
+            let max_scroll = total.saturating_sub(list_h);
+            let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
+                .viewport_content_length(list_h)
+                .position(scroll_top.min(max_scroll));
+            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(None)
+                .thumb_symbol(SCROLLBAR_THUMB_SYMBOL)
+                .thumb_style(theme.rule());
+            StatefulWidget::render(
+                scrollbar,
+                Rect::new(sb.x, list_y, 1, list_h_u16),
+                buf,
+                &mut sb_state,
+            );
+        }
+    }
+
+    if problem_rows > 0 {
+        let rendered_list_rows = (total.min(list_h)) as u16;
+        let mut py = list_y
+            .saturating_add(rendered_list_rows)
+            .saturating_add(problem_spacer);
+        let max_py = if hint_rows > 0 {
+            hint_y
+        } else {
+            area.y.saturating_add(area.height)
+        };
+        for line in wrapped_problems.iter().take(usize::from(problem_rows)) {
+            if py >= max_py {
+                break;
+            }
+            let clipped = truncate_to_width(line, width);
+            buf.set_stringn(area.x, py, &clipped, width, muted);
+            py = py.saturating_add(1);
+        }
+    }
+
+    if hint_rows > 0 {
+        let hint_spans: StyledSpanLine = vec![
+            ("↑↓".to_string(), body),
+            (" Select   ".to_string(), muted),
+            ("Enter".to_string(), body),
+            (" OK   ".to_string(), muted),
+            ("Esc".to_string(), body),
+            (" Close".to_string(), muted),
+        ];
+        render_span_line_clipped(area.x, hint_y, width, &hint_spans, buf);
+    }
+}
+
+/// Renders the Settings tab content (`onboard-plan` U-4, `notes-plan` N-U5/N-U6) inside the frame content area.
 #[allow(clippy::too_many_arguments)]
 pub fn render_settings_tab_content(
     text_area: Rect,
@@ -1394,7 +1805,8 @@ pub fn render_settings_tab_content(
     let muted = theme.muted();
     let danger = theme.danger();
 
-    // If changing API key (U-2) or choosing models for a new pending key, show that sub-view cleanly.
+    // Full-pane sub-views: API key input, onboarding-style model picker, Notes model picker/loader,
+    // and Export destination picker/loader.
     match &mut settings_tab.sub_view {
         SettingsSubView::KeyInput(input) => {
             let mut y = text_area.y;
@@ -1439,7 +1851,9 @@ pub fn render_settings_tab_content(
             }
             return;
         }
-        SettingsSubView::ModelPicker(picker) if picker.probe_both_then_apply() => {
+        SettingsSubView::ModelPicker(picker)
+            if picker.probe_both_then_apply() || picker.purpose() == ModelPurpose::Notes =>
+        {
             render_model_picker(
                 text_area,
                 Some(sb_area),
@@ -1451,14 +1865,51 @@ pub fn render_settings_tab_content(
             );
             return;
         }
+        SettingsSubView::LoadingModels {
+            purpose: ModelPurpose::Notes,
+        } => {
+            let clipped = truncate_to_width("Notes model", width);
+            buf.set_stringn(text_area.x, text_area.y, &clipped, width, primary_bold);
+            if text_area.height >= 2 {
+                render_spinner_line(
+                    text_area.x.saturating_add(2),
+                    text_area.y.saturating_add(1),
+                    width.saturating_sub(2),
+                    "Loading models…",
+                    theme,
+                    throbber_state,
+                    buf,
+                );
+            }
+            return;
+        }
+        SettingsSubView::LoadingDestinations => {
+            let clipped = truncate_to_width("Export to", width);
+            buf.set_stringn(text_area.x, text_area.y, &clipped, width, primary_bold);
+            if text_area.height >= 2 {
+                render_spinner_line(
+                    text_area.x.saturating_add(2),
+                    text_area.y.saturating_add(1),
+                    width.saturating_sub(2),
+                    "Loading destinations…",
+                    theme,
+                    throbber_state,
+                    buf,
+                );
+            }
+            return;
+        }
+        SettingsSubView::DestinationPicker(picker) => {
+            render_destination_picker(text_area, Some(sb_area), picker, theme, buf);
+            return;
+        }
         _ => {}
     }
 
     let selected = settings_tab.selected_row;
     let end_y = text_area.y.saturating_add(text_area.height);
-    let mut y = text_area.y;
 
-    // Reserve 1 bottom row for alert / delete confirm if present (plus optional spacer).
+    // Reserve 1 bottom row for alert / delete confirm if present.
     let bottom_notice: Option<(String, Style)> = if settings_tab.pending_key_remove.is_some() {
         Some((KEY_REMOVE_CONFIRM_TEXT.to_string(), muted))
     } else {
@@ -1491,60 +1942,7 @@ pub fn render_settings_tab_content(
         }
     };
 
-    // Section: API
-    if y < content_end_y {
-        buf.set_stringn(text_area.x, y, "API", width, muted);
-        y = y.saturating_add(1);
-    }
-
-    // Row 0: Provider
-    if y < content_end_y {
-        let mut spans: StyledSpanLine = vec![
-            ("  Provider            ".to_string(), muted),
-            (
-                status.provider.label().to_string(),
-                row_val_style(SettingsRow::Provider),
-            ),
-        ];
-        if status.provider == Provider::Custom && !status.base_url.is_empty() {
-            spans.push((format!("   {}", status.base_url), muted));
-        }
-        render_span_line_clipped(text_area.x, y, width, &spans, buf);
-        y = y.saturating_add(1);
-    }
-
-    // Row 1: Key
-    if y < content_end_y {
-        let key_style = row_val_style(SettingsRow::Key);
-        let spans: StyledSpanLine = match &status.key {
-            Some(hint) => {
-                let origin_label = match hint.origin {
-                    KeyOrigin::Stored => "Credential Manager",
-                    KeyOrigin::EnvVar => "Environment variable OPENAI_API_KEY",
-                };
-                vec![
-                    ("  Key                 ".to_string(), muted),
-                    (format!("…{}", hint.last4), key_style),
-                    (format!("   {origin_label}"), muted),
-                ]
-            }
-            None => vec![
-                ("  Key                 ".to_string(), muted),
-                (
-                    "None".to_string(),
-                    if selected == SettingsRow::Key {
-                        primary_bold
-                    } else {
-                        muted
-                    },
-                ),
-            ],
-        };
-        render_span_line_clipped(text_area.x, y, width, &spans, buf);
-        y = y.saturating_add(1);
-    }
-
-    // Row 2: Translation model
+    // Preserve existing inline expansion directly under Translation model / Reply model.
     let expand_under_translate = matches!(
         &settings_tab.sub_view,
         SettingsSubView::LoadingModels {
@@ -1554,55 +1952,6 @@ pub fn render_settings_tab_content(
             ..
         })
     );
-    if y < content_end_y {
-        let mut spans: StyledSpanLine = vec![
-            ("  Translation model   ".to_string(), muted),
-            (
-                status.translate_model.clone(),
-                row_val_style(SettingsRow::TranslateModel),
-            ),
-        ];
-        if let Some((ref model, ms)) = settings_tab.translate_probe {
-            if model == &status.translate_model {
-                spans.push((format!("   {}", format_probe_seconds(ms)), muted));
-            }
-        }
-        render_span_line_clipped(text_area.x, y, width, &spans, buf);
-        y = y.saturating_add(1);
-    }
-
-    if expand_under_translate && y < content_end_y {
-        match &mut settings_tab.sub_view {
-            SettingsSubView::LoadingModels { .. } => {
-                render_spinner_line(
-                    text_area.x.saturating_add(2),
-                    y,
-                    width.saturating_sub(2),
-                    "Loading models…",
-                    theme,
-                    throbber_state,
-                    buf,
-                );
-                return;
-            }
-            SettingsSubView::ModelPicker(picker) => {
-                let rem_h = content_end_y.saturating_sub(y);
-                render_model_picker(
-                    Rect::new(text_area.x, y, text_area.width, rem_h),
-                    Some(sb_area),
-                    picker,
-                    true,
-                    theme,
-                    throbber_state,
-                    buf,
-                );
-                return;
-            }
-            _ => {}
-        }
-    }
-
-    // Row 3: Reply model
     let expand_under_reply = matches!(
         &settings_tab.sub_view,
         SettingsSubView::LoadingModels {
@@ -1612,65 +1961,143 @@ pub fn render_settings_tab_content(
             ..
         })
     );
-    if y < content_end_y {
-        let mut spans: StyledSpanLine = vec![
-            ("  Reply model         ".to_string(), muted),
-            (
-                status.reply_model.clone(),
-                row_val_style(SettingsRow::ReplyModel),
-            ),
-        ];
-        if let Some((ref model, ms)) = settings_tab.reply_probe {
-            if model == &status.reply_model {
-                spans.push((format!("   {}", format_probe_seconds(ms)), muted));
-            }
+
+    if expand_under_translate || expand_under_reply {
+        let mut y = text_area.y;
+        if y < content_end_y {
+            buf.set_stringn(text_area.x, y, "API", width, muted);
+            y = y.saturating_add(1);
         }
-        render_span_line_clipped(text_area.x, y, width, &spans, buf);
-        y = y.saturating_add(1);
+        if y < content_end_y {
+            let mut spans: StyledSpanLine = vec![
+                ("  Provider            ".to_string(), muted),
+                (
+                    status.provider.label().to_string(),
+                    row_val_style(SettingsRow::Provider),
+                ),
+            ];
+            if status.provider == Provider::Custom && !status.base_url.is_empty() {
+                spans.push((format!("   {}", status.base_url), muted));
+            }
+            render_span_line_clipped(text_area.x, y, width, &spans, buf);
+            y = y.saturating_add(1);
+        }
+        if y < content_end_y {
+            let key_spans =
+                build_key_row_spans(status, selected, row_val_style, primary_bold, muted);
+            render_span_line_clipped(text_area.x, y, width, &key_spans, buf);
+            y = y.saturating_add(1);
+        }
+        if y < content_end_y {
+            let translate_spans =
+                build_translate_model_spans(status, settings_tab, row_val_style, muted);
+            render_span_line_clipped(text_area.x, y, width, &translate_spans, buf);
+            y = y.saturating_add(1);
+        }
+        if expand_under_translate && y < content_end_y {
+            render_inline_model_subview(
+                text_area,
+                sb_area,
+                y,
+                content_end_y,
+                &mut settings_tab.sub_view,
+                theme,
+                throbber_state,
+                buf,
+            );
+            return;
+        }
+        if y < content_end_y {
+            let reply_spans = build_reply_model_spans(status, settings_tab, row_val_style, muted);
+            render_span_line_clipped(text_area.x, y, width, &reply_spans, buf);
+            y = y.saturating_add(1);
+        }
+        if expand_under_reply && y < content_end_y {
+            render_inline_model_subview(
+                text_area,
+                sb_area,
+                y,
+                content_end_y,
+                &mut settings_tab.sub_view,
+                theme,
+                throbber_state,
+                buf,
+            );
+        }
+        return;
     }
 
-    if expand_under_reply && y < content_end_y {
-        match &mut settings_tab.sub_view {
-            SettingsSubView::LoadingModels { .. } => {
-                render_spinner_line(
-                    text_area.x.saturating_add(2),
-                    y,
-                    width.saturating_sub(2),
-                    "Loading models…",
-                    theme,
-                    throbber_state,
-                    buf,
-                );
-                return;
-            }
-            SettingsSubView::ModelPicker(picker) => {
-                let rem_h = content_end_y.saturating_sub(y);
-                render_model_picker(
-                    Rect::new(text_area.x, y, text_area.width, rem_h),
-                    Some(sb_area),
-                    picker,
-                    true,
-                    theme,
-                    throbber_state,
-                    buf,
-                );
-                return;
-            }
-            _ => {}
-        }
+    // Build virtual overview lines for scrollable rendering (fits all rows at 80x24 and scrolls at 52x16, N-U6).
+    let mut lines: Vec<StyledSpanLine> = Vec::with_capacity(18);
+    let mut selected_line_idx: usize = 0;
+    let mut selected_section_idx: usize = 0;
+
+    // Section: API
+    let api_section_idx = lines.len();
+    lines.push(vec![("API".to_string(), muted)]);
+
+    if selected == SettingsRow::Provider {
+        selected_line_idx = lines.len();
+        selected_section_idx = api_section_idx;
     }
+    let mut provider_spans: StyledSpanLine = vec![
+        ("  Provider            ".to_string(), muted),
+        (
+            status.provider.label().to_string(),
+            row_val_style(SettingsRow::Provider),
+        ),
+    ];
+    if status.provider == Provider::Custom && !status.base_url.is_empty() {
+        provider_spans.push((format!("   {}", status.base_url), muted));
+    }
+    lines.push(provider_spans);
+
+    if selected == SettingsRow::Key {
+        selected_line_idx = lines.len();
+        selected_section_idx = lines.len();
+    }
+    lines.push(build_key_row_spans(
+        status,
+        selected,
+        row_val_style,
+        primary_bold,
+        muted,
+    ));
+
+    if selected == SettingsRow::TranslateModel {
+        selected_line_idx = lines.len();
+        selected_section_idx = lines.len();
+    }
+    lines.push(build_translate_model_spans(
+        status,
+        settings_tab,
+        row_val_style,
+        muted,
+    ));
+
+    if selected == SettingsRow::ReplyModel {
+        selected_line_idx = lines.len();
+        selected_section_idx = lines.len();
+    }
+    lines.push(build_reply_model_spans(
+        status,
+        settings_tab,
+        row_val_style,
+        muted,
+    ));
 
     // Blank spacer before Language section
-    y = y.saturating_add(1);
+    lines.push(Vec::new());
 
     // Section: Language
-    if y < content_end_y {
-        buf.set_stringn(text_area.x, y, "Language", width, muted);
-        y = y.saturating_add(1);
-    }
+    let lang_section_idx = lines.len();
+    lines.push(vec![("Language".to_string(), muted)]);
 
-    // Row 4: Caption language
-    if y < content_end_y {
+    if selected == SettingsRow::CaptionLocale {
+        selected_line_idx = lines.len();
+        selected_section_idx = lang_section_idx;
+    }
+    {
         let editing_caption = matches!(
             settings_tab.sub_view,
             SettingsSubView::LangEdit {
@@ -1698,7 +2125,6 @@ pub fn render_settings_tab_content(
                 CaptionLocaleState::Unknown => "-".to_string(),
             }
         };
-
         let mut spans: StyledSpanLine = vec![("  Caption language    ".to_string(), muted)];
         if editing_caption {
             spans.push(("← ".to_string(), muted));
@@ -1707,12 +2133,14 @@ pub fn render_settings_tab_content(
         } else {
             spans.push((caption_text, row_val_style(SettingsRow::CaptionLocale)));
         }
-        render_span_line_clipped(text_area.x, y, width, &spans, buf);
-        y = y.saturating_add(1);
+        lines.push(spans);
     }
 
-    // Row 5: Translate to
-    if y < content_end_y {
+    if selected == SettingsRow::TargetLang {
+        selected_line_idx = lines.len();
+        selected_section_idx = lines.len();
+    }
+    {
         let editing_target = matches!(
             settings_tab.sub_view,
             SettingsSubView::LangEdit {
@@ -1730,7 +2158,6 @@ pub fn render_settings_tab_content(
         } else {
             languages.target.label()
         };
-
         let mut spans: StyledSpanLine = vec![("  Translate to        ".to_string(), muted)];
         if editing_target {
             spans.push(("← ".to_string(), muted));
@@ -1742,8 +2169,7 @@ pub fn render_settings_tab_content(
                 row_val_style(SettingsRow::TargetLang),
             ));
         }
-        render_span_line_clipped(text_area.x, y, width, &spans, buf);
-        y = y.saturating_add(1);
+        lines.push(spans);
     }
 
     // Optional speech-pack note when editing caption locale with <= 1 installed packs
@@ -1754,37 +2180,260 @@ pub fn render_settings_tab_content(
             ..
         }
     ) && languages.installed.len() <= 1
-        && y < content_end_y
     {
         let wrap_w = width.saturating_sub(2).max(1);
         for line in wrap_text(
             "Other languages appear after you install their speech language pack in Windows Settings",
             wrap_w,
         ) {
-            if y < content_end_y {
-                let indented = format!("  {line}");
-                buf.set_stringn(text_area.x, y, &indented, width, muted);
-                y = y.saturating_add(1);
-            }
+            lines.push(vec![(format!("  {line}"), muted)]);
         }
     }
 
-    // Blank spacer + version / install path line: "rtt 0.3.0 · C:\...\rtt.exe"
-    y = y.saturating_add(1);
-    if y < content_end_y {
-        let prefix = format!("rtt {app_version}");
-        let version_line = if exe_path_display.is_empty() {
-            prefix
+    // Blank spacer before Notes section
+    lines.push(Vec::new());
+
+    // Section: Notes (N-C10, N-U5)
+    let notes_section_idx = lines.len();
+    lines.push(vec![("Notes".to_string(), muted)]);
+
+    if selected == SettingsRow::NotesEnabled {
+        selected_line_idx = lines.len();
+        selected_section_idx = notes_section_idx;
+    }
+    lines.push(vec![
+        ("  Live notes          ".to_string(), muted),
+        (
+            if status.notes_enabled { "On" } else { "Off" }.to_string(),
+            row_val_style(SettingsRow::NotesEnabled),
+        ),
+    ]);
+
+    if selected == SettingsRow::NotesModel {
+        selected_line_idx = lines.len();
+        selected_section_idx = lines.len();
+    }
+    {
+        let notes_model_display = if status.notes_model.trim().is_empty() {
+            SAME_AS_TRANSLATION_LABEL.to_string()
         } else {
-            let prefix_sep = format!("{prefix} · ");
-            let prefix_w = display_width(&prefix_sep);
-            if width > prefix_w {
-                let clipped_path = middle_truncate_path(exe_path_display, width - prefix_w);
-                format!("{prefix_sep}{clipped_path}")
-            } else {
-                truncate_to_width(&prefix, width)
-            }
+            status.notes_model.clone()
         };
-        buf.set_stringn(text_area.x, y, &version_line, width, muted);
+        let mut spans: StyledSpanLine = vec![
+            ("  Notes model         ".to_string(), muted),
+            (notes_model_display, row_val_style(SettingsRow::NotesModel)),
+        ];
+        if !status.notes_model.trim().is_empty() {
+            if let Some((ref model, ms)) = settings_tab.notes_probe {
+                if model == &status.notes_model {
+                    spans.push((format!("   {}", format_probe_seconds(ms)), muted));
+                }
+            }
+        }
+        lines.push(spans);
+    }
+
+    if selected == SettingsRow::NotesExport {
+        selected_line_idx = lines.len();
+        selected_section_idx = lines.len();
+    }
+    lines.push(vec![
+        ("  Export to           ".to_string(), muted),
+        (
+            status.notes_export.label(),
+            row_val_style(SettingsRow::NotesExport),
+        ),
+    ]);
+
+    // Version / install path line: "rtt <ver> · C:\...\rtt.exe"
+    let prefix = format!("rtt {app_version}");
+    let version_line = if exe_path_display.is_empty() {
+        prefix
+    } else {
+        let prefix_sep = format!("{prefix} · ");
+        let prefix_w = display_width(&prefix_sep);
+        if width > prefix_w {
+            let clipped_path = middle_truncate_path(exe_path_display, width - prefix_w);
+            format!("{prefix_sep}{clipped_path}")
+        } else {
+            truncate_to_width(&prefix, width)
+        }
+    };
+
+    let avail_h = usize::from(content_end_y.saturating_sub(text_area.y));
+    if avail_h == 0 {
+        return;
+    }
+
+    // When everything fits comfortably (e.g. 80x24), place blank spacer + version line below Notes.
+    // On tight viewports (e.g. 80x16, 52x16), pin the version line on the bottom row (when no
+    // bottom alert is active) and scroll the settings rows above it so the selected row is visible.
+    let viewport_h = if lines.len().saturating_add(2) <= avail_h {
+        lines.push(Vec::new());
+        lines.push(vec![(version_line, muted)]);
+        avail_h
+    } else if bottom_notice.is_none() && avail_h >= 2 {
+        let ver_y = content_end_y.saturating_sub(1);
+        buf.set_stringn(text_area.x, ver_y, &version_line, width, muted);
+        avail_h.saturating_sub(1)
+    } else {
+        avail_h
+    };
+
+    let total = lines.len();
+    let max_scroll = total.saturating_sub(viewport_h);
+    let mut scroll_top = settings_tab.overview_scroll_top.min(max_scroll);
+    if selected_section_idx < scroll_top {
+        scroll_top = selected_section_idx;
+    }
+    if selected_line_idx < scroll_top {
+        scroll_top = selected_line_idx;
+    } else if selected_line_idx >= scroll_top.saturating_add(viewport_h) {
+        scroll_top = selected_line_idx
+            .saturating_add(1)
+            .saturating_sub(viewport_h);
+    }
+    scroll_top = scroll_top.min(max_scroll);
+    settings_tab.overview_scroll_top = scroll_top;
+
+    for (row_offset, spans) in lines.iter().skip(scroll_top).take(viewport_h).enumerate() {
+        let y = text_area.y.saturating_add(row_offset as u16);
+        if !spans.is_empty() {
+            render_span_line_clipped(text_area.x, y, width, spans, buf);
+        }
+    }
+
+    if total > viewport_h {
+        let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
+            .viewport_content_length(viewport_h)
+            .position(scroll_top);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(None)
+            .thumb_symbol(SCROLLBAR_THUMB_SYMBOL)
+            .thumb_style(theme.rule());
+        StatefulWidget::render(
+            scrollbar,
+            Rect::new(sb_area.x, text_area.y, 1, viewport_h as u16),
+            buf,
+            &mut sb_state,
+        );
+    }
+}
+
+fn build_key_row_spans(
+    status: &SettingsStatus,
+    selected: SettingsRow,
+    row_val_style: impl Fn(SettingsRow) -> Style,
+    primary_bold: Style,
+    muted: Style,
+) -> StyledSpanLine {
+    let key_style = row_val_style(SettingsRow::Key);
+    match &status.key {
+        Some(hint) => {
+            let origin_label = match hint.origin {
+                KeyOrigin::Stored => "Credential Manager",
+                KeyOrigin::EnvVar => "Environment variable OPENAI_API_KEY",
+            };
+            vec![
+                ("  Key                 ".to_string(), muted),
+                (format!("…{}", hint.last4), key_style),
+                (format!("   {origin_label}"), muted),
+            ]
+        }
+        None => vec![
+            ("  Key                 ".to_string(), muted),
+            (
+                "None".to_string(),
+                if selected == SettingsRow::Key {
+                    primary_bold
+                } else {
+                    muted
+                },
+            ),
+        ],
+    }
+}
+
+fn build_translate_model_spans(
+    status: &SettingsStatus,
+    settings_tab: &SettingsTabState,
+    row_val_style: impl Fn(SettingsRow) -> Style,
+    muted: Style,
+) -> StyledSpanLine {
+    let mut spans: StyledSpanLine = vec![
+        ("  Translation model   ".to_string(), muted),
+        (
+            status.translate_model.clone(),
+            row_val_style(SettingsRow::TranslateModel),
+        ),
+    ];
+    if let Some((ref model, ms)) = settings_tab.translate_probe {
+        if model == &status.translate_model {
+            spans.push((format!("   {}", format_probe_seconds(ms)), muted));
+        }
+    }
+    spans
+}
+
+fn build_reply_model_spans(
+    status: &SettingsStatus,
+    settings_tab: &SettingsTabState,
+    row_val_style: impl Fn(SettingsRow) -> Style,
+    muted: Style,
+) -> StyledSpanLine {
+    let mut spans: StyledSpanLine = vec![
+        ("  Reply model         ".to_string(), muted),
+        (
+            status.reply_model.clone(),
+            row_val_style(SettingsRow::ReplyModel),
+        ),
+    ];
+    if let Some((ref model, ms)) = settings_tab.reply_probe {
+        if model == &status.reply_model {
+            spans.push((format!("   {}", format_probe_seconds(ms)), muted));
+        }
+    }
+    spans
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_inline_model_subview(
+    text_area: Rect,
+    sb_area: Rect,
+    y: u16,
+    content_end_y: u16,
+    sub_view: &mut SettingsSubView,
+    theme: Theme,
+    throbber_state: &mut ThrobberState,
+    buf: &mut Buffer,
+) {
+    let width = usize::from(text_area.width);
+    match sub_view {
+        SettingsSubView::LoadingModels { .. } => {
+            render_spinner_line(
+                text_area.x.saturating_add(2),
+                y,
+                width.saturating_sub(2),
+                "Loading models…",
+                theme,
+                throbber_state,
+                buf,
+            );
+        }
+        SettingsSubView::ModelPicker(picker) => {
+            let rem_h = content_end_y.saturating_sub(y);
+            render_model_picker(
+                Rect::new(text_area.x, y, text_area.width, rem_h),
+                Some(sb_area),
+                picker,
+                true,
+                theme,
+                throbber_state,
+                buf,
+            );
+        }
+        _ => {}
     }
 }
