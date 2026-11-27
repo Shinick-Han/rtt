@@ -16,7 +16,7 @@ use rtt_core::ModelPurpose;
 use rtt_session_core::{SettingsCommand, SettingsTask, SettingsUpdate};
 use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 
-use crate::hit::{HitMap, HitTarget, MouseInput, MouseTracker};
+use crate::hit::{HitMap, HitTarget, MouseInput, MouseTracker, WHEEL_STEP};
 use crate::settings_ui::{
     render_key_input_rows, render_model_picker, KeyInputAction, KeyInputState, ModelPickerAction,
     ModelPickerState, ModelPickerUpdateResult,
@@ -283,10 +283,10 @@ impl OnboardingState {
             )
     }
 
-    /// Handles a raw crossterm [`MouseEvent`] during first-run onboarding (`liveui-plan` 5.2).
+    /// Handles a raw crossterm [`MouseEvent`] during first-run onboarding (`liveui-plan` 4.1, 5.2).
     ///
-    /// M0 dispatches registered hint-bar `Key`/`KeyWith` buttons identically to [`Self::handle_key`];
-    /// model-list row clicking and scrolling are completed by W3 in M1.
+    /// Dispatches registered hint-bar `Key`/`KeyWith` buttons identically to [`Self::handle_key`],
+    /// and supports click-to-select, double-click-to-choose, and wheel scrolling on model picker rows.
     pub fn handle_mouse(&mut self, ev: MouseEvent, now: Instant) -> (bool, OnboardingAction) {
         if !self.mouse_enabled {
             return (false, OnboardingAction::None);
@@ -311,6 +311,47 @@ impl OnboardingState {
                 target: HitTarget::KeyWith(code, modifiers),
                 ..
             } => self.handle_key(KeyEvent::new(code, modifiers), now),
+            MouseInput::Click {
+                target: HitTarget::PickerRow(idx),
+                ..
+            } => match &mut self.step {
+                OnboardingStep::ModelSelect(picker) => {
+                    (picker.select_row(idx), OnboardingAction::None)
+                }
+                _ => (false, OnboardingAction::None),
+            },
+            MouseInput::DoubleClick {
+                target: HitTarget::PickerRow(idx),
+                ..
+            } => {
+                let sel_changed = match &mut self.step {
+                    OnboardingStep::ModelSelect(picker)
+                        if !picker.is_busy() && idx < picker.total_filtered_rows() =>
+                    {
+                        picker.select_row(idx)
+                    }
+                    _ => return (false, OnboardingAction::None),
+                };
+                let (enter_changed, action) =
+                    self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now);
+                (sel_changed || enter_changed, action)
+            }
+            MouseInput::Wheel {
+                target: HitTarget::PickerRow(_),
+                down,
+            } => {
+                if !matches!(self.step, OnboardingStep::ModelSelect(_)) {
+                    return (false, OnboardingAction::None);
+                }
+                let code = if down { KeyCode::Down } else { KeyCode::Up };
+                let key = KeyEvent::new(code, KeyModifiers::NONE);
+                let mut changed = false;
+                for _ in 0..WHEEL_STEP {
+                    let (step_changed, _) = self.handle_key(key, now);
+                    changed |= step_changed;
+                }
+                (changed, OnboardingAction::None)
+            }
             _ => (false, OnboardingAction::None),
         }
     }
@@ -899,6 +940,7 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
                     false,
                     theme,
                     &mut state.throbber_state,
+                    &mut state.hit_map,
                     buf,
                 );
             }
