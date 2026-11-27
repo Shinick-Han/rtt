@@ -1,6 +1,6 @@
 //! Obsidian and Notion CLI export & destination listing (`notes-plan` N-X7, N-X8, N-X9, N-C6, N-C12).
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,8 +12,8 @@ use serde_json::Value;
 use time::UtcOffset;
 
 use crate::cli::{
-    find_cli, format_cli_run_error, parse_json_cli_output, sanitize_error_message, CliKind,
-    CliRunner, ParsedCliFailure, CLI_TIMEOUT,
+    find_cli, format_cli_run_error, is_disallowed_wrapper, parse_json_cli_output,
+    sanitize_error_message, CliError, CliKind, CliRunner, ParsedCliFailure, CLI_TIMEOUT,
 };
 use crate::format::{filename_safe_title, next_export_chunk, NoteRecord, OBSIDIAN_MAX_CHUNK_CHARS};
 
@@ -210,6 +210,65 @@ pub enum ExportOutcome {
     DeadlineReached,
 }
 
+/// Worker-local cache of verified external CLI executable paths keyed by `PATH` value.
+///
+/// Only verified `Some(PathBuf)` results are cached so a newly installed CLI is picked up
+/// immediately on the next export attempt. Cached paths are checked with `is_file()` and
+/// invalidated if spawning fails.
+#[derive(Default)]
+pub(crate) struct CliCache {
+    obsidian: Option<(OsString, PathBuf)>,
+    notion: Option<(OsString, PathBuf)>,
+}
+
+impl CliCache {
+    fn get(&self, kind: CliKind, path_var: &OsStr) -> Option<PathBuf> {
+        let entry = match kind {
+            CliKind::Obsidian => self.obsidian.as_ref(),
+            CliKind::Notion => self.notion.as_ref(),
+        }?;
+        if entry.0.as_os_str() == path_var && entry.1.is_file() && !is_disallowed_wrapper(&entry.1)
+        {
+            Some(entry.1.clone())
+        } else {
+            None
+        }
+    }
+
+    fn set(&mut self, kind: CliKind, path_var: &OsStr, bin: PathBuf) {
+        let entry = Some((path_var.to_os_string(), bin));
+        match kind {
+            CliKind::Obsidian => self.obsidian = entry,
+            CliKind::Notion => self.notion = entry,
+        }
+    }
+
+    fn clear(&mut self, kind: CliKind) {
+        match kind {
+            CliKind::Obsidian => self.obsidian = None,
+            CliKind::Notion => self.notion = None,
+        }
+    }
+}
+
+fn resolve_cli(
+    kind: CliKind,
+    path_var: &OsStr,
+    runner: &dyn CliRunner,
+    cache: Option<&mut CliCache>,
+) -> Option<PathBuf> {
+    if let Some(cache) = cache {
+        if let Some(bin) = cache.get(kind, path_var) {
+            return Some(bin);
+        }
+        cache.clear(kind);
+        let found = find_cli(kind, path_var, runner)?;
+        cache.set(kind, path_var, found.clone());
+        return Some(found);
+    }
+    find_cli(kind, path_var, runner)
+}
+
 /// Flushes all pending export chunks for `record`, calling `on_progress` after every
 /// successful remote CLI step so the cursor is persisted immediately (N-X4, N-X7, N-X8).
 pub fn flush_pending_export<F>(
@@ -218,6 +277,29 @@ pub fn flush_pending_export<F>(
     runner: &dyn CliRunner,
     path_var: &OsStr,
     deadline: Option<Instant>,
+    on_progress: F,
+) -> ExportOutcome
+where
+    F: FnMut(&NoteRecord),
+{
+    flush_pending_export_with_cache(
+        record,
+        utc_offset,
+        runner,
+        path_var,
+        deadline,
+        None,
+        on_progress,
+    )
+}
+
+pub(crate) fn flush_pending_export_with_cache<F>(
+    record: &mut NoteRecord,
+    utc_offset: UtcOffset,
+    runner: &dyn CliRunner,
+    path_var: &OsStr,
+    deadline: Option<Instant>,
+    mut cli_cache: Option<&mut CliCache>,
     mut on_progress: F,
 ) -> ExportOutcome
 where
@@ -236,12 +318,18 @@ where
             if deadline_exceeded(deadline) {
                 return ExportOutcome::DeadlineReached;
             }
-            let Some(bin) = find_cli(CliKind::Obsidian, path_var, runner) else {
+            let Some(bin) = resolve_cli(
+                CliKind::Obsidian,
+                path_var,
+                runner,
+                cli_cache.as_deref_mut(),
+            ) else {
                 let msg = PROBLEM_OBSIDIAN_NOT_FOUND.to_string();
                 record.export.last_error = Some(msg.clone());
                 return ExportOutcome::Failed(msg);
             };
-            flush_obsidian(
+            let mut spawn_failed = false;
+            let outcome = flush_obsidian(
                 record,
                 &bin,
                 &vault,
@@ -249,8 +337,15 @@ where
                 utc_offset,
                 runner,
                 deadline,
+                &mut spawn_failed,
                 &mut on_progress,
-            )
+            );
+            if spawn_failed {
+                if let Some(cache) = cli_cache {
+                    cache.clear(CliKind::Obsidian);
+                }
+            }
+            outcome
         }
         NotesExport::Notion { parent, .. } => {
             if !record.has_pending_export() {
@@ -260,20 +355,30 @@ where
             if deadline_exceeded(deadline) {
                 return ExportOutcome::DeadlineReached;
             }
-            let Some(bin) = find_cli(CliKind::Notion, path_var, runner) else {
+            let Some(bin) =
+                resolve_cli(CliKind::Notion, path_var, runner, cli_cache.as_deref_mut())
+            else {
                 let msg = PROBLEM_NOTION_NOT_FOUND.to_string();
                 record.export.last_error = Some(msg.clone());
                 return ExportOutcome::Failed(msg);
             };
-            flush_notion(
+            let mut spawn_failed = false;
+            let outcome = flush_notion(
                 record,
                 &bin,
                 &parent,
                 utc_offset,
                 runner,
                 deadline,
+                &mut spawn_failed,
                 &mut on_progress,
-            )
+            );
+            if spawn_failed {
+                if let Some(cache) = cli_cache {
+                    cache.clear(CliKind::Notion);
+                }
+            }
+            outcome
         }
     }
 }
@@ -287,6 +392,7 @@ fn flush_obsidian<F>(
     utc_offset: UtcOffset,
     runner: &dyn CliRunner,
     deadline: Option<Instant>,
+    spawn_failed: &mut bool,
     on_progress: &mut F,
 ) -> ExportOutcome
 where
@@ -326,6 +432,9 @@ where
                     }
                 },
                 Err(err) => {
+                    if matches!(err, CliError::Spawn(_)) {
+                        *spawn_failed = true;
+                    }
                     let msg = format_cli_run_error("obsidian notes append", &err);
                     record.export.last_error = Some(msg.clone());
                     return ExportOutcome::Failed(msg);
@@ -340,6 +449,7 @@ where
                 &chunk,
                 runner,
                 deadline,
+                spawn_failed,
             ) {
                 Ok(rel_path) => {
                     record.export.remote_handle = Some(rel_path);
@@ -368,6 +478,7 @@ enum CreateError {
     Failed(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn obsidian_create_with_collision_retry(
     bin: &Path,
     title: &str,
@@ -376,6 +487,7 @@ fn obsidian_create_with_collision_retry(
     content: &str,
     runner: &dyn CliRunner,
     deadline: Option<Instant>,
+    spawn_failed: &mut bool,
 ) -> Result<String, CreateError> {
     let base_title = filename_safe_title(title);
 
@@ -410,6 +522,9 @@ fn obsidian_create_with_collision_retry(
         }
 
         let output = runner.run(bin, &args, timeout).map_err(|err| {
+            if matches!(err, CliError::Spawn(_)) {
+                *spawn_failed = true;
+            }
             CreateError::Failed(format_cli_run_error("obsidian notes create", &err))
         })?;
 
@@ -469,6 +584,7 @@ fn is_name_collision_error(fail: &ParsedCliFailure) -> bool {
         || msg_lower.contains("duplicate")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flush_notion<F>(
     record: &mut NoteRecord,
     bin: &Path,
@@ -476,6 +592,7 @@ fn flush_notion<F>(
     utc_offset: UtcOffset,
     runner: &dyn CliRunner,
     deadline: Option<Instant>,
+    spawn_failed: &mut bool,
     on_progress: &mut F,
 ) -> ExportOutcome
 where
@@ -526,6 +643,9 @@ where
                     }
                 },
                 Err(err) => {
+                    if matches!(err, CliError::Spawn(_)) {
+                        *spawn_failed = true;
+                    }
                     let msg = format_cli_run_error("notion pages append", &err);
                     record.export.last_error = Some(msg.clone());
                     return ExportOutcome::Failed(msg);
@@ -564,6 +684,9 @@ where
                     }
                 },
                 Err(err) => {
+                    if matches!(err, CliError::Spawn(_)) {
+                        *spawn_failed = true;
+                    }
                     let msg = format_cli_run_error("notion pages create", &err);
                     record.export.last_error = Some(msg.clone());
                     return ExportOutcome::Failed(msg);

@@ -43,7 +43,7 @@ pub use storage::{
     save_note_json, scan_recent_note_json_files, NotesStorageError, STARTUP_RETRY_MAX_AGE,
 };
 
-use exporter::{flush_pending_export, ExportOutcome};
+use exporter::{flush_pending_export_with_cache, CliCache, ExportOutcome};
 
 enum QueuedItem {
     Started {
@@ -133,6 +133,7 @@ impl NotesService {
             utc_offset,
             runner: Arc::clone(&runner),
             path_override: path_override.clone(),
+            cli_cache: CliCache::default(),
             queue: Arc::clone(&queue),
             notes: BTreeMap::new(),
             current_note_id: None,
@@ -142,6 +143,17 @@ impl NotesService {
             .name("rtt-notes".to_string())
             .spawn(move || worker_ctx.run())
             .ok();
+
+        if handle.is_none() {
+            let (lock, cvar) = &*queue;
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.startup_done = true;
+            guard.local_flushed = true;
+            guard.worker_done = true;
+            cvar.notify_all();
+        }
 
         Arc::new(Self {
             data_dir,
@@ -199,13 +211,10 @@ impl NotesService {
             } else {
                 Duration::from_millis(50)
             };
-            let (next_guard, res) = cvar
+            let (next_guard, _) = cvar
                 .wait_timeout(guard, wait_for)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard = next_guard;
-            if res.timed_out() && Instant::now() >= effective_deadline {
-                break;
-            }
         }
         let finished = guard.worker_done;
         drop(guard);
@@ -271,6 +280,7 @@ struct WorkerContext {
     utc_offset: UtcOffset,
     runner: Arc<dyn CliRunner>,
     path_override: Option<OsString>,
+    cli_cache: CliCache,
     queue: Arc<(Mutex<QueueState>, Condvar)>,
     notes: BTreeMap<NoteId, NoteRecord>,
     current_note_id: Option<NoteId>,
@@ -374,13 +384,17 @@ impl WorkerContext {
             }
 
             let data_dir = self.data_dir.clone();
-            let outcome = flush_pending_export(
+            let had_last_error = record.export.last_error.is_some();
+            let mut persisted_progress = false;
+            let outcome = flush_pending_export_with_cache(
                 &mut record,
                 self.utc_offset,
                 self.runner.as_ref(),
                 &path_var,
                 deadline,
+                Some(&mut self.cli_cache),
                 |updated| {
+                    persisted_progress = true;
                     if let Err(err) = save_note_json(&data_dir, updated) {
                         log::warn!("failed to persist note export progress: {err}");
                     }
@@ -398,7 +412,9 @@ impl WorkerContext {
                     let _ = save_note_json(&self.data_dir, &record);
                 }
                 ExportOutcome::UpToDate => {
-                    let _ = save_note_json(&self.data_dir, &record);
+                    if !persisted_progress && had_last_error {
+                        let _ = save_note_json(&self.data_dir, &record);
+                    }
                 }
                 ExportOutcome::LocalOnly | ExportOutcome::DeadlineReached => {}
             }
@@ -508,13 +524,17 @@ impl WorkerContext {
             return;
         }
 
-        let outcome = flush_pending_export(
+        let had_last_error = rec.export.last_error.is_some();
+        let mut persisted_progress = false;
+        let outcome = flush_pending_export_with_cache(
             rec,
             utc_offset,
             self.runner.as_ref(),
             &path_var,
             deadline,
+            Some(&mut self.cli_cache),
             |updated| {
+                persisted_progress = true;
                 if let Err(err) = save_note_json(&data_dir, updated) {
                     log::warn!("failed to persist note export progress: {err}");
                 }
@@ -529,7 +549,9 @@ impl WorkerContext {
                 }
             }
             ExportOutcome::UpToDate => {
-                let _ = save_note_json(&data_dir, rec);
+                if !persisted_progress && had_last_error {
+                    let _ = save_note_json(&data_dir, rec);
+                }
                 if is_current {
                     self.ui.send(UiUpdate::NotesExport(ExportState::Saved {
                         target: target_label,
