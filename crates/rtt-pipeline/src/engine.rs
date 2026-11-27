@@ -6,14 +6,16 @@ use std::sync::Arc;
 
 use rtt_core::{
     CancelToken, CaptionEvent, Clock, Config, ContextPair, EntryState, FixedAvailability,
-    FixedLanguages, Lang, LanguageSettings, LanguageView, LlmAvailability, LlmError, LogEntry,
-    NoteSink, NotesExport, NotesSettings, NullNoteSink, Phase, ReplyOutput, ReplyRequest,
+    FixedLanguages, KeynoteOutput, KeynoteRequest, Lang, LanguageSettings, LanguageView,
+    LlmAvailability, LlmError, LogEntry, NoteId, NoteSink, Phase, ReplyOutput, ReplyRequest,
     ReplyState, SentenceId, SentenceUpdate, SharedNotesSettings, SharedPriceTable, Speaker,
-    Timestamp, TranslateOutput, TranslateRequest, UiCommand, UiSink, UiUpdate,
+    SummaryOutput, SummaryRequest, Timestamp, TranslateOutput, TranslateRequest, UiCommand, UiSink,
+    UiUpdate,
 };
 use rtt_session_core::{CaptureSource, MicCaptionsState};
 use rtt_store::{local_date_string, DataStore, UtcOffset};
 
+use crate::notes::{NoteCallEffect, NotesManager};
 use crate::speaker::{attribution_window, judge, SpeakerAttribution};
 use crate::CostMeter;
 
@@ -135,6 +137,41 @@ pub enum PipelineInput {
         /// Outcome of `ReplySuggester::suggest`.
         outcome: Result<ReplyOutput, LlmError>,
     },
+    /// Completed live keynotes call returned from the notes worker (N-E3).
+    KeynotesResult {
+        /// Monotonic job identifier for the keynote call.
+        job_id: u64,
+        /// Target note identifier.
+        note_id: NoteId,
+        /// Highest note-line sequence number included in this batch.
+        batch_end_seq: u64,
+        /// Timestamp of the last sentence in this batch (assigned to returned keynotes).
+        last_line_at: Timestamp,
+        /// Outcome of `NoteTaker::keynotes`.
+        outcome: Result<KeynoteOutput, LlmError>,
+    },
+    /// Cumulative streaming delta from `NoteTaker::summarize` (N-E4).
+    SummaryDelta {
+        /// Monotonic job identifier for the summary call.
+        job_id: u64,
+        /// Target note identifier.
+        note_id: NoteId,
+        /// Full accumulated summary text so far.
+        text: String,
+    },
+    /// Completed summary call returned from the notes worker (N-E3, N-E5).
+    SummaryResult {
+        /// Monotonic job identifier for the summary call.
+        job_id: u64,
+        /// Target note identifier.
+        note_id: NoteId,
+        /// `true` when triggered automatically by `ClearLive`.
+        auto: bool,
+        /// Human-readable note title (used for N-C4 notice on auto-summary success).
+        title: String,
+        /// Outcome of `NoteTaker::summarize`.
+        outcome: Result<SummaryOutput, LlmError>,
+    },
     /// Periodic timer tick driving retries, stats snapshots, usage persistence, and budget rechecks.
     Tick,
     /// External one-line notice forwarded to the UI (e.g., hotkey failure or worker panic).
@@ -166,6 +203,36 @@ pub enum PipelineAction {
         /// Reply payload passed to `ReplySuggester::suggest`.
         request: ReplyRequest,
         /// Cancellation token checked by `ReplySuggester::suggest`.
+        cancel: CancelToken,
+    },
+    /// Launch a non-streaming live keynotes call on the notes worker lane (N-E3).
+    StartKeynotes {
+        /// Monotonic job identifier.
+        job_id: u64,
+        /// Target note identifier.
+        note_id: NoteId,
+        /// Highest note-line sequence number included in this batch.
+        batch_end_seq: u64,
+        /// Timestamp of the last sentence in this batch.
+        last_line_at: Timestamp,
+        /// Keynotes payload passed to `NoteTaker::keynotes`.
+        request: KeynoteRequest,
+        /// Cancellation token checked by `NoteTaker::keynotes`.
+        cancel: CancelToken,
+    },
+    /// Launch a streaming summary call on the notes worker lane (N-E3, N-E5).
+    StartSummary {
+        /// Monotonic job identifier.
+        job_id: u64,
+        /// Target note identifier.
+        note_id: NoteId,
+        /// `true` when triggered automatically by `ClearLive`.
+        auto: bool,
+        /// Human-readable note title.
+        title: String,
+        /// Summary payload passed to `NoteTaker::summarize`.
+        request: SummaryRequest,
+        /// Cancellation token checked by `NoteTaker::summarize`.
         cancel: CancelToken,
     },
     /// Stop the pipeline loop cleanly (triggered by `UiCommand::Quit`).
@@ -304,8 +371,7 @@ pub struct PipelineEngine {
     history_write_error_notified: bool,
     usage_write_error_notified: bool,
 
-    _note_sink: Arc<dyn NoteSink>,
-    _notes: SharedNotesSettings,
+    notes: NotesManager,
 }
 
 impl PipelineEngine {
@@ -324,6 +390,7 @@ impl PipelineEngine {
         let max_retained_sentences = DEFAULT_MAX_RETAINED_SENTENCES.max(config.reply_context_lines);
         let shared_prices = SharedPriceTable::new(config.prices.clone());
         let cost_meter = CostMeter::with_shared_prices(shared_prices.clone(), utc_offset, now, 0.0);
+        let notes = NotesManager::new(config.notes_interval_s, utc_offset);
 
         Self {
             config,
@@ -365,12 +432,7 @@ impl PipelineEngine {
             last_usage_save_at: now,
             history_write_error_notified: false,
             usage_write_error_notified: false,
-            _note_sink: Arc::new(NullNoteSink),
-            _notes: SharedNotesSettings::new(NotesSettings {
-                enabled: false,
-                auto_summary: false,
-                export: NotesExport::Off,
-            }),
+            notes,
         }
     }
 
@@ -435,14 +497,14 @@ impl PipelineEngine {
     /// Attaches a [`NoteSink`] for receiving note lifecycle events (`notes-plan` 4.6).
     #[must_use]
     pub fn with_note_sink(mut self, note_sink: Arc<dyn NoteSink>) -> Self {
-        self._note_sink = note_sink;
+        self.notes.set_note_sink(note_sink);
         self
     }
 
     /// Attaches hot-swappable [`SharedNotesSettings`] (`notes-plan` 4.6).
     #[must_use]
     pub fn with_notes_settings(mut self, notes: SharedNotesSettings) -> Self {
-        self._notes = notes;
+        self.notes.set_settings(notes);
         self
     }
 
@@ -547,6 +609,25 @@ impl PipelineEngine {
             PipelineInput::ReplyResult { job_id, outcome } => {
                 self.on_reply_result(job_id, outcome);
             }
+            PipelineInput::KeynotesResult {
+                job_id,
+                note_id,
+                batch_end_seq,
+                last_line_at,
+                outcome,
+            } => self.on_keynotes_result(job_id, note_id, batch_end_seq, last_line_at, outcome),
+            PipelineInput::SummaryDelta {
+                job_id,
+                note_id,
+                text,
+            } => self.on_summary_delta(job_id, &note_id, text),
+            PipelineInput::SummaryResult {
+                job_id,
+                note_id,
+                auto,
+                title,
+                outcome,
+            } => self.on_summary_result(job_id, note_id, auto, title, outcome),
             PipelineInput::Tick => self.on_tick(&mut actions),
             PipelineInput::Notice(msg) => self.ui.send(UiUpdate::Notice(msg)),
         }
@@ -564,6 +645,7 @@ impl PipelineEngine {
         if let Some(ref r) = self.in_flight_reply {
             r.cancel.cancel();
         }
+        self.notes.shutdown();
         let now = self.clock.now();
         if let Some((prev_day, prev_usd)) = self.cost_meter.check_rollover(now) {
             self.persist_day_cost(&prev_day, prev_usd);
@@ -729,7 +811,29 @@ impl PipelineEngine {
 
         match phase {
             Phase::Open => self.mark_open(id),
-            Phase::Closed => self.mark_closed(id),
+            Phase::Closed => {
+                self.mark_closed(id);
+                // N-E2: Record closed sentences (excluding pre-clear IDs and HistoryLoaded)
+                // into the active note regardless of translation mode or history retention cap.
+                if id >= self.reply_floor {
+                    if let Some((at, speaker, text)) = self
+                        .sentences
+                        .get(&id)
+                        .map(|s| (s.at, s.speaker, s.latest_text.clone()))
+                    {
+                        let now = self.clock.now();
+                        self.notes.record_closed_sentence(
+                            id,
+                            at,
+                            now,
+                            speaker,
+                            &text,
+                            self.ui.as_ref(),
+                        );
+                        self.maybe_dispatch_notes_keynotes(actions);
+                    }
+                }
+            }
         }
 
         let current_speaker = self.sentences.get(&id).and_then(|s| s.speaker);
@@ -953,16 +1057,16 @@ impl PipelineEngine {
     fn on_ui_command(&mut self, cmd: UiCommand, actions: &mut Vec<PipelineAction>) {
         match cmd {
             UiCommand::RequestReply => self.on_request_reply(actions),
-            UiCommand::RequestSummary => {}
+            UiCommand::RequestSummary => self.on_request_summary(actions),
             UiCommand::Quit => {
                 self.shutdown();
                 actions.push(PipelineAction::Shutdown);
             }
-            UiCommand::ClearLive { keep_from } => self.on_clear_live(keep_from),
+            UiCommand::ClearLive { keep_from } => self.on_clear_live(keep_from, actions),
         }
     }
 
-    fn on_clear_live(&mut self, keep_from: SentenceId) {
+    fn on_clear_live(&mut self, keep_from: SentenceId, actions: &mut Vec<PipelineAction>) {
         // C-1: Monotonic floor for reply and translation context.
         if keep_from > self.reply_floor {
             self.reply_floor = keep_from;
@@ -977,6 +1081,134 @@ impl PipelineEngine {
         if let Some(reply) = self.in_flight_reply.take() {
             reply.cancel.cancel();
             self.ui.send(UiUpdate::Reply(ReplyState::Idle));
+        }
+
+        // N-E5: End the current note (triggering automatic summary when eligible) and
+        // immediately emit an empty NotesView for the new segment.
+        let now = self.clock.now();
+        let llm_available = self.sync_llm_availability();
+        let target = self.languages.current().target;
+        let next_job_id = &mut self.next_job_id;
+        let mut alloc = || {
+            *next_job_id = next_job_id.saturating_add(1);
+            *next_job_id
+        };
+        self.notes.on_clear_live(
+            now,
+            llm_available,
+            target,
+            &mut alloc,
+            self.ui.as_ref(),
+            actions,
+        );
+    }
+
+    fn on_request_summary(&mut self, actions: &mut Vec<PipelineAction>) {
+        let now = self.clock.now();
+        let llm_available = self.sync_llm_availability();
+        if !llm_available {
+            self.notify_missing_key_once();
+        }
+        let target = self.languages.current().target;
+        let next_job_id = &mut self.next_job_id;
+        let mut alloc = || {
+            *next_job_id = next_job_id.saturating_add(1);
+            *next_job_id
+        };
+        self.notes.on_request_summary(
+            now,
+            llm_available,
+            target,
+            &mut alloc,
+            self.ui.as_ref(),
+            actions,
+        );
+    }
+
+    fn maybe_dispatch_notes_keynotes(&mut self, actions: &mut Vec<PipelineAction>) {
+        let now = self.clock.now();
+        let translation_enabled = self.is_translation_enabled();
+        let llm_available = self.sync_llm_availability();
+        let target = self.languages.current().target;
+        let next_job_id = &mut self.next_job_id;
+        let mut alloc = || {
+            *next_job_id = next_job_id.saturating_add(1);
+            *next_job_id
+        };
+        self.notes.maybe_dispatch_keynotes(
+            now,
+            translation_enabled,
+            llm_available,
+            target,
+            &mut alloc,
+            self.ui.as_ref(),
+            actions,
+        );
+    }
+
+    fn on_keynotes_result(
+        &mut self,
+        job_id: u64,
+        note_id: NoteId,
+        batch_end_seq: u64,
+        last_line_at: Timestamp,
+        outcome: Result<KeynoteOutput, LlmError>,
+    ) {
+        let now = self.clock.now();
+        let effect = self.notes.on_keynotes_result(
+            job_id,
+            note_id,
+            batch_end_seq,
+            last_line_at,
+            outcome,
+            now,
+            self.ui.as_ref(),
+        );
+        self.apply_note_call_effect(effect, now);
+    }
+
+    fn on_summary_delta(&mut self, job_id: u64, note_id: &NoteId, text: String) {
+        let now = self.clock.now();
+        self.notes
+            .on_summary_delta(job_id, note_id, text, now, self.ui.as_ref());
+    }
+
+    fn on_summary_result(
+        &mut self,
+        job_id: u64,
+        note_id: NoteId,
+        auto: bool,
+        title: String,
+        outcome: Result<SummaryOutput, LlmError>,
+    ) {
+        let now = self.clock.now();
+        let effect = self.notes.on_summary_result(
+            job_id,
+            note_id,
+            auto,
+            title,
+            outcome,
+            now,
+            self.ui.as_ref(),
+        );
+        self.apply_note_call_effect(effect, now);
+    }
+
+    fn apply_note_call_effect(&mut self, effect: NoteCallEffect, now: Timestamp) {
+        match effect {
+            NoteCallEffect::None => {}
+            NoteCallEffect::Usage(usage) => {
+                if let Some((prev_day, prev_usd)) = self.cost_meter.record_usage(&usage, now, false)
+                {
+                    self.persist_day_cost(&prev_day, prev_usd);
+                }
+            }
+            NoteCallEffect::MissingKey => {
+                self.activate_missing_key_mode();
+            }
+            NoteCallEffect::Error => {
+                self.cost_meter.record_error();
+            }
         }
     }
 
@@ -1452,12 +1684,16 @@ impl PipelineEngine {
             }
         }
 
+        // Flush throttled summary deltas (100ms) and note line counts (1s) (N-E4).
+        self.notes.on_tick_flush_ui(now, self.ui.as_ref());
+
         // Re-evaluate hourly budget pause after 5 minutes (P10).
         self.evaluate_budget_guard(now);
 
-        // Dispatch pending closed retry (P8) or next queued closed/partial translation.
+        // Dispatch pending closed retry (P8), next queued closed/partial translation, and live keynotes.
         self.maybe_dispatch_closed(actions);
         self.maybe_dispatch_partial(actions);
+        self.maybe_dispatch_notes_keynotes(actions);
 
         // Push StatsSnapshot once per second (T4.5).
         let should_send_stats = match self.last_stats_sent_at {

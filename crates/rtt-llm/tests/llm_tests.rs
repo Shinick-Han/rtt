@@ -402,6 +402,7 @@ fn a2_1_timeout_and_broken_json_and_missing_key() {
         connect: Duration::from_secs(2),
         translate: Duration::from_millis(250),
         reply: Duration::from_secs(2),
+        ..ClientTimeouts::default()
     };
     let req = TranslateRequest {
         id: SentenceId(2),
@@ -868,6 +869,7 @@ fn a2_4_key_never_leaks_in_any_error_debug_or_log() {
             connect: Duration::from_millis(200),
             translate: Duration::from_millis(500),
             reply: Duration::from_millis(500),
+            ..ClientTimeouts::default()
         },
     );
     let net_err = dead_client

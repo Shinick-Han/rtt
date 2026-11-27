@@ -3,7 +3,13 @@
 use std::sync::OnceLock;
 
 use regex::Regex;
-use rtt_core::{ReplyPair, ReplySet};
+use rtt_core::{LlmError, ReplyPair, ReplySet};
+
+/// Maximum number of keynote items kept per batch (`notes-plan` N-L5).
+pub const MAX_KEYNOTE_ITEMS: usize = 5;
+
+/// Maximum character length of a single keynote item (`notes-plan` N-L5).
+pub const MAX_KEYNOTE_ITEM_CHARS: usize = 200;
 
 /// Marker emoji used to wrap source sentences in translation prompts.
 pub(crate) const TRANSLATE_MARKER: char = '🔤';
@@ -105,6 +111,88 @@ pub fn parse_reply(raw: &str, glossed: bool) -> Option<ReplySet> {
             replies,
         })
     }
+}
+
+/// Parses raw LLM keynote output according to `notes-plan` N-L5.
+///
+/// Rules:
+/// 1. If the trimmed response is empty or `"NONE"` (case-insensitive), returns an empty list.
+/// 2. Only lines starting with `"- "`, `"* "`, or `"• "` are accepted; the marker is stripped.
+/// 3. At most 5 items are kept (6th and beyond are discarded).
+/// 4. Each item is truncated to at most 200 characters.
+#[must_use]
+pub fn parse_keynotes(raw: &str) -> Vec<String> {
+    let whole = raw.trim();
+    if whole.is_empty() || whole.eq_ignore_ascii_case("NONE") {
+        return Vec::new();
+    }
+
+    let mut items = Vec::with_capacity(MAX_KEYNOTE_ITEMS);
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let rest = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "));
+        let Some(content) = rest else {
+            continue;
+        };
+        let cleaned = content.trim();
+        if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("NONE") {
+            continue;
+        }
+        let truncated: String = cleaned.chars().take(MAX_KEYNOTE_ITEM_CHARS).collect();
+        let final_text = truncated.trim().to_string();
+        if !final_text.is_empty() {
+            items.push(final_text);
+            if items.len() >= MAX_KEYNOTE_ITEMS {
+                break;
+            }
+        }
+    }
+
+    items
+}
+
+/// Parses and normalizes raw LLM summary Markdown according to `notes-plan` N-L5.
+///
+/// Rules:
+/// 1. Trims surrounding whitespace; returns `Err(LlmError::BadResponse)` if empty.
+/// 2. Downgrades any level-1 Markdown heading (`# ...`) outside fenced code blocks
+///    to level-2 (`## ...`).
+pub fn parse_summary(raw: &str) -> Result<String, LlmError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(LlmError::BadResponse("empty summary response".to_string()));
+    }
+
+    let mut in_fence = false;
+    let mut out_lines = Vec::new();
+    for line in trimmed.lines() {
+        let start_trimmed = line.trim_start();
+        if start_trimmed.starts_with("```") || start_trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if !in_fence {
+            if let Some(rest) = start_trimmed.strip_prefix("# ") {
+                out_lines.push(format!("## {rest}"));
+                continue;
+            }
+            if start_trimmed == "#" {
+                out_lines.push("##".to_string());
+                continue;
+            }
+        }
+        out_lines.push(line.to_string());
+    }
+
+    let normalized = out_lines.join("\n").trim().to_string();
+    if normalized.is_empty() {
+        return Err(LlmError::BadResponse("empty summary response".to_string()));
+    }
+    Ok(normalized)
 }
 
 #[cfg(test)]
