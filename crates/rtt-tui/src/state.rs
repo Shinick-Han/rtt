@@ -427,6 +427,9 @@ impl TuiState {
                     key: None,
                     translate_model: cfg.translate_model,
                     reply_model: cfg.reply_model,
+                    notes_enabled: cfg.notes_enabled,
+                    notes_model: cfg.notes_model,
+                    notes_export: cfg.notes_export,
                 }
             },
             key_state_known: false,
@@ -1272,6 +1275,7 @@ impl TuiState {
             UiUpdate::Notice(text) => {
                 self.notice_text = text;
             }
+            UiUpdate::Notes(_) | UiUpdate::NotesExport(_) => {}
         }
     }
 
@@ -1502,6 +1506,7 @@ impl TuiState {
                                 self.settings_status.translate_model.as_str()
                             }
                             ModelPurpose::Reply => self.settings_status.reply_model.as_str(),
+                            ModelPurpose::Notes => self.settings_status.notes_model.as_str(),
                         };
                         let picker = ModelPickerState::new(
                             purpose,
@@ -1531,6 +1536,7 @@ impl TuiState {
                     ModelPurpose::Reply => {
                         self.settings_tab.reply_probe = Some((model.clone(), latency_ms));
                     }
+                    ModelPurpose::Notes => {}
                 }
                 if let SettingsSubView::ModelPicker(ref mut picker) = self.settings_tab.sub_view {
                     let update_ref = SettingsUpdate::Probed {
@@ -1590,6 +1596,7 @@ impl TuiState {
                     }
                 }
             }
+            SettingsUpdate::Destinations { .. } => (false, None),
         }
     }
 

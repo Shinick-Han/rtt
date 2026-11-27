@@ -9,17 +9,22 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rtt_core::{
-    CaptionEvent, CaptionSink, CaptionSource, Clock, Config, LlmAvailability, Phase,
-    ReplySuggester, SentenceId, SentenceUpdate, SharedPriceTable, StopToken, SystemClock,
-    Timestamp, Translator, UiCommand, UiCommandSink, UiSink,
+    CaptionEvent, CaptionSink, CaptionSource, Clock, Config, DestinationLister, LlmAvailability,
+    NoteSink, NoteTaker, Phase, ReplySuggester, SentenceId, SentenceUpdate, SharedNotesSettings,
+    SharedPriceTable, StopToken, SystemClock, Timestamp, Translator, UiCommand, UiCommandSink,
+    UiSink,
 };
 use rtt_llm::{resolve_key, KeySource, KeyStore, LlmSwitch, OpenAiClient};
+use rtt_notes::NotesService;
 use rtt_pipeline::{spawn_pipeline_with_prices, PipelineDeps, PipelineHandle};
 use rtt_session_core::KeyHint;
 use rtt_store::{load_config, DataStore, UtcOffset};
 
 use crate::gate::{GateAction, SharedEngineGate, CAPTION_GATE_DEBOUNCE};
 use crate::panic_guard::{spawn_guarded, GuardedThread, ThreadExit};
+
+/// Maximum wait duration for [`NotesService::shutdown`] after pipeline stop (`notes-plan` 4.6).
+pub const NOTES_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 /// Dependencies needed to run the real `rtt-store` + `rtt-pipeline` + `CaptionSource` runtime.
 pub struct AssemblyConfig {
@@ -33,6 +38,10 @@ pub struct AssemblyConfig {
     pub translator: Arc<dyn Translator>,
     /// Reply suggestion service (`LlmSwitch` in production or fake in tests).
     pub reply_suggester: Arc<dyn ReplySuggester>,
+    /// Notes and summary generator (`LlmSwitch` in production or `NullNoteTaker` in tests).
+    pub note_taker: Arc<dyn NoteTaker>,
+    /// Hot-swappable notes settings shared with `NotesService`, pipeline, and `SettingsController`.
+    pub notes_settings: SharedNotesSettings,
     /// Dynamic LLM key availability probe (`LlmSwitch` in production or `FixedAvailability` in tests).
     pub llm_available: Arc<dyn LlmAvailability>,
     /// Clock injected into `rtt-pipeline`.
@@ -44,7 +53,7 @@ pub struct AssemblyConfig {
 }
 
 /// Output of [`prepare_assembly`]: runtime config plus shared [`LlmSwitch`],
-/// [`SharedPriceTable`], and initial [`KeyHint`].
+/// [`SharedPriceTable`], [`SharedNotesSettings`], and initial [`KeyHint`].
 pub struct PreparedAssembly {
     /// Assembly configuration passed to [`AssembledRuntime::start_gated_with_prices`].
     pub assembly: AssemblyConfig,
@@ -52,6 +61,8 @@ pub struct PreparedAssembly {
     pub llm_switch: Arc<LlmSwitch>,
     /// Shared hot-swappable price table wired into `CostMeter` and [`SettingsController`] (`price-plan` P-8).
     pub shared_prices: SharedPriceTable,
+    /// Shared hot-swappable notes settings wired into `NotesService`, pipeline, and [`SettingsController`].
+    pub notes_settings: SharedNotesSettings,
     /// Non-secret summary of the API key resolved at startup, if any.
     pub initial_key: Option<KeyHint>,
 }
@@ -92,6 +103,7 @@ pub fn prepare_assembly(
     }
 
     let shared_prices = SharedPriceTable::new(loaded.config.prices.clone());
+    let notes_settings = SharedNotesSettings::new(loaded.config.notes_settings());
 
     let assembly = AssemblyConfig {
         data_dir: data_dir.to_path_buf(),
@@ -99,6 +111,8 @@ pub fn prepare_assembly(
         startup_notices,
         translator: Arc::clone(&llm_switch) as Arc<dyn Translator>,
         reply_suggester: Arc::clone(&llm_switch) as Arc<dyn ReplySuggester>,
+        note_taker: Arc::clone(&llm_switch) as Arc<dyn NoteTaker>,
+        notes_settings: notes_settings.clone(),
         llm_available: Arc::clone(&llm_switch) as Arc<dyn LlmAvailability>,
         clock: Arc::new(SystemClock),
         utc_offset: PipelineDeps::default_utc_offset(),
@@ -109,6 +123,7 @@ pub fn prepare_assembly(
         assembly,
         llm_switch,
         shared_prices,
+        notes_settings,
         initial_key,
     }
 }
@@ -130,11 +145,13 @@ pub struct AssembledShutdownReport {
 /// 1. `StopToken::stop()` is triggered.
 /// 2. `captions` thread is joined first so no new events arrive and owned Live Captions closes.
 /// 3. `PipelineHandle::join()` flushes `usage.json` and joins all LLM worker threads.
+/// 4. `NotesService::shutdown(5 s)` flushes local writes and pending exports (`notes-plan` 4.6).
 pub struct AssembledRuntime {
     stop: StopToken,
     gate: Arc<SharedEngineGate>,
     captions_thread: GuardedThread,
     pipeline: PipelineHandle,
+    notes_service: Arc<NotesService>,
 }
 
 /// Factory closure producing a fresh [`CaptionSource`] each time the caption gate opens (G-3).
@@ -194,6 +211,12 @@ impl AssembledRuntime {
         let pipeline_stop = StopToken::new();
         let session_id = cfg.session_id.unwrap_or_else(generate_session_id);
         let store = DataStore::with_offset(&cfg.data_dir, session_id, cfg.utc_offset);
+        let notes_service = NotesService::start(
+            cfg.data_dir.clone(),
+            cfg.notes_settings.clone(),
+            Arc::clone(&ui_sink),
+            cfg.utc_offset,
+        );
 
         let mut deps = PipelineDeps::production(
             cfg.config,
@@ -206,18 +229,27 @@ impl AssembledRuntime {
         .with_llm_available(cfg.llm_available)
         .with_startup_notices(cfg.startup_notices)
         .with_utc_offset(cfg.utc_offset)
-        .with_languages(gate.language_view());
+        .with_languages(gate.language_view())
+        .with_note_taker(cfg.note_taker)
+        .with_note_sink(Arc::clone(&notes_service) as Arc<dyn NoteSink>)
+        .with_notes_settings(cfg.notes_settings);
         deps.clock = cfg.clock;
         // L-1: Start with a clean live view while history retention pruning still runs.
         deps.history_load_limit = 0;
 
         gate.reconcile_mic_effect();
-        let pipeline = spawn_pipeline_with_prices(
+        let pipeline = match spawn_pipeline_with_prices(
             deps,
             gate.translation_switch(),
             gate.speaker_attribution(),
             shared_prices,
-        )?;
+        ) {
+            Ok(handle) => handle,
+            Err(err) => {
+                notes_service.shutdown(NOTES_SHUTDOWN_WAIT);
+                return Err(err);
+            }
+        };
         let shared_caption_sink = Arc::new(Mutex::new(pipeline.caption_sink()));
         let pipeline_cmd_sink = pipeline.ui_command_sink();
 
@@ -239,6 +271,7 @@ impl AssembledRuntime {
                 stop.stop();
                 gate.wake();
                 pipeline.join();
+                notes_service.shutdown(NOTES_SHUTDOWN_WAIT);
                 return Err(err);
             }
         };
@@ -259,9 +292,22 @@ impl AssembledRuntime {
                 gate,
                 captions_thread,
                 pipeline,
+                notes_service,
             },
             command_sink,
         ))
+    }
+
+    /// Returns a handle to the running [`NotesService`] started for this runtime.
+    #[must_use]
+    pub fn notes_service(&self) -> Arc<NotesService> {
+        Arc::clone(&self.notes_service)
+    }
+
+    /// Returns the [`DestinationLister`] backed by this runtime's [`NotesService`].
+    #[must_use]
+    pub fn destination_lister(&self) -> Arc<dyn DestinationLister> {
+        Arc::clone(&self.notes_service) as Arc<dyn DestinationLister>
     }
 
     /// Returns a clone of the shared cooperative [`StopToken`].
@@ -277,7 +323,8 @@ impl AssembledRuntime {
         self.pipeline.stop();
     }
 
-    /// Shuts down and joins threads in order: captions first, then pipeline (flushing storage).
+    /// Shuts down and joins threads in order: captions first, then pipeline (flushing storage),
+    /// then [`NotesService::shutdown`] (up to 5 s).
     #[must_use]
     pub fn shutdown(self) -> AssembledShutdownReport {
         log::info!(target: "rtt_app::assembly", "shutting down assembled runtime");
@@ -286,6 +333,7 @@ impl AssembledRuntime {
         self.gate.wake();
         let captions = self.captions_thread.join();
         self.pipeline.join();
+        self.notes_service.shutdown(NOTES_SHUTDOWN_WAIT);
         log::info!(
             target: "rtt_app::assembly",
             "assembled runtime stopped (captions={:?})",

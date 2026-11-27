@@ -1807,6 +1807,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtt-notes"
+version = "0.4.1"
+dependencies = [
+ "log",
+ "rtt-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "time",
+]
+
+[[package]]
 name = "rtt-pipeline"
 version = "0.4.1"
 dependencies = [
@@ -1824,6 +1836,7 @@ dependencies = [
  "log",
  "rtt-core",
  "rtt-llm",
+ "rtt-notes",
  "rtt-pipeline",
  "rtt-session-core",
  "rtt-store",

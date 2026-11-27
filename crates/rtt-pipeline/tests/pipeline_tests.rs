@@ -98,6 +98,13 @@ fn make_deps(
         languages: Arc::new(rtt_core::FixedLanguages(
             rtt_core::LanguageSettings::default(),
         )),
+        note_taker: Arc::new(rtt_core::NullNoteTaker),
+        note_sink: Arc::new(rtt_core::NullNoteSink),
+        notes: rtt_core::SharedNotesSettings::new(rtt_core::NotesSettings {
+            enabled: false,
+            auto_summary: false,
+            export: rtt_core::NotesExport::Off,
+        }),
     }
 }
 
@@ -1104,6 +1111,13 @@ fn r4_reply_deltas_throttled_to_at_most_once_per_100ms() {
         languages: Arc::new(rtt_core::FixedLanguages(
             rtt_core::LanguageSettings::default(),
         )),
+        note_taker: Arc::new(rtt_core::NullNoteTaker),
+        note_sink: Arc::new(rtt_core::NullNoteSink),
+        notes: rtt_core::SharedNotesSettings::new(rtt_core::NotesSettings {
+            enabled: false,
+            auto_summary: false,
+            export: rtt_core::NotesExport::Off,
+        }),
     };
 
     // Use ManualSpawner so deltas are emitted into inbox as clock advances, then processed individually!
@@ -1204,6 +1218,13 @@ fn r5_reply_runs_on_separate_thread_without_blocking_translation() {
         languages: Arc::new(rtt_core::FixedLanguages(
             rtt_core::LanguageSettings::default(),
         )),
+        note_taker: Arc::new(rtt_core::NullNoteTaker),
+        note_sink: Arc::new(rtt_core::NullNoteSink),
+        notes: rtt_core::SharedNotesSettings::new(rtt_core::NotesSettings {
+            enabled: false,
+            auto_summary: false,
+            export: rtt_core::NotesExport::Off,
+        }),
     };
 
     let handle = spawn_pipeline(deps).expect("spawn pipeline");

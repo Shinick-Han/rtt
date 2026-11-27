@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rtt_core::{Config, EntryState, Price, Provider, SentenceId, Timestamp};
+use rtt_core::{Config, EntryState, NotesExport, Price, Provider, SentenceId, Timestamp};
 use rtt_store::{
     format_rfc3339_millis, load_config, load_recent_history, load_usage, parse_rfc3339_timestamp,
     prune_history, round_usd_6, save_day_cost, update_config_keys, DataStore, HISTORY_ID_BASE,
@@ -532,4 +532,125 @@ fn pt3_config_prices_merge_over_defaults_and_override_matching_id() {
     );
     assert_eq!(loaded_override.config.prices.get("broken-model"), None);
     assert_eq!(loaded_override.notices.len(), 1);
+}
+
+#[test]
+fn nt1_load_config_notes_keys_valid_clamped_and_invalid_with_notices() {
+    // 1. Valid notes keys including Obsidian export.
+    let dir_valid = TempDir::new("nt1-notes-valid");
+    fs::write(
+        dir_valid.path().join("config.json"),
+        r#"{
+            "notes_enabled": false,
+            "notes_model": "gpt-6-luna",
+            "notes_extra": {"reasoning_effort": "low"},
+            "notes_interval_s": 90,
+            "notes_auto_summary": false,
+            "notes_export": {
+                "target": "obsidian",
+                "vault": "v-1",
+                "vault_name": "Work Vault",
+                "folder": "Meetings"
+            }
+        }"#,
+    )
+    .expect("write valid notes config");
+
+    let loaded = load_config(dir_valid.path());
+    assert!(loaded.notices.is_empty(), "notices: {:?}", loaded.notices);
+    assert!(!loaded.config.notes_enabled);
+    assert_eq!(loaded.config.notes_model, "gpt-6-luna");
+    assert_eq!(
+        loaded.config.notes_extra.get("reasoning_effort"),
+        Some(&serde_json::Value::String("low".to_string()))
+    );
+    assert_eq!(loaded.config.notes_interval_s, 90);
+    assert!(!loaded.config.notes_auto_summary);
+    assert_eq!(
+        loaded.config.notes_export,
+        NotesExport::Obsidian {
+            vault: "v-1".to_string(),
+            vault_name: "Work Vault".to_string(),
+            folder: "Meetings".to_string(),
+        }
+    );
+
+    // 2. Empty notes_model is allowed, notes_interval_s < 30 clamps to 30, Notion export parses.
+    let dir_edge = TempDir::new("nt1-notes-edge");
+    fs::write(
+        dir_edge.path().join("config.json"),
+        r#"{
+            "notes_model": "",
+            "notes_interval_s": 10,
+            "notes_export": {
+                "target": "notion",
+                "parent": "p-9",
+                "parent_title": "Team Notes"
+            }
+        }"#,
+    )
+    .expect("write edge notes config");
+
+    let loaded_edge = load_config(dir_edge.path());
+    assert!(
+        loaded_edge.notices.is_empty(),
+        "notices: {:?}",
+        loaded_edge.notices
+    );
+    assert_eq!(loaded_edge.config.notes_model, "");
+    assert_eq!(loaded_edge.config.notes_interval_s, 30);
+    assert_eq!(
+        loaded_edge.config.notes_export,
+        NotesExport::Notion {
+            parent: "p-9".to_string(),
+            parent_title: "Team Notes".to_string(),
+        }
+    );
+
+    // 3. Invalid values for all 6 keys fall back to defaults and emit 6 notices.
+    let dir_bad = TempDir::new("nt1-notes-invalid");
+    fs::write(
+        dir_bad.path().join("config.json"),
+        r#"{
+            "notes_enabled": "yes",
+            "notes_model": 123,
+            "notes_extra": ["bad"],
+            "notes_interval_s": -5,
+            "notes_auto_summary": 1,
+            "notes_export": {"target": "unknown"}
+        }"#,
+    )
+    .expect("write invalid notes config");
+
+    let loaded_bad = load_config(dir_bad.path());
+    let defaults = Config::default();
+    assert_eq!(loaded_bad.config.notes_enabled, defaults.notes_enabled);
+    assert_eq!(loaded_bad.config.notes_model, defaults.notes_model);
+    assert_eq!(loaded_bad.config.notes_extra, defaults.notes_extra);
+    assert_eq!(
+        loaded_bad.config.notes_interval_s,
+        defaults.notes_interval_s
+    );
+    assert_eq!(
+        loaded_bad.config.notes_auto_summary,
+        defaults.notes_auto_summary
+    );
+    assert_eq!(loaded_bad.config.notes_export, NotesExport::Off);
+    assert_eq!(
+        loaded_bad.notices.len(),
+        6,
+        "notices: {:?}",
+        loaded_bad.notices
+    );
+
+    // 4. Non-object notes_export falls back to Off with notice.
+    let dir_bad_export = TempDir::new("nt1-notes-bad-export");
+    fs::write(
+        dir_bad_export.path().join("config.json"),
+        r#"{"notes_export": "obsidian"}"#,
+    )
+    .expect("write non-object notes_export");
+    let loaded_bad_export = load_config(dir_bad_export.path());
+    assert_eq!(loaded_bad_export.config.notes_export, NotesExport::Off);
+    assert_eq!(loaded_bad_export.notices.len(), 1);
 }

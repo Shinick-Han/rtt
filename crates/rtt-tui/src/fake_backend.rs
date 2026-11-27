@@ -1082,6 +1082,9 @@ impl FakeSettingsBackend {
             key: None,
             translate_model: cfg.translate_model,
             reply_model: cfg.reply_model,
+            notes_enabled: cfg.notes_enabled,
+            notes_model: cfg.notes_model,
+            notes_export: cfg.notes_export,
         })
     }
 
@@ -1099,6 +1102,9 @@ impl FakeSettingsBackend {
             }),
             translate_model: cfg.translate_model,
             reply_model: cfg.reply_model,
+            notes_enabled: cfg.notes_enabled,
+            notes_model: cfg.notes_model,
+            notes_export: cfg.notes_export,
         })
     }
 
@@ -1219,6 +1225,7 @@ impl SettingsBackend for FakeSettingsBackend {
                 match purpose {
                     ModelPurpose::Translate => self.pending_translate = Some(model.clone()),
                     ModelPurpose::Reply => self.pending_reply = Some(model.clone()),
+                    ModelPurpose::Notes => {}
                 }
                 self.queue.push(SettingsUpdate::Probed {
                     purpose,
@@ -1271,6 +1278,9 @@ impl SettingsBackend for FakeSettingsBackend {
                 self.status.key = self.env_fallback_key.clone();
                 self.queue.push(SettingsUpdate::Status(self.status.clone()));
             }
+            SettingsCommand::SetNotesEnabled(_)
+            | SettingsCommand::ListDestinations
+            | SettingsCommand::SetExport(_) => {}
         }
     }
 

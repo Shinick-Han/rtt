@@ -91,6 +91,13 @@ fn make_deps(
         startup_notices: Vec::new(),
         history_load_limit: 300,
         languages,
+        note_taker: Arc::new(rtt_core::NullNoteTaker),
+        note_sink: Arc::new(rtt_core::NullNoteSink),
+        notes: rtt_core::SharedNotesSettings::new(rtt_core::NotesSettings {
+            enabled: false,
+            auto_summary: false,
+            export: rtt_core::NotesExport::Off,
+        }),
     }
 }
 

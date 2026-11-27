@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use rtt_core::{
     CaptionEvent, CaptionSink, Clock, Config, FixedAvailability, FixedLanguages, LanguageSettings,
-    LanguageView, LlmAvailability, ReplySuggester, SharedPriceTable, StopToken, SystemClock,
+    LanguageView, LlmAvailability, NoteSink, NoteTaker, NotesExport, NotesSettings, NullNoteSink,
+    NullNoteTaker, ReplySuggester, SharedNotesSettings, SharedPriceTable, StopToken, SystemClock,
     Translator, UiCommand, UiCommandSink, UiSink,
 };
 use rtt_store::{local_utc_offset, DataStore, UtcOffset};
@@ -231,11 +232,18 @@ pub struct PipelineDeps {
     pub history_load_limit: usize,
     /// Read side of the active caption/translation languages (`lang-plan` 3.4).
     pub languages: Arc<dyn LanguageView>,
+    /// Notes and summary generator (`LlmSwitch` in production or `NullNoteTaker` in tests).
+    pub note_taker: Arc<dyn NoteTaker>,
+    /// Non-blocking sink for note lifecycle events (`NotesService` in production or `NullNoteSink` in tests).
+    pub note_sink: Arc<dyn NoteSink>,
+    /// Hot-swappable notes settings shared with settings and exporter.
+    pub notes: SharedNotesSettings,
 }
 
 impl PipelineDeps {
     /// Builds [`PipelineDeps`] with production defaults (`SystemClock`, local UTC offset,
-    /// `llm_available = FixedAvailability(true)`, `history_load_limit = 300`, English -> Korean languages).
+    /// `llm_available = FixedAvailability(true)`, `history_load_limit = 300`, English -> Korean
+    /// languages, `NullNoteTaker`, `NullNoteSink`, and live notes disabled).
     #[must_use]
     pub fn production(
         config: Config,
@@ -259,7 +267,35 @@ impl PipelineDeps {
             startup_notices: Vec::new(),
             history_load_limit: DEFAULT_HISTORY_LOAD_LIMIT,
             languages: Arc::new(FixedLanguages(LanguageSettings::default())),
+            note_taker: Arc::new(NullNoteTaker),
+            note_sink: Arc::new(NullNoteSink),
+            notes: SharedNotesSettings::new(NotesSettings {
+                enabled: false,
+                auto_summary: false,
+                export: NotesExport::Off,
+            }),
         }
+    }
+
+    /// Overrides the [`NoteTaker`] used for keynotes and summaries.
+    #[must_use]
+    pub fn with_note_taker(mut self, note_taker: Arc<dyn NoteTaker>) -> Self {
+        self.note_taker = note_taker;
+        self
+    }
+
+    /// Overrides the [`NoteSink`] receiving note lifecycle events.
+    #[must_use]
+    pub fn with_note_sink(mut self, note_sink: Arc<dyn NoteSink>) -> Self {
+        self.note_sink = note_sink;
+        self
+    }
+
+    /// Overrides the shared [`SharedNotesSettings`] read by the pipeline.
+    #[must_use]
+    pub fn with_notes_settings(mut self, notes: SharedNotesSettings) -> Self {
+        self.notes = notes;
+        self
     }
 
     /// Overrides the [`LlmAvailability`] probe used by the pipeline.
@@ -402,6 +438,7 @@ pub fn spawn_pipeline_with_prices(
     let loop_spawner: Arc<dyn WorkerSpawner> = Arc::clone(&spawner) as Arc<dyn WorkerSpawner>;
     let translator = Arc::clone(&deps.translator);
     let reply_suggester = Arc::clone(&deps.reply_suggester);
+    let _note_taker = Arc::clone(&deps.note_taker);
 
     let mut engine = PipelineEngine::new(
         deps.config,
@@ -416,7 +453,9 @@ pub fn spawn_pipeline_with_prices(
     .with_history_load_limit(deps.history_load_limit)
     .with_translation_switch(translation_switch)
     .with_languages(deps.languages)
-    .with_shared_prices(shared_prices);
+    .with_shared_prices(shared_prices)
+    .with_note_sink(deps.note_sink)
+    .with_notes_settings(deps.notes);
     if let Some(attr) = speaker_attribution {
         engine = engine.with_speaker_attribution(attr);
     }
@@ -468,6 +507,7 @@ pub struct PipelineDriver<S: WorkerSpawner> {
     engine: PipelineEngine,
     translator: Arc<dyn Translator>,
     reply_suggester: Arc<dyn ReplySuggester>,
+    _note_taker: Arc<dyn NoteTaker>,
     spawner: Arc<S>,
     tx: Sender<PipelineInput>,
     rx: mpsc::Receiver<PipelineInput>,
@@ -533,7 +573,9 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
         .with_history_load_limit(deps.history_load_limit)
         .with_translation_switch(translation_switch)
         .with_languages(deps.languages)
-        .with_shared_prices(shared_prices);
+        .with_shared_prices(shared_prices)
+        .with_note_sink(deps.note_sink)
+        .with_notes_settings(deps.notes);
         if let Some(attr) = speaker_attribution {
             engine = engine.with_speaker_attribution(attr);
         }
@@ -543,6 +585,7 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
             engine,
             translator: deps.translator,
             reply_suggester: deps.reply_suggester,
+            _note_taker: deps.note_taker,
             spawner,
             tx,
             rx,

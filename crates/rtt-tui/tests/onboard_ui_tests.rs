@@ -774,6 +774,9 @@ fn t5_unknown_price_and_no_key_status_bar_preserve_narrow_shrink_priority() {
         }),
         translate_model: "custom-model".to_string(),
         reply_model: "custom-model".to_string(),
+        notes_enabled: cfg.notes_enabled,
+        notes_model: cfg.notes_model.clone(),
+        notes_export: cfg.notes_export.clone(),
     });
     st.apply_update(UiUpdate::Stats(StatsSnapshot {
         today_usd: 0.0,
@@ -811,6 +814,9 @@ fn t5_unknown_price_and_no_key_status_bar_preserve_narrow_shrink_priority() {
         key: None,
         translate_model: cfg.translate_model.clone(),
         reply_model: cfg.reply_model.clone(),
+        notes_enabled: cfg.notes_enabled,
+        notes_model: cfg.notes_model.clone(),
+        notes_export: cfg.notes_export.clone(),
     });
 
     let buf_nokey = render_tui_buffer(&mut st, 80, 12);

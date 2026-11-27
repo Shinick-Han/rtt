@@ -6,7 +6,8 @@ use std::io::{self, ErrorKind, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rtt_core::{Config, Price, PriceTable, Provider};
+use rtt_core::config::MIN_NOTES_INTERVAL_S;
+use rtt_core::{Config, NotesExport, Price, PriceTable, Provider};
 use serde_json::{Map, Value};
 
 use crate::StoreError;
@@ -162,6 +163,23 @@ pub fn parse_config_str(raw: &str) -> ConfigLoadResult {
         &mut notices,
     );
     parse_bool(obj, "always_on_top", &mut cfg.always_on_top, &mut notices);
+    parse_bool(obj, "notes_enabled", &mut cfg.notes_enabled, &mut notices);
+    parse_trimmed_string_allow_empty(obj, "notes_model", &mut cfg.notes_model, &mut notices);
+    parse_extra_map(obj, "notes_extra", &mut cfg.notes_extra, &mut notices);
+    parse_u64_min(
+        obj,
+        "notes_interval_s",
+        MIN_NOTES_INTERVAL_S,
+        &mut cfg.notes_interval_s,
+        &mut notices,
+    );
+    parse_bool(
+        obj,
+        "notes_auto_summary",
+        &mut cfg.notes_auto_summary,
+        &mut notices,
+    );
+    parse_notes_export(obj, &mut cfg.notes_export, &mut notices);
 
     ConfigLoadResult {
         config: cfg,
@@ -273,6 +291,55 @@ fn parse_string(
             push_field_notice(notices, key, "a string");
         }
     }
+}
+
+fn parse_trimmed_string_allow_empty(
+    obj: &Map<String, Value>,
+    key: &str,
+    target: &mut String,
+    notices: &mut Vec<String>,
+) {
+    if let Some(val) = obj.get(key) {
+        if let Some(s) = val.as_str() {
+            *target = s.trim().to_string();
+        } else {
+            push_field_notice(notices, key, "a string");
+        }
+    }
+}
+
+fn parse_u64_min(
+    obj: &Map<String, Value>,
+    key: &str,
+    min: u64,
+    target: &mut u64,
+    notices: &mut Vec<String>,
+) {
+    if let Some(val) = obj.get(key) {
+        if let Some(n) = val.as_u64() {
+            *target = n.max(min);
+        } else {
+            push_field_notice(notices, key, "an integer ≥ 0");
+        }
+    }
+}
+
+fn parse_notes_export(
+    obj: &Map<String, Value>,
+    target: &mut NotesExport,
+    notices: &mut Vec<String>,
+) {
+    let Some(val) = obj.get("notes_export") else {
+        return;
+    };
+    if val.is_object() {
+        if let Ok(parsed) = serde_json::from_value::<NotesExport>(val.clone()) {
+            *target = parsed;
+            return;
+        }
+    }
+    *target = NotesExport::Off;
+    push_field_notice(notices, "notes_export", "a valid notes export object");
 }
 
 fn parse_non_empty_string(

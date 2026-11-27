@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rtt_core::{
-    CancelToken, Config, LlmError, ReplyOutput, ReplyRequest, ReplySuggester, TranslateOutput,
-    TranslateRequest, Translator, Usage,
+    CancelToken, Config, KeynoteOutput, KeynoteRequest, LlmError, NoteTaker, ReplyOutput,
+    ReplyRequest, ReplySuggester, SummaryOutput, SummaryRequest, TranslateOutput, TranslateRequest,
+    Translator, Usage,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -492,6 +493,25 @@ impl ReplySuggester for OpenAiClient {
             parsed,
             usage,
         })
+    }
+}
+
+impl NoteTaker for OpenAiClient {
+    fn keynotes(
+        &self,
+        _req: &KeynoteRequest,
+        _cancel: &CancelToken,
+    ) -> Result<KeynoteOutput, LlmError> {
+        Err(LlmError::BadResponse("notes not implemented".into()))
+    }
+
+    fn summarize(
+        &self,
+        _req: &SummaryRequest,
+        _on_delta: &mut dyn FnMut(&str),
+        _cancel: &CancelToken,
+    ) -> Result<SummaryOutput, LlmError> {
+        Err(LlmError::BadResponse("notes not implemented".into()))
     }
 }
 

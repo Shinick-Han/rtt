@@ -116,6 +116,7 @@ fn full_assembly_persists_history_and_usage_and_reloads_with_synthetic_ids() {
     let suggester = Arc::new(FakeReplySuggester::new());
     let ui = Arc::new(RecordingUiSink::new());
 
+    let notes_settings = rtt_core::SharedNotesSettings::new(loaded.config.notes_settings());
     let (runtime, cmd_sink) = AssembledRuntime::start_gated(
         AssemblyConfig {
             data_dir: data_dir.clone(),
@@ -123,6 +124,8 @@ fn full_assembly_persists_history_and_usage_and_reloads_with_synthetic_ids() {
             startup_notices: loaded.notices,
             translator: translator.clone(),
             reply_suggester: suggester.clone(),
+            note_taker: Arc::new(rtt_core::NullNoteTaker),
+            notes_settings,
             llm_available: Arc::new(rtt_core::FixedAvailability(true)),
             clock: clock.clone(),
             utc_offset: kst,
@@ -184,6 +187,7 @@ fn full_assembly_persists_history_and_usage_and_reloads_with_synthetic_ids() {
     // Session 2: start_gated begins with an empty live view (L-1).
     let ui2 = Arc::new(RecordingUiSink::new());
     let loaded2 = load_config(&data_dir);
+    let notes_settings2 = rtt_core::SharedNotesSettings::new(loaded2.config.notes_settings());
     let (runtime2, cmd_sink2) = AssembledRuntime::start_gated(
         AssemblyConfig {
             data_dir: data_dir.clone(),
@@ -191,6 +195,8 @@ fn full_assembly_persists_history_and_usage_and_reloads_with_synthetic_ids() {
             startup_notices: Vec::new(),
             translator: Arc::new(FakeTranslator::new()),
             reply_suggester: Arc::new(FakeReplySuggester::new()),
+            note_taker: Arc::new(rtt_core::NullNoteTaker),
+            notes_settings: notes_settings2,
             llm_available: Arc::new(rtt_core::FixedAvailability(true)),
             clock,
             utc_offset: kst,
@@ -250,13 +256,16 @@ fn full_assembly_missing_key_emits_notice_and_keeps_recording_captions() {
         },
     ];
 
+    let notes_settings = rtt_core::SharedNotesSettings::new(loaded.config.notes_settings());
     let (runtime, cmd_sink) = AssembledRuntime::start_gated(
         AssemblyConfig {
             data_dir: data_dir.clone(),
             config: loaded.config,
             startup_notices: loaded.notices,
             translator: client.clone(),
-            reply_suggester: client,
+            reply_suggester: client.clone(),
+            note_taker: client,
+            notes_settings,
             llm_available: Arc::new(rtt_core::FixedAvailability(false)),
             clock: Arc::new(ManualClock::from_millis(1_795_521_600_000)),
             utc_offset: UtcOffset::UTC,
@@ -303,6 +312,7 @@ fn full_assembly_caption_panic_is_caught_and_reported_as_notice() {
     let loaded = load_config(&data_dir);
     let ui = Arc::new(RecordingUiSink::new());
 
+    let notes_settings = rtt_core::SharedNotesSettings::new(loaded.config.notes_settings());
     let (runtime, cmd_sink) = AssembledRuntime::start_gated(
         AssemblyConfig {
             data_dir: data_dir.clone(),
@@ -310,6 +320,8 @@ fn full_assembly_caption_panic_is_caught_and_reported_as_notice() {
             startup_notices: Vec::new(),
             translator: Arc::new(FakeTranslator::new()),
             reply_suggester: Arc::new(FakeReplySuggester::new()),
+            note_taker: Arc::new(rtt_core::NullNoteTaker),
+            notes_settings,
             llm_available: Arc::new(rtt_core::FixedAvailability(false)),
             clock: Arc::new(ManualClock::from_millis(1_795_521_600_000)),
             utc_offset: UtcOffset::UTC,

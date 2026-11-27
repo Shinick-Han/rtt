@@ -80,6 +80,13 @@ fn e_t1_starts_without_key_then_translates_only_subsequent_sentences_when_availa
         languages: Arc::new(rtt_core::FixedLanguages(
             rtt_core::LanguageSettings::default(),
         )),
+        note_taker: Arc::new(rtt_core::NullNoteTaker),
+        note_sink: Arc::new(rtt_core::NullNoteSink),
+        notes: rtt_core::SharedNotesSettings::new(rtt_core::NotesSettings {
+            enabled: false,
+            auto_summary: false,
+            export: rtt_core::NotesExport::Off,
+        }),
     };
 
     let mut driver = PipelineDriver::new(deps, Arc::new(InlineSpawner));
@@ -180,6 +187,13 @@ fn e_t2_missing_key_notices_and_reply_failures_are_provider_neutral() {
         languages: Arc::new(rtt_core::FixedLanguages(
             rtt_core::LanguageSettings::default(),
         )),
+        note_taker: Arc::new(rtt_core::NullNoteTaker),
+        note_sink: Arc::new(rtt_core::NullNoteSink),
+        notes: rtt_core::SharedNotesSettings::new(rtt_core::NotesSettings {
+            enabled: false,
+            auto_summary: false,
+            export: rtt_core::NotesExport::Off,
+        }),
     };
 
     let mut driver = PipelineDriver::new(deps, Arc::new(InlineSpawner));
