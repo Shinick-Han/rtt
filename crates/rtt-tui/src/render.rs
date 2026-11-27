@@ -237,6 +237,7 @@ fn render_framed<R: CurrentSentenceRenderer>(
             let status = state.settings_status().clone();
             let exe_path = state.exe_path_display().to_string();
             let mut settings_tab = state.settings_tab().clone();
+            let (throbber_state, hit_map) = state.throbber_and_hit_map_mut();
             render_settings_tab_content(
                 Rect::new(content_x, content_y, content_w, content_h),
                 Rect::new(sb_x, content_y, 1, content_h),
@@ -246,7 +247,8 @@ fn render_framed<R: CurrentSentenceRenderer>(
                 APP_VERSION,
                 &exe_path,
                 theme,
-                state.throbber_state_mut(),
+                throbber_state,
+                hit_map,
                 buf,
             );
             *state.settings_tab_mut() = settings_tab;
