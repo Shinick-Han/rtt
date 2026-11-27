@@ -2938,6 +2938,33 @@ impl TuiState {
         moved || cleared_trash
     }
 
+    /// Splits mutable borrows for the active file explorer and the frame hit map.
+    pub(crate) fn explorer_and_hit_map_mut(
+        &mut self,
+    ) -> (Option<&mut AudioFileExplorer>, &mut HitMap) {
+        (self.explorer.as_mut(), &mut self.hit_map)
+    }
+
+    /// Selects Sessions row `idx` if in bounds, clearing any pending trash confirmation.
+    pub(crate) fn select_session_row(&mut self, idx: usize) -> bool {
+        if idx >= self.sessions.len() {
+            return false;
+        }
+        self.select_session_index(idx)
+    }
+
+    /// Selects Playback transcript line `idx` if in bounds and disengages auto-follow.
+    pub(crate) fn select_player_line(&mut self, idx: usize) -> bool {
+        if idx >= self.player_transcript.len() {
+            return false;
+        }
+        let prev_follow = self.player_follow;
+        let prev_sel = self.player_selected;
+        self.player_follow = false;
+        self.player_selected = idx;
+        prev_follow != self.player_follow || prev_sel != self.player_selected
+    }
+
     /// Scrolls the notes pane to the very top and disengages auto-follow when scrollable.
     pub fn notes_scroll_home(&mut self) -> bool {
         let max_scroll = self
