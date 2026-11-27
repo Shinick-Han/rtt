@@ -10,12 +10,18 @@ pub mod cli;
 pub mod current_renderer;
 pub mod explorer;
 pub mod fake_backend;
+pub mod hit;
+mod mouse_browse;
+mod mouse_live;
+mod mouse_settings;
 pub mod onboarding;
 pub mod render;
 pub mod runner;
 pub mod settings_ui;
 pub mod state;
 pub mod terminal;
+#[doc(hidden)]
+pub mod test_support;
 pub mod theme;
 pub mod wrap;
 
@@ -28,6 +34,7 @@ pub use fake_backend::{
     FakeConsentSession, FakeFirstRunCaptions, FakeSessionBackend, FakeSettingsBackend,
     FAKE_TICK_STEP_MS,
 };
+pub use hit::{HitMap, HitTarget, MouseInput, MouseTracker, DOUBLE_CLICK_MS, WHEEL_STEP};
 pub use onboarding::{
     format_consent_elapsed, render_onboarding, render_onboarding_in_buffer, ConsentSession,
     FirstRunCaptions, FirstRunOutcome, OnboardingAction, OnboardingState, OnboardingStep,

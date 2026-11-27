@@ -240,6 +240,10 @@ pub struct PreparedTuiSession {
     pub config_notices: Vec<String>,
     /// Session updates emitted by startup `play <file>` (applied after `snapshot()`).
     pub initial_session_updates: Vec<SessionUpdate>,
+    /// Whether mouse input is enabled (`tui.json` `mouse`, M-10).
+    pub mouse_enabled: bool,
+    /// Whether the Live notes pane is initially shown (`tui.json` `notes_pane`, L-6).
+    pub notes_pane: bool,
 }
 
 /// Factory building an [`ActivityMeter`] from loaded [`SpeakerParams`] and a shared [`Clock`].
@@ -378,6 +382,8 @@ pub fn prepare_tui_session_with_overrides(
         last_open_dir: loaded_tui.config.last_open_dir,
         config_notices: loaded_tui.notices,
         initial_session_updates,
+        mouse_enabled: loaded_tui.config.mouse,
+        notes_pane: loaded_tui.config.notes_pane,
     }
 }
 
@@ -520,7 +526,48 @@ pub fn run_tui_loop_with_backends(
         on_command,
         backend,
         settings_backend,
+        true,
+        true,
     )
+}
+
+fn apply_onboarding_action(
+    action: OnboardingAction,
+    first_run: &mut dyn FirstRunCaptions,
+    settings_backend: &mut dyn SettingsBackend,
+    state: &mut OnboardingState,
+    consent_session: &mut Option<Box<dyn ConsentSession>>,
+) -> Option<FirstRunOutcome> {
+    match action {
+        OnboardingAction::None => None,
+        OnboardingAction::StartConsent => {
+            if let Some(old) = consent_session.take() {
+                old.finish();
+            }
+            match first_run.start_consent() {
+                Ok(session) => *consent_session = Some(session),
+                Err(err) => state.on_consent_start_error(err),
+            }
+            None
+        }
+        OnboardingAction::FinishConsent => {
+            if let Some(session) = consent_session.take() {
+                session.finish();
+            }
+            None
+        }
+        OnboardingAction::Settings(cmd) => {
+            settings_backend.send(cmd);
+            None
+        }
+        OnboardingAction::Quit => {
+            if let Some(session) = consent_session.take() {
+                session.finish();
+            }
+            settings_backend.send(SettingsCommand::Cancel);
+            Some(FirstRunOutcome::Quit)
+        }
+    }
 }
 
 fn run_onboarding_on_terminal(
@@ -587,9 +634,11 @@ fn run_onboarding_on_terminal(
 
         // 3. Draw only when dirty.
         if dirty {
+            state.hit_map_mut().clear();
             live.terminal_mut()
                 .draw(|frame| render_onboarding(frame, state))?;
             dirty = false;
+            live.set_mouse_capture(state.wants_mouse_capture())?;
         }
 
         // 4. Poll terminal events up to earliest deadline or IDLE_POLL_INTERVAL.
@@ -608,32 +657,29 @@ fn run_onboarding_on_terminal(
                         if changed {
                             dirty = true;
                         }
-                        match action {
-                            OnboardingAction::None => {}
-                            OnboardingAction::StartConsent => {
-                                if let Some(old) = consent_session.take() {
-                                    old.finish();
-                                }
-                                match first_run.start_consent() {
-                                    Ok(session) => consent_session = Some(session),
-                                    Err(err) => state.on_consent_start_error(err),
-                                }
-                            }
-                            OnboardingAction::FinishConsent => {
-                                if let Some(session) = consent_session.take() {
-                                    session.finish();
-                                }
-                            }
-                            OnboardingAction::Settings(cmd) => {
-                                settings_backend.send(cmd);
-                            }
-                            OnboardingAction::Quit => {
-                                if let Some(session) = consent_session.take() {
-                                    session.finish();
-                                }
-                                settings_backend.send(SettingsCommand::Cancel);
-                                return Ok(FirstRunOutcome::Quit);
-                            }
+                        if let Some(outcome) = apply_onboarding_action(
+                            action,
+                            first_run,
+                            settings_backend,
+                            state,
+                            &mut consent_session,
+                        ) {
+                            return Ok(outcome);
+                        }
+                    }
+                    Event::Mouse(mouse) => {
+                        let (changed, action) = state.handle_mouse(mouse, Instant::now());
+                        if changed {
+                            dirty = true;
+                        }
+                        if let Some(outcome) = apply_onboarding_action(
+                            action,
+                            first_run,
+                            settings_backend,
+                            state,
+                            &mut consent_session,
+                        ) {
+                            return Ok(outcome);
                         }
                     }
                     Event::Paste(text) => {
@@ -658,6 +704,57 @@ fn run_onboarding_on_terminal(
     }
 }
 
+fn apply_tui_action(
+    action: TuiAction,
+    state: &mut TuiState,
+    backend: &mut dyn SessionBackend,
+    settings_backend: &mut dyn SettingsBackend,
+    on_command: &UiCommandSink,
+    dirty: &mut bool,
+    should_quit: &mut bool,
+) {
+    match action {
+        TuiAction::None => {}
+        TuiAction::CopyToClipboard(text) => {
+            let _ = copy_text_to_clipboard(&text);
+        }
+        TuiAction::Command(cmd) => {
+            if cmd == UiCommand::Quit {
+                *should_quit = true;
+            }
+            on_command(cmd);
+        }
+        TuiAction::Session(cmd) => {
+            let updates = backend.handle(cmd);
+            if state.apply_session_updates(updates) {
+                *dirty = true;
+            }
+        }
+        TuiAction::Sessions(cmds) => {
+            for cmd in cmds {
+                let updates = backend.handle(cmd);
+                if state.apply_session_updates(updates) {
+                    *dirty = true;
+                }
+            }
+        }
+        TuiAction::CommandAndSession(cmd, session_cmd) => {
+            if cmd == UiCommand::Quit {
+                *should_quit = true;
+            }
+            on_command(cmd);
+            let updates = backend.handle(session_cmd);
+            if state.apply_session_updates(updates) {
+                *dirty = true;
+            }
+        }
+        TuiAction::Settings(cmd) => {
+            settings_backend.send(cmd);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_tui_loop_on_terminal(
     mut live: LiveTerminal,
     options: TuiOptions,
@@ -665,8 +762,12 @@ fn run_tui_loop_on_terminal(
     on_command: UiCommandSink,
     mut backend: Box<dyn SessionBackend>,
     mut settings_backend: Box<dyn SettingsBackend>,
+    mouse_enabled: bool,
+    notes_pane: bool,
 ) -> Result<(), TuiError> {
     let mut state = TuiState::with_theme(current_local_offset(), options.theme);
+    state.set_mouse_enabled(mouse_enabled);
+    state.set_notes_pane(notes_pane);
     state.set_settings_status(settings_backend.status());
     if let Ok(exe_path) = std::env::current_exe() {
         state.set_exe_path_display(exe_path.to_string_lossy().into_owned());
@@ -765,6 +866,7 @@ fn run_tui_loop_on_terminal(
 
         // 4. Redraw ONLY when state, size, or active timer changed (docs/session-plan.md 2.2).
         if dirty {
+            state.hit_map_mut().clear();
             if let Err(err) = live
                 .terminal_mut()
                 .draw(|frame| render_tui(frame, &mut state, &renderer))
@@ -773,9 +875,13 @@ fn run_tui_loop_on_terminal(
                 break;
             }
             dirty = false;
+            if let Err(err) = live.set_mouse_capture(state.wants_mouse_capture()) {
+                loop_err = Some(err);
+                break;
+            }
         }
 
-        // 5. Wait for keyboard/resize events up to IDLE_POLL_INTERVAL (or earlier deadline).
+        // 5. Wait for keyboard/mouse/resize events up to IDLE_POLL_INTERVAL (or earlier deadline).
         let earliest = match (state.next_timer_deadline(), tick_scheduler.next_deadline()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
@@ -799,45 +905,30 @@ fn run_tui_loop_on_terminal(
                             if changed {
                                 dirty = true;
                             }
-                            match action {
-                                TuiAction::None => {}
-                                TuiAction::CopyToClipboard(text) => {
-                                    let _ = copy_text_to_clipboard(&text);
-                                }
-                                TuiAction::Command(cmd) => {
-                                    if cmd == UiCommand::Quit {
-                                        should_quit = true;
-                                    }
-                                    on_command(cmd);
-                                }
-                                TuiAction::Session(cmd) => {
-                                    let updates = backend.handle(cmd);
-                                    if state.apply_session_updates(updates) {
-                                        dirty = true;
-                                    }
-                                }
-                                TuiAction::Sessions(cmds) => {
-                                    for cmd in cmds {
-                                        let updates = backend.handle(cmd);
-                                        if state.apply_session_updates(updates) {
-                                            dirty = true;
-                                        }
-                                    }
-                                }
-                                TuiAction::CommandAndSession(cmd, session_cmd) => {
-                                    if cmd == UiCommand::Quit {
-                                        should_quit = true;
-                                    }
-                                    on_command(cmd);
-                                    let updates = backend.handle(session_cmd);
-                                    if state.apply_session_updates(updates) {
-                                        dirty = true;
-                                    }
-                                }
-                                TuiAction::Settings(cmd) => {
-                                    settings_backend.send(cmd);
-                                }
+                            apply_tui_action(
+                                action,
+                                &mut state,
+                                backend.as_mut(),
+                                settings_backend.as_mut(),
+                                &on_command,
+                                &mut dirty,
+                                &mut should_quit,
+                            );
+                        }
+                        Ok(Event::Mouse(mouse)) => {
+                            let (changed, action) = state.handle_mouse(mouse, Instant::now());
+                            if changed {
+                                dirty = true;
                             }
+                            apply_tui_action(
+                                action,
+                                &mut state,
+                                backend.as_mut(),
+                                settings_backend.as_mut(),
+                                &on_command,
+                                &mut dirty,
+                                &mut should_quit,
+                            );
                         }
                         Ok(Event::Paste(text)) => {
                             if state.handle_paste(&text) {
@@ -950,7 +1041,9 @@ pub fn run_tui_app(
     let mut first_run = SystemFirstRunCaptions;
     let availability = first_run.availability();
     let has_key = settings_controller.status().key.is_some();
+    let initial_mouse = load_tui_config(data_dir).config.mouse;
     let mut onboarding = OnboardingState::new(availability, has_key, launch.theme, Instant::now());
+    onboarding.set_mouse_enabled(initial_mouse);
 
     let mut effective_mode_override = launch.mode_override;
     let live_terminal = if onboarding.needs_ui() {
@@ -1070,6 +1163,8 @@ pub fn run_tui_app(
         on_command,
         Box::new(prepared.controller),
         Box::new(settings_controller),
+        prepared.mouse_enabled,
+        prepared.notes_pane,
     );
 
     if let Ok(mut guard) = cmd_slot.lock() {

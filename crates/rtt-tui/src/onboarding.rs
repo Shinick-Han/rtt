@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::StatefulWidget;
@@ -16,6 +16,7 @@ use rtt_core::ModelPurpose;
 use rtt_session_core::{SettingsCommand, SettingsTask, SettingsUpdate};
 use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 
+use crate::hit::{HitMap, HitTarget, MouseInput, MouseTracker};
 use crate::settings_ui::{
     render_key_input_rows, render_model_picker, KeyInputAction, KeyInputState, ModelPickerAction,
     ModelPickerState, ModelPickerUpdateResult,
@@ -139,6 +140,9 @@ pub struct OnboardingState {
     throbber_state: ThrobberState,
     next_spinner_tick: Option<Instant>,
     next_consent_poll: Option<Instant>,
+    mouse_enabled: bool,
+    hit_map: HitMap,
+    mouse_tracker: MouseTracker,
 }
 
 impl OnboardingState {
@@ -191,6 +195,9 @@ impl OnboardingState {
             throbber_state: ThrobberState::default(),
             next_spinner_tick,
             next_consent_poll,
+            mouse_enabled: true,
+            hit_map: HitMap::new(),
+            mouse_tracker: MouseTracker::new(),
         }
     }
 
@@ -235,6 +242,77 @@ impl OnboardingState {
     /// Returns the mutable spinner state for rendering.
     pub fn throbber_state_mut(&mut self) -> &mut ThrobberState {
         &mut self.throbber_state
+    }
+
+    /// Returns a shared reference to the current frame's [`HitMap`].
+    #[must_use]
+    pub fn hit_map(&self) -> &HitMap {
+        &self.hit_map
+    }
+
+    /// Returns a mutable reference to the current frame's [`HitMap`] for renderers to populate.
+    pub fn hit_map_mut(&mut self) -> &mut HitMap {
+        &mut self.hit_map
+    }
+
+    /// Returns whether mouse input is enabled (`tui.json` `mouse`, M-10).
+    #[must_use]
+    pub fn mouse_enabled(&self) -> bool {
+        self.mouse_enabled
+    }
+
+    /// Sets whether mouse input is enabled (`tui.json` `mouse`, M-10).
+    pub fn set_mouse_enabled(&mut self, enabled: bool) {
+        self.mouse_enabled = enabled;
+        if !enabled {
+            self.hit_map.clear();
+            self.mouse_tracker.reset();
+        }
+    }
+
+    /// Returns `true` when terminal mouse capture should be active (M-9, M-10).
+    ///
+    /// Disabled while on [`OnboardingStep::ApiKey`] so right-click paste works natively,
+    /// when onboarding is done, or when `mouse_enabled` is `false`.
+    #[must_use]
+    pub fn wants_mouse_capture(&self) -> bool {
+        self.mouse_enabled
+            && !matches!(
+                self.step,
+                OnboardingStep::ApiKey(_) | OnboardingStep::Done(_)
+            )
+    }
+
+    /// Handles a raw crossterm [`MouseEvent`] during first-run onboarding (`liveui-plan` 5.2).
+    ///
+    /// M0 dispatches registered hint-bar `Key`/`KeyWith` buttons identically to [`Self::handle_key`];
+    /// model-list row clicking and scrolling are completed by W3 in M1.
+    pub fn handle_mouse(&mut self, ev: MouseEvent, now: Instant) -> (bool, OnboardingAction) {
+        if !self.mouse_enabled {
+            return (false, OnboardingAction::None);
+        }
+        let Some(input) = self.mouse_tracker.classify(ev, &self.hit_map, now) else {
+            return (false, OnboardingAction::None);
+        };
+        match input {
+            MouseInput::Click {
+                target: HitTarget::Key(code),
+                ..
+            }
+            | MouseInput::DoubleClick {
+                target: HitTarget::Key(code),
+                ..
+            } => self.handle_key(KeyEvent::new(code, KeyModifiers::NONE), now),
+            MouseInput::Click {
+                target: HitTarget::KeyWith(code, modifiers),
+                ..
+            }
+            | MouseInput::DoubleClick {
+                target: HitTarget::KeyWith(code, modifiers),
+                ..
+            } => self.handle_key(KeyEvent::new(code, modifiers), now),
+            _ => (false, OnboardingAction::None),
+        }
     }
 
     /// Returns the earliest pending timer deadline (spinner tick or 500ms consent poll).
@@ -586,11 +664,13 @@ pub fn render_onboarding(frame: &mut Frame<'_>, state: &mut OnboardingState) {
 
 /// Buffer-level renderer backing [`render_onboarding`].
 pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf: &mut Buffer) {
+    state.hit_map.clear();
     if area.width <= 2 || area.height == 0 {
         return;
     }
 
     let theme = state.theme();
+    let mouse_enabled = state.mouse_enabled;
     let primary_bold = theme.primary_bold();
     let body = theme.body();
     let muted = theme.muted();
@@ -628,7 +708,11 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
                 x,
                 bottom_y,
                 width,
-                &[("Enter", body), (" Continue", muted)],
+                &[
+                    ("Enter", body, Some(HitTarget::Key(KeyCode::Enter))),
+                    (" Continue", muted, Some(HitTarget::Key(KeyCode::Enter))),
+                ],
+                &mut state.hit_map,
                 buf,
             );
         }
@@ -701,11 +785,17 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
                     bottom_y,
                     width,
                     &[
-                        ("Enter", body),
-                        (" Reopen   ", muted),
-                        ("Esc", body),
-                        (" Skip (record only this run)", muted),
+                        ("Enter", body, Some(HitTarget::Key(KeyCode::Enter))),
+                        (" Reopen", muted, Some(HitTarget::Key(KeyCode::Enter))),
+                        ("   ", muted, None),
+                        ("Esc", body, Some(HitTarget::Key(KeyCode::Esc))),
+                        (
+                            " Skip (record only this run)",
+                            muted,
+                            Some(HitTarget::Key(KeyCode::Esc)),
+                        ),
                     ],
+                    &mut state.hit_map,
                     buf,
                 );
             } else {
@@ -713,7 +803,15 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
                     x,
                     bottom_y,
                     width,
-                    &[("Esc", body), (" Skip (record only this run)", muted)],
+                    &[
+                        ("Esc", body, Some(HitTarget::Key(KeyCode::Esc))),
+                        (
+                            " Skip (record only this run)",
+                            muted,
+                            Some(HitTarget::Key(KeyCode::Esc)),
+                        ),
+                    ],
+                    &mut state.hit_map,
                     buf,
                 );
             }
@@ -755,25 +853,35 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
                 );
             }
 
-            let full_hints: &[(&str, Style)] = &[
-                ("Enter", body),
-                (" OK   ", muted),
-                ("Esc", body),
-                (" Start without key (transcription only)", muted),
+            let full_hints: &[(&str, Style, Option<HitTarget>)] = &[
+                ("Enter", body, Some(HitTarget::Key(KeyCode::Enter))),
+                (" OK", muted, Some(HitTarget::Key(KeyCode::Enter))),
+                ("   ", muted, None),
+                ("Esc", body, Some(HitTarget::Key(KeyCode::Esc))),
+                (
+                    " Start without key (transcription only)",
+                    muted,
+                    Some(HitTarget::Key(KeyCode::Esc)),
+                ),
             ];
-            let compact_hints: &[(&str, Style)] = &[
-                ("Enter", body),
-                (" OK   ", muted),
-                ("Esc", body),
-                (" Skip (transcription only)", muted),
+            let compact_hints: &[(&str, Style, Option<HitTarget>)] = &[
+                ("Enter", body, Some(HitTarget::Key(KeyCode::Enter))),
+                (" OK", muted, Some(HitTarget::Key(KeyCode::Enter))),
+                ("   ", muted, None),
+                ("Esc", body, Some(HitTarget::Key(KeyCode::Esc))),
+                (
+                    " Skip (transcription only)",
+                    muted,
+                    Some(HitTarget::Key(KeyCode::Esc)),
+                ),
             ];
-            let full_w: usize = full_hints.iter().map(|(s, _)| display_width(s)).sum();
+            let full_w: usize = full_hints.iter().map(|(s, _, _)| display_width(s)).sum();
             let chosen_hints = if full_w <= width {
                 full_hints
             } else {
                 compact_hints
             };
-            render_hint_spans(x, bottom_y, width, chosen_hints, buf);
+            render_hint_spans(x, bottom_y, width, chosen_hints, &mut state.hit_map, buf);
         }
         OnboardingStep::ModelSelect(picker) => {
             let mut y = top_y;
@@ -799,23 +907,42 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
                 bottom_y,
                 width,
                 &[
-                    ("↑↓", body),
-                    (" Select   ", muted),
-                    ("Enter", body),
-                    (" Test and select   ", muted),
-                    ("Esc", body),
-                    (" Close", muted),
+                    ("↑", body, Some(HitTarget::Key(KeyCode::Up))),
+                    ("↓", body, Some(HitTarget::Key(KeyCode::Down))),
+                    (" Select   ", muted, None),
+                    ("Enter", body, Some(HitTarget::Key(KeyCode::Enter))),
+                    (
+                        " Test and select",
+                        muted,
+                        Some(HitTarget::Key(KeyCode::Enter)),
+                    ),
+                    ("   ", muted, None),
+                    ("Esc", body, Some(HitTarget::Key(KeyCode::Esc))),
+                    (" Close", muted, Some(HitTarget::Key(KeyCode::Esc))),
                 ],
+                &mut state.hit_map,
                 buf,
             );
         }
         OnboardingStep::Done(_) => {}
     }
+
+    if !mouse_enabled {
+        state.hit_map.clear();
+    }
 }
 
-fn render_hint_spans(x: u16, y: u16, max_width: usize, spans: &[(&str, Style)], buf: &mut Buffer) {
+fn render_hint_spans(
+    x: u16,
+    y: u16,
+    max_width: usize,
+    spans: &[(&str, Style, Option<HitTarget>)],
+    hit_map: &mut HitMap,
+    buf: &mut Buffer,
+) {
     let mut cursor = 0usize;
-    for &(text, style) in spans {
+    let mut active_hit: Option<(u16, u16, HitTarget)> = None;
+    for &(text, style, target) in spans {
         if cursor >= max_width {
             break;
         }
@@ -823,8 +950,24 @@ fn render_hint_spans(x: u16, y: u16, max_width: usize, spans: &[(&str, Style)], 
         let clipped = truncate_to_width(text, rem);
         let w = display_width(&clipped);
         if w > 0 {
-            buf.set_stringn(x.saturating_add(cursor as u16), y, &clipped, w, style);
+            let cell_x = x.saturating_add(cursor as u16);
+            buf.set_stringn(cell_x, y, &clipped, w, style);
+            let w_u16 = w as u16;
+            match (active_hit, target) {
+                (Some((hx, hw, ht)), Some(t)) if ht == t && hx.saturating_add(hw) == cell_x => {
+                    active_hit = Some((hx, hw.saturating_add(w_u16), ht));
+                }
+                (prev, next) => {
+                    if let Some((hx, hw, ht)) = prev {
+                        hit_map.push(Rect::new(hx, y, hw, 1), ht);
+                    }
+                    active_hit = next.map(|t| (cell_x, w_u16, t));
+                }
+            }
             cursor = cursor.saturating_add(w);
         }
+    }
+    if let Some((hx, hw, ht)) = active_hit {
+        hit_map.push(Rect::new(hx, y, hw, 1), ht);
     }
 }
