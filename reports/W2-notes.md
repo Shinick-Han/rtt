@@ -84,3 +84,56 @@
 ### 8. 열린 질문
 
 - 없음. M2 지시 대기 중.
+
+---
+
+## M2 — `main` 병합·NI-2 기대값 수정·README Notes 단락·버전 0.5.0
+
+### 1. 완료 항목 / 미완료 항목
+
+- **완료**:
+  - `git merge main` (`195a2aa`, W1·W2·W3 M1 병합본) fast-forward 병합 완료.
+  - **NI-2 테스트 기대값 수정** (`crates/rtt-notes/tests/notes_tests.rs`만 수정, `crates/rtt-notes/src/exporter.rs` 미수정):
+    - 실제 `bitefoundry-obsidian 0.4.8`의 `notes create`가 선두 YAML frontmatter(`---\n...\n---\n\n`)와 `# <파일용 제목>\n\n`을 `--content` 앞에 추가하는 동작에 맞춰 `extract_obsidian_heading_and_body` 헬퍼로 교체.
+    - 선두 YAML frontmatter(있으면) 제거 → 정확히 한 줄의 `# <filename_safe_title>` + 이어지는 빈 줄 1개 확인 → 제목이 `filename_safe_title(title)`과 일치하는지 단언 → 남은 본문이 로컬 `.md` 본문(`strip_local_title(&local_md)`)과 정확히 일치하는지 단언.
+    - `vaults list --json` 전후 비교(레지스트리 불변 검사)는 본문 단언보다 먼저 실행되도록 유지.
+    - `extract_obsidian_heading_and_body` 단위 테스트(`nt7_extract_obsidian_heading_and_body_handles_frontmatter_and_single_heading`) 1건 추가(프로브 출력, tags+CRLF, frontmatter 없음, 빈 줄 누락 거부, 중복 제목/여분 빈 줄 거부).
+  - **README Notes 단락** (`README.md`, 영어 전용·한글 없음·개인 정보 없음):
+    - `## Notes` 절 추가: 라이브 키노트·`F8` 요약·`Ctrl+L` 자동 요약 및 `Settings -> Notes` 동작, 로컬 저장 위치(`%LOCALAPPDATA%\RTT\notes\`, 자동 삭제 없음), Obsidian/Notion 연결용 전역 설치(`npm i -g @bitefoundry/obsidian`, `npm i -g @bitefoundry/notion`) 및 `notion login`, Notion 선택 시 생성 노트가 Notion 서버에 저장된다는 안내, `config.json` 키 6개(`notes_enabled`, `notes_model`, `notes_extra`, `notes_interval_s`, `notes_auto_summary`, `notes_export`) 표.
+    - 상단 한 줄 소개, `## Key bindings`(`Tab`에 `Notes` 탭, `F8` 요약), `## Data locations`(`notes\`)도 Notes 기능에 맞게 갱신.
+  - **버전 0.5.0**: 루트 `Cargo.toml` `[workspace.package].version = "0.5.0"` 변경 후 `node scripts/sync-version.mjs` 실행으로 `package.json`을 `0.5.0`으로 동기화(`Cargo.lock`의 워크스페이스 13개 크레이트 버전도 `0.4.1 -> 0.5.0` 갱신, 새 외부 의존성 없음). `npm publish`/`login`/`access` 미실행.
+- **미완료 / 미검증**:
+  - **미검증**: `#[ignore]` 테스트 NI-2(`ni2_real_obsidian_temp_vault_create_append_and_registry_invariant`) 및 NI-1은 지시서에 따라 직접 실행하지 않음(오케스트레이터 실행 대상).
+
+### 2. 바꾼 파일
+
+- `crates/rtt-notes/tests/notes_tests.rs` (수정: NI-2 기대값을 `extract_obsidian_heading_and_body` 기반으로 변경, `filename_safe_title` 제목 단언 추가, 파서 단위 테스트 1건 추가)
+- `README.md` (수정: `## Notes` 절과 `config.json` 키 표 추가, `Tab`/`F8` 및 `notes\` 데이터 위치 반영)
+- `Cargo.toml` (수정: `[workspace.package].version` `0.4.1` → `0.5.0`)
+- `package.json` (수정: `node scripts/sync-version.mjs`로 `0.4.1` → `0.5.0` 동기화)
+- `Cargo.lock` (수정: 워크스페이스 13개 크레이트 버전 `0.4.1` → `0.5.0` 갱신, 외부 의존성 변경 없음)
+- `reports/W2-notes.md` (수정: M2 절 추가)
+
+### 3. 새 `pub` 항목
+
+- 없음 (`exporter.rs` 및 모든 `src/` 파일 미수정).
+
+### 4. 테스트 결과 및 검증
+
+- 빌드 출력 경로: `C:\Users\user\source\RTT\.worktrees\w2\target`
+- `pwsh -NoProfile -File scripts/check.ps1`: **ALL CHECKS PASSED** (종료 코드 0)
+  - `cargo fmt --check`: 통과
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 통과(경고 0)
+  - `cargo test --workspace`: **503 passed, 0 failed, 15 ignored** (`main` `195a2aa`의 502에서 새 단위 테스트 1건 추가; `rtt-notes` 14 passed, 0 failed, 1 ignored)
+  - `node scripts/sync-version.mjs --check`: `[sync-version] package.json version is 0.5.0`
+  - `node scripts/check-hangul.mjs`: `[check-hangul] no Hangul in 113 files`
+- `git diff main -- crates/rtt-llm/prompts/translate_system.txt crates/rtt-llm/prompts/reply_system.txt`: 비어 있음.
+- `git diff main -- crates/rtt-notes/src/exporter.rs`: 비어 있음.
+
+### 5. 계획과 다르게 한 것
+
+- 없음.
+
+### 6. 열린 질문
+
+- 없음. 오케스트레이터의 NI-2 검증 및 최종 병합 대기 중.
