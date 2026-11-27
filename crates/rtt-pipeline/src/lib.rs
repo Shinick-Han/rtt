@@ -8,6 +8,7 @@
 
 pub mod cost;
 pub mod engine;
+pub mod notes;
 pub mod runtime;
 pub mod speaker;
 
@@ -16,6 +17,12 @@ pub use engine::{
     PipelineAction, PipelineEngine, PipelineInput, TranslateKind, TranslationSwitch,
     DEFAULT_HISTORY_LOAD_LIMIT, DEFAULT_MAX_RETAINED_SENTENCES, MISSING_KEY_NOTICE,
     MISSING_KEY_REPLY_MESSAGE, NO_CAPTIONS_MESSAGE,
+};
+pub use notes::{
+    format_note_id_and_title, format_notes_error, format_notes_update_error_notice,
+    format_summary_saved_notice, AUTO_SUMMARY_MIN_LINES, KEYNOTE_EXISTING_LIMIT,
+    KEYNOTE_FAILURE_NOTICE_THRESHOLD, KEYNOTE_FAST_NEW_LINES, KEYNOTE_MIN_NEW_LINES,
+    MAX_NOTES_ERROR_CHARS, NO_CAPTIONS_TO_SUMMARIZE_MESSAGE,
 };
 pub use runtime::{
     spawn_pipeline, spawn_pipeline_gated, spawn_pipeline_with_prices, spawn_pipeline_with_speaker,

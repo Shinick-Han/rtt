@@ -31,6 +31,8 @@ pub enum WorkerKind {
     TranslatePartial,
     /// Dedicated reply-suggestion lane separate from translation (R5).
     Reply,
+    /// Dedicated live keynotes and summary lane separate from translation and replies (N-E3).
+    Notes,
 }
 
 /// Injectable task execution strategy for running blocking LLM calls off the pipeline thread.
@@ -42,31 +44,34 @@ pub trait WorkerSpawner: Send + Sync {
 type WorkerTask = Box<dyn FnOnce() + Send + 'static>;
 type WorkerSlot = Mutex<Option<Sender<WorkerTask>>>;
 
-/// Production [`WorkerSpawner`] backed by 3 dedicated OS threads (closed, partial, reply).
+/// Production [`WorkerSpawner`] backed by 4 dedicated OS threads (closed, partial, reply, notes).
 ///
 /// Keeping one dedicated thread per lane preserves HTTP keep-alive connections inside `rtt-llm`
-/// while ensuring partial translation, closed translation, and reply generation never block one
-/// another (R5).
+/// while ensuring partial translation, closed translation, reply generation, and notes never
+/// block one another (R5, N-E3).
 pub struct ThreadSpawner {
     closed_tx: WorkerSlot,
     partial_tx: WorkerSlot,
     reply_tx: WorkerSlot,
+    notes_tx: WorkerSlot,
     handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl ThreadSpawner {
-    /// Spawns the three dedicated worker threads.
+    /// Spawns the four dedicated worker threads.
     #[must_use]
     pub fn new() -> Self {
         let (closed_tx, closed_rx) = mpsc::channel::<WorkerTask>();
         let (partial_tx, partial_rx) = mpsc::channel::<WorkerTask>();
         let (reply_tx, reply_rx) = mpsc::channel::<WorkerTask>();
+        let (notes_tx, notes_rx) = mpsc::channel::<WorkerTask>();
 
-        let mut handles = Vec::with_capacity(3);
+        let mut handles = Vec::with_capacity(4);
         for (name, rx) in [
             ("rtt-translate-closed", closed_rx),
             ("rtt-translate-partial", partial_rx),
             ("rtt-reply", reply_rx),
+            ("rtt-notes", notes_rx),
         ] {
             match thread::Builder::new()
                 .name(name.to_string())
@@ -84,6 +89,7 @@ impl ThreadSpawner {
             closed_tx: Mutex::new(Some(closed_tx)),
             partial_tx: Mutex::new(Some(partial_tx)),
             reply_tx: Mutex::new(Some(reply_tx)),
+            notes_tx: Mutex::new(Some(notes_tx)),
             handles: Mutex::new(handles),
         }
     }
@@ -97,6 +103,9 @@ impl ThreadSpawner {
             guard.take();
         }
         if let Ok(mut guard) = self.reply_tx.lock() {
+            guard.take();
+        }
+        if let Ok(mut guard) = self.notes_tx.lock() {
             guard.take();
         }
         if let Ok(mut guard) = self.handles.lock() {
@@ -119,6 +128,7 @@ impl WorkerSpawner for ThreadSpawner {
             WorkerKind::TranslateClosed => &self.closed_tx,
             WorkerKind::TranslatePartial => &self.partial_tx,
             WorkerKind::Reply => &self.reply_tx,
+            WorkerKind::Notes => &self.notes_tx,
         };
         if let Ok(guard) = slot.lock() {
             if let Some(ref tx) = *guard {
@@ -438,7 +448,7 @@ pub fn spawn_pipeline_with_prices(
     let loop_spawner: Arc<dyn WorkerSpawner> = Arc::clone(&spawner) as Arc<dyn WorkerSpawner>;
     let translator = Arc::clone(&deps.translator);
     let reply_suggester = Arc::clone(&deps.reply_suggester);
-    let _note_taker = Arc::clone(&deps.note_taker);
+    let note_taker = Arc::clone(&deps.note_taker);
 
     let mut engine = PipelineEngine::new(
         deps.config,
@@ -480,6 +490,7 @@ pub fn spawn_pipeline_with_prices(
                         &loop_tx,
                         &translator,
                         &reply_suggester,
+                        &note_taker,
                         loop_spawner.as_ref(),
                     ) {
                         should_stop = true;
@@ -507,7 +518,7 @@ pub struct PipelineDriver<S: WorkerSpawner> {
     engine: PipelineEngine,
     translator: Arc<dyn Translator>,
     reply_suggester: Arc<dyn ReplySuggester>,
-    _note_taker: Arc<dyn NoteTaker>,
+    note_taker: Arc<dyn NoteTaker>,
     spawner: Arc<S>,
     tx: Sender<PipelineInput>,
     rx: mpsc::Receiver<PipelineInput>,
@@ -585,7 +596,7 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
             engine,
             translator: deps.translator,
             reply_suggester: deps.reply_suggester,
-            _note_taker: deps.note_taker,
+            note_taker: deps.note_taker,
             spawner,
             tx,
             rx,
@@ -653,6 +664,7 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
                 &self.tx,
                 &self.translator,
                 &self.reply_suggester,
+                &self.note_taker,
                 self.spawner.as_ref(),
             ) {
                 self.shutdown_requested = true;
@@ -666,6 +678,7 @@ fn dispatch_action(
     tx: &Sender<PipelineInput>,
     translator: &Arc<dyn Translator>,
     reply_suggester: &Arc<dyn ReplySuggester>,
+    note_taker: &Arc<dyn NoteTaker>,
     spawner: &dyn WorkerSpawner,
 ) -> bool {
     match action {
@@ -721,6 +734,65 @@ fn dispatch_action(
                     };
                     let outcome = reply_suggester.suggest(&request, &mut on_delta, &cancel);
                     let _ = tx.send(PipelineInput::ReplyResult { job_id, outcome });
+                }),
+            );
+            false
+        }
+        PipelineAction::StartKeynotes {
+            job_id,
+            note_id,
+            batch_end_seq,
+            last_line_at,
+            request,
+            cancel,
+        } => {
+            let note_taker = Arc::clone(note_taker);
+            let tx = tx.clone();
+            spawner.spawn(
+                WorkerKind::Notes,
+                Box::new(move || {
+                    let outcome = note_taker.keynotes(&request, &cancel);
+                    let _ = tx.send(PipelineInput::KeynotesResult {
+                        job_id,
+                        note_id,
+                        batch_end_seq,
+                        last_line_at,
+                        outcome,
+                    });
+                }),
+            );
+            false
+        }
+        PipelineAction::StartSummary {
+            job_id,
+            note_id,
+            auto,
+            title,
+            request,
+            cancel,
+        } => {
+            let note_taker = Arc::clone(note_taker);
+            let tx = tx.clone();
+            spawner.spawn(
+                WorkerKind::Notes,
+                Box::new(move || {
+                    let delta_tx = tx.clone();
+                    let delta_note_id = note_id.clone();
+                    let mut on_delta = |full_text: &str| {
+                        let _ = delta_tx.send(PipelineInput::SummaryDelta {
+                            job_id,
+                            note_id: delta_note_id.clone(),
+                            text: full_text.to_string(),
+                        });
+                    };
+                    let outcome = note_taker.summarize(&request, &mut on_delta, &cancel);
+                    let _ = tx.send(PipelineInput::SummaryResult {
+                        job_id,
+                        note_id,
+                        auto,
+                        title,
+                        outcome,
+                    });
                 }),
             );
             false

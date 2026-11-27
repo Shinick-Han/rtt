@@ -141,13 +141,15 @@ mod tests {
         let key = ApiKey::new("sk-test-placeholder").expect("key");
         let client = OpenAiClient::new(&Config::default(), KeySource::Static(key));
         let wired = LlmSwitch::new(Some(client));
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
         assert_eq!(
-            wired.keynotes(&kn_req, &cancel),
-            Err(LlmError::BadResponse("notes not implemented".into()))
+            wired.keynotes(&kn_req, &cancelled),
+            Err(LlmError::Cancelled)
         );
         assert_eq!(
-            wired.summarize(&sum_req, &mut |_| {}, &cancel),
-            Err(LlmError::BadResponse("notes not implemented".into()))
+            wired.summarize(&sum_req, &mut |_| {}, &cancelled),
+            Err(LlmError::Cancelled)
         );
     }
 }

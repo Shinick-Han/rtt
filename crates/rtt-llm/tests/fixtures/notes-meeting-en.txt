@@ -1,0 +1,80 @@
+Alex: Alright everyone, thanks for hopping on the Cedar Checkout v2 weekly sync.
+Alex: Let us keep this tight because we have three topics: latency numbers, the April rollout date, and support handoff.
+Priya: Sure, I can start with the staging benchmarks from yesterday afternoon.
+Priya: With the new connection pool, median checkout latency dropped from 410 milliseconds down to 185 milliseconds.
+Priya: The ninety-ninth percentile is sitting at 520 milliseconds under 1,200 requests per second.
+David: Wait, our target for launch was under 450 milliseconds at p99, right?
+Priya: Yes, 450 milliseconds at p99 was the original bar, so we are still 70 milliseconds above target.
+Priya: Most of the tail latency comes from the tax lookup service timing out and retrying after 250 milliseconds.
+Alex: Can we lower the tax lookup timeout or cache common ZIP codes?
+Priya: Caching the top 5,000 postal codes should cover roughly 78 percent of traffic and cut p99 below 380 milliseconds.
+David: How much Redis memory does 5,000 postal codes take?
+Priya: Under 12 megabytes total, with a 24 hour TTL so rate updates stay fresh.
+Hannah: Legal needs to confirm whether caching tax rates for 24 hours is fine in California and Texas.
+Alex: Good catch. Hannah, can you check with legal by Wednesday at 3 PM?
+Hannah: Yes, I will send Maya in legal a summary right after this call and post her answer in the channel.
+Alex: Great. Let us also talk about the payment retry queue bug from last Friday.
+David: We traced that to duplicate idempotency keys when a user clicked Pay twice within 300 milliseconds.
+David: We added a unique constraint on checkout_attempt_id and ran 50,000 synthetic double-click tests with zero duplicate charges.
+Priya: Did that migration finish cleanly on the replica database too?
+David: Yes, zero lock contention, and it took 1.4 seconds on a 18 million row table.
+Alex: Nice work. Now let us look at the budget for the load testing environment.
+Hannah: Finance approved 4,500 dollars per month for the staging cluster, up from 3,200 dollars in Q1.
+Hannah: However, they asked us to shut down the extra load generators overnight so we do not burn through the cap early.
+David: I can wire up a scheduled teardown at 8 PM Pacific and spin it back up at 7 AM.
+David: That should keep actual monthly spend around 2,900 dollars, leaving plenty of headroom.
+Alex: Let us decide on that: we will automate the 8 PM to 7 AM staging shutdown starting this Thursday.
+David: Put me down as owner for the teardown script; I will open the PR tomorrow morning.
+Priya: One more metric from yesterday: card decline fallback success rose from 61 percent to 74 percent after switching error codes.
+Hannah: Support noticed fewer tickets in the beta cohort too, down from 42 tickets per week to 19.
+Alex: That is a huge drop. Speaking of beta, how many merchants are currently on v2?
+Hannah: We have 35 merchants live right now, processing about 84,000 dollars in daily volume.
+Hannah: Twelve of those merchants are using Apple Pay, and the rest are standard card plus bank transfer.
+Alex: Are we comfortable expanding to 150 merchants on April 14?
+Priya: Only if the tax cache lands and p99 stays under 450 milliseconds for 48 consecutive hours.
+David: Agreed. I also want the new receipt webhook retries tested before we onboard the larger European merchants.
+Hannah: Speaking of Europe, do we support Polish zloty and Swedish krona in v2 at launch?
+David: Swedish krona is already enabled and verified, but Polish zloty still needs rounding tests for zero-decimal edge cases.
+Alex: Let us decide not to block the April 14 wave on Polish zloty; we can include those 6 merchants in the April 28 wave instead.
+Hannah: Works for me. I will notify the account managers for those 6 merchants by Friday.
+Priya: What about the legacy v1 deprecation banner? Are we showing it on May 1?
+Alex: That is still an open question. Product marketing has not confirmed whether May 1 or May 15 aligns with the billing newsletter.
+Hannah: I will check with Jordan in product marketing and bring a date to next Tuesday's meeting.
+David: Let us also check on the mobile SDK version requirement.
+David: Merchants running iOS SDK 3.4 or older will fail the new 3DS challenge flow unless they upgrade to 3.6.
+Priya: How many active merchants are still below 3.6?
+Hannah: Just 9 merchants, and 4 of them already scheduled upgrades for next week.
+Alex: Let us send automated upgrade reminders to the remaining 5 merchants this Friday.
+Hannah: I will draft the reminder email and share it with David for a quick technical review tomorrow.
+Priya: Quick question on observability: are we keeping the 15-second metric scrape interval or dropping to 5 seconds during launch week?
+David: Five seconds during launch week gives us much cleaner spikes, and Prometheus storage can handle 7 days at that resolution.
+Alex: Decision made: switch Prometheus scrape interval to 5 seconds for launch week, April 14 through April 21.
+Priya: I will update the Helm values file and test it in staging on Monday.
+Hannah: Should we also staff an extra on-call engineer for the first 48 hours after April 14?
+Alex: Yes, let us have primary and secondary on-call paired from April 14 at 9 AM through April 16 at 9 AM.
+David: I can take primary for day one, and Priya can cover primary on day two if that works.
+Priya: Works for me, I will swap my Thursday shift so there is no overlap.
+Alex: What about the customer-facing status page? Does v2 get its own component?
+Hannah: Still undecided; operations is debating whether to list Checkout v2 separately or keep a single Checkout component.
+Alex: Let us keep that as an open question for operations to settle before April 10.
+David: One minor thing: the sandbox API key rotation tool still uses the old endpoint path and throws a 404.
+Priya: Good catch, is that blocking external developers right now?
+David: Only new sandbox signups; existing keys keep working. It is a two-hour fix.
+Alex: David, can you fold that fix into this sprint before Friday?
+David: Sure, I will file a ticket today and ship it by Thursday afternoon.
+Hannah: Let us double-check our rollback criteria for April 14.
+Priya: If checkout error rate exceeds 0.5 percent for 5 consecutive minutes, or p99 exceeds 900 milliseconds for 10 minutes, we flip traffic back to v1.
+Alex: Does the feature flag roll back in under 60 seconds?
+Priya: Yes, we verified a 22-second full rollback during last week's game day.
+Alex: Awesome. Let us lock those exact rollback thresholds in the launch runbook.
+Priya: I will update the runbook with the 0.5 percent and 900 millisecond triggers by Wednesday.
+Hannah: Last check from me: do we need translated checkout error strings in Japanese and Korean before April 28?
+Alex: Yes, we have 14 APAC merchants joining on April 28, so Japanese and Korean strings must be reviewed by April 21.
+Hannah: I will hand the string table to localization this Thursday so we get them back by April 18.
+David: Remember to include the 6 new bank transfer timeout messages we added last week.
+Hannah: Noted, I will export the latest JSON catalog so nothing gets missed.
+Alex: Alright, let us quickly recap our key dates: legal answer on tax caching Wednesday, staging teardown Thursday, April 14 launch to 150 merchants, April 28 wave two with APAC and Polish zloty.
+Priya: Sounds accurate. I will start on the postal code cache right after this call.
+David: Same here, kicking off the teardown script and sandbox 404 fix.
+Hannah: I will follow up with legal, product marketing, and the 6 account managers.
+Alex: Thanks everyone, great progress this week. See you Tuesday.

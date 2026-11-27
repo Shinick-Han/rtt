@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rtt_core::{
-    CancelToken, Config, KeynoteOutput, KeynoteRequest, LlmError, NoteTaker, ReplyOutput,
-    ReplyRequest, ReplySuggester, SummaryOutput, SummaryRequest, TranslateOutput, TranslateRequest,
-    Translator, Usage,
+    CancelToken, Config, KeynoteOutput, KeynoteRequest, LlmError, NoteLine, NoteTaker, ReplyOutput,
+    ReplyRequest, ReplySuggester, Speaker, SummaryOutput, SummaryRequest, TranslateOutput,
+    TranslateRequest, Translator, Usage,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -17,8 +17,12 @@ use ureq::http::Response;
 use ureq::{Agent, Body};
 
 use crate::key::{sanitize_message, ApiKey, KeySource};
-use crate::parse::{clean_translation, parse_reply, TRANSLATE_MARKER};
-use crate::prompts::{reply_system_prompt, translate_system_prompt};
+use crate::parse::{
+    clean_translation, parse_keynotes, parse_reply, parse_summary, TRANSLATE_MARKER,
+};
+use crate::prompts::{
+    keynotes_system_prompt, reply_system_prompt, summary_system_prompt, translate_system_prompt,
+};
 use crate::transport::{build_agent, is_cancelled_io_error, is_cancelled_ureq_error, ActiveCalls};
 
 /// Default TCP/TLS connection timeout (implementation plan section 7.2).
@@ -27,10 +31,14 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_TRANSLATE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default total timeout for streaming reply requests (implementation plan section 7.2).
 pub const DEFAULT_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default total timeout for non-streaming live keynotes requests (`notes-plan` N-L4).
+pub const DEFAULT_KEYNOTES_TIMEOUT: Duration = Duration::from_secs(45);
+/// Default total timeout for streaming summary requests (`notes-plan` N-L4).
+pub const DEFAULT_SUMMARY_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Maximum error response body bytes read before sanitization and truncation.
 const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
-/// Maximum translation response body bytes read.
+/// Maximum translation/keynotes response body bytes read.
 const MAX_TRANSLATE_BODY_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum character length of [`LlmError::Api::message`] (section 6.3).
 const MAX_API_ERROR_CHARS: usize = 300;
@@ -44,6 +52,10 @@ pub struct ClientTimeouts {
     pub translate: Duration,
     /// Total end-to-end timeout for a streaming reply suggestion call.
     pub reply: Duration,
+    /// Total end-to-end timeout for a live keynotes call.
+    pub keynotes: Duration,
+    /// Total end-to-end timeout for a streaming summary call.
+    pub summary: Duration,
 }
 
 impl Default for ClientTimeouts {
@@ -52,6 +64,8 @@ impl Default for ClientTimeouts {
             connect: DEFAULT_CONNECT_TIMEOUT,
             translate: DEFAULT_TRANSLATE_TIMEOUT,
             reply: DEFAULT_REPLY_TIMEOUT,
+            keynotes: DEFAULT_KEYNOTES_TIMEOUT,
+            summary: DEFAULT_SUMMARY_TIMEOUT,
         }
     }
 }
@@ -62,6 +76,8 @@ struct ClientInner {
     translate_extra: BTreeMap<String, Value>,
     reply_model: String,
     reply_extra: BTreeMap<String, Value>,
+    notes_model: String,
+    notes_extra: BTreeMap<String, Value>,
     api_key: Option<ApiKey>,
     timeouts: ClientTimeouts,
     active_calls: ActiveCalls,
@@ -85,6 +101,7 @@ impl fmt::Debug for OpenAiClient {
             .field("endpoint", &self.inner.endpoint)
             .field("translate_model", &self.inner.translate_model)
             .field("reply_model", &self.inner.reply_model)
+            .field("notes_model", &self.inner.notes_model)
             .field("has_key", &self.inner.api_key.is_some())
             .field("timeouts", &self.inner.timeouts)
             .finish()
@@ -94,9 +111,9 @@ impl fmt::Debug for OpenAiClient {
 impl OpenAiClient {
     /// Creates a new [`OpenAiClient`] from application [`Config`] and a [`KeySource`].
     ///
-    /// Uses default timeouts from implementation plan section 7.2 (5s connect,
-    /// 10s translate, 30s reply). If no key can be resolved, construction succeeds
-    /// and subsequent requests return [`LlmError::MissingKey`].
+    /// Uses default timeouts (5s connect, 10s translate, 30s reply, 45s keynotes, 180s summary).
+    /// If no key can be resolved, construction succeeds and subsequent requests return
+    /// [`LlmError::MissingKey`].
     #[must_use]
     pub fn new(config: &Config, key_source: KeySource) -> Self {
         Self::with_timeouts(config, key_source, ClientTimeouts::default())
@@ -110,6 +127,7 @@ impl OpenAiClient {
         let active_calls = ActiveCalls::default();
         let agent = build_agent(active_calls.clone(), timeouts.connect);
         let api_key = key_source.resolve();
+        let (notes_model, notes_extra) = config.effective_notes_model();
 
         Self {
             inner: Arc::new(ClientInner {
@@ -118,6 +136,8 @@ impl OpenAiClient {
                 translate_extra: config.translate_extra.clone(),
                 reply_model: config.reply_model.clone(),
                 reply_extra: config.reply_extra.clone(),
+                notes_model: notes_model.to_string(),
+                notes_extra: notes_extra.clone(),
                 api_key,
                 timeouts,
                 active_calls,
@@ -201,6 +221,94 @@ impl OpenAiClient {
         root.insert("stream".to_string(), Value::Bool(true));
         root.insert("stream_options".to_string(), Value::Object(stream_options));
         for (k, v) in &self.inner.reply_extra {
+            if !matches!(
+                k.as_str(),
+                "model" | "messages" | "stream" | "stream_options"
+            ) {
+                root.insert(k.clone(), v.clone());
+            }
+        }
+
+        serde_json::to_vec(&Value::Object(root))
+            .map_err(|e| LlmError::BadResponse(format!("failed to serialize request: {e}")))
+    }
+
+    fn build_keynotes_body(&self, req: &KeynoteRequest) -> Result<Vec<u8>, LlmError> {
+        let system_prompt = keynotes_system_prompt(req.target);
+        let mut user = String::new();
+        if !req.existing.is_empty() {
+            user.push_str("Existing key points (do not repeat):");
+            for point in &req.existing {
+                user.push_str("\n- ");
+                user.push_str(point);
+            }
+            user.push_str("\n\n");
+        }
+        user.push_str("New transcript lines (oldest first):");
+        for line in &req.lines {
+            user.push_str("\n- ");
+            user.push_str(&format_note_line(line));
+        }
+
+        let messages = vec![
+            json_message("system", &system_prompt),
+            json_message("user", &user),
+        ];
+
+        let mut root = Map::new();
+        root.insert(
+            "model".to_string(),
+            Value::String(self.inner.notes_model.clone()),
+        );
+        root.insert("messages".to_string(), Value::Array(messages));
+        for (k, v) in &self.inner.notes_extra {
+            if k != "model" && k != "messages" {
+                root.insert(k.clone(), v.clone());
+            }
+        }
+
+        serde_json::to_vec(&Value::Object(root))
+            .map_err(|e| LlmError::BadResponse(format!("failed to serialize request: {e}")))
+    }
+
+    fn build_summary_body(&self, req: &SummaryRequest) -> Result<Vec<u8>, LlmError> {
+        let system_prompt = summary_system_prompt(req.target);
+        let mut user = format!("Title: {}", req.title);
+        if req.truncated {
+            user.push_str(
+                "\nNote: The transcript was truncated to fit the length limit; earlier lines were omitted and are covered only by the key points below.",
+            );
+        }
+        if !req.keynotes.is_empty() {
+            user.push_str("\n\nKey points so far:");
+            for point in &req.keynotes {
+                user.push_str("\n- ");
+                user.push_str(point);
+            }
+        }
+        user.push_str("\n\nTranscript (oldest first):");
+        for line in &req.lines {
+            user.push_str("\n- ");
+            user.push_str(&format_note_line(line));
+        }
+
+        let messages = vec![
+            json_message("system", &system_prompt),
+            json_message("user", &user),
+        ];
+
+        let mut stream_options = Map::new();
+        stream_options.insert("include_usage".to_string(), Value::Bool(true));
+
+        let mut root = Map::new();
+        root.insert(
+            "model".to_string(),
+            Value::String(self.inner.notes_model.clone()),
+        );
+        root.insert("messages".to_string(), Value::Array(messages));
+        root.insert("stream".to_string(), Value::Bool(true));
+        root.insert("stream_options".to_string(), Value::Object(stream_options));
+        for (k, v) in &self.inner.notes_extra {
             if !matches!(
                 k.as_str(),
                 "model" | "messages" | "stream" | "stream_options"
@@ -499,19 +607,187 @@ impl ReplySuggester for OpenAiClient {
 impl NoteTaker for OpenAiClient {
     fn keynotes(
         &self,
-        _req: &KeynoteRequest,
-        _cancel: &CancelToken,
+        req: &KeynoteRequest,
+        cancel: &CancelToken,
     ) -> Result<KeynoteOutput, LlmError> {
-        Err(LlmError::BadResponse("notes not implemented".into()))
+        let api_key = self.require_key()?;
+        if cancel.is_cancelled() {
+            return Err(LlmError::Cancelled);
+        }
+
+        let started = Instant::now();
+        let body_bytes = self.build_keynotes_body(req)?;
+        let _guard = self.inner.active_calls.register(cancel.clone());
+
+        let mut resp =
+            self.post_json(&body_bytes, self.inner.timeouts.keynotes, api_key, cancel)?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(self.handle_non_success(resp, api_key, cancel));
+        }
+
+        let raw_body = resp
+            .body_mut()
+            .with_config()
+            .limit(MAX_TRANSLATE_BODY_BYTES)
+            .read_to_string()
+            .map_err(|e| map_ureq_error(e, Some(api_key), cancel))?;
+
+        if cancel.is_cancelled() {
+            return Err(LlmError::Cancelled);
+        }
+
+        let parsed: ChatCompletionResponse = serde_json::from_str(&raw_body).map_err(|e| {
+            let msg = sanitize_message(
+                &format!("invalid keynotes JSON: {e}"),
+                Some(api_key),
+                Some(MAX_API_ERROR_CHARS),
+            );
+            log::warn!("keynotes failed to parse JSON response");
+            LlmError::BadResponse(msg)
+        })?;
+
+        let content = parsed
+            .choices
+            .first()
+            .and_then(|c| c.message.as_ref())
+            .and_then(|m| m.content.as_deref())
+            .ok_or_else(|| {
+                log::warn!("keynotes missing choices[0].message.content");
+                LlmError::BadResponse("missing choices[0].message.content".to_string())
+            })?;
+
+        let items = parse_keynotes(content);
+        let usage = build_usage(&self.inner.notes_model, parsed.usage);
+        let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+
+        // N-L6 / C-SEC-4: log metadata only, never transcript text, note text, or key.
+        log::debug!(
+            "keynotes model={} existing={} lines={} items={} latency_ms={} tokens={}/{}",
+            usage.model,
+            req.existing.len(),
+            req.lines.len(),
+            items.len(),
+            latency_ms,
+            usage.input_tokens,
+            usage.output_tokens
+        );
+
+        Ok(KeynoteOutput { items, usage })
     }
 
     fn summarize(
         &self,
-        _req: &SummaryRequest,
-        _on_delta: &mut dyn FnMut(&str),
-        _cancel: &CancelToken,
+        req: &SummaryRequest,
+        on_delta: &mut dyn FnMut(&str),
+        cancel: &CancelToken,
     ) -> Result<SummaryOutput, LlmError> {
-        Err(LlmError::BadResponse("notes not implemented".into()))
+        let api_key = self.require_key()?;
+        if cancel.is_cancelled() {
+            return Err(LlmError::Cancelled);
+        }
+
+        let started = Instant::now();
+        let body_bytes = self.build_summary_body(req)?;
+        let _guard = self.inner.active_calls.register(cancel.clone());
+
+        let resp = self.post_json(&body_bytes, self.inner.timeouts.summary, api_key, cancel)?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(self.handle_non_success(resp, api_key, cancel));
+        }
+
+        let reader = resp.into_body().into_reader();
+        let mut buf_reader = BufReader::new(reader);
+        let mut raw_line = Vec::new();
+        let mut accumulated = String::new();
+        let mut last_usage: Option<ApiUsage> = None;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(LlmError::Cancelled);
+            }
+
+            raw_line.clear();
+            let bytes_read = buf_reader
+                .read_until(b'\n', &mut raw_line)
+                .map_err(|e| map_io_error(e, Some(api_key), cancel))?;
+
+            if bytes_read == 0 {
+                break;
+            }
+
+            if cancel.is_cancelled() {
+                return Err(LlmError::Cancelled);
+            }
+
+            let line = String::from_utf8_lossy(&raw_line);
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+
+            let Some(rest) = trimmed.strip_prefix("data:") else {
+                continue;
+            };
+            let payload = rest.strip_prefix(' ').unwrap_or(rest).trim();
+            if payload.is_empty() {
+                continue;
+            }
+            if payload == "[DONE]" {
+                break;
+            }
+
+            let chunk: StreamChunk = serde_json::from_str(payload).map_err(|e| {
+                let msg = sanitize_message(
+                    &format!("invalid SSE chunk JSON: {e}"),
+                    Some(api_key),
+                    Some(MAX_API_ERROR_CHARS),
+                );
+                log::warn!("summary stream failed to parse SSE JSON chunk");
+                LlmError::BadResponse(msg)
+            })?;
+
+            if let Some(chunk_usage) = chunk.usage {
+                last_usage = Some(chunk_usage);
+            }
+
+            if let Some(delta) = chunk
+                .choices
+                .first()
+                .and_then(|c| c.delta.as_ref())
+                .and_then(|d| d.content.as_deref())
+            {
+                if !delta.is_empty() {
+                    accumulated.push_str(delta);
+                    on_delta(&accumulated);
+                }
+            }
+        }
+
+        let markdown = parse_summary(&accumulated)?;
+        let usage = build_usage(&self.inner.notes_model, last_usage);
+        let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+
+        // N-L6 / C-SEC-4: log metadata only, never transcript text, summary text, or key.
+        log::debug!(
+            "summary model={} keynotes={} lines={} truncated={} out_chars={} latency_ms={} tokens={}/{}",
+            usage.model,
+            req.keynotes.len(),
+            req.lines.len(),
+            req.truncated,
+            markdown.chars().count(),
+            latency_ms,
+            usage.input_tokens,
+            usage.output_tokens
+        );
+
+        Ok(SummaryOutput { markdown, usage })
+    }
+}
+
+fn format_note_line(line: &NoteLine) -> String {
+    match line.speaker {
+        Some(Speaker::Me) => format!("Me: {}", line.text),
+        Some(Speaker::Them | Speaker::Unknown) => format!("Them: {}", line.text),
+        None => line.text.clone(),
     }
 }
 

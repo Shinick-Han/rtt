@@ -623,7 +623,7 @@ impl WorkerSpawner for LatencyEventSpawner {
         let delay = match kind {
             WorkerKind::TranslatePartial => self.partial_latency_ms,
             WorkerKind::TranslateClosed => self.closed_latency_ms,
-            WorkerKind::Reply => 100,
+            WorkerKind::Reply | WorkerKind::Notes => 100,
         };
         let finish_at = self.clock.now().as_millis().saturating_add(delay as i64);
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
@@ -881,7 +881,7 @@ fn run_close_settle_sim(partial_on: bool) -> CloseSettleMetrics {
                             ok_partial_tags.push((c.tag.clone(), c.id, c.text.clone(), finish_at));
                         }
                     }
-                    WorkerKind::Reply => {}
+                    WorkerKind::Reply | WorkerKind::Notes => {}
                 }
             }
             driver.drain_inbox();

@@ -17,16 +17,21 @@ mod switch;
 mod transport;
 
 pub use client::{
-    ClientTimeouts, OpenAiClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REPLY_TIMEOUT,
-    DEFAULT_TRANSLATE_TIMEOUT,
+    ClientTimeouts, OpenAiClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEYNOTES_TIMEOUT,
+    DEFAULT_REPLY_TIMEOUT, DEFAULT_SUMMARY_TIMEOUT, DEFAULT_TRANSLATE_TIMEOUT,
 };
 pub use key::{ApiKey, KeySource};
 pub use keystore::{
     resolve_key, KeyStore, KeyStoreError, MemoryKeyStore, ResolvedKey, StoredKey,
     PROVIDER_MISMATCH_NOTICE,
 };
-pub use parse::parse_reply;
-pub use prompts::{reply_system_prompt, translate_system_prompt};
+pub use parse::{
+    parse_keynotes, parse_reply, parse_summary, MAX_KEYNOTE_ITEMS, MAX_KEYNOTE_ITEM_CHARS,
+};
+pub use prompts::{
+    keynotes_system_prompt, reply_system_prompt, summary_system_prompt, translate_system_prompt,
+    KEYNOTES_SYSTEM_TEMPLATE, SUMMARY_SYSTEM_TEMPLATE,
+};
 pub use switch::LlmSwitch;
 
 /// Legacy static translation prompt kept for reference (`prompts/translate_system.txt`).

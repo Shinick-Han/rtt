@@ -2,6 +2,24 @@
 
 use rtt_core::Lang;
 
+/// System prompt template for incremental live key points (`prompts/keynotes_system.txt`, N-L1).
+pub const KEYNOTES_SYSTEM_TEMPLATE: &str = include_str!("../prompts/keynotes_system.txt");
+
+/// System prompt template for one-page Markdown summaries (`prompts/summary_system.txt`, N-L1).
+pub const SUMMARY_SYSTEM_TEMPLATE: &str = include_str!("../prompts/summary_system.txt");
+
+/// Builds the live keynotes system prompt for `target` language (`notes-plan` N-L2).
+#[must_use]
+pub fn keynotes_system_prompt(target: Lang) -> String {
+    KEYNOTES_SYSTEM_TEMPLATE.replace("{target}", target.english_name())
+}
+
+/// Builds the meeting summary system prompt for `target` language (`notes-plan` N-L3).
+#[must_use]
+pub fn summary_system_prompt(target: Lang) -> String {
+    SUMMARY_SYSTEM_TEMPLATE.replace("{target}", target.english_name())
+}
+
 /// Builds the translation system prompt for `(source, target)` (`lang-plan` 4.2 L-1).
 #[must_use]
 pub fn translate_system_prompt(source: Option<Lang>, target: Lang) -> String {
