@@ -180,22 +180,17 @@ fn nt9_tab_order_and_f8_behavior_including_ignored_contexts() {
     let mut sess_backend = FakeSessionBackend::new_demo();
     let _ = st.apply_session_updates(sess_backend.snapshot());
 
-    // N-U1: Exact tab order with and without Playback.
+    // L-1: Exact tab order with and without Playback (Notes merged into Live).
     assert_eq!(
         st.visible_tabs(),
-        &[
-            ActiveTab::Live,
-            ActiveTab::Sessions,
-            ActiveTab::Notes,
-            ActiveTab::Settings,
-        ]
+        &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Settings]
     );
     let top_no_player = render_tui_text(&mut st, 52, 16)
         .lines()
         .next()
         .unwrap_or("")
         .to_string();
-    assert!(top_no_player.contains("Live · Sessions · Notes · Settings"));
+    assert!(top_no_player.contains("Live · Sessions · Settings"));
 
     st.set_player_open(true);
     assert_eq!(
@@ -204,7 +199,6 @@ fn nt9_tab_order_and_f8_behavior_including_ignored_contexts() {
             ActiveTab::Live,
             ActiveTab::Sessions,
             ActiveTab::Player,
-            ActiveTab::Notes,
             ActiveTab::Settings,
         ]
     );
@@ -213,9 +207,9 @@ fn nt9_tab_order_and_f8_behavior_including_ignored_contexts() {
         .next()
         .unwrap_or("")
         .to_string();
-    assert!(top_with_player.contains("Live · Sessions · Playback · Notes · Settings"));
+    assert!(top_with_player.contains("Live · Sessions · Playback · Settings"));
 
-    // N-U4: Live bottom hint line is unchanged.
+    // N-U4 / L-11: Live bottom hint line at 80x24 is unchanged.
     st.set_active_tab(ActiveTab::Live);
     let live_bottom = render_tui_text(&mut st, 80, 24)
         .lines()
@@ -229,18 +223,13 @@ fn nt9_tab_order_and_f8_behavior_including_ignored_contexts() {
     );
     assert!(!live_bottom.contains("F8"));
 
-    // N-U4: F8 sends RequestSummary and moves to Notes from Live, Sessions, Playback, Notes.
-    for tab in [
-        ActiveTab::Live,
-        ActiveTab::Sessions,
-        ActiveTab::Player,
-        ActiveTab::Notes,
-    ] {
+    // L-8 / 5.6: F8 sends RequestSummary and moves to Live from Live, Sessions, Playback.
+    for tab in [ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Player] {
         st.set_active_tab(tab);
         let (changed, action) = st.handle_key(press(KeyCode::F(8)), t0);
         assert_eq!(action, TuiAction::Command(UiCommand::RequestSummary));
-        assert_eq!(st.active_tab(), ActiveTab::Notes);
-        assert_eq!(changed, tab != ActiveTab::Notes);
+        assert_eq!(st.active_tab(), ActiveTab::Live);
+        assert_eq!(changed, tab != ActiveTab::Live);
     }
 
     // N-U4: Ignored on Settings tab (overview + sub-view).
@@ -302,11 +291,10 @@ fn nt9_tab_order_and_f8_behavior_including_ignored_contexts() {
 
 #[test]
 fn nt9_notes_tab_scroll_follow_and_markdown_rendering() {
-    let t0 = Instant::now();
     let mut st = make_base_state(true);
-    st.set_active_tab(ActiveTab::Notes);
+    st.set_active_tab(ActiveTab::Live);
 
-    // Populate many keynotes so viewport at 80x14 overflows and scrolls.
+    // Populate many keynotes so the Live notes pane at 80x24 overflows and scrolls.
     let base_ms = 1_795_703_520_000i64;
     let mut keynotes = Vec::new();
     for i in 1..=20 {
@@ -325,17 +313,17 @@ fn nt9_notes_tab_scroll_follow_and_markdown_rendering() {
     }));
 
     // Initial render follows the bottom (item 20 visible, item 01 scrolled off).
-    let txt_follow = render_tui_text(&mut st, 80, 14);
+    let txt_follow = render_tui_text(&mut st, 80, 24);
     assert!(st.is_notes_following());
     assert!(txt_follow.contains("Key point number 20"));
     assert!(!txt_follow.contains("Key point number 01"));
 
-    // Scroll up with Home -> disengages follow and shows item 01.
-    let (changed, _) = st.handle_key(press(KeyCode::Home), t0);
+    // Scroll up to top -> disengages follow and shows item 01.
+    let changed = st.notes_scroll_home();
     assert!(changed);
     assert!(!st.is_notes_following());
     assert_eq!(st.notes_scroll_top(), 0);
-    let txt_top = render_tui_text(&mut st, 80, 14);
+    let txt_top = render_tui_text(&mut st, 80, 24);
     assert!(txt_top.contains("Key point number 01"));
 
     // New keynote arrives while scrolled up -> keeps scroll_top = 0!
@@ -351,16 +339,16 @@ fn nt9_notes_tab_scroll_follow_and_markdown_rendering() {
         updating: false,
         summary: SummaryState::Idle,
     }));
-    let txt_held = render_tui_text(&mut st, 80, 14);
+    let txt_held = render_tui_text(&mut st, 80, 24);
     assert!(!st.is_notes_following());
     assert_eq!(st.notes_scroll_top(), 0);
     assert!(txt_held.contains("Key point number 01"));
     assert!(!txt_held.contains("Key point number 21"));
 
-    // PageDown / Down / End re-engages follow at bottom.
-    let _ = st.handle_key(press(KeyCode::End), t0);
+    // End re-engages follow at bottom.
+    let _ = st.notes_scroll_end();
     assert!(st.is_notes_following());
-    let txt_end = render_tui_text(&mut st, 80, 14);
+    let txt_end = render_tui_text(&mut st, 80, 24);
     assert!(txt_end.contains("Key point number 21"));
 
     // Summary markdown: heading rendered bold with `#` stripped, bullets kept, failure in danger color.
@@ -375,12 +363,19 @@ fn nt9_notes_tab_scroll_follow_and_markdown_rendering() {
             markdown: sample_summary_markdown(),
         },
     }));
-    let buf_done = render_tui_buffer(&mut st, 80, 24);
+    // Render once at 80x36 (12-row notes pane) to sync scroll metrics, then scroll up 4 rows so
+    // Summary header, bold Overview heading, and Decisions bullet all appear in view together.
+    let _ = render_tui_buffer(&mut st, 80, 36);
+    st.notes_scroll_up(4);
+    let buf_done = render_tui_buffer(&mut st, 80, 36);
     let txt_done = buffer_to_text(&buf_done);
-    assert!(txt_done.contains("Summary · 14:47"));
-    assert!(txt_done.contains("Overview"));
-    assert!(!txt_done.contains("## Overview"));
-    assert!(txt_done.contains("- Move the release deployment"));
+    assert!(txt_done.contains("Summary · 14:47"), "{txt_done}");
+    assert!(txt_done.contains("Overview"), "{txt_done}");
+    assert!(!txt_done.contains("## Overview"), "{txt_done}");
+    assert!(
+        txt_done.contains("- Move the release deployment"),
+        "{txt_done}"
+    );
     let overview_y = (0..buf_done.area.height)
         .find(|&y| find_substr_x(&buf_done, y, "Overview").is_some())
         .expect("Overview heading row");
@@ -400,7 +395,7 @@ fn nt9_notes_tab_scroll_follow_and_markdown_rendering() {
             message: "No captions to summarize yet.".to_string(),
         },
     }));
-    let buf_fail = render_tui_buffer(&mut st, 80, 16);
+    let buf_fail = render_tui_buffer(&mut st, 80, 24);
     let fail_y = (0..buf_fail.area.height)
         .find(|&y| find_substr_x(&buf_fail, y, "No captions to summarize yet.").is_some())
         .expect("failed message row");
@@ -613,41 +608,33 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
         ));
     }
 
-    // 1. Notes — empty, live notes enabled (N-C1)
+    // 1. Notes in Live — empty, live notes enabled (N-C1)
     report.push_str("## 1. Notes — Empty (Live notes On)\n\n");
     for &(w, h) in &sizes {
         let mut st = make_base_state(true);
-        st.set_active_tab(ActiveTab::Notes);
+        st.set_active_tab(ActiveTab::Live);
         let screen = render_tui_text(&mut st, w, h);
         let collapsed = inner_collapsed_text(&screen);
         assert!(collapsed.contains(NOTES_EMPTY_ENABLED_TEXT), "{screen}");
-        assert!(
-            screen.contains("F8 Summary · ↑↓ Scroll · Tab Next tab"),
-            "{screen}"
-        );
         push_capture(&mut report, "Notes — Empty (Live notes On)", w, h, &screen);
     }
 
-    // 2. Notes — empty, live notes disabled (N-C2)
+    // 2. Notes in Live — empty, live notes disabled (N-C2)
     report.push_str("## 2. Notes — Empty (Live notes Off)\n\n");
     for &(w, h) in &sizes {
         let mut st = make_base_state(false);
-        st.set_active_tab(ActiveTab::Notes);
+        st.set_active_tab(ActiveTab::Live);
         let screen = render_tui_text(&mut st, w, h);
         let collapsed = inner_collapsed_text(&screen);
         assert!(collapsed.contains(NOTES_EMPTY_DISABLED_TEXT), "{screen}");
-        assert!(
-            screen.contains("F8 Summary · ↑↓ Scroll · Tab Next tab"),
-            "{screen}"
-        );
         push_capture(&mut report, "Notes — Empty (Live notes Off)", w, h, &screen);
     }
 
-    // 3. Notes — multiple keynotes + Updating… (N-C7, N-C8)
+    // 3. Notes in Live — multiple keynotes + Updating… (N-C7, N-C8)
     report.push_str("## 3. Notes — Keynotes\n\n");
     for &(w, h) in &sizes {
         let mut st = make_base_state(true);
-        st.set_active_tab(ActiveTab::Notes);
+        st.set_active_tab(ActiveTab::Live);
         st.apply_update(UiUpdate::Notes(NotesView {
             id: Some(NoteId("20261127-143000".to_string())),
             title: "RTT 2026-11-27 14:30".to_string(),
@@ -664,17 +651,18 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
         );
         assert!(screen.contains(NOTES_EXPORT_LOCAL_TEXT), "{screen}");
         assert!(screen.contains(NOTES_UPDATING_TEXT), "{screen}");
-        assert!(screen.contains("14:32  "), "{screen}");
-        assert!(screen.contains("14:35  "), "{screen}");
         assert!(screen.contains("14:39  "), "{screen}");
+        if w >= 80 {
+            assert!(screen.contains("14:35  "), "{screen}");
+        }
         push_capture(&mut report, "Notes — Keynotes", w, h, &screen);
     }
 
-    // 4. Notes — summarizing (streaming, N-C8)
+    // 4. Notes in Live — summarizing (streaming, N-C8)
     report.push_str("## 4. Notes — Writing summary\n\n");
     for &(w, h) in &sizes {
         let mut st = make_base_state(true);
-        st.set_active_tab(ActiveTab::Notes);
+        st.set_active_tab(ActiveTab::Live);
         st.apply_update(UiUpdate::Notes(NotesView {
             id: Some(NoteId("20261127-143000".to_string())),
             title: "RTT 2026-11-27 14:30".to_string(),
@@ -686,17 +674,19 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
             },
         }));
         let screen = render_tui_text(&mut st, w, h);
-        assert!(screen.contains(NOTES_WRITING_SUMMARY_TEXT), "{screen}");
-        assert!(screen.contains("Overview"), "{screen}");
+        if w >= 80 {
+            assert!(screen.contains(NOTES_WRITING_SUMMARY_TEXT), "{screen}");
+            assert!(screen.contains("Overview"), "{screen}");
+        }
         assert!(!screen.contains("## Overview"), "{screen}");
         push_capture(&mut report, "Notes — Writing summary", w, h, &screen);
     }
 
-    // 5. Notes — summary done + Saved to Obsidian · Vault (N-C7)
+    // 5. Notes in Live — summary done + Saved to Obsidian · Vault (N-C7)
     report.push_str("## 5. Notes — Summary Done (Saved to Obsidian · Vault)\n\n");
     for &(w, h) in &sizes {
         let mut st = make_base_state(true);
-        st.set_active_tab(ActiveTab::Notes);
+        st.set_active_tab(ActiveTab::Live);
         st.apply_update(UiUpdate::Notes(NotesView {
             id: Some(NoteId("20261127-143000".to_string())),
             title: "RTT 2026-11-27 14:30".to_string(),
@@ -713,7 +703,9 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
         }));
         let screen = render_tui_text(&mut st, w, h);
         assert!(screen.contains("Saved to Obsidian · Vault"), "{screen}");
-        assert!(screen.contains("Action items"), "{screen}");
+        if w >= 80 {
+            assert!(screen.contains("Action items"), "{screen}");
+        }
         push_capture(
             &mut report,
             "Notes — Summary Done (Saved to Obsidian · Vault)",
@@ -723,11 +715,11 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
         );
     }
 
-    // 6. Notes — Export pending (N-C7)
+    // 6. Notes in Live — Export pending (N-C7)
     report.push_str("## 6. Notes — Export pending\n\n");
     for &(w, h) in &sizes {
         let mut st = make_base_state(true);
-        st.set_active_tab(ActiveTab::Notes);
+        st.set_active_tab(ActiveTab::Live);
         st.apply_update(UiUpdate::Notes(NotesView {
             id: Some(NoteId("20261127-143000".to_string())),
             title: "RTT 2026-11-27 14:30".to_string(),

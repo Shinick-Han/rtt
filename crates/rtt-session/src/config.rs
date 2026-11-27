@@ -47,6 +47,12 @@ pub struct TuiConfig {
     /// Preferred translation and reply-gloss language (defaults to Korean).
     #[serde(default = "default_target_language")]
     pub target_language: Lang,
+    /// Mouse input (liveui-plan M-10).
+    #[serde(default = "default_true")]
+    pub mouse: bool,
+    /// Notes pane shown in the Live tab (liveui-plan L-6).
+    #[serde(default = "default_true")]
+    pub notes_pane: bool,
 }
 
 const fn default_record_channels() -> u16 {
@@ -61,6 +67,10 @@ const fn default_target_language() -> Lang {
     Lang::Ko
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 impl Default for TuiConfig {
     fn default() -> Self {
         Self {
@@ -73,6 +83,8 @@ impl Default for TuiConfig {
             speaker: SpeakerParams::default(),
             last_open_dir: None,
             target_language: Lang::Ko,
+            mouse: true,
+            notes_pane: true,
         }
     }
 }
@@ -190,6 +202,8 @@ pub fn parse_tui_config_str(raw: &str) -> TuiConfigLoadResult {
         &mut cfg.target_language,
         &mut notices,
     );
+    parse_bool(obj, "mouse", &mut cfg.mouse, &mut notices);
+    parse_bool(obj, "notes_pane", &mut cfg.notes_pane, &mut notices);
 
     TuiConfigLoadResult {
         config: cfg,
@@ -332,6 +346,17 @@ fn parse_record_channels(
         Some(1) => *target = 1,
         Some(2) => *target = 2,
         _ => push_invalid_field_notice(notices, key),
+    }
+}
+
+fn parse_bool(obj: &Map<String, Value>, key: &str, target: &mut bool, notices: &mut Vec<String>) {
+    let Some(val) = obj.get(key) else {
+        return;
+    };
+    if let Some(b) = val.as_bool() {
+        *target = b;
+    } else {
+        push_invalid_field_notice(notices, key);
     }
 }
 

@@ -2,6 +2,7 @@
 //! narrow frameless fallback (R3b), and role-themed rendering for RTT TUI.
 
 use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
@@ -15,6 +16,7 @@ use rtt_uicommon::format::{FormattedRow, RowStateKind};
 use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 
 use crate::current_renderer::{CurrentSentenceInput, CurrentSentenceRenderer};
+use crate::hit::{HitMap, HitTarget};
 use crate::settings_ui::render_settings_tab_content;
 use crate::state::{
     format_duration_compact, format_elapsed_hms, format_level_meter, format_note_hm,
@@ -57,11 +59,15 @@ pub fn render_tui<R: CurrentSentenceRenderer>(
     state: &mut TuiState,
     current_renderer: &R,
 ) {
+    state.hit_map_mut().clear();
     let area = frame.area();
     if area.width >= MIN_FRAMED_WIDTH && area.height >= MIN_FRAMED_HEIGHT {
         render_framed(frame, state, current_renderer);
     } else {
         render_frameless_live(frame, state, current_renderer);
+    }
+    if !state.mouse_enabled() {
+        state.hit_map_mut().clear();
     }
 }
 
@@ -82,12 +88,15 @@ fn render_framed<R: CurrentSentenceRenderer>(
     let left_x = area.x;
     let right_x = area.x.saturating_add(area.width.saturating_sub(1));
 
-    // 1. Top border with inline tabs (U-1, U-2).
+    // 1. Top border with inline tabs (U-1, U-2, M-6).
+    let visible_tabs = state.visible_tabs();
+    let active_tab = state.active_tab();
     render_top_border_tabs(
         Rect::new(left_x, top_y, area.width, 1),
-        state.visible_tabs(),
-        state.active_tab(),
+        visible_tabs,
+        active_tab,
         theme,
+        state.hit_map_mut(),
         buf,
     );
 
@@ -97,8 +106,7 @@ fn render_framed<R: CurrentSentenceRenderer>(
         buf.set_stringn(right_x, y, "│", 1, rule);
     }
 
-    // 3. Bottom border with right-aligned key hints (U-1, R4-4, U-L3, onboard U-4).
-    let active_tab = state.active_tab();
+    // 3. Bottom border with right-aligned key hints (U-1, R4-4, U-L3, onboard U-4, M-5).
     let mode = state.display_mode();
     let lang_panel_open = state.is_lang_panel_open();
     let reply_open = state.is_reply_open();
@@ -106,6 +114,7 @@ fn render_framed<R: CurrentSentenceRenderer>(
     let rename_active = state.rename_buffer().is_some();
     let explorer_open = state.is_explorer_open();
     let settings_subview_open = state.settings_tab().captures_all_keys();
+    let (throbber_state, hit_map) = state.throbber_and_hit_map_mut();
     render_bottom_border_hints(
         Rect::new(left_x, bottom_border_y, area.width, 1),
         active_tab,
@@ -117,7 +126,8 @@ fn render_framed<R: CurrentSentenceRenderer>(
         explorer_open,
         settings_subview_open,
         theme,
-        state.throbber_state_mut(),
+        throbber_state,
+        hit_map,
         buf,
     );
 
@@ -153,13 +163,59 @@ fn render_framed<R: CurrentSentenceRenderer>(
 
     match active_tab {
         ActiveTab::Live => {
-            render_live_content(
-                Rect::new(content_x, content_y, content_w, content_h),
-                Rect::new(sb_x, content_y, 1, content_h),
-                state,
-                current_renderer,
-                buf,
-            );
+            // LIVEUI M0 (5.6): temporary stacked Notes pane at the bottom of Live using the L-3
+            // height formula (replaced by full L-2..L-10 layout in M1).
+            let notes_h = ((usize::from(content_h) * 35) / 100).clamp(5, 12) as u16;
+            let stacked_needed = notes_h.saturating_add(1);
+            let live_h_with_notes = content_h.saturating_sub(stacked_needed);
+            let show_notes =
+                live_h_with_notes >= 6 && !state.is_lang_panel_open() && !state.is_reply_open();
+            if show_notes {
+                render_live_content(
+                    Rect::new(content_x, content_y, content_w, live_h_with_notes),
+                    Rect::new(sb_x, content_y, 1, live_h_with_notes),
+                    state,
+                    current_renderer,
+                    buf,
+                );
+                let sep_y = content_y.saturating_add(live_h_with_notes);
+                let sep_w = usize::from(area.width.saturating_sub(2));
+                if sep_w > 0 {
+                    buf.set_stringn(
+                        left_x.saturating_add(1),
+                        sep_y,
+                        "─".repeat(sep_w),
+                        sep_w,
+                        rule,
+                    );
+                    let label = " Notes ";
+                    let label_w = display_width(label);
+                    if sep_w >= label_w.saturating_add(2) {
+                        buf.set_stringn(
+                            left_x.saturating_add(2),
+                            sep_y,
+                            label,
+                            label_w,
+                            theme.muted(),
+                        );
+                    }
+                }
+                let notes_y = sep_y.saturating_add(1);
+                render_notes_content(
+                    Rect::new(content_x, notes_y, content_w, notes_h),
+                    Rect::new(sb_x, notes_y, 1, notes_h),
+                    state,
+                    buf,
+                );
+            } else {
+                render_live_content(
+                    Rect::new(content_x, content_y, content_w, content_h),
+                    Rect::new(sb_x, content_y, 1, content_h),
+                    state,
+                    current_renderer,
+                    buf,
+                );
+            }
         }
         ActiveTab::Sessions => {
             render_sessions_content(
@@ -171,14 +227,6 @@ fn render_framed<R: CurrentSentenceRenderer>(
         }
         ActiveTab::Player => {
             render_player_content(
-                Rect::new(content_x, content_y, content_w, content_h),
-                Rect::new(sb_x, content_y, 1, content_h),
-                state,
-                buf,
-            );
-        }
-        ActiveTab::Notes => {
-            render_notes_content(
                 Rect::new(content_x, content_y, content_w, content_h),
                 Rect::new(sb_x, content_y, 1, content_h),
                 state,
@@ -369,6 +417,7 @@ fn render_top_border_tabs(
     visible_tabs: &[ActiveTab],
     active_tab: ActiveTab,
     theme: Theme,
+    hit_map: &mut HitMap,
     buf: &mut Buffer,
 ) {
     if area.width < 2 || area.height == 0 {
@@ -398,20 +447,91 @@ fn render_top_border_tabs(
 
     let mut spans: StyledSpanLine = Vec::new();
     spans.push((" ".to_string(), rule));
+    let mut rel_x = 1usize;
+    let inner_x0 = area.x.saturating_add(1);
     for (idx, &tab) in visible_tabs.iter().enumerate() {
         if idx > 0 {
-            spans.push((" · ".to_string(), rule));
+            let sep = " · ";
+            spans.push((sep.to_string(), rule));
+            rel_x = rel_x.saturating_add(display_width(sep));
         }
         let style = if tab == active_tab {
             theme.primary_bold()
         } else {
             theme.muted()
         };
-        spans.push((tab.label().to_string(), style));
+        let label = tab.label();
+        let label_w = display_width(label);
+        if rel_x < inner_w {
+            let vis_w = label_w.min(inner_w.saturating_sub(rel_x));
+            if vis_w > 0 {
+                hit_map.push(
+                    Rect::new(inner_x0.saturating_add(rel_x as u16), y, vis_w as u16, 1),
+                    HitTarget::Tab(tab),
+                );
+            }
+        }
+        rel_x = rel_x.saturating_add(label_w);
+        spans.push((label.to_string(), style));
     }
     spans.push((" ".to_string(), rule));
 
-    render_span_line_clipped(area.x.saturating_add(1), y, inner_w, &spans, buf);
+    render_span_line_clipped(inner_x0, y, inner_w, &spans, buf);
+}
+
+type HintSegment = (&'static str, bool, Option<HitTarget>);
+
+fn border_hint_segments_width(segments: &[HintSegment]) -> usize {
+    segments
+        .iter()
+        .map(|(text, _, _)| display_width(text))
+        .sum()
+}
+
+fn border_hint_segments_to_spans(segments: &[HintSegment], theme: Theme) -> StyledSpanLine {
+    segments
+        .iter()
+        .map(|(text, is_key, _)| {
+            let style = if *is_key { theme.body() } else { theme.muted() };
+            ((*text).to_string(), style)
+        })
+        .collect()
+}
+
+fn register_hint_segment_hits(
+    start_x: u16,
+    y: u16,
+    max_width: usize,
+    segments: &[HintSegment],
+    hit_map: &mut HitMap,
+) {
+    let mut cursor = 0usize;
+    let mut active_hit: Option<(u16, u16, HitTarget)> = None;
+    for &(text, _, target) in segments {
+        if cursor >= max_width {
+            break;
+        }
+        let w = display_width(text).min(max_width.saturating_sub(cursor));
+        if w > 0 {
+            let cell_x = start_x.saturating_add(cursor as u16);
+            let w_u16 = w as u16;
+            match (active_hit, target) {
+                (Some((hx, hw, ht)), Some(t)) if ht == t && hx.saturating_add(hw) == cell_x => {
+                    active_hit = Some((hx, hw.saturating_add(w_u16), ht));
+                }
+                (prev, next) => {
+                    if let Some((hx, hw, ht)) = prev {
+                        hit_map.push(Rect::new(hx, y, hw, 1), ht);
+                    }
+                    active_hit = next.map(|t| (cell_x, w_u16, t));
+                }
+            }
+            cursor = cursor.saturating_add(w);
+        }
+    }
+    if let Some((hx, hw, ht)) = active_hit {
+        hit_map.push(Rect::new(hx, y, hw, 1), ht);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -427,6 +547,7 @@ fn render_bottom_border_hints(
     settings_subview_open: bool,
     theme: Theme,
     throbber_state: &mut ThrobberState,
+    hit_map: &mut HitMap,
     buf: &mut Buffer,
 ) {
     if area.width < 2 || area.height == 0 {
@@ -469,18 +590,42 @@ fn render_bottom_border_hints(
         return;
     }
 
+    const K_ENTER: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Enter));
+    const K_ESC: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Esc));
+    const K_TAB: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Tab));
+    const K_SPACE: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Char(' ')));
+    const K_DEL: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Delete));
+    const K_LEFT: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Left));
+    const K_RIGHT: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Right));
+    const K_UP: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Up));
+    const K_DOWN: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Down));
+    const K_Q: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Char('q')));
+    const K_F2: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(2)));
+    const K_F5: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(5)));
+    const K_F6: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(6)));
+    const K_F7: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(7)));
+    const K_F8: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(8)));
+    const K_F9: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(9)));
+    const K_F10: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(10)));
+    const K_CTRL_L: Option<HitTarget> = Some(HitTarget::KeyWith(
+        KeyCode::Char('l'),
+        KeyModifiers::CONTROL,
+    ));
+
     if active_tab == ActiveTab::Live && reply_generating {
-        let candidates: &[&[(&str, bool)]] = &[
-            &[("Suggesting… · ", false), ("q", true), (" Quit", false)],
-            &[("Suggesting…", false)],
+        let candidates: &[&[HintSegment]] = &[
+            &[
+                ("Suggesting… · ", false, None),
+                ("q", true, K_Q),
+                (" Quit", false, K_Q),
+            ],
+            &[("Suggesting…", false, None)],
         ];
         let spinner_prefix_w = 2usize;
-        if let Some(segments) = candidates
-            .iter()
-            .copied()
-            .find(|segs| spinner_prefix_w.saturating_add(hint_segments_width(segs)) <= max_hint_w)
-        {
-            let label_w = hint_segments_width(segments);
+        if let Some(segments) = candidates.iter().copied().find(|segs| {
+            spinner_prefix_w.saturating_add(border_hint_segments_width(segs)) <= max_hint_w
+        }) {
+            let label_w = border_hint_segments_width(segments);
             let total_w = spinner_prefix_w.saturating_add(label_w);
             let padded_w = total_w.saturating_add(2);
             let start_x = area
@@ -500,254 +645,309 @@ fn render_bottom_border_hints(
                 buf,
                 throbber_state,
             );
-            let spans = hint_segments_to_spans(segments, theme);
-            render_span_line_clipped(
-                start_x.saturating_add(1 + spinner_prefix_w as u16),
-                y,
-                label_w,
-                &spans,
-                buf,
-            );
+            let text_x = start_x.saturating_add(1 + spinner_prefix_w as u16);
+            let spans = border_hint_segments_to_spans(segments, theme);
+            render_span_line_clipped(text_x, y, label_w, &spans, buf);
+            register_hint_segment_hits(text_x, y, label_w, segments, hit_map);
             buf.set_stringn(start_x.saturating_add(1 + total_w as u16), y, " ", 1, rule);
         }
         return;
     }
 
-    let candidates: &[&[(&str, bool)]] = match active_tab {
+    let candidates: &[&[HintSegment]] = match active_tab {
         ActiveTab::Live if reply_open => &[
             &[
-                ("1-3", true),
-                (" Copy · ", false),
-                ("Enter", true),
-                (" Retry · ", false),
-                ("Esc", true),
-                (" Close", false),
+                ("1-3", true, None),
+                (" Copy · ", false, None),
+                ("Enter", true, K_ENTER),
+                (" Retry", false, K_ENTER),
+                (" · ", false, None),
+                ("Esc", true, K_ESC),
+                (" Close", false, K_ESC),
             ],
             &[
-                ("1-3", true),
-                (" Copy · ", false),
-                ("Enter", true),
-                (" · ", false),
-                ("Esc", true),
+                ("1-3", true, None),
+                (" Copy · ", false, None),
+                ("Enter", true, K_ENTER),
+                (" · ", false, None),
+                ("Esc", true, K_ESC),
             ],
-            &[("1-3", true), (" · ", false), ("Esc", true)],
+            &[
+                ("1-3", true, None),
+                (" · ", false, None),
+                ("Esc", true, K_ESC),
+            ],
         ],
         ActiveTab::Live if display_mode == DisplayMode::RecordOnly => &[
             &[
-                ("F2", true),
-                (" Record · ", false),
-                ("F9", true),
-                (" Mic · ", false),
-                ("Tab", true),
-                (" Next tab · ", false),
-                ("F10", true),
-                (" Lang · ", false),
-                ("Ctrl+L", true),
-                (" Clear", false),
+                ("F2", true, K_F2),
+                (" Record", false, K_F2),
+                (" · ", false, None),
+                ("F9", true, K_F9),
+                (" Mic", false, K_F9),
+                (" · ", false, None),
+                ("Tab", true, K_TAB),
+                (" Next tab", false, K_TAB),
+                (" · ", false, None),
+                ("F10", true, K_F10),
+                (" Lang", false, K_F10),
+                (" · ", false, None),
+                ("Ctrl+L", true, K_CTRL_L),
+                (" Clear", false, K_CTRL_L),
             ],
             &[
-                ("F2", true),
-                (" Record · ", false),
-                ("F9", true),
-                (" Mic · ", false),
-                ("Tab", true),
-                (" Next tab · ", false),
-                ("F10", true),
-                (" Lang", false),
+                ("F2", true, K_F2),
+                (" Record", false, K_F2),
+                (" · ", false, None),
+                ("F9", true, K_F9),
+                (" Mic", false, K_F9),
+                (" · ", false, None),
+                ("Tab", true, K_TAB),
+                (" Next tab", false, K_TAB),
+                (" · ", false, None),
+                ("F10", true, K_F10),
+                (" Lang", false, K_F10),
             ],
             &[
-                ("F2", true),
-                (" Record · ", false),
-                ("F9", true),
-                (" Mic · ", false),
-                ("Tab", true),
-                (" Next tab", false),
+                ("F2", true, K_F2),
+                (" Record", false, K_F2),
+                (" · ", false, None),
+                ("F9", true, K_F9),
+                (" Mic", false, K_F9),
+                (" · ", false, None),
+                ("Tab", true, K_TAB),
+                (" Next tab", false, K_TAB),
             ],
             &[
-                ("F2", true),
-                (" Record · ", false),
-                ("Tab", true),
-                (" Next tab", false),
+                ("F2", true, K_F2),
+                (" Record", false, K_F2),
+                (" · ", false, None),
+                ("Tab", true, K_TAB),
+                (" Next tab", false, K_TAB),
             ],
-            &[("F2", true), (" · ", false), ("Tab", true)],
+            &[
+                ("F2", true, K_F2),
+                (" · ", false, None),
+                ("Tab", true, K_TAB),
+            ],
         ],
         ActiveTab::Live => &[
             &[
-                ("Enter", true),
-                (" Reply · ", false),
-                ("F2", true),
-                (" Record · ", false),
-                ("F9", true),
-                (" Mic · ", false),
-                ("Tab", true),
-                (" Next tab · ", false),
-                ("F10", true),
-                (" Lang · ", false),
-                ("Ctrl+L", true),
-                (" Clear", false),
+                ("Enter", true, K_ENTER),
+                (" Reply", false, K_ENTER),
+                (" · ", false, None),
+                ("F2", true, K_F2),
+                (" Record", false, K_F2),
+                (" · ", false, None),
+                ("F9", true, K_F9),
+                (" Mic", false, K_F9),
+                (" · ", false, None),
+                ("Tab", true, K_TAB),
+                (" Next tab", false, K_TAB),
+                (" · ", false, None),
+                ("F10", true, K_F10),
+                (" Lang", false, K_F10),
+                (" · ", false, None),
+                ("Ctrl+L", true, K_CTRL_L),
+                (" Clear", false, K_CTRL_L),
             ],
             &[
-                ("Enter", true),
-                (" Reply · ", false),
-                ("F2", true),
-                (" Record · ", false),
-                ("F9", true),
-                (" Mic · ", false),
-                ("Tab", true),
-                (" Next tab · ", false),
-                ("F10", true),
-                (" Lang", false),
+                ("Enter", true, K_ENTER),
+                (" Reply", false, K_ENTER),
+                (" · ", false, None),
+                ("F2", true, K_F2),
+                (" Record", false, K_F2),
+                (" · ", false, None),
+                ("F9", true, K_F9),
+                (" Mic", false, K_F9),
+                (" · ", false, None),
+                ("Tab", true, K_TAB),
+                (" Next tab", false, K_TAB),
+                (" · ", false, None),
+                ("F10", true, K_F10),
+                (" Lang", false, K_F10),
             ],
             &[
-                ("Enter", true),
-                (" Reply · ", false),
-                ("F2", true),
-                (" Record · ", false),
-                ("F9", true),
-                (" Mic · ", false),
-                ("Tab", true),
-                (" Next tab", false),
+                ("Enter", true, K_ENTER),
+                (" Reply", false, K_ENTER),
+                (" · ", false, None),
+                ("F2", true, K_F2),
+                (" Record", false, K_F2),
+                (" · ", false, None),
+                ("F9", true, K_F9),
+                (" Mic", false, K_F9),
+                (" · ", false, None),
+                ("Tab", true, K_TAB),
+                (" Next tab", false, K_TAB),
             ],
             &[
-                ("Enter", true),
-                (" Reply · ", false),
-                ("F2", true),
-                (" Record · ", false),
-                ("Tab", true),
-                (" Next tab", false),
+                ("Enter", true, K_ENTER),
+                (" Reply", false, K_ENTER),
+                (" · ", false, None),
+                ("F2", true, K_F2),
+                (" Record", false, K_F2),
+                (" · ", false, None),
+                ("Tab", true, K_TAB),
+                (" Next tab", false, K_TAB),
             ],
             &[
-                ("Enter", true),
-                (" Reply · ", false),
-                ("Tab", true),
-                (" Next tab", false),
+                ("Enter", true, K_ENTER),
+                (" Reply", false, K_ENTER),
+                (" · ", false, None),
+                ("Tab", true, K_TAB),
+                (" Next tab", false, K_TAB),
             ],
-            &[("Enter", true), (" · ", false), ("Tab", true)],
+            &[
+                ("Enter", true, K_ENTER),
+                (" · ", false, None),
+                ("Tab", true, K_TAB),
+            ],
         ],
         ActiveTab::Sessions if rename_active => &[
             &[
-                ("Enter", true),
-                (" Confirm · ", false),
-                ("Esc", true),
-                (" Cancel", false),
+                ("Enter", true, K_ENTER),
+                (" Confirm", false, K_ENTER),
+                (" · ", false, None),
+                ("Esc", true, K_ESC),
+                (" Cancel", false, K_ESC),
             ],
-            &[("Enter", true), (" · ", false), ("Esc", true)],
+            &[
+                ("Enter", true, K_ENTER),
+                (" · ", false, None),
+                ("Esc", true, K_ESC),
+            ],
         ],
         ActiveTab::Sessions if explorer_open => &[
             &[
-                ("Enter", true),
-                (" Open · ", false),
-                ("←", true),
-                (" Up · ", false),
-                ("F8", true),
-                (" Drives · ", false),
-                ("Esc", true),
-                (" Close", false),
+                ("Enter", true, K_ENTER),
+                (" Open", false, K_ENTER),
+                (" · ", false, None),
+                ("←", true, K_LEFT),
+                (" Up", false, K_LEFT),
+                (" · ", false, None),
+                ("F8", true, K_F8),
+                (" Drives", false, K_F8),
+                (" · ", false, None),
+                ("Esc", true, K_ESC),
+                (" Close", false, K_ESC),
             ],
             &[
-                ("Enter", true),
-                (" Open · ", false),
-                ("F8", true),
-                (" Drives · ", false),
-                ("Esc", true),
+                ("Enter", true, K_ENTER),
+                (" Open", false, K_ENTER),
+                (" · ", false, None),
+                ("F8", true, K_F8),
+                (" Drives", false, K_F8),
+                (" · ", false, None),
+                ("Esc", true, K_ESC),
             ],
-            &[("Enter", true), (" · ", false), ("Esc", true)],
+            &[
+                ("Enter", true, K_ENTER),
+                (" · ", false, None),
+                ("Esc", true, K_ESC),
+            ],
         ],
         ActiveTab::Sessions => &[
             &[
-                ("Enter", true),
-                (" Open · ", false),
-                ("F5", true),
-                (" Resume · ", false),
-                ("F6", true),
-                (" Rename · ", false),
-                ("Del", true),
-                (" Delete · ", false),
-                ("F7", true),
-                (" File", false),
+                ("Enter", true, K_ENTER),
+                (" Open", false, K_ENTER),
+                (" · ", false, None),
+                ("F5", true, K_F5),
+                (" Resume", false, K_F5),
+                (" · ", false, None),
+                ("F6", true, K_F6),
+                (" Rename", false, K_F6),
+                (" · ", false, None),
+                ("Del", true, K_DEL),
+                (" Delete", false, K_DEL),
+                (" · ", false, None),
+                ("F7", true, K_F7),
+                (" File", false, K_F7),
             ],
             &[
-                ("Enter", true),
-                (" Open · ", false),
-                ("F5", true),
-                (" Resume · ", false),
-                ("F7", true),
-                (" File", false),
+                ("Enter", true, K_ENTER),
+                (" Open", false, K_ENTER),
+                (" · ", false, None),
+                ("F5", true, K_F5),
+                (" Resume", false, K_F5),
+                (" · ", false, None),
+                ("F7", true, K_F7),
+                (" File", false, K_F7),
             ],
             &[
-                ("Enter", true),
-                (" · ", false),
-                ("F7", true),
-                (" File", false),
+                ("Enter", true, K_ENTER),
+                (" · ", false, None),
+                ("F7", true, K_F7),
+                (" File", false, K_F7),
             ],
         ],
         ActiveTab::Player => &[
             &[
-                ("Space", true),
-                (" Play · ", false),
-                ("←→", true),
-                (" Seek · ", false),
-                ("Enter", true),
-                (" Jump · ", false),
-                ("Esc", true),
-                (" Close", false),
+                ("Space", true, K_SPACE),
+                (" Play", false, K_SPACE),
+                (" · ", false, None),
+                ("←", true, K_LEFT),
+                ("→", true, K_RIGHT),
+                (" Seek · ", false, None),
+                ("Enter", true, K_ENTER),
+                (" Jump", false, K_ENTER),
+                (" · ", false, None),
+                ("Esc", true, K_ESC),
+                (" Close", false, K_ESC),
             ],
             &[
-                ("Space", true),
-                (" Play · ", false),
-                ("←→", true),
-                (" · ", false),
-                ("Esc", true),
-                (" Close", false),
-            ],
-            &[("Space", true), (" · ", false), ("Esc", true)],
-        ],
-        ActiveTab::Notes => &[
-            &[
-                ("F8", true),
-                (" Summary · ", false),
-                ("↑↓", true),
-                (" Scroll · ", false),
-                ("Tab", true),
-                (" Next tab", false),
+                ("Space", true, K_SPACE),
+                (" Play", false, K_SPACE),
+                (" · ", false, None),
+                ("←", true, K_LEFT),
+                ("→", true, K_RIGHT),
+                (" · ", false, None),
+                ("Esc", true, K_ESC),
+                (" Close", false, K_ESC),
             ],
             &[
-                ("F8", true),
-                (" Summary · ", false),
-                ("Tab", true),
-                (" Next tab", false),
+                ("Space", true, K_SPACE),
+                (" · ", false, None),
+                ("Esc", true, K_ESC),
             ],
-            &[("F8", true), (" · ", false), ("Tab", true)],
         ],
         ActiveTab::Settings => &[
             &[
-                ("↑↓", true),
-                (" Move · ", false),
-                ("Enter", true),
-                (" Change · ", false),
-                ("Del", true),
-                (" Delete key · ", false),
-                ("Tab", true),
-                (" Next tab", false),
+                ("↑", true, K_UP),
+                ("↓", true, K_DOWN),
+                (" Move · ", false, None),
+                ("Enter", true, K_ENTER),
+                (" Change", false, K_ENTER),
+                (" · ", false, None),
+                ("Del", true, K_DEL),
+                (" Delete key", false, K_DEL),
+                (" · ", false, None),
+                ("Tab", true, K_TAB),
+                (" Next tab", false, K_TAB),
             ],
             &[
-                ("↑↓", true),
-                (" Move · ", false),
-                ("Enter", true),
-                (" Change · ", false),
-                ("Tab", true),
-                (" Next tab", false),
+                ("↑", true, K_UP),
+                ("↓", true, K_DOWN),
+                (" Move · ", false, None),
+                ("Enter", true, K_ENTER),
+                (" Change", false, K_ENTER),
+                (" · ", false, None),
+                ("Tab", true, K_TAB),
+                (" Next tab", false, K_TAB),
             ],
-            &[("Enter", true), (" · ", false), ("Tab", true)],
+            &[
+                ("Enter", true, K_ENTER),
+                (" · ", false, None),
+                ("Tab", true, K_TAB),
+            ],
         ],
     };
 
     if let Some(segments) = candidates
         .iter()
         .copied()
-        .find(|segs| hint_segments_width(segs) <= max_hint_w)
+        .find(|segs| border_hint_segments_width(segs) <= max_hint_w)
     {
-        let hint_w = hint_segments_width(segments);
+        let hint_w = border_hint_segments_width(segments);
         let padded_w = hint_w.saturating_add(2);
         let start_x = area
             .x
@@ -756,9 +956,10 @@ fn render_bottom_border_hints(
 
         let mut spans: StyledSpanLine = Vec::with_capacity(segments.len() + 2);
         spans.push((" ".to_string(), rule));
-        spans.extend(hint_segments_to_spans(segments, theme));
+        spans.extend(border_hint_segments_to_spans(segments, theme));
         spans.push((" ".to_string(), rule));
         render_span_line_clipped(start_x, y, padded_w, &spans, buf);
+        register_hint_segment_hits(start_x.saturating_add(1), y, hint_w, segments, hit_map);
     }
 }
 
@@ -2801,7 +3002,7 @@ mod tests {
         assert!(!buf_part[(2, 6)].modifier.contains(Modifier::DIM));
         assert!(buf_part[(2, 7)].modifier.contains(Modifier::DIM));
 
-        // Framed 80x15: content rows 1..=12 (12 rows); 4 entries = 11 lines anchored at rows 2..=12.
+        // Framed 80x24: Live pane has 13 rows (above stacked Notes pane) so all 4 entries (11 lines) fit.
         st.apply_update(UiUpdate::HistoryLoaded(vec![
             mk_entry(1, "Past done.", Some("지난 완료."), EntryState::Done),
             mk_entry(
@@ -2818,14 +3019,24 @@ mod tests {
                 EntryState::Done,
             ),
         ]));
-        let buf_done = render_to_buffer(&mut st, 80, 15);
+        let buf_done = render_to_buffer(&mut st, 80, 24);
         assert_plain_fg_and_no_bg(&buf_done);
-        assert!(!buf_done[(2, 2)].modifier.contains(Modifier::BOLD));
-        assert!(!buf_done[(2, 2)].modifier.contains(Modifier::DIM));
-        assert!(buf_done[(2, 5)].modifier.contains(Modifier::DIM));
-        assert!(buf_done[(2, 8)].modifier.contains(Modifier::DIM));
-        assert!(buf_done[(2, 11)].modifier.contains(Modifier::BOLD));
-        assert!(buf_done[(2, 12)].modifier.contains(Modifier::DIM));
+        let row_of = |buf: &Buffer, needle: &str| -> u16 {
+            (0..buf.area.height)
+                .find(|&y| find_substr_x(buf, y, needle).is_some())
+                .unwrap_or_else(|| panic!("missing row for {needle:?}:\n{}", buffer_to_text(buf)))
+        };
+        let y_past_done = row_of(&buf_done, "지난 완료.");
+        let y_past_part = row_of(&buf_done, "지난 중간 번역.");
+        let y_failed = row_of(&buf_done, "Failed source.");
+        let y_cur_ko = row_of(&buf_done, "현재 완료 문장.");
+        let y_cur_en = row_of(&buf_done, "Current finished.");
+        assert!(!buf_done[(2, y_past_done)].modifier.contains(Modifier::BOLD));
+        assert!(!buf_done[(2, y_past_done)].modifier.contains(Modifier::DIM));
+        assert!(buf_done[(2, y_past_part)].modifier.contains(Modifier::DIM));
+        assert!(buf_done[(2, y_failed)].modifier.contains(Modifier::DIM));
+        assert!(buf_done[(2, y_cur_ko)].modifier.contains(Modifier::BOLD));
+        assert!(buf_done[(2, y_cur_en)].modifier.contains(Modifier::DIM));
 
         st.apply_update(UiUpdate::EntryUpsert(mk_entry(
             5,
@@ -2833,9 +3044,14 @@ mod tests {
             None,
             EntryState::Failed,
         )));
-        let buf_cur_fail = render_to_buffer(&mut st, 80, 15);
-        assert!(buf_cur_fail[(2, 11)].modifier.contains(Modifier::DIM));
-        assert!(!buf_cur_fail[(2, 11)].modifier.contains(Modifier::BOLD));
+        let buf_cur_fail = render_to_buffer(&mut st, 80, 24);
+        let y_cur_fail = row_of(&buf_cur_fail, "Current failed source.");
+        assert!(buf_cur_fail[(2, y_cur_fail)]
+            .modifier
+            .contains(Modifier::DIM));
+        assert!(!buf_cur_fail[(2, y_cur_fail)]
+            .modifier
+            .contains(Modifier::BOLD));
     }
 
     #[test]
@@ -2911,13 +3127,16 @@ mod tests {
         let b_raw = render_to_buffer(&mut st, 80, 20);
         assert!(buffer_to_text(&b_raw).contains("Not enough context yet."));
 
-        // Framed 80x20 -> alert at y=17, x=2
+        // Framed 80x20 -> alert at bottom of Live pane in danger red.
         st.apply_update(UiUpdate::Reply(ReplyState::Failed {
             message: "No recent captions.".to_string(),
         }));
         let b_fail = render_to_buffer(&mut st, 80, 20);
         assert!(buffer_to_text(&b_fail).contains("Error: No recent captions."));
-        assert_eq!(b_fail[(2, 17)].fg, Color::Red);
+        let fail_y = (0..b_fail.area.height)
+            .find(|&y| find_substr_x(&b_fail, y, "Error: No recent captions.").is_some())
+            .expect("error alert row");
+        assert_eq!(b_fail[(2, fail_y)].fg, Color::Red);
     }
 
     #[test]
@@ -3435,14 +3654,14 @@ mod tests {
             mic_level_bars: None,
         }));
 
-        // Player closed -> Live · Sessions · Notes · Settings.
+        // Player closed -> Live · Sessions · Settings.
         let buf_closed = render_to_buffer(&mut st, 80, 12);
         let top_closed = buffer_to_text(&buf_closed)
             .lines()
             .next()
             .unwrap_or("")
             .to_string();
-        assert!(top_closed.contains("Live · Sessions · Notes · Settings"));
+        assert!(top_closed.contains("Live · Sessions · Settings"));
         assert!(!top_closed.contains("Playback"));
 
         // Player open -> Playback tab shown, switching to Sessions highlights Sessions tab.
@@ -3454,7 +3673,7 @@ mod tests {
             .next()
             .unwrap_or("")
             .to_string();
-        assert!(top_open.contains("Live · Sessions · Playback · Notes · Settings"));
+        assert!(top_open.contains("Live · Sessions · Playback · Settings"));
         let x_sess = find_substr_x(&buf_open, 0, "Sessions").expect("sessions tab");
         assert!(buf_open[(x_sess, 0)].modifier.contains(Modifier::BOLD));
 

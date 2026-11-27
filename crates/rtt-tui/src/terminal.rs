@@ -9,7 +9,9 @@ use std::thread::{self, ThreadId};
 
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::{Hide, Show};
-use ratatui::crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use ratatui::crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle,
@@ -30,11 +32,18 @@ pub trait TerminalOps {
     /// Enters raw mode, switches to the alternate screen, hides the cursor, and sets title.
     fn enter(&mut self) -> io::Result<()>;
 
-    /// Restores the cursor, leaves the alternate screen, and disables raw mode.
+    /// Restores the cursor, leaves the alternate screen, disables mouse capture and bracketed
+    /// paste, and disables raw mode.
     fn leave(&mut self) -> io::Result<()>;
+
+    /// Enables or disables terminal mouse capture (liveui-plan M-9, M-10, M-12).
+    fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()>;
 }
 
-/// Production [`TerminalOps`] backed by `ratatui::crossterm` without mouse capture.
+/// Production [`TerminalOps`] backed by `ratatui::crossterm`.
+///
+/// Mouse capture is not enabled on enter; the runner toggles it per frame via
+/// [`LiveTerminal::set_mouse_capture`], and restoration always sends [`DisableMouseCapture`] (M-12).
 #[derive(Debug, Default)]
 pub struct CrosstermOps;
 
@@ -42,7 +51,13 @@ impl CrosstermOps {
     /// Restores stdout from raw mode and alternate screen (safe to call from panic hook).
     pub fn restore_stdout() {
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, DisableBracketedPaste, Show, LeaveAlternateScreen);
+        let _ = execute!(
+            stdout,
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            Show,
+            LeaveAlternateScreen
+        );
         let _ = disable_raw_mode();
     }
 }
@@ -58,6 +73,7 @@ impl TerminalOps for CrosstermOps {
             SetTitle(TERMINAL_TITLE),
             EnableBracketedPaste
         ) {
+            let _ = execute!(stdout, DisableMouseCapture, DisableBracketedPaste);
             let _ = disable_raw_mode();
             return Err(err);
         }
@@ -66,9 +82,24 @@ impl TerminalOps for CrosstermOps {
 
     fn leave(&mut self) -> io::Result<()> {
         let mut stdout = io::stdout();
-        let exec_res = execute!(stdout, DisableBracketedPaste, Show, LeaveAlternateScreen);
+        let exec_res = execute!(
+            stdout,
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            Show,
+            LeaveAlternateScreen
+        );
         let raw_res = disable_raw_mode();
         exec_res.and(raw_res)
+    }
+
+    fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
+        let mut stdout = io::stdout();
+        if enabled {
+            execute!(stdout, EnableMouseCapture)
+        } else {
+            execute!(stdout, DisableMouseCapture)
+        }
     }
 }
 
@@ -76,6 +107,7 @@ impl TerminalOps for CrosstermOps {
 pub struct TerminalGuard<O: TerminalOps> {
     ops: O,
     restored: Arc<AtomicBool>,
+    mouse_capture_enabled: bool,
 }
 
 impl<O: TerminalOps> TerminalGuard<O> {
@@ -85,7 +117,24 @@ impl<O: TerminalOps> TerminalGuard<O> {
         Ok(Self {
             ops,
             restored: Arc::new(AtomicBool::new(false)),
+            mouse_capture_enabled: false,
         })
+    }
+
+    /// Returns whether mouse capture is currently enabled on this guard.
+    #[must_use]
+    pub fn mouse_capture_enabled(&self) -> bool {
+        self.mouse_capture_enabled
+    }
+
+    /// Toggles terminal mouse capture only when the desired state changes (M-9, M-10).
+    pub fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
+        if self.mouse_capture_enabled == enabled {
+            return Ok(());
+        }
+        self.ops.set_mouse_capture(enabled)?;
+        self.mouse_capture_enabled = enabled;
+        Ok(())
     }
 
     /// Returns the shared restoration flag used to coordinate idempotent panic-hook cleanup.
@@ -94,10 +143,14 @@ impl<O: TerminalOps> TerminalGuard<O> {
         Arc::clone(&self.restored)
     }
 
-    /// Restores the terminal explicitly if it has not already been restored.
+    /// Restores the terminal explicitly if it has not already been restored, always disabling
+    /// mouse capture before leaving the alternate screen (M-12).
     pub fn restore(&mut self) -> io::Result<()> {
         if !self.restored.swap(true, Ordering::AcqRel) {
-            return self.ops.leave();
+            self.mouse_capture_enabled = false;
+            let mc_res = self.ops.set_mouse_capture(false);
+            let leave_res = self.ops.leave();
+            return mc_res.and(leave_res);
         }
         Ok(())
     }
@@ -226,6 +279,11 @@ impl LiveTerminal {
         &mut self.terminal
     }
 
+    /// Toggles terminal mouse capture to match `wants_mouse_capture()` (M-9, M-10).
+    pub fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
+        self.guard.set_mouse_capture(enabled)
+    }
+
     /// Restores the terminal explicitly before dropping.
     pub fn restore(mut self) -> io::Result<()> {
         self.guard.restore()
@@ -242,6 +300,8 @@ mod tests {
     struct MockOps {
         enters: Arc<AtomicUsize>,
         leaves: Arc<AtomicUsize>,
+        mouse_enables: Arc<AtomicUsize>,
+        mouse_disables: Arc<AtomicUsize>,
     }
 
     impl MockOps {
@@ -249,6 +309,8 @@ mod tests {
             Self {
                 enters: Arc::new(AtomicUsize::new(0)),
                 leaves: Arc::new(AtomicUsize::new(0)),
+                mouse_enables: Arc::new(AtomicUsize::new(0)),
+                mouse_disables: Arc::new(AtomicUsize::new(0)),
             }
         }
     }
@@ -261,6 +323,15 @@ mod tests {
 
         fn leave(&mut self) -> io::Result<()> {
             self.leaves.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+
+        fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
+            if enabled {
+                self.mouse_enables.fetch_add(1, Ordering::AcqRel);
+            } else {
+                self.mouse_disables.fetch_add(1, Ordering::AcqRel);
+            }
             Ok(())
         }
     }

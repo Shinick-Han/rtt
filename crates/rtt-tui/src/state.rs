@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
 use rtt_core::{
     CaptionLocale, Config, EntryState, ExportState, Lang, ModelPurpose, NotesView, Provider,
     ReplyState, SentenceId, StatsSnapshot, Timestamp, UiCommand, UiUpdate,
@@ -25,6 +25,7 @@ use throbber_widgets_tui::ThrobberState;
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::explorer::{AudioFileExplorer, ExplorerAction, DEFAULT_SUPPORTED_EXTENSIONS};
+use crate::hit::{HitMap, HitTarget, MouseInput, MouseTracker};
 use crate::settings_ui::{
     DestinationPickerAction, DestinationPickerState, KeyInputAction, KeyInputState,
     ModelPickerAction, ModelPickerState, ModelPickerUpdateResult, SettingsRow, SettingsSubView,
@@ -73,18 +74,16 @@ pub const NOTES_WRITING_SUMMARY_TEXT: &str = "Writing summary…";
 pub const NOTES_UPDATING_TEXT: &str = "Updating…";
 
 /// Top-level tab shown in the top border of the framed TUI (`session-plan` U-1/U-2,
-/// `onboard-plan` U-4, `notes-plan` N-U1).
+/// `onboard-plan` U-4, `liveui-plan` L-1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveTab {
-    /// Real-time caption, translation, and reply screen.
+    /// Real-time caption, translation, reply, and live notes screen.
     #[default]
     Live,
     /// Saved sessions list screen.
     Sessions,
     /// Audio/transcript player screen (visible only while a player session is open).
     Player,
-    /// Live key points and meeting summary screen (`notes-plan` N-U1/N-U2).
-    Notes,
     /// API provider/key/model, language, and notes settings screen (`onboard-plan` U-4, N-U5).
     Settings,
 }
@@ -97,7 +96,6 @@ impl ActiveTab {
             Self::Live => "Live",
             Self::Sessions => "Sessions",
             Self::Player => "Playback",
-            Self::Notes => "Notes",
             Self::Settings => "Settings",
         }
     }
@@ -386,6 +384,12 @@ pub struct TuiState {
     notes_scroll_top: usize,
     notes_viewport_height: usize,
     notes_total_lines: usize,
+
+    // ---- LIVEUI M0 mouse hit-testing and pane visibility state (M-2..M-10, L-6)
+    mouse_enabled: bool,
+    notes_pane: bool,
+    hit_map: HitMap,
+    mouse_tracker: MouseTracker,
 }
 
 impl TuiState {
@@ -486,6 +490,10 @@ impl TuiState {
             notes_scroll_top: 0,
             notes_viewport_height: 0,
             notes_total_lines: 0,
+            mouse_enabled: true,
+            notes_pane: true,
+            hit_map: HitMap::new(),
+            mouse_tracker: MouseTracker::new(),
         }
     }
 
@@ -562,7 +570,7 @@ impl TuiState {
     }
 
     /// Returns the ordered list of currently visible tabs (omitting `Player` when closed,
-    /// `session-plan` U-2, `onboard-plan` U-4, `notes-plan` N-U1).
+    /// `session-plan` U-2, `onboard-plan` U-4, `liveui-plan` L-1).
     #[must_use]
     pub fn visible_tabs(&self) -> &'static [ActiveTab] {
         if self.player_open {
@@ -570,16 +578,26 @@ impl TuiState {
                 ActiveTab::Live,
                 ActiveTab::Sessions,
                 ActiveTab::Player,
-                ActiveTab::Notes,
                 ActiveTab::Settings,
             ]
         } else {
-            &[
-                ActiveTab::Live,
-                ActiveTab::Sessions,
-                ActiveTab::Notes,
-                ActiveTab::Settings,
-            ]
+            &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Settings]
+        }
+    }
+
+    /// Switches directly to `tab` if it is currently visible, applying the same cleanup as
+    /// [`Self::cycle_tab`] (`pending_trash` and `pending_key_remove` cleared, M-6).
+    pub fn select_tab(&mut self, tab: ActiveTab) -> bool {
+        if !self.visible_tabs().contains(&tab) {
+            return false;
+        }
+        if tab != self.active_tab {
+            self.active_tab = tab;
+            self.pending_trash = None;
+            self.settings_tab.pending_key_remove = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -592,14 +610,127 @@ impl TuiState {
         } else {
             (cur + tabs.len() - 1) % tabs.len()
         };
-        let target = tabs[next];
-        if target != self.active_tab {
-            self.active_tab = target;
-            self.pending_trash = None;
-            self.settings_tab.pending_key_remove = None;
-            true
-        } else {
-            false
+        self.select_tab(tabs[next])
+    }
+
+    /// Returns a shared reference to the current frame's [`HitMap`].
+    #[must_use]
+    pub fn hit_map(&self) -> &HitMap {
+        &self.hit_map
+    }
+
+    /// Returns a mutable reference to the current frame's [`HitMap`] for renderers to populate.
+    pub fn hit_map_mut(&mut self) -> &mut HitMap {
+        &mut self.hit_map
+    }
+
+    /// Returns disjoint mutable references to the spinner state and hit map for rendering.
+    pub(crate) fn throbber_and_hit_map_mut(&mut self) -> (&mut ThrobberState, &mut HitMap) {
+        (&mut self.throbber_state, &mut self.hit_map)
+    }
+
+    /// Returns whether mouse input is enabled (`tui.json` `mouse`, M-10).
+    #[must_use]
+    pub fn mouse_enabled(&self) -> bool {
+        self.mouse_enabled
+    }
+
+    /// Sets whether mouse input is enabled (`tui.json` `mouse`, M-10).
+    pub fn set_mouse_enabled(&mut self, enabled: bool) {
+        self.mouse_enabled = enabled;
+        if !enabled {
+            self.hit_map.clear();
+            self.mouse_tracker.reset();
+        }
+    }
+
+    /// Returns whether the Live notes pane preference is enabled (`tui.json` `notes_pane`, L-6).
+    #[must_use]
+    pub fn notes_pane(&self) -> bool {
+        self.notes_pane
+    }
+
+    /// Sets whether the Live notes pane preference is enabled (`tui.json` `notes_pane`, L-6).
+    pub fn set_notes_pane(&mut self, visible: bool) {
+        self.notes_pane = visible;
+    }
+
+    /// Returns `true` when terminal mouse capture should be active (M-9, M-10).
+    ///
+    /// Disabled whenever `tui.json` sets `"mouse": false` or while the Settings API key input
+    /// screen is open so right-click paste and terminal text selection remain native.
+    #[must_use]
+    pub fn wants_mouse_capture(&self) -> bool {
+        if !self.mouse_enabled {
+            return false;
+        }
+        !(self.active_tab == ActiveTab::Settings
+            && matches!(self.settings_tab.sub_view, SettingsSubView::KeyInput(_)))
+    }
+
+    /// Evaluates whether the active modal (if any) permits a mouse interaction on `target` (M-8).
+    fn modal_allows_target(&self, target: HitTarget) -> bool {
+        if matches!(target, HitTarget::Key(_) | HitTarget::KeyWith(_, _)) {
+            return true;
+        }
+        if self.rename_input.is_some() {
+            return false;
+        }
+        if self.explorer.is_some() {
+            return matches!(target, HitTarget::ExplorerRow(_));
+        }
+        if self.lang_panel.is_some() {
+            return matches!(target, HitTarget::LangPanelRow(_));
+        }
+        if self.active_tab == ActiveTab::Settings && self.settings_tab.captures_all_keys() {
+            return matches!(target, HitTarget::PickerRow(_));
+        }
+        true
+    }
+
+    /// Handles a raw crossterm [`MouseEvent`] against the latest rendered [`HitMap`]
+    /// (`liveui-plan` section 5.2, M-1..M-10).
+    pub fn handle_mouse(&mut self, ev: MouseEvent, now: Instant) -> (bool, TuiAction) {
+        if !self.mouse_enabled {
+            return (false, TuiAction::None);
+        }
+        let Some(input) = self.mouse_tracker.classify(ev, &self.hit_map, now) else {
+            return (false, TuiAction::None);
+        };
+        let target = input.target();
+
+        if !self.modal_allows_target(target) {
+            return (false, TuiAction::None);
+        }
+
+        match target {
+            HitTarget::Key(code) => match input {
+                MouseInput::Click { .. } | MouseInput::DoubleClick { .. } => {
+                    self.handle_key(KeyEvent::new(code, KeyModifiers::NONE), now)
+                }
+                MouseInput::Wheel { .. } => (false, TuiAction::None),
+            },
+            HitTarget::KeyWith(code, modifiers) => match input {
+                MouseInput::Click { .. } | MouseInput::DoubleClick { .. } => {
+                    self.handle_key(KeyEvent::new(code, modifiers), now)
+                }
+                MouseInput::Wheel { .. } => (false, TuiAction::None),
+            },
+            HitTarget::Tab(tab) => match input {
+                MouseInput::Click { .. } | MouseInput::DoubleClick { .. } => {
+                    (self.select_tab(tab), TuiAction::None)
+                }
+                MouseInput::Wheel { .. } => (false, TuiAction::None),
+            },
+            HitTarget::LivePane
+            | HitTarget::NotesPane
+            | HitTarget::ReplyOption(_)
+            | HitTarget::LangPanelRow(_) => self.mouse_live(input, now),
+            HitTarget::SessionRow(_)
+            | HitTarget::ExplorerRow(_)
+            | HitTarget::PlayerLine(_)
+            | HitTarget::PlayerProgress { .. } => self.mouse_browse(input, now),
+            HitTarget::SettingsRow(_) | HitTarget::PickerRow(_) => self.mouse_settings(input, now),
         }
     }
 
@@ -1937,11 +2068,11 @@ impl TuiState {
                 );
             }
             KeyCode::F(8) if no_ctrl_alt => {
-                // N-U4: F8 requests a summary and switches to Notes from Live, Sessions,
-                // Playback, or Notes (ignored in Settings, onboarding, rename, explorer).
+                // L-8 / 5.6: F8 requests a summary and switches to Live from Live, Sessions,
+                // or Playback (ignored in Settings, onboarding, rename, explorer).
                 self.pending_trash = None;
-                let switched = self.active_tab != ActiveTab::Notes;
-                self.active_tab = ActiveTab::Notes;
+                let switched = self.active_tab != ActiveTab::Live;
+                self.active_tab = ActiveTab::Live;
                 return (switched, TuiAction::Command(UiCommand::RequestSummary));
             }
             KeyCode::F(9) if no_ctrl_alt => {
@@ -1961,7 +2092,6 @@ impl TuiState {
             ActiveTab::Live => self.handle_live_key(key, no_ctrl_alt, now),
             ActiveTab::Sessions => self.handle_sessions_key(key, no_ctrl_alt, now),
             ActiveTab::Player => self.handle_player_key(key, no_ctrl_alt),
-            ActiveTab::Notes => self.handle_notes_key(key, no_ctrl_alt),
             ActiveTab::Settings => self.handle_settings_key(key, now),
         }
     }
@@ -2808,50 +2938,36 @@ impl TuiState {
         moved || cleared_trash
     }
 
-    fn handle_notes_key(&mut self, key: KeyEvent, no_ctrl_alt: bool) -> (bool, TuiAction) {
-        if !no_ctrl_alt {
-            return (false, TuiAction::None);
-        }
-        match key.code {
-            KeyCode::Up => (self.notes_scroll_up(1), TuiAction::None),
-            KeyCode::PageUp => {
-                let page = self.notes_viewport_height.saturating_sub(1).max(1);
-                (self.notes_scroll_up(page), TuiAction::None)
-            }
-            KeyCode::Down => (self.notes_scroll_down(1), TuiAction::None),
-            KeyCode::PageDown => {
-                let page = self.notes_viewport_height.saturating_sub(1).max(1);
-                (self.notes_scroll_down(page), TuiAction::None)
-            }
-            KeyCode::Home => {
-                let max_scroll = self
-                    .notes_total_lines
-                    .saturating_sub(self.notes_viewport_height);
-                let prev_top = if self.notes_follow {
-                    max_scroll
-                } else {
-                    self.notes_scroll_top.min(max_scroll)
-                };
-                let next_follow = max_scroll == 0;
-                let changed = prev_top != 0 || self.notes_follow != next_follow;
-                self.notes_scroll_top = 0;
-                self.notes_follow = next_follow;
-                (changed, TuiAction::None)
-            }
-            KeyCode::End => {
-                let max_scroll = self
-                    .notes_total_lines
-                    .saturating_sub(self.notes_viewport_height);
-                let changed = !self.notes_follow || self.notes_scroll_top != max_scroll;
-                self.notes_follow = true;
-                self.notes_scroll_top = max_scroll;
-                (changed, TuiAction::None)
-            }
-            _ => (false, TuiAction::None),
-        }
+    /// Scrolls the notes pane to the very top and disengages auto-follow when scrollable.
+    pub fn notes_scroll_home(&mut self) -> bool {
+        let max_scroll = self
+            .notes_total_lines
+            .saturating_sub(self.notes_viewport_height);
+        let prev_top = if self.notes_follow {
+            max_scroll
+        } else {
+            self.notes_scroll_top.min(max_scroll)
+        };
+        let next_follow = max_scroll == 0;
+        let changed = prev_top != 0 || self.notes_follow != next_follow;
+        self.notes_scroll_top = 0;
+        self.notes_follow = next_follow;
+        changed
     }
 
-    fn notes_scroll_up(&mut self, delta: usize) -> bool {
+    /// Scrolls the notes pane to the bottom and re-engages auto-follow.
+    pub fn notes_scroll_end(&mut self) -> bool {
+        let max_scroll = self
+            .notes_total_lines
+            .saturating_sub(self.notes_viewport_height);
+        let changed = !self.notes_follow || self.notes_scroll_top != max_scroll;
+        self.notes_follow = true;
+        self.notes_scroll_top = max_scroll;
+        changed
+    }
+
+    /// Scrolls the notes pane upward by `delta` rows, disengaging auto-follow if moved above bottom.
+    pub fn notes_scroll_up(&mut self, delta: usize) -> bool {
         let max_scroll = self
             .notes_total_lines
             .saturating_sub(self.notes_viewport_height);
@@ -2869,7 +2985,8 @@ impl TuiState {
         next_top != prev_top || self.notes_follow != was_follow
     }
 
-    fn notes_scroll_down(&mut self, delta: usize) -> bool {
+    /// Scrolls the notes pane downward by `delta` rows, re-engaging auto-follow at bottom.
+    pub fn notes_scroll_down(&mut self, delta: usize) -> bool {
         if self.notes_follow {
             return false;
         }
@@ -3265,15 +3382,10 @@ mod tests {
         assert_eq!(st.active_tab(), ActiveTab::Live);
         assert_eq!(
             st.visible_tabs(),
-            &[
-                ActiveTab::Live,
-                ActiveTab::Sessions,
-                ActiveTab::Notes,
-                ActiveTab::Settings,
-            ]
+            &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Settings]
         );
 
-        // Tab cycles Live -> Sessions -> Notes -> Settings -> Live when player is closed
+        // Tab cycles Live -> Sessions -> Settings -> Live when player is closed
         assert_eq!(
             st.handle_key(press(KeyCode::Tab), now),
             (true, TuiAction::None)
@@ -3293,11 +3405,6 @@ mod tests {
             st.handle_key(press(KeyCode::Tab), now),
             (true, TuiAction::None)
         );
-        assert_eq!(st.active_tab(), ActiveTab::Notes);
-        assert_eq!(
-            st.handle_key(press(KeyCode::Tab), now),
-            (true, TuiAction::None)
-        );
         assert_eq!(st.active_tab(), ActiveTab::Settings);
         assert_eq!(
             st.handle_key(press(KeyCode::Tab), now),
@@ -3305,7 +3412,7 @@ mod tests {
         );
         assert_eq!(st.active_tab(), ActiveTab::Live);
 
-        // Open player -> 5 tabs visible; Shift+Tab (BackTab) moves backward Live -> Settings -> Notes -> Player -> Sessions
+        // Open player -> 4 tabs visible; Shift+Tab (BackTab) moves backward Live -> Settings -> Player -> Sessions
         st.set_player_open(true);
         assert_eq!(
             st.visible_tabs(),
@@ -3313,7 +3420,6 @@ mod tests {
                 ActiveTab::Live,
                 ActiveTab::Sessions,
                 ActiveTab::Player,
-                ActiveTab::Notes,
                 ActiveTab::Settings,
             ]
         );
@@ -3322,11 +3428,6 @@ mod tests {
             (true, TuiAction::None)
         );
         assert_eq!(st.active_tab(), ActiveTab::Settings);
-        assert_eq!(
-            st.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT), now),
-            (true, TuiAction::None)
-        );
-        assert_eq!(st.active_tab(), ActiveTab::Notes);
         assert_eq!(
             st.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT), now),
             (true, TuiAction::None)
