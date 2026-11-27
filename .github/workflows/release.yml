@@ -1,0 +1,264 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run only (manual dispatches never publish)'
+        type: boolean
+        default: true
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build, verify, and release
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Verify tag and release notes
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content -LiteralPath package.json -Raw | ConvertFrom-Json).version
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw 'package.json is missing a version field.'
+          }
+          $tag = $env:GITHUB_REF_NAME
+          $expectedTag = "v$version"
+          if ($tag -cne $expectedTag) {
+            throw "Tag '$tag' does not match package.json version '$expectedTag'."
+          }
+          $notesPath = "release-notes/$tag.md"
+          if (-not (Test-Path -LiteralPath $notesPath -PathType Leaf)) {
+            throw "Missing required release notes file: $notesPath"
+          }
+          $firstLine = Get-Content -LiteralPath $notesPath -Encoding utf8 -TotalCount 1
+          if ($firstLine -notmatch '^#\s+(.+)$' -or [string]::IsNullOrWhiteSpace($Matches[1])) {
+            throw "First line of $notesPath must be '# <short title>'."
+          }
+          Write-Host "Verified tag '$tag' and release notes '$notesPath' (title: '$($Matches[1].Trim())')."
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.99.1'
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Ensure npm supports Trusted Publishing (>= 11.5.1)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $npmVersion = (& npm --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to determine npm version (exit $LASTEXITCODE)."
+          }
+          Write-Host "npm version: $npmVersion"
+          & node -e '
+            const [maj, min, pat] = process.argv[1].split("-")[0].split(".").map(Number);
+            process.exit(maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1))) ? 0 : 1);
+          ' $npmVersion
+          if ($LASTEXITCODE -ne 0) {
+            & npm install -g npm@latest
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to upgrade npm to latest (exit $LASTEXITCODE)."
+            }
+            $upgraded = (& npm --version | Out-String).Trim()
+            Write-Host "Upgraded npm version: $upgraded"
+          }
+
+      - name: Run quality checks
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/check.ps1
+
+      - name: Build release binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & cargo build --release -p rtt-tui
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Stage npm binary and verify PE imports
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & node scripts/build-npm.mjs
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Verify staged binary version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content -LiteralPath package.json -Raw | ConvertFrom-Json).version
+          $expected = "rtt $version"
+          $actual = (& ./bin/rtt.exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw "bin/rtt.exe --version failed with exit code $LASTEXITCODE."
+          }
+          if ($actual -cne $expected) {
+            throw "Version mismatch: expected '$expected', got '$actual'."
+          }
+          Write-Host "Verified binary version: $actual"
+
+      - name: Run npm smoke test
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/npm-smoke.ps1
+
+      - name: Verify npm pack file list
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packJson = (& npm pack --dry-run --json | Out-String)
+          if ($LASTEXITCODE -ne 0) {
+            throw "npm pack --dry-run --json failed with exit code $LASTEXITCODE."
+          }
+          $pack = $packJson | ConvertFrom-Json
+          if ($pack -is [array]) {
+            $pack = $pack[0]
+          }
+          $actual = [string[]]@($pack.files | ForEach-Object { [string]$_.path })
+          [Array]::Sort($actual, [System.StringComparer]::Ordinal)
+          $expected = [string[]]@('LICENSE', 'README.md', 'bin/rtt.exe', 'package.json')
+          [Array]::Sort($expected, [System.StringComparer]::Ordinal)
+          $match = ($actual.Length -eq $expected.Length)
+          if ($match) {
+            for ($i = 0; $i -lt $expected.Length; $i++) {
+              if (-not [System.String]::Equals($actual[$i], $expected[$i], [System.StringComparison]::Ordinal)) {
+                $match = $false
+                break
+              }
+            }
+          }
+          if (-not $match) {
+            throw "Unexpected npm pack file list.`nExpected: $($expected -join ', ')`nActual:   $($actual -join ', ')"
+          }
+          Write-Host "Verified npm pack files: $($actual -join ', ')"
+
+      - name: Stage release files and compute SHA256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path release-staging -Force | Out-Null
+          Copy-Item -LiteralPath bin/rtt.exe -Destination release-staging/rtt.exe -Force
+          $hash = (Get-FileHash -LiteralPath release-staging/rtt.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumLine = "$hash  rtt.exe"
+          $sumsPath = Join-Path (Resolve-Path -LiteralPath release-staging).Path 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllText($sumsPath, "$sumLine`n", [System.Text.UTF8Encoding]::new($false))
+          Write-Host "SHA256SUMS.txt: $sumLine"
+          if ($env:GITHUB_STEP_SUMMARY) {
+            $mode = if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_TYPE -eq 'tag') {
+              "Tag release ($($env:GITHUB_REF_NAME))"
+            } else {
+              "Dry run ($($env:GITHUB_EVENT_NAME), publish skipped)"
+            }
+            $summary = @(
+              "## Release artifacts"
+              ""
+              "- Mode: $mode"
+              "- Binary: ``rtt.exe``"
+              "- SHA256: ``$hash``"
+              ""
+              '```text'
+              $sumLine
+              '```'
+            ) -join "`n"
+            [System.IO.File]::AppendAllText(
+              $env:GITHUB_STEP_SUMMARY,
+              "$summary`n",
+              [System.Text.UTF8Encoding]::new($false)
+            )
+          }
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtt-windows-x64
+          path: |
+            release-staging/rtt.exe
+            release-staging/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish to npm via Trusted Publishing (OIDC)
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & npm publish --access public
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Create GitHub Release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $version = (Get-Content -LiteralPath package.json -Raw | ConvertFrom-Json).version
+          $notesPath = "release-notes/$tag.md"
+          $lines = @(Get-Content -LiteralPath $notesPath -Encoding utf8)
+          if ($lines.Count -eq 0 -or $lines[0] -notmatch '^#\s+(.+)$' -or [string]::IsNullOrWhiteSpace($Matches[1])) {
+            throw "First line of $notesPath must be '# <short title>'."
+          }
+          $releaseTitle = $Matches[1].Trim()
+          $bodyLines = @()
+          if ($lines.Count -gt 1) {
+            $bodyLines = @($lines[1..($lines.Count - 1)])
+          }
+          $start = 0
+          while ($start -lt $bodyLines.Count -and [string]::IsNullOrWhiteSpace($bodyLines[$start])) {
+            $start++
+          }
+          $end = $bodyLines.Count - 1
+          while ($end -ge $start -and [string]::IsNullOrWhiteSpace($bodyLines[$end])) {
+            $end--
+          }
+          $trimmedBody = if ($start -le $end) {
+            ($bodyLines[$start..$end] -join "`n")
+          } else {
+            ''
+          }
+          $sumLine = (Get-Content -LiteralPath release-staging/SHA256SUMS.txt -Raw).Trim()
+          $hash = ($sumLine -split '\s+')[0]
+          $shaFooter = "SHA256 (``rtt.exe``): ``$hash``"
+          $finalNotes = if ($trimmedBody) {
+            "$trimmedBody`n`n$shaFooter`n"
+          } else {
+            "$shaFooter`n"
+          }
+          $stagedNotesPath = Join-Path (Resolve-Path -LiteralPath release-staging).Path 'release-notes.md'
+          [System.IO.File]::WriteAllText($stagedNotesPath, $finalNotes, [System.Text.UTF8Encoding]::new($false))
+          $fullTitle = "rtt $version $([char]0x2014) $releaseTitle"
+          & gh release create $tag release-staging/rtt.exe release-staging/SHA256SUMS.txt --title $fullTitle --notes-file $stagedNotesPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create failed with exit code $LASTEXITCODE."
+          }
