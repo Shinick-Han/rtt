@@ -154,7 +154,7 @@ fn ut6_settings_overview_click_double_click_and_wheel() {
         wheel(&mut st, reply_x, reply_y, true, t3),
         (true, TuiAction::None)
     );
-    assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesExport); // clamped to 8
+    assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesReview); // clamped to 9
     assert_eq!(
         wheel(&mut st, reply_x, reply_y, true, t3),
         (false, TuiAction::None)

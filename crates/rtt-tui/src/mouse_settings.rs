@@ -70,6 +70,10 @@ impl TuiState {
                 SettingsSubView::DestinationPicker(picker) => {
                     (picker.select_row(idx), TuiAction::None)
                 }
+                SettingsSubView::ReviewMenu(menu) => (menu.select_row(idx), TuiAction::None),
+                SettingsSubView::ReviewDbPicker(picker) => {
+                    (picker.select_row(idx), TuiAction::None)
+                }
                 _ => (false, TuiAction::None),
             },
             MouseInput::DoubleClick {
@@ -91,6 +95,20 @@ impl TuiState {
                             Some(picker.select_row(idx))
                         }
                     }
+                    SettingsSubView::ReviewMenu(menu) => {
+                        if idx >= menu.items().len() {
+                            None
+                        } else {
+                            Some(menu.select_row(idx))
+                        }
+                    }
+                    SettingsSubView::ReviewDbPicker(picker) => {
+                        if !picker.items().get(idx).is_some_and(|db| db.valid) {
+                            None
+                        } else {
+                            Some(picker.select_row(idx))
+                        }
+                    }
                     _ => None,
                 };
                 let Some(sel_changed) = can_activate else {
@@ -106,7 +124,10 @@ impl TuiState {
             } => {
                 if !matches!(
                     self.settings_tab().sub_view,
-                    SettingsSubView::ModelPicker(_) | SettingsSubView::DestinationPicker(_)
+                    SettingsSubView::ModelPicker(_)
+                        | SettingsSubView::DestinationPicker(_)
+                        | SettingsSubView::ReviewMenu(_)
+                        | SettingsSubView::ReviewDbPicker(_)
                 ) {
                     return (false, TuiAction::None);
                 }

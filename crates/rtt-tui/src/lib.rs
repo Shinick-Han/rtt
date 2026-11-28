@@ -52,20 +52,24 @@ pub use runner::{
     TuiSessionDeps, TuiSessionOverrides, TuiSink, SESSION_TICK_INTERVAL,
 };
 pub use settings_ui::{
-    format_model_price, format_probe_seconds, render_destination_picker, render_key_input_rows,
-    render_model_picker, render_settings_tab_content, DestinationPickerAction,
+    format_model_price, format_probe_seconds, format_review_setting_value,
+    render_destination_picker, render_key_input_rows, render_model_picker, render_review_db_picker,
+    render_review_menu, render_settings_tab_content, DestinationPickerAction,
     DestinationPickerState, KeyInputAction, KeyInputFocus, KeyInputState, ModelPickerAction,
-    ModelPickerState, ModelPickerUpdateResult, SettingsRow, SettingsSubView, SettingsTabState,
-    ALL_PROVIDERS, KEY_REMOVE_CONFIRM_TEXT, NON_ASCII_KEY_HINT, SAME_AS_TRANSLATION_LABEL,
+    ModelPickerState, ModelPickerUpdateResult, ReviewDbPickerAction, ReviewDbPickerState,
+    ReviewMenuAction, ReviewMenuItem, ReviewMenuState, SettingsRow, SettingsSubView,
+    SettingsTabState, ALL_PROVIDERS, KEY_REMOVE_CONFIRM_TEXT, NON_ASCII_KEY_HINT,
+    REVIEW_CHECK_NOW_LABEL, REVIEW_DB_INVALID_REASON, SAME_AS_TRANSLATION_LABEL,
 };
 pub use state::{
     format_duration_compact, format_elapsed_hms, format_level_meter, format_note_hm,
-    format_session_datetime, ActiveTab, AlertLine, DisplayMode, LangPanelRow, LangPanelState,
-    LiveFocus, RecordingBadge, TuiAction, TuiState, COPIED_LABEL, COPY_FEEDBACK_DURATION,
-    NOTES_EMPTY_DISABLED_TEXT, NOTES_EMPTY_ENABLED_TEXT, NOTES_EXPORT_LOCAL_TEXT,
-    NOTES_EXPORT_PENDING_TEXT, NOTES_UPDATING_TEXT, NOTES_WRITING_SUMMARY_TEXT,
-    NO_API_KEY_STATUS_TEXT, PLAYER_SEEK_BIG_STEP_MS, PLAYER_SEEK_STEP_MS, SPINNER_TICK_INTERVAL,
-    TRASH_CONFIRM_DURATION,
+    format_review_state, format_session_datetime, ActiveTab, AlertLine, DisplayMode, LangPanelRow,
+    LangPanelState, LiveFocus, RecordingBadge, TuiAction, TuiState, COPIED_LABEL,
+    COPY_FEEDBACK_DURATION, NOTES_EMPTY_DISABLED_TEXT, NOTES_EMPTY_ENABLED_TEXT,
+    NOTES_EXPORT_LOCAL_TEXT, NOTES_EXPORT_PENDING_TEXT, NOTES_UPDATING_TEXT,
+    NOTES_WRITING_SUMMARY_TEXT, NO_API_KEY_STATUS_TEXT, PLAYER_SEEK_BIG_STEP_MS,
+    PLAYER_SEEK_STEP_MS, REVIEW_DRAFTING_TEXT, REVIEW_EMPTY_TEXT, REVIEW_LOCAL_TEXT,
+    REVIEW_REJECTED_TEXT, SPINNER_TICK_INTERVAL, TRASH_CONFIRM_DURATION,
 };
 pub use terminal::{
     dispatch_panic_hook, install_panic_restore_hook, is_stdout_terminal, CrosstermOps,

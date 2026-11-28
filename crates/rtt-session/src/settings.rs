@@ -113,6 +113,10 @@ enum WorkerJob {
         generation: u64,
         lister: Arc<dyn DestinationLister>,
     },
+    ListReviewDatabases {
+        generation: u64,
+        lister: Arc<dyn ReviewDbLister>,
+    },
 }
 
 enum WorkerEvent {
@@ -139,6 +143,11 @@ enum WorkerEvent {
     Destinations {
         generation: u64,
         items: Vec<Destination>,
+        problems: Vec<String>,
+    },
+    ReviewDatabases {
+        generation: u64,
+        items: Vec<ReviewDatabase>,
         problems: Vec<String>,
     },
 }
@@ -897,6 +906,46 @@ impl SettingsController {
     }
 
     fn handle_set_export(&mut self, export: NotesExport) {
+        let export = match export {
+            NotesExport::Notion {
+                parent,
+                parent_title,
+                review_db: None,
+                review_db_title: None,
+            } => {
+                if let NotesExport::Notion {
+                    parent: ref cur_parent,
+                    review_db: ref cur_db,
+                    review_db_title: ref cur_db_title,
+                    ..
+                } = self.config.notes_export
+                {
+                    if cur_parent == &parent {
+                        NotesExport::Notion {
+                            parent,
+                            parent_title,
+                            review_db: cur_db.clone(),
+                            review_db_title: cur_db_title.clone(),
+                        }
+                    } else {
+                        NotesExport::Notion {
+                            parent,
+                            parent_title,
+                            review_db: None,
+                            review_db_title: None,
+                        }
+                    }
+                } else {
+                    NotesExport::Notion {
+                        parent,
+                        parent_title,
+                        review_db: None,
+                        review_db_title: None,
+                    }
+                }
+            }
+            other => other,
+        };
         let value = match serde_json::to_value(&export) {
             Ok(v) => v,
             Err(err) => {
@@ -931,6 +980,82 @@ impl SettingsController {
                 lister: Arc::clone(&self.destination_lister),
             });
         }
+    }
+
+    fn handle_set_review(&mut self, on: bool) {
+        if let Err(err) =
+            rtt_store::update_config_keys(&self.data_dir, &[("notes_review", Value::Bool(on))])
+        {
+            self.pending_updates.push(SettingsUpdate::Failed {
+                task: SettingsTask::SavingNotes,
+                reason: format!("Could not save notes settings: {err}"),
+            });
+            return;
+        }
+        self.config.notes_review = on;
+        self.notes_settings.set_review(on);
+        self.pending_updates
+            .push(SettingsUpdate::Status(self.status()));
+    }
+
+    fn handle_set_review_database(&mut self, id: String, title: String) {
+        let next_export = match &self.config.notes_export {
+            NotesExport::Notion {
+                parent,
+                parent_title,
+                ..
+            } => NotesExport::Notion {
+                parent: parent.clone(),
+                parent_title: parent_title.clone(),
+                review_db: Some(id),
+                review_db_title: Some(title),
+            },
+            _ => {
+                self.pending_updates.push(SettingsUpdate::Failed {
+                    task: SettingsTask::SavingNotes,
+                    reason: "Select a Notion export destination first.".to_string(),
+                });
+                return;
+            }
+        };
+        let value = match serde_json::to_value(&next_export) {
+            Ok(v) => v,
+            Err(err) => {
+                self.pending_updates.push(SettingsUpdate::Failed {
+                    task: SettingsTask::SavingNotes,
+                    reason: format!("Could not save notes settings: {err}"),
+                });
+                return;
+            }
+        };
+        if let Err(err) = rtt_store::update_config_keys(&self.data_dir, &[("notes_export", value)])
+        {
+            self.pending_updates.push(SettingsUpdate::Failed {
+                task: SettingsTask::SavingNotes,
+                reason: format!("Could not save notes settings: {err}"),
+            });
+            return;
+        }
+        self.config.notes_export = next_export.clone();
+        self.notes_settings.set_export(next_export);
+        self.pending_updates
+            .push(SettingsUpdate::Status(self.status()));
+    }
+
+    fn handle_list_review_databases(&mut self) {
+        let gen = self.bump_generation();
+        self.pending_updates
+            .push(SettingsUpdate::Busy(SettingsTask::ListingReviewDatabases));
+        if let Some(ref tx) = self.job_tx {
+            let _ = tx.send(WorkerJob::ListReviewDatabases {
+                generation: gen,
+                lister: Arc::clone(&self.review_db_lister),
+            });
+        }
+    }
+
+    fn handle_check_reviews(&mut self) {
+        self.review_trigger.check_now();
     }
 
     fn apply_same_provider_model_preference(&self, provider: Provider, chat: &mut [ModelInfo]) {
@@ -1022,12 +1147,12 @@ impl SettingsBackend for SettingsController {
             SettingsCommand::SetNotesEnabled(on) => self.handle_set_notes_enabled(on),
             SettingsCommand::ListDestinations => self.handle_list_destinations(),
             SettingsCommand::SetExport(export) => self.handle_set_export(export),
-            SettingsCommand::SetReview(_)
-            | SettingsCommand::SetReviewDatabase { .. }
-            | SettingsCommand::ListReviewDatabases
-            | SettingsCommand::CheckReviews => {
-                // M0 stub: W3 implements review settings commands in M1.
+            SettingsCommand::SetReview(on) => self.handle_set_review(on),
+            SettingsCommand::SetReviewDatabase { id, title } => {
+                self.handle_set_review_database(id, title)
             }
+            SettingsCommand::ListReviewDatabases => self.handle_list_review_databases(),
+            SettingsCommand::CheckReviews => self.handle_check_reviews(),
         }
     }
 
@@ -1145,6 +1270,17 @@ impl SettingsBackend for SettingsController {
                     }
                     self.pending_updates
                         .push(SettingsUpdate::Destinations { items, problems });
+                }
+                WorkerEvent::ReviewDatabases {
+                    generation,
+                    items,
+                    problems,
+                } => {
+                    if generation != current_gen {
+                        continue;
+                    }
+                    self.pending_updates
+                        .push(SettingsUpdate::ReviewDatabases { items, problems });
                 }
             }
         }
@@ -1371,6 +1507,23 @@ fn run_worker_loop(
                     problems,
                 });
             }
+            WorkerJob::ListReviewDatabases {
+                generation: job_gen,
+                lister,
+            } => {
+                if job_gen != generation.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let (items, problems) = lister.list();
+                if job_gen != generation.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let _ = event_tx.send(WorkerEvent::ReviewDatabases {
+                    generation: job_gen,
+                    items,
+                    problems,
+                });
+            }
         }
     }
 }
@@ -1400,5 +1553,307 @@ fn rollback_config_file(data_dir: &Path, previous_bytes: Option<&[u8]>) {
         None => {
             let _ = fs::remove_file(&final_path);
         }
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+
+    use rtt_core::{NotesSettings, ReviewDatabase};
+    use rtt_llm::MemoryKeyStore;
+
+    static REVIEW_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let seq = REVIEW_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "rtt-review-settings-{tag}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct NoopCatalogOps;
+
+    impl CatalogOps for NoopCatalogOps {
+        fn list_models(
+            &self,
+            _provider: Provider,
+            _base: &str,
+            _key: &ApiKey,
+        ) -> Result<ModelCatalog, CatalogError> {
+            Ok(ModelCatalog {
+                chat: Vec::new(),
+                speech: Vec::new(),
+                other_count: 0,
+            })
+        }
+
+        fn probe_model(
+            &self,
+            _provider: Provider,
+            _base: &str,
+            _key: &ApiKey,
+            _model: &str,
+            _purpose: ModelPurpose,
+            _target: Lang,
+        ) -> Result<Probe, CatalogError> {
+            Ok(Probe {
+                latency_ms: 10,
+                extra: BTreeMap::new(),
+            })
+        }
+    }
+
+    struct FakeReviewDbLister {
+        items: Vec<ReviewDatabase>,
+        problems: Vec<String>,
+        delay: Duration,
+        calls: AtomicUsize,
+    }
+
+    impl ReviewDbLister for FakeReviewDbLister {
+        fn list(&self) -> (Vec<ReviewDatabase>, Vec<String>) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if !self.delay.is_zero() {
+                thread::sleep(self.delay);
+            }
+            (self.items.clone(), self.problems.clone())
+        }
+    }
+
+    struct CountingReviewTrigger {
+        calls: AtomicUsize,
+    }
+
+    impl ReviewTrigger for CountingReviewTrigger {
+        fn check_now(&self) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn poll_until(
+        ctrl: &mut SettingsController,
+        timeout: Duration,
+        mut done: impl FnMut(&[SettingsUpdate]) -> bool,
+    ) -> Vec<SettingsUpdate> {
+        let deadline = Instant::now() + timeout;
+        let mut all = Vec::new();
+        while Instant::now() < deadline {
+            all.extend(ctrl.poll());
+            if done(&all) {
+                return all;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        all.extend(ctrl.poll());
+        all
+    }
+
+    #[test]
+    fn review_settings_commands_persist_and_preserve_memory_on_failure() {
+        let dir = TempDir::new("persist");
+        fs::write(dir.0.join("config.json"), "{\n  \"keep_me\": 7\n}\n").expect("seed config");
+
+        let shared_notes = SharedNotesSettings::new(NotesSettings {
+            enabled: true,
+            auto_summary: true,
+            export: NotesExport::Off,
+            review: true,
+        });
+        let trigger = Arc::new(CountingReviewTrigger {
+            calls: AtomicUsize::new(0),
+        });
+
+        let mut ctrl = SettingsController::with_catalog_ops(
+            dir.0.clone(),
+            Config::default(),
+            Arc::new(MemoryKeyStore::new()) as Arc<dyn KeyStore>,
+            KeySource::Missing,
+            LlmSwitch::new(None),
+            None,
+            Arc::new(NoopCatalogOps),
+        )
+        .with_notes_settings(shared_notes.clone())
+        .with_review_trigger(Arc::clone(&trigger) as Arc<dyn ReviewTrigger>);
+
+        // 1. SetReview(false) persists notes_review and updates SharedNotesSettings.
+        ctrl.send(SettingsCommand::SetReview(false));
+        let u1 = ctrl.poll();
+        assert!(u1
+            .iter()
+            .any(|u| matches!(u, SettingsUpdate::Status(st) if !st.notes_review)));
+        assert!(!shared_notes.snapshot().review);
+        assert!(!rtt_store::load_config(&dir.0).config.notes_review);
+
+        // 2. SetReviewDatabase fails cleanly when export is not Notion.
+        ctrl.send(SettingsCommand::SetReviewDatabase {
+            id: "db-1".to_string(),
+            title: "Meeting Reviews".to_string(),
+        });
+        let u_non_notion = ctrl.poll();
+        assert!(u_non_notion.iter().any(|u| matches!(
+            u,
+            SettingsUpdate::Failed {
+                task: SettingsTask::SavingNotes,
+                ..
+            }
+        )));
+
+        // 3. Switch to Notion, then SetReviewDatabase updates review_db and persists.
+        ctrl.send(SettingsCommand::SetExport(NotesExport::Notion {
+            parent: "page-1".to_string(),
+            parent_title: "Team Hub".to_string(),
+            review_db: None,
+            review_db_title: None,
+        }));
+        let _ = ctrl.poll();
+
+        ctrl.send(SettingsCommand::SetReviewDatabase {
+            id: "db-42".to_string(),
+            title: "Brief Reviews".to_string(),
+        });
+        let u_db = ctrl.poll();
+        let expected_notion = NotesExport::Notion {
+            parent: "page-1".to_string(),
+            parent_title: "Team Hub".to_string(),
+            review_db: Some("db-42".to_string()),
+            review_db_title: Some("Brief Reviews".to_string()),
+        };
+        assert!(u_db.iter().any(
+            |u| matches!(u, SettingsUpdate::Status(st) if st.notes_export == expected_notion)
+        ));
+        assert_eq!(shared_notes.snapshot().export, expected_notion);
+        assert_eq!(
+            rtt_store::load_config(&dir.0).config.notes_export,
+            expected_notion
+        );
+
+        // Re-selecting the same Notion parent without review_db preserves the existing review_db.
+        ctrl.send(SettingsCommand::SetExport(NotesExport::Notion {
+            parent: "page-1".to_string(),
+            parent_title: "Team Hub".to_string(),
+            review_db: None,
+            review_db_title: None,
+        }));
+        let _ = ctrl.poll();
+        assert_eq!(ctrl.status().notes_export, expected_notion);
+
+        // 4. CheckReviews calls ReviewTrigger::check_now.
+        ctrl.send(SettingsCommand::CheckReviews);
+        assert_eq!(trigger.calls.load(Ordering::SeqCst), 1);
+
+        // 5. Corrupt config.json -> Failed(SavingNotes), in-memory values unchanged.
+        fs::write(dir.0.join("config.json"), "{ broken").expect("corrupt config");
+        ctrl.send(SettingsCommand::SetReview(true));
+        let u_err1 = ctrl.poll();
+        assert!(u_err1.iter().any(|u| matches!(
+            u,
+            SettingsUpdate::Failed {
+                task: SettingsTask::SavingNotes,
+                ..
+            }
+        )));
+        assert!(!shared_notes.snapshot().review);
+        assert!(!ctrl.status().notes_review);
+
+        ctrl.send(SettingsCommand::SetReviewDatabase {
+            id: "db-99".to_string(),
+            title: "Other".to_string(),
+        });
+        let u_err2 = ctrl.poll();
+        assert!(u_err2.iter().any(|u| matches!(
+            u,
+            SettingsUpdate::Failed {
+                task: SettingsTask::SavingNotes,
+                ..
+            }
+        )));
+        assert_eq!(shared_notes.snapshot().export, expected_notion);
+    }
+
+    #[test]
+    fn list_review_databases_runs_off_thread_and_cancel_discards_stale() {
+        let dir = TempDir::new("list-dbs");
+        let items = vec![
+            ReviewDatabase {
+                id: "db-ok".to_string(),
+                title: "Meeting Reviews".to_string(),
+                valid: true,
+            },
+            ReviewDatabase {
+                id: "db-bad".to_string(),
+                title: "Notes Archive".to_string(),
+                valid: false,
+            },
+        ];
+        let problems = vec!["Notion workspace sync warning".to_string()];
+        let lister = Arc::new(FakeReviewDbLister {
+            items: items.clone(),
+            problems: problems.clone(),
+            delay: Duration::from_millis(120),
+            calls: AtomicUsize::new(0),
+        });
+
+        let mut ctrl = SettingsController::with_catalog_ops(
+            dir.0.clone(),
+            Config::default(),
+            Arc::new(MemoryKeyStore::new()) as Arc<dyn KeyStore>,
+            KeySource::Missing,
+            LlmSwitch::new(None),
+            None,
+            Arc::new(NoopCatalogOps),
+        )
+        .with_review_db_lister(Arc::clone(&lister) as Arc<dyn ReviewDbLister>);
+
+        let started = Instant::now();
+        ctrl.send(SettingsCommand::ListReviewDatabases);
+        assert!(
+            started.elapsed() < Duration::from_millis(60),
+            "ListReviewDatabases must not block caller thread"
+        );
+
+        let updates = poll_until(&mut ctrl, Duration::from_secs(2), |u| {
+            u.iter()
+                .any(|x| matches!(x, SettingsUpdate::ReviewDatabases { .. }))
+        });
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            SettingsUpdate::Busy(SettingsTask::ListingReviewDatabases)
+        )));
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            SettingsUpdate::ReviewDatabases {
+                items: got_items,
+                problems: got_problems,
+            } if *got_items == items && *got_problems == problems
+        )));
+        assert_eq!(lister.calls.load(Ordering::SeqCst), 1);
+
+        // Cancel discards an in-flight review database listing.
+        ctrl.send(SettingsCommand::ListReviewDatabases);
+        thread::sleep(Duration::from_millis(20));
+        ctrl.send(SettingsCommand::Cancel);
+        let _ = ctrl.poll();
+        thread::sleep(Duration::from_millis(180));
+        let stale = ctrl.poll();
+        assert!(!stale
+            .iter()
+            .any(|u| matches!(u, SettingsUpdate::ReviewDatabases { .. })));
     }
 }
