@@ -42,9 +42,11 @@ pub use format::{
     SUMMARY_HEADING_PREFIX,
 };
 pub use review::{
-    note_brief_md_path, render_brief_markdown, send_review_state, send_review_status,
-    send_review_update, Proposal, ProposalBackend, ProposalStatus, ReviewQueue, ReviewStore,
-    REVIEWS_FILE_NAME, REVIEWS_LOCK_FILE_NAME,
+    format_notion_db_list_problem, list_review_databases, note_brief_md_path,
+    render_brief_markdown, render_notion_brief_markdown, run_merge_reviews, send_review_state,
+    send_review_status, send_review_update, validate_obsidian_rel_path, Proposal, ProposalBackend,
+    ProposalStatus, ReviewLockGuard, ReviewQueue, ReviewStore, SyncOutcome, REVIEWS_FILE_NAME,
+    REVIEWS_LOCK_FILE_NAME, STALE_LOCK_AGE,
 };
 pub use storage::{
     load_note_from_path, note_json_path, note_md_path, notes_dir, safe_note_stem, save_note,
@@ -154,6 +156,8 @@ impl NotesService {
             cli_cache: CliCache::default(),
             review_queue,
             review_poll_s: Arc::clone(&review_poll_s),
+            consecutive_review_failures: 0,
+            review_failure_notified: false,
             queue: Arc::clone(&queue),
             notes: BTreeMap::new(),
             current_note_id: None,
@@ -192,6 +196,8 @@ impl NotesService {
             seconds.clamp(MIN_REVIEW_POLL_S, MAX_REVIEW_POLL_S),
             Ordering::Relaxed,
         );
+        let (_, cvar) = &*self.queue;
+        cvar.notify_all();
     }
 
     /// Returns the configured periodic review polling interval in seconds.
@@ -322,8 +328,8 @@ impl DestinationLister for NotesService {
 
 impl ReviewDbLister for NotesService {
     fn list(&self) -> (Vec<ReviewDatabase>, Vec<String>) {
-        // M0 stub: W2 implements Notion database discovery and Status schema validation in M1.
-        (Vec::new(), Vec::new())
+        let path_var = self.effective_path_var();
+        list_review_databases(self.runner.as_ref(), &path_var)
     }
 }
 
@@ -349,18 +355,28 @@ struct WorkerContext {
     runner: Arc<dyn CliRunner>,
     path_override: Option<OsString>,
     cli_cache: CliCache,
-    #[allow(dead_code)]
     review_queue: ReviewQueue,
-    #[allow(dead_code)]
     review_poll_s: Arc<AtomicU64>,
+    consecutive_review_failures: u32,
+    review_failure_notified: bool,
     queue: Arc<(Mutex<QueueState>, Condvar)>,
     notes: BTreeMap<NoteId, NoteRecord>,
     current_note_id: Option<NoteId>,
 }
 
+enum NextWork {
+    Item(QueuedItem, Option<Instant>),
+    PeriodicReviewSync,
+    Shutdown(Option<Instant>),
+}
+
 impl WorkerContext {
     fn run(mut self) {
         self.retry_recent_notes_on_startup();
+        if self.review_queue.store().path().exists() && self.current_shutdown_deadline().is_none() {
+            self.sync_reviews();
+        }
+        let mut last_review_sync = Instant::now();
 
         let queue = Arc::clone(&self.queue);
         let (lock, cvar) = &*queue;
@@ -373,37 +389,53 @@ impl WorkerContext {
         }
 
         let shutdown_deadline = loop {
-            let (item, deadline) = {
+            let next = {
                 let mut guard = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 loop {
                     if let Some(ev) = guard.events.pop_front() {
-                        break (Some(ev), guard.shutdown_deadline);
+                        break NextWork::Item(ev, guard.shutdown_deadline);
                     }
                     if let Some(d) = guard.shutdown_deadline {
                         guard.local_flushed = true;
                         cvar.notify_all();
-                        break (None, Some(d));
+                        break NextWork::Shutdown(Some(d));
                     }
-                    guard = cvar
-                        .wait(guard)
+                    let poll_interval =
+                        Duration::from_secs(self.review_poll_s.load(Ordering::Relaxed).max(1));
+                    let elapsed = last_review_sync.elapsed();
+                    if elapsed >= poll_interval {
+                        break NextWork::PeriodicReviewSync;
+                    }
+                    let wait_for = poll_interval.saturating_sub(elapsed);
+                    let (next_guard, _) = cvar
+                        .wait_timeout(guard, wait_for)
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard = next_guard;
                 }
             };
 
-            match item {
-                Some(ev) => {
+            match next {
+                NextWork::Item(ev, deadline) => {
+                    let is_check_reviews = matches!(ev, QueuedItem::CheckReviews);
                     // During shutdown, flush every queued local write first before running exports.
                     let run_export_now = deadline.is_none();
                     self.handle_item(ev, run_export_now);
+                    if is_check_reviews && run_export_now {
+                        last_review_sync = Instant::now();
+                    }
                     let mut guard = lock
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.processed_seq = guard.processed_seq.saturating_add(1);
                     cvar.notify_all();
                 }
-                None => break deadline,
+                NextWork::PeriodicReviewSync => {
+                    self.sync_reviews();
+                    last_review_sync = Instant::now();
+                }
+                NextWork::Shutdown(deadline) => break deadline,
             }
         };
 
@@ -542,11 +574,27 @@ impl WorkerContext {
                     self.export_note(&id, None);
                 }
             }
-            QueuedItem::Other(NoteEvent::Brief { .. }) => {
-                // M0 stub: W2 implements local brief saving, ReviewQueue::propose, and UI push in M1.
+            QueuedItem::Other(NoteEvent::Brief { id, at, brief }) => {
+                let _ = self.ensure_note_loaded(&id);
+                let title = self
+                    .notes
+                    .get(&id)
+                    .map(|rec| rec.title.clone())
+                    .unwrap_or_else(|| id.0.clone());
+                if run_export_now {
+                    let state = self.review_queue.propose(&id, &title, at, &brief);
+                    let pending = self.review_queue.pending_count();
+                    send_review_update(self.ui.as_ref(), id, state, pending);
+                } else if !brief.is_empty() {
+                    if let Err(err) = self.review_queue.save_local_brief(&id, &title, at, &brief) {
+                        log::warn!("failed to save local brief during shutdown: {err}");
+                    }
+                }
             }
             QueuedItem::CheckReviews => {
-                // M0 stub: W2 implements ReviewQueue::sync and UI push in M1.
+                if run_export_now {
+                    self.sync_reviews();
+                }
             }
             QueuedItem::Other(NoteEvent::Ended { id }) => {
                 let has_content = self
@@ -653,6 +701,37 @@ impl WorkerContext {
                 }
             }
             ExportOutcome::DeadlineReached => {}
+        }
+    }
+
+    fn sync_reviews(&mut self) {
+        let outcome = self.review_queue.sync_detailed();
+        let mut first_failure_msg: Option<String> = None;
+
+        for (id, state) in outcome.changes {
+            if first_failure_msg.is_none() {
+                if let rtt_core::ReviewState::Failed { ref message } = state {
+                    first_failure_msg = Some(message.clone());
+                }
+            }
+            send_review_state(self.ui.as_ref(), id, state);
+        }
+
+        if !outcome.skipped_locked {
+            send_review_status(self.ui.as_ref(), outcome.pending);
+            if outcome.failed > 0 {
+                self.consecutive_review_failures =
+                    self.consecutive_review_failures.saturating_add(1);
+                if self.consecutive_review_failures >= 2 && !self.review_failure_notified {
+                    self.review_failure_notified = true;
+                    let msg = first_failure_msg.unwrap_or_else(|| "review sync failed".to_string());
+                    self.ui
+                        .send(UiUpdate::Notice(format!("Brief failed: {msg}")));
+                }
+            } else {
+                self.consecutive_review_failures = 0;
+                self.review_failure_notified = false;
+            }
         }
     }
 

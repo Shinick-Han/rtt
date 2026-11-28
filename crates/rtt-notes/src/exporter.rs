@@ -550,7 +550,7 @@ fn obsidian_create_with_collision_retry(
     ))
 }
 
-fn extract_obsidian_rel_path(val: &Value) -> Option<String> {
+pub(crate) fn extract_obsidian_rel_path(val: &Value) -> Option<String> {
     val.get("rel_path")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
@@ -563,7 +563,7 @@ fn extract_obsidian_rel_path(val: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn fallback_obsidian_rel_path(folder: &str, file_title: &str) -> String {
+pub(crate) fn fallback_obsidian_rel_path(folder: &str, file_title: &str) -> String {
     let trimmed = folder.trim_matches(['/', '\\']);
     if trimmed.is_empty() {
         format!("{file_title}.md")
@@ -572,7 +572,7 @@ fn fallback_obsidian_rel_path(folder: &str, file_title: &str) -> String {
     }
 }
 
-fn is_name_collision_error(fail: &ParsedCliFailure) -> bool {
+pub(crate) fn is_name_collision_error(fail: &ParsedCliFailure) -> bool {
     if let Some(code) = &fail.code {
         let lower = code.to_ascii_lowercase();
         if lower.contains("exists") || lower.contains("conflict") || lower.contains("duplicate") {
@@ -701,7 +701,7 @@ where
     ExportOutcome::UpToDate
 }
 
-fn extract_notion_handle(val: &Value) -> Option<String> {
+pub(crate) fn extract_notion_handle(val: &Value) -> Option<String> {
     val.get("id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
@@ -733,12 +733,12 @@ fn effective_timeout(deadline: Option<Instant>) -> Option<Duration> {
 }
 
 /// RAII temporary Markdown file created in the OS temp directory and deleted on drop (N-X8).
-struct TempMarkdownFile {
+pub(crate) struct TempMarkdownFile {
     path: PathBuf,
 }
 
 impl TempMarkdownFile {
-    fn create(content: &str) -> std::io::Result<Self> {
+    pub(crate) fn create(content: &str) -> std::io::Result<Self> {
         let seq = NOTION_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let name = format!("rtt-notes-{}-{seq}.md", std::process::id());
         let path = std::env::temp_dir().join(name);
@@ -748,7 +748,7 @@ impl TempMarkdownFile {
         Ok(Self { path })
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }

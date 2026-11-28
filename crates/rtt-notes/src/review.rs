@@ -1,28 +1,52 @@
-//! Meeting brief review workflow contracts and M0 skeleton (`review-plan` sections 4.2, 5.3).
+//! Meeting brief review workflow implementation (`review-plan` sections 3.1-3.3, 4.2, 5.3).
 //!
-//! M0 defines all persisted types, the [`ReviewStore`] and [`ReviewQueue`] skeletons,
-//! [`render_brief_markdown`], and the UI-push helpers used by `NotesService` so W2 can
-//! implement the review lifecycle in M1 without changing any public contract.
+//! Handles brief Markdown rendering (R-5), atomic `reviews.json` persistence and lockfile
+//! coordination (R-S3), Obsidian and Notion proposal/sync lifecycles (R-6..R-16), and
+//! Notion review database discovery (`ReviewDbLister`, R-19).
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use rtt_core::{
-    BriefOutput, NoteId, ReviewState, ReviewStatus, SharedNotesSettings, Timestamp, UiSink,
-    UiUpdate,
+    BriefOutput, NoteId, NotesExport, ReviewDatabase, ReviewState, ReviewStatus,
+    SharedNotesSettings, Timestamp, UiSink, UiUpdate,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
-use crate::cli::{CliRunner, SystemCliRunner};
-use crate::storage::{notes_dir, safe_note_stem, NotesStorageError};
+use crate::cli::{
+    find_cli, format_cli_run_error, parse_json_cli_output, sanitize_error_message, CliError,
+    CliKind, CliRunner, ParsedCliFailure, SystemCliRunner, CLI_TIMEOUT,
+};
+use crate::exporter::{
+    extract_notion_handle, extract_obsidian_rel_path, fallback_obsidian_rel_path,
+    is_name_collision_error, TempMarkdownFile, DEFAULT_OBSIDIAN_FOLDER, PROBLEM_NOTION_NOT_FOUND,
+    PROBLEM_OBSIDIAN_NOT_FOUND,
+};
+use crate::format::filename_safe_title;
+use crate::storage::{
+    load_note_from_path, note_json_path, notes_dir, safe_note_stem, write_atomic, NotesStorageError,
+};
 
 /// File name of the persisted proposal index under `<data_dir>/notes/`.
 pub const REVIEWS_FILE_NAME: &str = "reviews.json";
 
 /// Lock file name held while syncing pending proposals (`review-plan` R-S3).
 pub const REVIEWS_LOCK_FILE_NAME: &str = "reviews.json.lock";
+
+/// Age after which an abandoned `reviews.json.lock` is treated as stale and reclaimed (R-S3: 10 min).
+pub const STALE_LOCK_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Maximum title-collision retries for Obsidian create/move and Notion re-propose.
+const MAX_COLLISION_ATTEMPTS: usize = 20;
 
 /// Storage backend for a proposed meeting brief (`review-plan` 4.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +110,57 @@ pub struct Proposal {
     pub status: ProposalStatus,
 }
 
+impl Proposal {
+    fn is_actionable(&self) -> bool {
+        !matches!(self.backend, ProposalBackend::Local)
+            && matches!(
+                self.status,
+                ProposalStatus::Pending | ProposalStatus::Merging { .. }
+            )
+    }
+
+    fn matches_identity(&self, other: &Self) -> bool {
+        self.note_id == other.note_id
+            && self.created == other.created
+            && self.backend == other.backend
+    }
+}
+
+/// Detailed result of one [`ReviewQueue::sync_detailed`] pass (R-10..R-16, RV-12).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncOutcome {
+    /// Per-note review state updates to push to the UI.
+    pub changes: Vec<(NoteId, ReviewState)>,
+    /// Formatted RV-12 lines for `rtt --merge-reviews` (excluding the trailing `pending {n}` line).
+    pub lines: Vec<String>,
+    /// Number of proposals still pending (or partially merging) after this pass.
+    pub pending: usize,
+    /// Number of proposals that encountered an error during this pass.
+    pub failed: usize,
+    /// `true` when this pass was skipped because another process holds `reviews.json.lock`.
+    pub skipped_locked: bool,
+}
+
+/// RAII guard for `<data_dir>/notes/reviews.json.lock` (R-S3).
+#[derive(Debug)]
+pub struct ReviewLockGuard {
+    path: PathBuf,
+}
+
+impl ReviewLockGuard {
+    /// Returns the filesystem path of the held lock file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ReviewLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 /// Returns the local brief Markdown path `<data_dir>/notes/<id>.brief.md` (R-8).
 #[must_use]
 pub fn note_brief_md_path(data_dir: &Path, id: &NoteId) -> PathBuf {
@@ -125,17 +200,145 @@ impl ReviewStore {
 
     /// Loads tracked proposals from `<data_dir>/notes/reviews.json`.
     ///
-    /// M0 stub: returns an empty list without touching disk.
+    /// Returns an empty list if the file does not exist yet.
     pub fn load(&self) -> Result<Vec<Proposal>, NotesStorageError> {
-        Ok(Vec::new())
+        let path = self.path();
+        match fs::read_to_string(&path) {
+            Ok(raw) => {
+                if raw.trim().is_empty() {
+                    return Ok(Vec::new());
+                }
+                Ok(serde_json::from_str(&raw)?)
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            Err(source) => Err(NotesStorageError::Io { path, source }),
+        }
     }
 
-    /// Atomically saves tracked proposals to `<data_dir>/notes/reviews.json`.
-    ///
-    /// M0 stub: no-op.
-    pub fn save(&self, _proposals: &[Proposal]) -> Result<(), NotesStorageError> {
-        Ok(())
+    /// Atomically saves tracked proposals to `<data_dir>/notes/reviews.json` (R-S3).
+    pub fn save(&self, proposals: &[Proposal]) -> Result<(), NotesStorageError> {
+        let mut json = serde_json::to_string_pretty(proposals)?;
+        json.push('\n');
+        write_atomic(&self.path(), json.as_bytes())
     }
+
+    /// Attempts to acquire `<data_dir>/notes/reviews.json.lock` for one sync pass (R-S3).
+    ///
+    /// Returns `Ok(None)` if another process currently holds a non-stale lock (<= 10 min).
+    /// Stale lock files older than [`STALE_LOCK_AGE`] are removed and re-acquired once.
+    pub fn try_lock(&self) -> Result<Option<ReviewLockGuard>, NotesStorageError> {
+        let lock_path = self.lock_path();
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent).map_err(|source| NotesStorageError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+
+        for attempt in 0..2 {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "pid={}", std::process::id());
+                    let _ = file.flush();
+                    return Ok(Some(ReviewLockGuard { path: lock_path }));
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    if attempt == 0 && is_stale_lock(&lock_path, STALE_LOCK_AGE) {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                Err(source) => {
+                    return Err(NotesStorageError::Io {
+                        path: lock_path,
+                        source,
+                    });
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn update_proposal_status(
+        &self,
+        target: &Proposal,
+        new_status: ProposalStatus,
+    ) -> Result<(), NotesStorageError> {
+        let mut proposals = self.load()?;
+        if let Some(existing) = proposals.iter_mut().find(|p| p.matches_identity(target)) {
+            existing.status = new_status;
+        } else {
+            let mut updated = target.clone();
+            updated.status = new_status;
+            proposals.push(updated);
+        }
+        self.save(&proposals)
+    }
+}
+
+fn is_stale_lock(lock_path: &Path, max_age: Duration) -> bool {
+    let Ok(meta) = fs::metadata(lock_path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    let age = SystemTime::now()
+        .duration_since(modified)
+        .unwrap_or(Duration::ZERO);
+    age > max_age
+}
+
+/// Validates and normalizes an Obsidian vault-relative path (`review-plan` R-S4).
+///
+/// Rejects empty paths, absolute paths, drive prefixes, control characters, `.` and `..`.
+pub fn validate_obsidian_rel_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty Obsidian path".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("control character in Obsidian path".to_string());
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err("absolute Obsidian path is not allowed".to_string());
+    }
+
+    // Reject Windows drive-letter prefixes such as `C:...` even on non-Windows hosts.
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err("drive-prefixed Obsidian path is not allowed".to_string());
+    }
+    if Path::new(trimmed).is_absolute() {
+        return Err("absolute Obsidian path is not allowed".to_string());
+    }
+
+    let mut segments = Vec::new();
+    for seg in trimmed.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("invalid segment in Obsidian path".to_string());
+        }
+        segments.push(seg);
+    }
+
+    if segments.is_empty() {
+        return Err("empty Obsidian path".to_string());
+    }
+
+    let normalized = segments.join("/");
+    for comp in Path::new(&normalized).components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err("non-relative Obsidian path is not allowed".to_string());
+        }
+    }
+
+    Ok(normalized)
 }
 
 /// Blocking review workflow coordinator running external CLIs (`review-plan` 4.2).
@@ -204,50 +407,1305 @@ impl ReviewQueue {
         self.path_override.as_deref()
     }
 
-    /// Saves a brief locally and proposes it to the configured review destination (R-6..R-9).
-    ///
-    /// M0 stub: performs no I/O and returns [`ReviewState::Idle`].
+    fn effective_path_var(&self) -> OsString {
+        self.path_override
+            .clone()
+            .unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default())
+    }
+
+    /// Writes `<data_dir>/notes/<id>.brief.md` atomically without invoking any external CLI (R-8).
+    pub fn save_local_brief(
+        &self,
+        id: &NoteId,
+        title: &str,
+        at: Timestamp,
+        brief: &BriefOutput,
+    ) -> Result<(), NotesStorageError> {
+        let export = self.settings.snapshot().export;
+        let (merge_target, source_link) = match &export {
+            NotesExport::Off => ("local notes".to_string(), None),
+            NotesExport::Obsidian { folder, .. } => {
+                let decisions = obsidian_decisions_folder(folder)
+                    .unwrap_or_else(|_| format!("{DEFAULT_OBSIDIAN_FOLDER}/Decisions"));
+                let link = self.resolve_obsidian_source_link(id, title);
+                (decisions, Some(link))
+            }
+            NotesExport::Notion { parent_title, .. } => (parent_title.clone(), None),
+        };
+        let md = render_brief_markdown(title, id, at, brief, &merge_target, source_link.as_deref());
+        write_atomic(
+            &note_brief_md_path(self.store.data_dir(), id),
+            md.as_bytes(),
+        )
+    }
+
+    /// Saves a brief locally and proposes it to the configured review destination (R-4, R-6..R-9).
     #[must_use]
     pub fn propose(
         &self,
-        _id: &NoteId,
-        _title: &str,
-        _at: Timestamp,
-        _brief: &BriefOutput,
+        id: &NoteId,
+        title: &str,
+        at: Timestamp,
+        brief: &BriefOutput,
     ) -> ReviewState {
-        ReviewState::Idle
+        if brief.is_empty() {
+            return ReviewState::Empty;
+        }
+
+        let export = self.settings.snapshot().export;
+        match export {
+            NotesExport::Off => {
+                let md = render_brief_markdown(title, id, at, brief, "local notes", None);
+                if let Err(err) = write_atomic(
+                    &note_brief_md_path(self.store.data_dir(), id),
+                    md.as_bytes(),
+                ) {
+                    log::warn!("failed to write local brief: {err}");
+                    return ReviewState::Failed {
+                        message: "could not save local brief".to_string(),
+                    };
+                }
+                ReviewState::Local
+            }
+            NotesExport::Obsidian { vault, folder, .. } => {
+                self.propose_obsidian(id, title, at, brief, &vault, &folder)
+            }
+            NotesExport::Notion {
+                parent_title,
+                review_db,
+                review_db_title,
+                ..
+            } => self.propose_notion(
+                id,
+                title,
+                at,
+                brief,
+                &parent_title,
+                review_db.as_deref(),
+                review_db_title.as_deref(),
+            ),
+        }
     }
 
     /// Checks tracked pending proposals and performs merges/rejections (R-10..R-15).
-    ///
-    /// M0 stub: performs no I/O and returns an empty change list.
     #[must_use]
     pub fn sync(&self) -> Vec<(NoteId, ReviewState)> {
-        Vec::new()
+        self.sync_detailed().changes
     }
 
-    /// Returns the number of proposals currently awaiting user approval.
-    ///
-    /// M0 stub: returns `0`.
+    /// Performs one full sync pass and returns detailed per-proposal results and RV-12 lines (R-10..R-16).
+    #[must_use]
+    pub fn sync_detailed(&self) -> SyncOutcome {
+        let mut outcome = SyncOutcome::default();
+
+        // Fast path: if reviews.json does not exist yet, avoid creating a lock file or probing CLIs.
+        if !self.store.path().exists() {
+            return outcome;
+        }
+
+        let _lock = match self.store.try_lock() {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                outcome.skipped_locked = true;
+                outcome.pending = self.pending_count();
+                return outcome;
+            }
+            Err(err) => {
+                log::warn!("could not acquire reviews lock: {err}");
+                outcome.skipped_locked = true;
+                outcome.pending = self.pending_count();
+                return outcome;
+            }
+        };
+
+        let proposals = match self.store.load() {
+            Ok(list) => list,
+            Err(err) => {
+                log::warn!("could not read reviews.json: {err}");
+                outcome.failed = 1;
+                outcome
+                    .lines
+                    .push("failed reviews.json: could not read reviews index".to_string());
+                return outcome;
+            }
+        };
+
+        let actionable: Vec<Proposal> = proposals
+            .into_iter()
+            .filter(Proposal::is_actionable)
+            .collect();
+        if actionable.is_empty() {
+            outcome.pending = 0;
+            return outcome;
+        }
+
+        let path_var = self.effective_path_var();
+        let mut obs_bin: Option<Option<PathBuf>> = None;
+        let mut notion_bin: Option<Option<PathBuf>> = None;
+
+        for proposal in actionable {
+            match &proposal.backend {
+                ProposalBackend::Local => {}
+                ProposalBackend::Obsidian { vault, path } => {
+                    let bin_ref = obs_bin.get_or_insert_with(|| {
+                        find_cli(CliKind::Obsidian, &path_var, self.runner.as_ref())
+                    });
+                    self.sync_obsidian_proposal(
+                        &proposal,
+                        vault,
+                        path,
+                        bin_ref.as_deref(),
+                        &mut outcome,
+                    );
+                }
+                ProposalBackend::Notion { db, row } => {
+                    let bin_ref = notion_bin.get_or_insert_with(|| {
+                        find_cli(CliKind::Notion, &path_var, self.runner.as_ref())
+                    });
+                    self.sync_notion_proposal(&proposal, db, row, bin_ref.as_deref(), &mut outcome);
+                }
+            }
+        }
+
+        outcome.pending = self.pending_count();
+        outcome
+    }
+
+    /// Returns the number of proposals currently awaiting user approval (or completing merge).
     #[must_use]
     pub fn pending_count(&self) -> usize {
-        0
+        self.store
+            .load()
+            .map(|list| list.iter().filter(|p| p.is_actionable()).count())
+            .unwrap_or(0)
+    }
+
+    fn resolve_obsidian_source_link(&self, id: &NoteId, title: &str) -> String {
+        if let Ok(rec) = load_note_from_path(&note_json_path(self.store.data_dir(), id)) {
+            if let Some(handle) = rec.export.remote_handle.as_deref() {
+                if let Some(stem) = obsidian_note_stem(handle) {
+                    return stem;
+                }
+            }
+        }
+        filename_safe_title(title)
+    }
+
+    fn propose_obsidian(
+        &self,
+        id: &NoteId,
+        title: &str,
+        at: Timestamp,
+        brief: &BriefOutput,
+        vault: &str,
+        folder: &str,
+    ) -> ReviewState {
+        let (review_folder, decisions_folder) = match obsidian_review_and_decisions_folders(folder)
+        {
+            Ok(pair) => pair,
+            Err(_) => {
+                // Still persist local brief even when configured Obsidian folder is invalid.
+                let fallback_md = render_brief_markdown(title, id, at, brief, "Decisions", None);
+                let _ = write_atomic(
+                    &note_brief_md_path(self.store.data_dir(), id),
+                    fallback_md.as_bytes(),
+                );
+                return ReviewState::Failed {
+                    message: "invalid Obsidian folder path".to_string(),
+                };
+            }
+        };
+
+        let source_link = self.resolve_obsidian_source_link(id, title);
+        let md = render_brief_markdown(title, id, at, brief, &decisions_folder, Some(&source_link));
+        if let Err(err) = write_atomic(
+            &note_brief_md_path(self.store.data_dir(), id),
+            md.as_bytes(),
+        ) {
+            log::warn!("failed to write local brief: {err}");
+            return ReviewState::Failed {
+                message: "could not save local brief".to_string(),
+            };
+        }
+
+        let path_var = self.effective_path_var();
+        let Some(bin) = find_cli(CliKind::Obsidian, &path_var, self.runner.as_ref()) else {
+            return ReviewState::Failed {
+                message: PROBLEM_OBSIDIAN_NOT_FOUND.to_string(),
+            };
+        };
+
+        let existing_pending_paths: HashSet<String> = self
+            .store
+            .load()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(Proposal::is_actionable)
+            .filter_map(|p| match p.backend {
+                ProposalBackend::Obsidian {
+                    vault: existing_vault,
+                    path,
+                } if existing_vault == vault => Some(path.to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect();
+
+        let base_title = format!("{} — Brief", filename_safe_title(title));
+        for attempt in 1..=MAX_COLLISION_ATTEMPTS {
+            let candidate_title = if attempt == 1 {
+                base_title.clone()
+            } else {
+                format!("{base_title} ({attempt})")
+            };
+            let candidate_rel = fallback_obsidian_rel_path(&review_folder, &candidate_title);
+            if validate_obsidian_rel_path(&candidate_rel).is_err() {
+                return ReviewState::Failed {
+                    message: "invalid vault path".to_string(),
+                };
+            }
+
+            // R-9: Never reuse or overwrite the path of an already-pending proposal.
+            if existing_pending_paths.contains(&candidate_rel.to_ascii_lowercase()) {
+                continue;
+            }
+
+            let args = vec![
+                "notes".to_string(),
+                "create".to_string(),
+                "--folder".to_string(),
+                review_folder.clone(),
+                "--vault".to_string(),
+                vault.to_string(),
+                format!("--content={md}"),
+                "--json".to_string(),
+                "--".to_string(),
+                candidate_title.clone(),
+            ];
+
+            let output = match self.runner.run(&bin, &args, CLI_TIMEOUT) {
+                Ok(out) => out,
+                Err(err) => {
+                    return ReviewState::Failed {
+                        message: sanitize_review_error(&format_cli_run_error(
+                            "obsidian notes create",
+                            &err,
+                        )),
+                    };
+                }
+            };
+
+            match parse_json_cli_output("obsidian notes create", &output) {
+                Ok(val) => {
+                    let raw_rel_path = extract_obsidian_rel_path(&val).unwrap_or(candidate_rel);
+                    let clean_rel_path = match validate_obsidian_rel_path(&raw_rel_path) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            return ReviewState::Failed {
+                                message: "invalid vault path".to_string(),
+                            };
+                        }
+                    };
+                    let proposal_title = if attempt == 1 {
+                        title.to_string()
+                    } else {
+                        format!("{title} ({attempt})")
+                    };
+                    let proposal = Proposal {
+                        note_id: id.clone(),
+                        title: proposal_title,
+                        created: at,
+                        backend: ProposalBackend::Obsidian {
+                            vault: vault.to_string(),
+                            path: clean_rel_path,
+                        },
+                        status: ProposalStatus::Pending,
+                    };
+                    if let Err(err) = self.append_proposal(proposal) {
+                        log::warn!("failed to persist review proposal: {err}");
+                        return ReviewState::Failed {
+                            message: "could not save reviews.json".to_string(),
+                        };
+                    }
+                    return ReviewState::Proposed {
+                        target: format!("Obsidian · {review_folder}"),
+                    };
+                }
+                Err(fail) => {
+                    if is_name_collision_error(&fail) && attempt < MAX_COLLISION_ATTEMPTS {
+                        continue;
+                    }
+                    return ReviewState::Failed {
+                        message: sanitize_review_error(&fail.message),
+                    };
+                }
+            }
+        }
+
+        ReviewState::Failed {
+            message: "could not find a unique brief name".to_string(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn propose_notion(
+        &self,
+        id: &NoteId,
+        title: &str,
+        at: Timestamp,
+        brief: &BriefOutput,
+        parent_title: &str,
+        review_db: Option<&str>,
+        review_db_title: Option<&str>,
+    ) -> ReviewState {
+        // R-8: Always save local `<id>.brief.md` regardless of remote export outcome.
+        let local_md = render_brief_markdown(title, id, at, brief, parent_title, None);
+        if let Err(err) = write_atomic(
+            &note_brief_md_path(self.store.data_dir(), id),
+            local_md.as_bytes(),
+        ) {
+            log::warn!("failed to write local brief: {err}");
+            return ReviewState::Failed {
+                message: "could not save local brief".to_string(),
+            };
+        }
+
+        let Some(db_id) = review_db.map(str::trim).filter(|s| !s.is_empty()) else {
+            return ReviewState::Local;
+        };
+
+        let path_var = self.effective_path_var();
+        let Some(bin) = find_cli(CliKind::Notion, &path_var, self.runner.as_ref()) else {
+            return ReviewState::Failed {
+                message: PROBLEM_NOTION_NOT_FOUND.to_string(),
+            };
+        };
+
+        // R-9: If a pending proposal for the same title already exists in this DB, suffix ` (2)`, etc.
+        let existing_pending_titles: HashSet<String> = self
+            .store
+            .load()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(Proposal::is_actionable)
+            .filter_map(|p| match p.backend {
+                ProposalBackend::Notion { db, .. } if db == db_id => {
+                    Some(p.title.to_ascii_lowercase())
+                }
+                _ => None,
+            })
+            .collect();
+
+        let mut attempt = 1usize;
+        let proposal_title = loop {
+            let candidate = if attempt == 1 {
+                title.to_string()
+            } else {
+                format!("{title} ({attempt})")
+            };
+            if !existing_pending_titles.contains(&candidate.to_ascii_lowercase())
+                || attempt >= MAX_COLLISION_ATTEMPTS
+            {
+                break candidate;
+            }
+            attempt += 1;
+        };
+
+        let item_title = if attempt == 1 {
+            format!("{title} — Brief")
+        } else {
+            format!("{title} — Brief ({attempt})")
+        };
+        let body_md = render_notion_brief_markdown(title, brief, parent_title);
+
+        let args = vec![
+            "db".to_string(),
+            "create-item".to_string(),
+            "--title".to_string(),
+            item_title,
+            "--status".to_string(),
+            "Pending".to_string(),
+            "--body".to_string(),
+            body_md,
+            "--json".to_string(),
+            "--".to_string(),
+            db_id.to_string(),
+        ];
+
+        let output = match self.runner.run(&bin, &args, CLI_TIMEOUT) {
+            Ok(out) => out,
+            Err(err) => {
+                return ReviewState::Failed {
+                    message: sanitize_review_error(&format_cli_run_error(
+                        "notion db create-item",
+                        &err,
+                    )),
+                };
+            }
+        };
+
+        let val = match parse_json_cli_output("notion db create-item", &output) {
+            Ok(v) => v,
+            Err(fail) => {
+                return ReviewState::Failed {
+                    message: sanitize_review_error(&fail.message),
+                };
+            }
+        };
+
+        let Some(row_id) = extract_notion_row_id(&val) else {
+            return ReviewState::Failed {
+                message: "missing row id from Notion CLI".to_string(),
+            };
+        };
+
+        let proposal = Proposal {
+            note_id: id.clone(),
+            title: proposal_title,
+            created: at,
+            backend: ProposalBackend::Notion {
+                db: db_id.to_string(),
+                row: row_id,
+            },
+            status: ProposalStatus::Pending,
+        };
+        if let Err(err) = self.append_proposal(proposal) {
+            log::warn!("failed to persist review proposal: {err}");
+            return ReviewState::Failed {
+                message: "could not save reviews.json".to_string(),
+            };
+        }
+
+        let db_label = review_db_title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(db_id);
+        ReviewState::Proposed {
+            target: format!("Notion · {db_label}"),
+        }
+    }
+
+    fn append_proposal(&self, proposal: Proposal) -> Result<(), NotesStorageError> {
+        let mut proposals = self.store.load()?;
+        proposals.push(proposal);
+        self.store.save(&proposals)
+    }
+
+    fn sync_obsidian_proposal(
+        &self,
+        proposal: &Proposal,
+        vault: &str,
+        raw_path: &str,
+        bin: Option<&Path>,
+        outcome: &mut SyncOutcome,
+    ) {
+        let clean_path = match validate_obsidian_rel_path(raw_path) {
+            Ok(p) => p,
+            Err(_) => {
+                let msg = "invalid vault path".to_string();
+                let _ = self.store.update_proposal_status(
+                    proposal,
+                    ProposalStatus::Failed {
+                        message: msg.clone(),
+                    },
+                );
+                record_failure(proposal, msg, outcome);
+                return;
+            }
+        };
+
+        let Some(bin) = bin else {
+            record_failure(proposal, PROBLEM_OBSIDIAN_NOT_FOUND.to_string(), outcome);
+            return;
+        };
+
+        let read_args = vec![
+            "notes".to_string(),
+            "read".to_string(),
+            "--vault".to_string(),
+            vault.to_string(),
+            "--json".to_string(),
+            "--full".to_string(),
+            "--".to_string(),
+            clean_path.clone(),
+        ];
+
+        let read_out = match self.runner.run(bin, &read_args, CLI_TIMEOUT) {
+            Ok(out) => out,
+            Err(err) => {
+                let msg = sanitize_review_error(&format_cli_run_error("obsidian notes read", &err));
+                record_failure(proposal, msg, outcome);
+                return;
+            }
+        };
+
+        let read_val = match parse_json_cli_output("obsidian notes read", &read_out) {
+            Ok(val) => val,
+            Err(fail) => {
+                if is_not_found_error(&fail) {
+                    let _ = self
+                        .store
+                        .update_proposal_status(proposal, ProposalStatus::Gone);
+                } else {
+                    record_failure(proposal, sanitize_review_error(&fail.message), outcome);
+                }
+                return;
+            }
+        };
+
+        let Some(raw_status) = extract_obsidian_frontmatter_status(&read_val) else {
+            return;
+        };
+        let normalized = raw_status.trim().to_ascii_lowercase();
+
+        match normalized.as_str() {
+            "" | "pending" => {}
+            "approved" => {
+                self.merge_obsidian_proposal(
+                    proposal,
+                    vault,
+                    &clean_path,
+                    &raw_status,
+                    bin,
+                    outcome,
+                );
+            }
+            "rejected" => {
+                let del_args = vec![
+                    "notes".to_string(),
+                    "delete".to_string(),
+                    "--vault".to_string(),
+                    vault.to_string(),
+                    "--yes".to_string(),
+                    "--json".to_string(),
+                    "--".to_string(),
+                    clean_path,
+                ];
+                let del_out = match self.runner.run(bin, &del_args, CLI_TIMEOUT) {
+                    Ok(out) => out,
+                    Err(err) => {
+                        let msg = sanitize_review_error(&format_cli_run_error(
+                            "obsidian notes delete",
+                            &err,
+                        ));
+                        record_failure(proposal, msg, outcome);
+                        return;
+                    }
+                };
+                match parse_json_cli_output("obsidian notes delete", &del_out) {
+                    Ok(_) => {
+                        let _ = self
+                            .store
+                            .update_proposal_status(proposal, ProposalStatus::Rejected);
+                        outcome
+                            .changes
+                            .push((proposal.note_id.clone(), ReviewState::Rejected));
+                        outcome.lines.push(format!("rejected {}", proposal.title));
+                    }
+                    Err(fail) => {
+                        if is_not_found_error(&fail) {
+                            let _ = self
+                                .store
+                                .update_proposal_status(proposal, ProposalStatus::Gone);
+                        } else {
+                            record_failure(proposal, sanitize_review_error(&fail.message), outcome);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn merge_obsidian_proposal(
+        &self,
+        proposal: &Proposal,
+        vault: &str,
+        clean_src: &str,
+        raw_status: &str,
+        bin: &Path,
+        outcome: &mut SyncOutcome,
+    ) {
+        let decisions_folder =
+            derive_decisions_folder_from_review_path(clean_src, &self.settings.snapshot().export);
+        let Ok(clean_decisions) = validate_obsidian_rel_path(&decisions_folder) else {
+            record_failure(proposal, "invalid vault path".to_string(), outcome);
+            return;
+        };
+
+        let file_stem = obsidian_note_stem(clean_src)
+            .unwrap_or_else(|| format!("{} — Brief", filename_safe_title(&proposal.title)));
+
+        let mut moved_path: Option<String> = None;
+        for attempt in 1..=MAX_COLLISION_ATTEMPTS {
+            let dest_name = if attempt == 1 {
+                format!("{file_stem}.md")
+            } else {
+                format!("{file_stem} ({attempt}).md")
+            };
+            let dest_rel = format!("{clean_decisions}/{dest_name}");
+            let Ok(clean_dest) = validate_obsidian_rel_path(&dest_rel) else {
+                record_failure(proposal, "invalid vault path".to_string(), outcome);
+                return;
+            };
+
+            let move_args = vec![
+                "notes".to_string(),
+                "move".to_string(),
+                "--vault".to_string(),
+                vault.to_string(),
+                "--json".to_string(),
+                "--".to_string(),
+                clean_src.to_string(),
+                clean_dest.clone(),
+            ];
+            let move_out = match self.runner.run(bin, &move_args, CLI_TIMEOUT) {
+                Ok(out) => out,
+                Err(err) => {
+                    let msg =
+                        sanitize_review_error(&format_cli_run_error("obsidian notes move", &err));
+                    record_failure(proposal, msg, outcome);
+                    return;
+                }
+            };
+
+            match parse_json_cli_output("obsidian notes move", &move_out) {
+                Ok(val) => {
+                    let reported = extract_obsidian_move_dest(&val)
+                        .and_then(|p| validate_obsidian_rel_path(&p).ok())
+                        .unwrap_or(clean_dest);
+                    moved_path = Some(reported);
+                    break;
+                }
+                Err(fail) => {
+                    if is_name_collision_error(&fail) && attempt < MAX_COLLISION_ATTEMPTS {
+                        continue;
+                    }
+                    if is_not_found_error(&fail) {
+                        let _ = self
+                            .store
+                            .update_proposal_status(proposal, ProposalStatus::Gone);
+                        return;
+                    }
+                    record_failure(proposal, sanitize_review_error(&fail.message), outcome);
+                    return;
+                }
+            }
+        }
+
+        let Some(final_path) = moved_path else {
+            record_failure(
+                proposal,
+                "could not find a unique destination name".to_string(),
+                outcome,
+            );
+            return;
+        };
+
+        // R-11: Best-effort frontmatter status update via `notes replace`.
+        // If `notes replace` only operates on the Markdown body and cannot modify YAML
+        // frontmatter, leave the moved document untouched (never rewrite it) and still
+        // record `Merged` in `reviews.json`.
+        let find_status = format!("rtt-status: {}", raw_status.trim());
+        let replace_args = vec![
+            "notes".to_string(),
+            "replace".to_string(),
+            "--vault".to_string(),
+            vault.to_string(),
+            "--find".to_string(),
+            find_status,
+            "--replace".to_string(),
+            "rtt-status: merged".to_string(),
+            "--json".to_string(),
+            "--".to_string(),
+            final_path,
+        ];
+        match self.runner.run(bin, &replace_args, CLI_TIMEOUT) {
+            Ok(out) => {
+                if let Err(fail) = parse_json_cli_output("obsidian notes replace", &out) {
+                    log::debug!(
+                        "obsidian notes replace did not update frontmatter (leaving file intact per R-11): code={:?}",
+                        fail.code
+                    );
+                }
+            }
+            Err(err) => {
+                log::debug!(
+                    "obsidian notes replace failed after move (leaving file intact per R-11): {err}"
+                );
+            }
+        }
+
+        let _ = self
+            .store
+            .update_proposal_status(proposal, ProposalStatus::Merged);
+        outcome.changes.push((
+            proposal.note_id.clone(),
+            ReviewState::Merged {
+                target: clean_decisions.clone(),
+            },
+        ));
+        outcome
+            .lines
+            .push(format!("merged {} -> {clean_decisions}", proposal.title));
+    }
+
+    fn sync_notion_proposal(
+        &self,
+        proposal: &Proposal,
+        _db: &str,
+        row: &str,
+        bin: Option<&Path>,
+        outcome: &mut SyncOutcome,
+    ) {
+        let Some(bin) = bin else {
+            record_failure(proposal, PROBLEM_NOTION_NOT_FOUND.to_string(), outcome);
+            return;
+        };
+
+        // R-12 crash recovery: if the merged page was already created on an earlier attempt,
+        // skip export/create and only finish updating the review row's status to Merged.
+        if let ProposalStatus::Merging {
+            created_page: Some(_),
+        } = &proposal.status
+        {
+            let parent_title = self
+                .resolve_notion_merge_parent(&proposal.note_id)
+                .map(|(_, title)| title)
+                .unwrap_or_else(|| "Notion".to_string());
+            self.finish_notion_row_merge(proposal, row, &parent_title, bin, outcome);
+            return;
+        }
+
+        // Check current Status of the review row in Notion.
+        let get_args = vec![
+            "pages".to_string(),
+            "get".to_string(),
+            "--json".to_string(),
+            "--full".to_string(),
+            "--".to_string(),
+            row.to_string(),
+        ];
+        let get_out = match self.runner.run(bin, &get_args, CLI_TIMEOUT) {
+            Ok(out) => out,
+            Err(err) => {
+                let msg = sanitize_review_error(&format_cli_run_error("notion pages get", &err));
+                record_failure(proposal, msg, outcome);
+                return;
+            }
+        };
+
+        let get_val = match parse_json_cli_output("notion pages get", &get_out) {
+            Ok(val) => val,
+            Err(fail) => {
+                if is_not_found_error(&fail) {
+                    let _ = self
+                        .store
+                        .update_proposal_status(proposal, ProposalStatus::Gone);
+                } else {
+                    record_failure(proposal, sanitize_review_error(&fail.message), outcome);
+                }
+                return;
+            }
+        };
+
+        if is_notion_archived_or_trashed(&get_val) {
+            let _ = self
+                .store
+                .update_proposal_status(proposal, ProposalStatus::Gone);
+            return;
+        }
+
+        let Some(raw_status) = extract_notion_status(&get_val) else {
+            return;
+        };
+        let normalized = raw_status.trim().to_ascii_lowercase();
+
+        match normalized.as_str() {
+            "" | "pending" => {}
+            "rejected" => {
+                // R-13: Leave Notion row untouched; mark rejected in reviews.json only.
+                let _ = self
+                    .store
+                    .update_proposal_status(proposal, ProposalStatus::Rejected);
+                outcome
+                    .changes
+                    .push((proposal.note_id.clone(), ReviewState::Rejected));
+                outcome.lines.push(format!("rejected {}", proposal.title));
+            }
+            "approved" => {
+                let Some((parent_id, parent_title)) =
+                    self.resolve_notion_merge_parent(&proposal.note_id)
+                else {
+                    record_failure(
+                        proposal,
+                        "Notion export parent is not configured".to_string(),
+                        outcome,
+                    );
+                    return;
+                };
+                self.merge_notion_proposal(proposal, row, &parent_id, &parent_title, bin, outcome);
+            }
+            _ => {}
+        }
+    }
+
+    fn merge_notion_proposal(
+        &self,
+        proposal: &Proposal,
+        row: &str,
+        parent_id: &str,
+        parent_title: &str,
+        bin: &Path,
+        outcome: &mut SyncOutcome,
+    ) {
+        // Step 1: Export human-edited Markdown body from the review database row.
+        let tmp = match TempMarkdownFile::create("") {
+            Ok(t) => t,
+            Err(err) => {
+                log::warn!("failed to create temp file for notion export: {err}");
+                record_failure(
+                    proposal,
+                    "could not create temporary file".to_string(),
+                    outcome,
+                );
+                return;
+            }
+        };
+        let tmp_str = tmp.path().to_string_lossy().into_owned();
+
+        let export_args = vec![
+            "pages".to_string(),
+            "export".to_string(),
+            "--out".to_string(),
+            tmp_str.clone(),
+            "--json".to_string(),
+            "--".to_string(),
+            row.to_string(),
+        ];
+        let export_out = match self.runner.run(bin, &export_args, CLI_TIMEOUT) {
+            Ok(out) => out,
+            Err(err) => {
+                let msg = sanitize_review_error(&format_cli_run_error("notion pages export", &err));
+                record_failure(proposal, msg, outcome);
+                return;
+            }
+        };
+
+        let export_val = match parse_json_cli_output("notion pages export", &export_out) {
+            Ok(val) => val,
+            Err(fail) => {
+                if is_not_found_error(&fail) {
+                    let _ = self
+                        .store
+                        .update_proposal_status(proposal, ProposalStatus::Gone);
+                } else {
+                    record_failure(proposal, sanitize_review_error(&fail.message), outcome);
+                }
+                return;
+            }
+        };
+
+        // Ensure the temp file holds the exported Markdown even if the CLI returned it in JSON/stdout.
+        let file_empty = fs::read_to_string(tmp.path())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if file_empty {
+            let fallback_body = extract_notion_exported_markdown(&export_val)
+                .or_else(|| {
+                    let trimmed = export_out.stdout.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with('{') {
+                        Some(export_out.stdout.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            if let Err(err) = fs::write(tmp.path(), fallback_body.as_bytes()) {
+                log::warn!("failed to populate exported Notion markdown temp file: {err}");
+                record_failure(
+                    proposal,
+                    "could not write exported brief".to_string(),
+                    outcome,
+                );
+                return;
+            }
+        }
+
+        // Step 2: Create the final page under the configured Notion export parent page.
+        let page_title = notion_merged_page_title(&proposal.title);
+        let create_args = vec![
+            "pages".to_string(),
+            "create".to_string(),
+            "--parent".to_string(),
+            parent_id.to_string(),
+            "--title".to_string(),
+            page_title.clone(),
+            "--file".to_string(),
+            tmp_str,
+            "--json".to_string(),
+        ];
+        let create_res = self.runner.run(bin, &create_args, CLI_TIMEOUT);
+        drop(tmp);
+
+        let create_out = match create_res {
+            Ok(out) => out,
+            Err(err) => {
+                let msg = sanitize_review_error(&format_cli_run_error("notion pages create", &err));
+                record_failure(proposal, msg, outcome);
+                return;
+            }
+        };
+
+        let create_val = match parse_json_cli_output("notion pages create", &create_out) {
+            Ok(val) => val,
+            Err(fail) => {
+                record_failure(proposal, sanitize_review_error(&fail.message), outcome);
+                return;
+            }
+        };
+
+        let created_page = extract_notion_handle(&create_val).unwrap_or(page_title);
+
+        // Persist `Merging { created_page }` immediately before updating the row status so a
+        // crash or failure in step 3 never creates a duplicate final page on the next sync (R-12).
+        if let Err(err) = self.store.update_proposal_status(
+            proposal,
+            ProposalStatus::Merging {
+                created_page: Some(created_page),
+            },
+        ) {
+            log::warn!("failed to persist Notion merging checkpoint: {err}");
+        }
+
+        // Step 3: Mark the review row as Merged.
+        self.finish_notion_row_merge(proposal, row, parent_title, bin, outcome);
+    }
+
+    fn finish_notion_row_merge(
+        &self,
+        proposal: &Proposal,
+        row: &str,
+        parent_title: &str,
+        bin: &Path,
+        outcome: &mut SyncOutcome,
+    ) {
+        let update_args = vec![
+            "db".to_string(),
+            "update-item".to_string(),
+            "--status".to_string(),
+            "Merged".to_string(),
+            "--json".to_string(),
+            "--".to_string(),
+            row.to_string(),
+        ];
+        let update_out = match self.runner.run(bin, &update_args, CLI_TIMEOUT) {
+            Ok(out) => out,
+            Err(err) => {
+                let msg =
+                    sanitize_review_error(&format_cli_run_error("notion db update-item", &err));
+                record_failure(proposal, msg, outcome);
+                return;
+            }
+        };
+
+        match parse_json_cli_output("notion db update-item", &update_out) {
+            Ok(_) => {
+                let _ = self
+                    .store
+                    .update_proposal_status(proposal, ProposalStatus::Merged);
+                outcome.changes.push((
+                    proposal.note_id.clone(),
+                    ReviewState::Merged {
+                        target: parent_title.to_string(),
+                    },
+                ));
+                outcome
+                    .lines
+                    .push(format!("merged {} -> {parent_title}", proposal.title));
+            }
+            Err(fail) => {
+                record_failure(proposal, sanitize_review_error(&fail.message), outcome);
+            }
+        }
+    }
+
+    fn resolve_notion_merge_parent(&self, note_id: &NoteId) -> Option<(String, String)> {
+        if let NotesExport::Notion {
+            parent,
+            parent_title,
+            ..
+        } = self.settings.snapshot().export
+        {
+            if !parent.trim().is_empty() {
+                return Some((parent, parent_title));
+            }
+        }
+        if let Ok(rec) = load_note_from_path(&note_json_path(self.store.data_dir(), note_id)) {
+            if let NotesExport::Notion {
+                parent,
+                parent_title,
+                ..
+            } = rec.export.target
+            {
+                if !parent.trim().is_empty() {
+                    return Some((parent, parent_title));
+                }
+            }
+        }
+        None
     }
 }
 
-/// Renders a meeting brief into its Markdown review document (`review-plan` 3.1 R-5, 4.2).
-///
-/// M0 stub: returns an empty string.
+fn record_failure(proposal: &Proposal, message: String, outcome: &mut SyncOutcome) {
+    outcome.failed = outcome.failed.saturating_add(1);
+    outcome
+        .lines
+        .push(format!("failed {}: {message}", proposal.title));
+    outcome
+        .changes
+        .push((proposal.note_id.clone(), ReviewState::Failed { message }));
+}
+
+/// Runs one headless `--merge-reviews` sync pass, writes RV-12 lines to `out`, and returns
+/// `true` when exit code should be `0` (no failures) or `false` for exit code `1` (R-16, RV-12).
+pub fn run_merge_reviews<W: Write>(queue: &ReviewQueue, out: &mut W) -> std::io::Result<bool> {
+    let outcome = queue.sync_detailed();
+    for line in &outcome.lines {
+        writeln!(out, "{line}")?;
+    }
+    writeln!(out, "pending {}", outcome.pending)?;
+    Ok(outcome.failed == 0)
+}
+
+/// Formats the problem string when listing Notion review databases fails.
+#[must_use]
+pub fn format_notion_db_list_problem(err: &str) -> String {
+    let clean = sanitize_review_error(err);
+    format!("Could not list Notion databases: {clean}")
+}
+
+/// Lists Notion databases and validates whether each has a `Status` property containing
+/// `Pending`, `Approved`, `Rejected`, and `Merged` (`review-plan` 4.3, R-19).
+#[must_use]
+pub fn list_review_databases(
+    runner: &dyn CliRunner,
+    path_var: &OsStr,
+) -> (Vec<ReviewDatabase>, Vec<String>) {
+    let mut databases = Vec::new();
+    let mut problems = Vec::new();
+
+    let Some(bin) = find_cli(CliKind::Notion, path_var, runner) else {
+        problems.push(PROBLEM_NOTION_NOT_FOUND.to_string());
+        return (databases, problems);
+    };
+
+    let list_args = vec![
+        "db".to_string(),
+        "list".to_string(),
+        "--json".to_string(),
+        "--limit".to_string(),
+        "100".to_string(),
+    ];
+    let list_out = match runner.run(&bin, &list_args, CLI_TIMEOUT) {
+        Ok(out) => out,
+        Err(err) => {
+            let msg = format_cli_run_error("notion db list", &err);
+            problems.push(format_notion_db_list_problem(&msg));
+            return (databases, problems);
+        }
+    };
+
+    let list_val = match parse_json_cli_output("notion db list", &list_out) {
+        Ok(val) => val,
+        Err(fail) => {
+            problems.push(format_notion_db_list_problem(&fail.message));
+            return (databases, problems);
+        }
+    };
+
+    let raw_items = match extract_notion_database_array(&list_val) {
+        Ok(arr) => arr,
+        Err(msg) => {
+            problems.push(format_notion_db_list_problem(&msg));
+            return (databases, problems);
+        }
+    };
+
+    for item in raw_items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if is_notion_archived_or_trashed(item) {
+            continue;
+        }
+        let Some(id) = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let title = extract_notion_db_title(item);
+
+        // If `db list` already includes `properties`, validate inline; otherwise call `db get`.
+        let valid = if let Some(props) = extract_database_properties(item) {
+            has_valid_review_status_schema(props)
+        } else {
+            let get_args = vec![
+                "db".to_string(),
+                "get".to_string(),
+                "--json".to_string(),
+                "--".to_string(),
+                id.to_string(),
+            ];
+            match runner.run(&bin, &get_args, CLI_TIMEOUT) {
+                Ok(out) => match parse_json_cli_output("notion db get", &out) {
+                    Ok(schema_val) => extract_database_properties(&schema_val)
+                        .is_some_and(has_valid_review_status_schema),
+                    Err(_) => false,
+                },
+                Err(CliError::Timeout { .. } | CliError::Spawn(_) | CliError::Wait(_)) => false,
+            }
+        };
+
+        databases.push(ReviewDatabase {
+            id: id.to_string(),
+            title,
+            valid,
+        });
+    }
+
+    (databases, problems)
+}
+
+/// Renders a meeting brief into its Obsidian/local Markdown review document with YAML
+/// frontmatter (`review-plan` 3.1 R-5, 4.2, RV-11).
 #[must_use]
 pub fn render_brief_markdown(
-    _title: &str,
-    _note_id: &NoteId,
-    _at: Timestamp,
-    _brief: &BriefOutput,
-    _merge_target: &str,
-    _source_link: Option<&str>,
+    title: &str,
+    note_id: &NoteId,
+    at: Timestamp,
+    brief: &BriefOutput,
+    merge_target: &str,
+    source_link: Option<&str>,
 ) -> String {
-    String::new()
+    let created = format_rfc3339_utc(at);
+    let clean_note_id = sanitize_single_line(&note_id.0);
+    let guidance = format!(
+        "> Review and edit this document. Set `rtt-status` to `approved` to merge it into {target}, or `rejected` to discard it.",
+        target = sanitize_single_line(merge_target)
+    );
+    let body = render_brief_body(title, brief, &guidance, source_link);
+    format!(
+        "---\nrtt-status: pending\nrtt-note: {clean_note_id}\nrtt-created: {created}\n---\n\n{body}"
+    )
+}
+
+/// Renders a meeting brief body for Notion review database items without YAML frontmatter
+/// and with Notion `Status` instructions (`review-plan` R-7, RV-11).
+#[must_use]
+pub fn render_notion_brief_markdown(
+    title: &str,
+    brief: &BriefOutput,
+    merge_target: &str,
+) -> String {
+    let guidance = format!(
+        "> Review and edit this document. Set `Status` to `Approved` to merge it into {target}, or `Rejected` to discard it.",
+        target = sanitize_single_line(merge_target)
+    );
+    render_brief_body(title, brief, &guidance, None)
+}
+
+fn render_brief_body(
+    title: &str,
+    brief: &BriefOutput,
+    guidance_line: &str,
+    source_link: Option<&str>,
+) -> String {
+    let clean_title = sanitize_single_line(title);
+    let mut out = String::new();
+    out.push_str(&format!("# {clean_title} — Brief\n\n"));
+    out.push_str(guidance_line);
+    out.push_str("\n\n");
+
+    out.push_str("## Decisions\n");
+    let decisions: Vec<String> = brief
+        .decisions
+        .iter()
+        .map(|s| sanitize_single_line(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if decisions.is_empty() {
+        out.push_str("- None\n");
+    } else {
+        for item in decisions {
+            out.push_str(&format!("- {item}\n"));
+        }
+    }
+
+    out.push_str("\n## Action items\n");
+    let actions: Vec<String> = brief
+        .actions
+        .iter()
+        .filter_map(|item| {
+            let task = sanitize_single_line(&item.task);
+            if task.is_empty() {
+                return None;
+            }
+            let mut line = format!("- [ ] {task}");
+            if let Some(owner) = item
+                .owner
+                .as_deref()
+                .map(sanitize_single_line)
+                .filter(|s| !s.is_empty())
+            {
+                line.push_str(" — ");
+                line.push_str(&owner);
+            }
+            if let Some(due) = item
+                .due
+                .as_deref()
+                .map(sanitize_single_line)
+                .filter(|s| !s.is_empty())
+            {
+                line.push_str(" — due ");
+                line.push_str(&due);
+            }
+            Some(line)
+        })
+        .collect();
+    if actions.is_empty() {
+        out.push_str("- None\n");
+    } else {
+        for line in actions {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+
+    out.push_str("\n## Open questions\n");
+    let questions: Vec<String> = brief
+        .questions
+        .iter()
+        .map(|s| sanitize_single_line(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if questions.is_empty() {
+        out.push_str("- None\n");
+    } else {
+        for item in questions {
+            out.push_str(&format!("- {item}\n"));
+        }
+    }
+
+    if let Some(link) = source_link
+        .map(sanitize_single_line)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!("\nSource: [[{link}]]\n"));
+    }
+
+    out
 }
 
 /// Pushes a single note's [`ReviewState`] to the UI via [`UiUpdate::NotesReview`] (`review-plan` 4.2).
@@ -266,13 +1724,393 @@ pub fn send_review_update(ui: &dyn UiSink, id: NoteId, state: ReviewState, pendi
     send_review_status(ui, pending);
 }
 
+fn format_rfc3339_utc(at: Timestamp) -> String {
+    let nanos = i128::from(at.as_millis()).saturating_mul(1_000_000);
+    let dt = OffsetDateTime::from_unix_timestamp_nanos(nanos).unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    dt.format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}
+
+fn sanitize_single_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_ws = true;
+    for ch in text.chars() {
+        if ch == '\r' || ch == '\n' {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else if ch.is_control() {
+            continue;
+        } else {
+            out.push(ch);
+            prev_ws = ch.is_whitespace();
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Sanitizes error strings for UI/CLI display while stripping tokens and full paths (R-15).
+fn sanitize_review_error(raw: &str) -> String {
+    let mut parts = Vec::new();
+    for token in raw.split_whitespace() {
+        if looks_like_secret_or_full_path(token) {
+            parts.push("[redacted]");
+        } else {
+            parts.push(token);
+        }
+    }
+    sanitize_error_message(&parts.join(" "))
+}
+
+fn looks_like_secret_or_full_path(token: &str) -> bool {
+    let stripped = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | ';'));
+    let lower = stripped.to_ascii_lowercase();
+    if lower.starts_with("sk-")
+        || lower.starts_with("ntn_")
+        || lower.starts_with("secret_")
+        || lower.starts_with("bearer ")
+    {
+        return true;
+    }
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return true;
+    }
+    if stripped.starts_with("\\\\")
+        || (stripped.starts_with('/') && stripped.matches('/').count() >= 2)
+    {
+        return true;
+    }
+    false
+}
+
+fn obsidian_review_and_decisions_folders(folder: &str) -> Result<(String, String), String> {
+    let trimmed = folder.trim();
+    if trimmed.is_empty() {
+        return Ok(("Review".to_string(), "Decisions".to_string()));
+    }
+    let clean = validate_obsidian_rel_path(trimmed)?;
+    Ok((format!("{clean}/Review"), format!("{clean}/Decisions")))
+}
+
+fn obsidian_decisions_folder(folder: &str) -> Result<String, String> {
+    obsidian_review_and_decisions_folders(folder).map(|(_, decisions)| decisions)
+}
+
+fn obsidian_note_stem(rel_path: &str) -> Option<String> {
+    let file_name = rel_path.rsplit(['/', '\\']).next()?;
+    let stem = file_name
+        .strip_suffix(".md")
+        .or_else(|| file_name.strip_suffix(".MD"))
+        .unwrap_or(file_name)
+        .trim();
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem.to_string())
+    }
+}
+
+fn derive_decisions_folder_from_review_path(clean_src: &str, export: &NotesExport) -> String {
+    if let Some((parent, _file)) = clean_src.rsplit_once('/') {
+        if parent.eq_ignore_ascii_case("Review") {
+            return "Decisions".to_string();
+        }
+        if let Some((grandparent, last_dir)) = parent.rsplit_once('/') {
+            if last_dir.eq_ignore_ascii_case("Review") {
+                return format!("{grandparent}/Decisions");
+            }
+        }
+    }
+    if let NotesExport::Obsidian { folder, .. } = export {
+        if let Ok(decisions) = obsidian_decisions_folder(folder) {
+            return decisions;
+        }
+    }
+    format!("{DEFAULT_OBSIDIAN_FOLDER}/Decisions")
+}
+
+fn notion_merged_page_title(proposal_title: &str) -> String {
+    if proposal_title.contains(" — Brief") {
+        proposal_title.to_string()
+    } else {
+        format!("{proposal_title} — Brief")
+    }
+}
+
+fn is_not_found_error(fail: &ParsedCliFailure) -> bool {
+    if let Some(code) = &fail.code {
+        let lower = code.to_ascii_lowercase();
+        if lower.contains("not_found") || lower.contains("notfound") || lower == "enoent" {
+            return true;
+        }
+    }
+    let msg = fail.message.to_ascii_lowercase();
+    msg.contains("not found")
+        || msg.contains("does not exist")
+        || msg.contains("no such file")
+        || msg.contains("could not find")
+        || msg.contains("object_not_found")
+}
+
+fn extract_obsidian_frontmatter_status(val: &Value) -> Option<String> {
+    let candidates = [
+        val.pointer("/summary/frontmatter"),
+        val.pointer("/frontmatter"),
+        val.pointer("/parsed/frontmatter"),
+    ];
+    for fm in candidates.into_iter().flatten() {
+        let Some(obj) = fm.as_object() else {
+            continue;
+        };
+        if let Some(v) = obj.get("rtt-status").and_then(Value::as_str) {
+            return Some(v.to_string());
+        }
+        for (k, v) in obj {
+            if k.eq_ignore_ascii_case("rtt-status") {
+                if let Some(s) = v.as_str() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_obsidian_move_dest(val: &Value) -> Option<String> {
+    for key in ["dst", "dest", "to", "rel_path", "new_path"] {
+        if let Some(s) = val
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn extract_notion_row_id(val: &Value) -> Option<String> {
+    extract_notion_handle(val)
+        .or_else(|| {
+            val.get("item")
+                .and_then(|v| v.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| {
+            val.get("row")
+                .and_then(|v| v.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+}
+
+fn is_notion_archived_or_trashed(val: &Value) -> bool {
+    let check = |obj: &Value| {
+        obj.get("archived").and_then(Value::as_bool) == Some(true)
+            || obj.get("in_trash").and_then(Value::as_bool) == Some(true)
+    };
+    check(val) || val.get("page").is_some_and(check)
+}
+
+fn extract_notion_status(val: &Value) -> Option<String> {
+    if let Some(s) = val.get("status").and_then(extract_status_name_from_value) {
+        return Some(s);
+    }
+    if let Some(s) = val
+        .pointer("/page/status")
+        .and_then(extract_status_name_from_value)
+    {
+        return Some(s);
+    }
+
+    let props_candidates = [val.get("properties"), val.pointer("/page/properties")];
+    for props in props_candidates.into_iter().flatten() {
+        let Some(obj) = props.as_object() else {
+            continue;
+        };
+        if let Some(status_prop) = obj.get("Status") {
+            if let Some(s) = extract_status_name_from_value(status_prop) {
+                return Some(s);
+            }
+        }
+        for (k, v) in obj {
+            if k.eq_ignore_ascii_case("status") {
+                if let Some(s) = extract_status_name_from_value(v) {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_status_name_from_value(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str().filter(|s| !s.trim().is_empty()) {
+        return Some(s.to_string());
+    }
+    let obj = val.as_object()?;
+    for key in ["name", "value"] {
+        if let Some(s) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    for nested in ["status", "select"] {
+        if let Some(sub) = obj.get(nested) {
+            if let Some(s) = extract_status_name_from_value(sub) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn extract_notion_exported_markdown(val: &Value) -> Option<String> {
+    for key in ["markdown", "content", "body"] {
+        if let Some(s) = val.get(key).and_then(Value::as_str) {
+            if !s.trim().is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_notion_database_array(val: &Value) -> Result<&Vec<Value>, String> {
+    if let Some(arr) = val.get("databases").and_then(Value::as_array) {
+        Ok(arr)
+    } else if let Some(arr) = val.get("results").and_then(Value::as_array) {
+        Ok(arr)
+    } else if let Some(arr) = val.as_array() {
+        Ok(arr)
+    } else {
+        Err("invalid JSON response".to_string())
+    }
+}
+
+fn extract_notion_db_title(item: &Value) -> String {
+    if let Some(s) = item
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return s.to_string();
+    }
+    if let Some(arr) = item.get("title").and_then(Value::as_array) {
+        let joined: String = arr
+            .iter()
+            .filter_map(|el| {
+                el.get("plain_text")
+                    .and_then(Value::as_str)
+                    .or_else(|| el.pointer("/text/content").and_then(Value::as_str))
+            })
+            .collect();
+        if !joined.trim().is_empty() {
+            return joined.trim().to_string();
+        }
+    }
+    if let Some(s) = item
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return s.to_string();
+    }
+    "Untitled".to_string()
+}
+
+fn extract_database_properties(val: &Value) -> Option<&serde_json::Map<String, Value>> {
+    val.get("properties")
+        .and_then(Value::as_object)
+        .or_else(|| {
+            val.pointer("/database/properties")
+                .and_then(Value::as_object)
+        })
+        .or_else(|| val.pointer("/schema/properties").and_then(Value::as_object))
+}
+
+fn has_valid_review_status_schema(props: &serde_json::Map<String, Value>) -> bool {
+    let status_prop = props.get("Status").or_else(|| {
+        props
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("status"))
+            .map(|(_, v)| v)
+    });
+    let Some(prop) = status_prop else {
+        return false;
+    };
+
+    let options = prop
+        .pointer("/status/options")
+        .and_then(Value::as_array)
+        .or_else(|| prop.pointer("/select/options").and_then(Value::as_array))
+        .or_else(|| prop.get("options").and_then(Value::as_array));
+    let Some(options) = options else {
+        return false;
+    };
+
+    let names: HashSet<String> = options
+        .iter()
+        .filter_map(|opt| {
+            opt.as_str()
+                .or_else(|| opt.get("name").and_then(Value::as_str))
+                .map(|s| s.trim().to_ascii_lowercase())
+        })
+        .collect();
+
+    ["pending", "approved", "rejected", "merged"]
+        .iter()
+        .all(|required| names.contains(*required))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
 
-    use rtt_core::{NotesExport, NotesSettings};
+    use rtt_core::{ActionItem, NotesExport, NotesSettings};
 
     use super::*;
+
+    static UNIT_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct UnitTempDir(PathBuf);
+
+    impl UnitTempDir {
+        fn new(label: &str) -> Self {
+            let seq = UNIT_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "rtt-review-unit-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create unit temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for UnitTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[derive(Default)]
     struct CapturingUi {
@@ -289,14 +2127,15 @@ mod tests {
     }
 
     #[test]
-    fn m0_proposal_serde_and_stub_contract() {
+    fn proposal_serde_store_and_ui_push_contract() {
+        let dir = UnitTempDir::new("contract");
         let proposal = Proposal {
             note_id: NoteId("20261127-120000".to_string()),
             title: "RTT 2026-11-27 12:00".to_string(),
             created: Timestamp::from_millis(1_700_000_000_000),
             backend: ProposalBackend::Obsidian {
                 vault: "v1".to_string(),
-                path: "RTT/Review/RTT 2026-11-27 12-00 — Brief.md".to_string(),
+                path: "RTT/Review/RTT 2026-11-27 1200 — Brief.md".to_string(),
             },
             status: ProposalStatus::Pending,
         };
@@ -319,19 +2158,15 @@ mod tests {
             merging
         );
 
-        let store = ReviewStore::new(PathBuf::from("data"));
-        assert_eq!(
-            store.path(),
-            PathBuf::from("data").join("notes").join("reviews.json")
-        );
+        let store = ReviewStore::new(dir.path().to_path_buf());
+        assert_eq!(store.path(), dir.path().join("notes").join("reviews.json"));
         assert_eq!(
             store.lock_path(),
-            PathBuf::from("data")
-                .join("notes")
-                .join("reviews.json.lock")
+            dir.path().join("notes").join("reviews.json.lock")
         );
         assert!(store.load().unwrap().is_empty());
-        store.save(&[proposal]).unwrap();
+        store.save(std::slice::from_ref(&proposal)).unwrap();
+        assert_eq!(store.load().unwrap(), vec![proposal]);
 
         let settings = SharedNotesSettings::new(NotesSettings {
             enabled: true,
@@ -341,6 +2176,7 @@ mod tests {
         });
         let queue = ReviewQueue::new(store, settings);
         let id = NoteId("20261127-120000".to_string());
+        // Empty brief returns ReviewState::Empty (R-4).
         assert_eq!(
             queue.propose(
                 &id,
@@ -348,19 +2184,29 @@ mod tests {
                 Timestamp::from_millis(1_000),
                 &BriefOutput::default()
             ),
-            ReviewState::Idle
+            ReviewState::Empty
         );
-        assert!(queue.sync().is_empty());
-        assert_eq!(queue.pending_count(), 0);
-        assert!(render_brief_markdown(
-            "RTT 2026-11-27 12:00",
-            &id,
-            Timestamp::from_millis(1_000),
-            &BriefOutput::default(),
-            "RTT/Decisions",
-            None,
-        )
-        .is_empty());
+        // Non-empty brief with export Off saves locally and returns ReviewState::Local (R-8).
+        let brief = BriefOutput {
+            decisions: vec!["Use atomic persistence".to_string()],
+            actions: vec![ActionItem {
+                task: "Add unit tests".to_string(),
+                owner: None,
+                due: None,
+            }],
+            questions: Vec::new(),
+        };
+        assert_eq!(
+            queue.propose(
+                &id,
+                "RTT 2026-11-27 12:00",
+                Timestamp::from_millis(1_000),
+                &brief
+            ),
+            ReviewState::Local
+        );
+        assert!(note_brief_md_path(dir.path(), &id).is_file());
+        assert_eq!(queue.pending_count(), 1);
 
         let ui = CapturingUi::default();
         send_review_update(
@@ -384,5 +2230,16 @@ mod tests {
                 UiUpdate::ReviewStatus(ReviewStatus { pending: 1 }),
             ]
         );
+    }
+
+    #[test]
+    fn sanitize_review_error_redacts_secrets_and_full_paths() {
+        let msg = sanitize_review_error(
+            "failed reading C:\\Users\\alice\\vault\\secret.md with sk-live-123456 and ntn_abc123",
+        );
+        assert!(!msg.contains("C:\\Users"));
+        assert!(!msg.contains("sk-live-123456"));
+        assert!(!msg.contains("ntn_abc123"));
+        assert!(msg.contains("[redacted]"));
     }
 }
