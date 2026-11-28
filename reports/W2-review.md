@@ -130,3 +130,37 @@
 - Notion 동기화(`sync_notion_proposal`)에서 `ProposalStatus::Merging { created_page: Some(_) }` 복구와 `Rejected`/`Gone` 처리는 내보내기 부모 페이지(`NotesExport::Notion.parent`) 설정이 이후 변경되었더라도 완료될 수 있도록 부모 페이지 조회를 실제 `Approved` 병합 분기 내부로 한정했습니다.
 - `NotesService`가 `NoteEvent::Brief`를 종료(`shutdown`) 중에 받으면 외부 CLI로 종료를 지연시키지 않고 로컬 `<id>.brief.md`만 즉시 플러시하도록 했습니다.
 - `rtt --merge-reviews`가 `pending 0`이거나 `reviews.json`이 없을 때도 불필요한 잠금 파일 생성·CLI 탐색 없이 `pending 0`을 출력하고 종료 코드 0으로 끝납니다.
+
+---
+
+## M2 — README Review 단락 및 버전 0.7.0
+
+### 1. 바꾼 파일
+
+- `README.md`
+  - `## Notes`의 `config.json` 표에 `notes_review`(기본 `true`), `review_poll_s`(기본 `300`, `60`–`3600`) 키 추가.
+  - `## Review` 단락 추가: 브리프 생성·검토 후 병합 동작 요약, Obsidian 승인·거절 방법(`<folder>/Review/` 머리말 `rtt-status`를 `approved`/`rejected`로 변경 → `<folder>/Decisions/` 이동 또는 `.trash/` 삭제), Notion 검토 데이터베이스 준비(`Status` 속성에 `Pending`/`Approved`/`Rejected`/`Merged` 네 값 필요, 승인 시 내보내기 부모 페이지 아래 새 페이지 생성 후 `Merged`, 거절 시 행 유지), `rtt --merge-reviews` 헤드리스 실행 및 종료 코드(0/1) 안내.
+- `Cargo.toml`
+  - `[workspace.package]` 버전을 `0.6.0` → `0.7.0`으로 변경.
+- `package.json`
+  - `node scripts/sync-version.mjs` 실행으로 버전을 `0.6.0` → `0.7.0`으로 동기화.
+- `Cargo.lock`
+  - 워크스페이스 내부 크레이트 13개의 버전을 `0.7.0`으로 갱신(외부 의존성 변경 없음).
+- `reports/W3-review-captures.md` (**오케스트레이터 승인 예외**)
+  - `crates/rtt-tui/tests/review_ui_tests.rs::rt7_captures_80x24_and_52x16_match_report`가 디스크의 캡처 파일과 `APP_VERSION` 렌더링 결과를 완전 일치 비교하여 `0.7.0` 상향 시 실패함.
+  - 오케스트레이터에 `question` 보고 후 (A) 승인을 받아 `RTT_UPDATE_CAPTURES=1 cargo test -p rtt-tui --test review_ui_tests rt7_captures_80x24_and_52x16_match_report`로 갱신했으며, `git diff`로 131·156행의 버전 표기(`rtt 0.6.0` → `rtt 0.7.0`) 외 다른 변경이 없음을 확인함. `crates/rtt-tui/tests/review_ui_tests.rs`는 수정하지 않음.
+
+### 2. 검증 결과 (`scripts/check.ps1`)
+
+`git merge main` (`cda97d0` fast-forward) 반영 후 `C:\Users\user\source\RTT\.worktrees\r2`에서 `.\scripts\check.ps1` 실행:
+
+- `cargo fmt --check`: 통과
+- `cargo clippy --workspace --all-targets -- -D warnings`: 통과 (경고 0)
+- `cargo test --workspace`: **565 passed, 0 failed, 17 ignored**
+- `node scripts/sync-version.mjs --check`: 통과 (`0.7.0`)
+- `node scripts/check-hangul.mjs`: 통과 (`no Hangul in 119 files`)
+- 빌드 출력 경로: `C:\Users\user\source\RTT\.worktrees\r2\target`
+
+### 3. 미검증 항목
+
+- 릴리스 빌드(`cargo build --release`), `check-imports`, `npm-smoke`, `NI-R1` 실제 Obsidian 임시 금고 실행, 실제 LLM 브리프 및 실제 Notion DB 확인: 계획서 9장 오케스트레이터 확인 단계 범위로 미실행 — **미검증**.
