@@ -91,6 +91,23 @@ Notes configuration keys in `%LOCALAPPDATA%\RTT\config.json`:
 | `notes_interval_s` | integer | `120` | Minimum seconds between automatic keynote updates (minimum `30`) |
 | `notes_auto_summary` | boolean | `true` | Automatically summarize an ending note on `Ctrl+L` (20+ sentences) |
 | `notes_export` | object | `{"target": "off"}` | Export target for new notes (`off`, `obsidian`, or `notion`) |
+| `notes_review` | boolean | `true` | Generate meeting briefs after summaries and enable review-before-merge |
+| `review_poll_s` | integer | `300` | Seconds between background review checks (`60`–`3600`) |
+
+## Review
+
+When a note summary finishes (`F8` or `Ctrl+L` auto-summary) and `Review` is enabled under `Settings` -> `Notes`, RTT extracts a structured meeting brief (**Decisions**, **Action items**, and **Open questions**) using `Notes model` and saves a local copy to `%LOCALAPPDATA%\RTT\notes\<id>.brief.md`. If the brief has at least one decision or action item and an export destination is configured, RTT proposes it for review rather than writing unreviewed briefs straight to the final location. While `rtt` is running, it checks pending proposals on startup, every `review_poll_s` seconds (default `300`), and on demand via `Settings` -> `Notes` -> `Review` -> `Check now`, displaying `<n> in review` in the `Live` status bar.
+
+- **Obsidian**: Briefs are uploaded to `<folder>/Review/` (default `RTT/Review/`) with YAML frontmatter `rtt-status: pending`. Review and edit the document in Obsidian, then change `rtt-status` to `approved` for RTT to move your edited brief into `<folder>/Decisions/` (default `RTT/Decisions/`), or `rejected` to move it to the vault `.trash/`.
+- **Notion**: Create a review database shared with your Notion integration that includes a `Status` property (status or select) with the four values `Pending`, `Approved`, `Rejected`, and `Merged`. When you turn `Review` on with a Notion export target, choose that database from the picker (databases missing any of the four values are shown dimmed). Edit the proposed row in Notion and set `Status` to `Approved` to publish your edited body as a new page under your Notion export parent page and mark the row `Merged`, or set `Status` to `Rejected` to stop tracking it while leaving the row as is.
+
+To process approved or rejected briefs without opening the terminal UI (for example from a script or Windows Task Scheduler), run:
+
+```powershell
+rtt --merge-reviews
+```
+
+It prints one line per merged, rejected, or failed brief followed by `pending <n>`, exiting `0` when all checks succeed (including when nothing is pending) and `1` if any item fails.
 
 ## Key bindings
 
