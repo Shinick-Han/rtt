@@ -39,8 +39,20 @@ fn main() -> ExitCode {
     }
 
     if cli.merge_reviews {
-        // M0 stub: W2 wires ReviewQueue::sync and RV-12 output here in M1 (review-plan R-16).
-        return ExitCode::SUCCESS;
+        let data_dir = resolve_data_dir();
+        let loaded = rtt_store::load_config(&data_dir);
+        let store = rtt_notes::ReviewStore::new(data_dir);
+        let settings = rtt_core::SharedNotesSettings::new(loaded.config.notes_settings());
+        let queue = rtt_notes::ReviewQueue::new(store, settings);
+        let mut stdout = std::io::stdout().lock();
+        return match rtt_notes::run_merge_reviews(&queue, &mut stdout) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(err) => {
+                eprintln!("failed to write review merge output: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     if !is_stdout_terminal() {

@@ -169,7 +169,11 @@ pub fn scan_recent_note_json_files(
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-        if !is_json || !path.is_file() {
+        let is_reviews_index = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(crate::review::REVIEWS_FILE_NAME));
+        if !is_json || is_reviews_index || !path.is_file() {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
