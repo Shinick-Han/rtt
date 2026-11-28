@@ -74,6 +74,44 @@
 
 ---
 
-## M1 — 브리프 생성 (대기 중)
+## M1 — 브리프 생성 (LLM · 파이프라인 · RT-1/RT-2)
 
-(M0 병합 알림 이후 작성 예정)
+### 1. 변경 내용 (계획서 4.4 · 4.5 · 5.1 R-L1/R-L2 · 5.2 R-E1 · 6장 W1 M1 소유 범위)
+
+- **`rtt-llm` (5.1 R-L1/R-L2, 4.5)**
+  - `crates/rtt-llm/prompts/brief_system.txt` 신규: 영어 지시문, `{target}` 언어 출력, `decisions`/`actions`/`questions` JSON 스키마 고정, 언급되지 않은 `owner`/`due` 지어내지 않고 `null` 규칙. 기존 프롬프트 4개(`translate_system.txt`, `reply_system.txt`, `keynotes_system.txt`, `summary_system.txt`) 미수정.
+  - `crates/rtt-llm/src/prompts.rs`, `crates/rtt-llm/src/lib.rs`: `BRIEF_SYSTEM_TEMPLATE`, `brief_system_prompt(target)`, `parse_brief` 공개.
+  - `crates/rtt-llm/src/parse.rs`: `parse_brief` 구현 — 첫 `{`~마지막 `}` 추출, `decisions`/`actions`/`questions` 스키마·타입 엄격 검증(불일치 시 `LlmError::BadResponse`), 문자열 앞뒤 공백 정리 및 빈 항목 제거(빈 `owner`/`due`는 `None`, 빈 `task`는 제거).
+  - `crates/rtt-llm/src/client.rs`: `OpenAiClient::brief` 구현 — `notes_model`·`notes_extra`(`model`/`messages`/`stream`/`stream_options` 제외)·요약과 동일한 타임아웃(`timeouts.summary`) 사용, JSON 모드 지원 공급자(`OpenAi`/`Gemini`/`Groq`/`OpenRouter`)에 `response_format: { "type": "json_object" }` 설정, 깨진 JSON/봉투/빈 응답 시 1회 재시도 후 실패, 키·원문·요약·브리프 본문 로그 미출력(메타데이터만 `debug` 로그).
+  - `crates/rtt-llm/src/switch.rs`: `LlmSwitch::brief` 미설정 키 테스트 보강.
+  - `crates/rtt-llm/tests/brief_tests.rs` 신규 (**RT-1**): 정상/펜스 JSON 파싱·트림, `owner`/`due` 없음 및 빈 브리프(`is_empty`), 잘못된 타입·깨진 JSON 엄격 거부, 깨진 JSON 1회 재시도 성공 및 2회 실패, 키 없음 무네트워크 반환, 요약 타임아웃·`stream` extra 차단, 오케스트레이터용 `#[ignore]` 라이브 테스트(`ni_r_live_brief_from_synthetic_meeting`, 만들기만).
+- **`rtt-pipeline` (4.4, 5.2 R-E1)**
+  - `crates/rtt-pipeline/src/engine.rs`, `crates/rtt-pipeline/src/runtime.rs`: `PipelineInput::BriefResult`, `PipelineAction::StartBrief`, `WorkerKind::Notes` 백그라운드 실행 및 닫힌 문장 번역(`record_closed_translation`) 연결.
+  - `crates/rtt-pipeline/src/notes.rs`: 요약 `Done`(F8·자동 요약 모두) 시 `notes_review`가 켜져 있으면 원문+번역(`NOTES_MAX_TRANSCRIPT_CHARS` 한도 내)·키노트·요약으로 `StartBrief` 발행 및 `NotesView.review = ReviewState::Drafting`. 빈 브리프는 `ReviewState::Empty`로 종료하고 `NoteEvent::Brief` 미발행. `ClearLive`(Ctrl+L) 후에도 `EndingNote`에서 진행 중/자동 요약 후 브리프를 이전 `NoteId`로 끝까지 전달(`NoteEvent::Brief` → `NoteEvent::Ended`). 같은 노트에 브리프가 동시 2개 돌지 않도록 직렬화(`in_flight_brief.superseded` + `pending_brief`, 이전 결과 폐기 후 최신 요약으로 재실행).
+  - `crates/rtt-pipeline/tests/brief_tests.rs` 신규 (**RT-2**): 요약 Done→브리프 1회(정상/빈 브리프/실패), 리뷰 Off 시 미실행, Ctrl+L 뒤 진행 중 브리프 및 자동 요약 브리프의 이전 `NoteId` 전달, 겹친 요약 시 동시 실행 1건 제한 및 구결과 폐기, `NOTES_MAX_TRANSCRIPT_CHARS` 한도 준수 검증.
+
+### 2. 검증 결과
+
+- 실행 명령: `cargo fmt` 후 `.\scripts\check.ps1` (`C:\Users\user\source\RTT\.worktrees\r1`, 코드 커밋 `5553762` 기준)
+  - `cargo fmt --check`: 통과
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 통과 (경고 0)
+  - `cargo test --workspace`: **547 passed, 0 failed, 16 ignored**
+    - 신규 통과(13건): `rtt-llm` 단위 1건(`build_brief_body_sets_json_mode_only_for_supporting_providers`) + `brief_tests` 7건(RT-1), `rtt-pipeline` `brief_tests` 5건(RT-2)
+    - 신규 `#[ignore]`(1건): `ni_r_live_brief_from_synthetic_meeting` (실행하지 않음)
+  - `node scripts/sync-version.mjs --check`: 통과 (`0.6.0`)
+  - `node scripts/check-hangul.mjs`: 통과 (`no Hangul in 119 files`)
+- 기존 프롬프트 4개(`translate_system.txt`, `reply_system.txt`, `keynotes_system.txt`, `summary_system.txt`) `git diff` 변경 없음 확인.
+
+### 3. 미검증 항목
+
+- 실제 LLM API 호출 브리프 생성(계획서 9장 `gpt-6-luna` 확인, `ni_r_live_brief_from_synthetic_meeting`): 미검증 (지시서 규칙상 오케스트레이터가 실행)
+- `ReviewQueue` 실제 Obsidian/Notion 제안·병합·거절 및 `rtt --merge-reviews` (W2 M1 범위): 미검증
+- Settings 탭 `Review` 줄·DB 피커 및 Live 상태 줄 `n in review` UI (W3 M1 범위): 미검증
+
+### 4. 빌드 출력 경로
+
+- `C:\Users\user\source\RTT\.worktrees\r1\target`
+
+### 5. 다음 단계
+
+- M1 병합 및 오케스트레이터 확인 대기. 추가 지시가 올 때까지 대기한다.

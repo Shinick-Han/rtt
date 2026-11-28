@@ -798,6 +798,26 @@ fn dispatch_action(
             );
             false
         }
+        PipelineAction::StartBrief {
+            job_id,
+            note_id,
+            request,
+        } => {
+            let note_taker = Arc::clone(note_taker);
+            let tx = tx.clone();
+            spawner.spawn(
+                WorkerKind::Notes,
+                Box::new(move || {
+                    let outcome = note_taker.brief(&request);
+                    let _ = tx.send(PipelineInput::BriefResult {
+                        job_id,
+                        note_id,
+                        outcome,
+                    });
+                }),
+            );
+            false
+        }
         PipelineAction::Shutdown => true,
     }
 }

@@ -8,6 +8,9 @@ pub const KEYNOTES_SYSTEM_TEMPLATE: &str = include_str!("../prompts/keynotes_sys
 /// System prompt template for one-page Markdown summaries (`prompts/summary_system.txt`, N-L1).
 pub const SUMMARY_SYSTEM_TEMPLATE: &str = include_str!("../prompts/summary_system.txt");
 
+/// System prompt template for structured JSON meeting briefs (`prompts/brief_system.txt`, R-L1).
+pub const BRIEF_SYSTEM_TEMPLATE: &str = include_str!("../prompts/brief_system.txt");
+
 /// Builds the live keynotes system prompt for `target` language (`notes-plan` N-L2).
 #[must_use]
 pub fn keynotes_system_prompt(target: Lang) -> String {
@@ -18,6 +21,12 @@ pub fn keynotes_system_prompt(target: Lang) -> String {
 #[must_use]
 pub fn summary_system_prompt(target: Lang) -> String {
     SUMMARY_SYSTEM_TEMPLATE.replace("{target}", target.english_name())
+}
+
+/// Builds the meeting brief system prompt for `target` language (`review-plan` 4.5, R-L1).
+#[must_use]
+pub fn brief_system_prompt(target: Lang) -> String {
+    BRIEF_SYSTEM_TEMPLATE.replace("{target}", target.english_name())
 }
 
 /// Builds the translation system prompt for `(source, target)` (`lang-plan` 4.2 L-1).

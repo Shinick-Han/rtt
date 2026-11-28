@@ -138,12 +138,21 @@ mod tests {
             target: Lang::Ko,
         };
 
+        let brief_req = BriefRequest {
+            title: "RTT 2026-11-27 12:00".to_string(),
+            target: Lang::Ko,
+            summary_markdown: "## Overview\nDone.".to_string(),
+            keynotes: Vec::new(),
+            lines: Vec::new(),
+        };
+
         let empty = LlmSwitch::new(None);
         assert_eq!(empty.keynotes(&kn_req, &cancel), Err(LlmError::MissingKey));
         assert_eq!(
             empty.summarize(&sum_req, &mut |_| {}, &cancel),
             Err(LlmError::MissingKey)
         );
+        assert_eq!(empty.brief(&brief_req), Err(LlmError::MissingKey));
 
         let key = ApiKey::new("sk-test-placeholder").expect("key");
         let client = OpenAiClient::new(&Config::default(), KeySource::Static(key));
