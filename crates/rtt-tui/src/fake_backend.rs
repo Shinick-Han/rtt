@@ -11,7 +11,7 @@ use std::sync::Arc;
 use rtt_captions::first_run::{ConsentProgress, LiveCaptionsAvailability};
 use rtt_core::{
     CaptionLocale, Config, Destination, EntryState, KeyOrigin, Lang, ModelInfo, ModelKind,
-    ModelPurpose, Price, Provider, Speaker, Timestamp, UiUpdate,
+    ModelPurpose, NotesExport, Price, Provider, ReviewDatabase, Speaker, Timestamp, UiUpdate,
 };
 use rtt_session_core::{
     AudioPos, CaptionLocaleState, KeyHint, LanguageStatus, Level, MicCaptionsState, MicMode,
@@ -1007,6 +1007,9 @@ pub struct FakeSettingsBackend {
     env_fallback_key: Option<KeyHint>,
     destinations: Vec<Destination>,
     destination_problems: Vec<String>,
+    review_databases: Vec<ReviewDatabase>,
+    review_db_problems: Vec<String>,
+    review_db_error: Option<String>,
     pending_provider: Option<Provider>,
     pending_base_url: Option<String>,
     pending_last4: Option<String>,
@@ -1069,6 +1072,9 @@ impl FakeSettingsBackend {
             env_fallback_key: None,
             destinations: Vec::new(),
             destination_problems: Vec::new(),
+            review_databases: Vec::new(),
+            review_db_problems: Vec::new(),
+            review_db_error: None,
             pending_provider: None,
             pending_base_url: None,
             pending_last4: None,
@@ -1166,7 +1172,25 @@ impl FakeSettingsBackend {
         self
     }
 
-    /// Forces `SetNotesEnabled` / `SetExport` to fail with `reason`.
+    /// Configures synthetic Notion review databases and problem lines returned by
+    /// `SettingsCommand::ListReviewDatabases` (`review-plan` R-19, RT-7).
+    #[must_use]
+    pub fn with_review_databases(
+        mut self,
+        databases: Vec<ReviewDatabase>,
+        problems: Vec<String>,
+    ) -> Self {
+        self.review_databases = databases;
+        self.review_db_problems = problems;
+        self
+    }
+
+    /// Forces `ListReviewDatabases` to emit `Failed(ListingReviewDatabases)` with `reason`.
+    pub fn set_review_db_error(&mut self, reason: Option<String>) {
+        self.review_db_error = reason;
+    }
+
+    /// Forces `SetNotesEnabled` / `SetExport` / `SetReview` / `SetReviewDatabase` to fail.
     pub fn set_save_notes_error(&mut self, reason: Option<String>) {
         self.save_notes_error = reason;
     }
@@ -1347,15 +1371,102 @@ impl SettingsBackend for FakeSettingsBackend {
                     });
                     return;
                 }
+                let export = match export {
+                    NotesExport::Notion {
+                        parent,
+                        parent_title,
+                        review_db: None,
+                        review_db_title: None,
+                    } => {
+                        if let NotesExport::Notion {
+                            parent: ref cur_parent,
+                            review_db: ref cur_db,
+                            review_db_title: ref cur_db_title,
+                            ..
+                        } = self.status.notes_export
+                        {
+                            if cur_parent == &parent {
+                                NotesExport::Notion {
+                                    parent,
+                                    parent_title,
+                                    review_db: cur_db.clone(),
+                                    review_db_title: cur_db_title.clone(),
+                                }
+                            } else {
+                                NotesExport::Notion {
+                                    parent,
+                                    parent_title,
+                                    review_db: None,
+                                    review_db_title: None,
+                                }
+                            }
+                        } else {
+                            NotesExport::Notion {
+                                parent,
+                                parent_title,
+                                review_db: None,
+                                review_db_title: None,
+                            }
+                        }
+                    }
+                    other => other,
+                };
                 self.status.notes_export = export;
                 self.queue.push(SettingsUpdate::Status(self.status.clone()));
             }
-            SettingsCommand::SetReview(_)
-            | SettingsCommand::SetReviewDatabase { .. }
-            | SettingsCommand::ListReviewDatabases
-            | SettingsCommand::CheckReviews => {
-                // M0 stub: W3 extends FakeSettingsBackend for review UI tests in M1.
+            SettingsCommand::SetReview(on) => {
+                if let Some(ref reason) = self.save_notes_error {
+                    self.queue.push(SettingsUpdate::Failed {
+                        task: SettingsTask::SavingNotes,
+                        reason: reason.clone(),
+                    });
+                    return;
+                }
+                self.status.notes_review = on;
+                self.queue.push(SettingsUpdate::Status(self.status.clone()));
             }
+            SettingsCommand::SetReviewDatabase { id, title } => {
+                if let Some(ref reason) = self.save_notes_error {
+                    self.queue.push(SettingsUpdate::Failed {
+                        task: SettingsTask::SavingNotes,
+                        reason: reason.clone(),
+                    });
+                    return;
+                }
+                match &mut self.status.notes_export {
+                    NotesExport::Notion {
+                        review_db,
+                        review_db_title,
+                        ..
+                    } => {
+                        *review_db = Some(id);
+                        *review_db_title = Some(title);
+                        self.queue.push(SettingsUpdate::Status(self.status.clone()));
+                    }
+                    _ => {
+                        self.queue.push(SettingsUpdate::Failed {
+                            task: SettingsTask::SavingNotes,
+                            reason: "Select a Notion export destination first.".to_string(),
+                        });
+                    }
+                }
+            }
+            SettingsCommand::ListReviewDatabases => {
+                self.queue
+                    .push(SettingsUpdate::Busy(SettingsTask::ListingReviewDatabases));
+                if let Some(ref reason) = self.review_db_error {
+                    self.queue.push(SettingsUpdate::Failed {
+                        task: SettingsTask::ListingReviewDatabases,
+                        reason: reason.clone(),
+                    });
+                    return;
+                }
+                self.queue.push(SettingsUpdate::ReviewDatabases {
+                    items: self.review_databases.clone(),
+                    problems: self.review_db_problems.clone(),
+                });
+            }
+            SettingsCommand::CheckReviews => {}
         }
     }
 

@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
 use rtt_core::{
-    CaptionLocale, Config, EntryState, ExportState, Lang, ModelPurpose, NotesView, Provider,
-    ReplyState, ReviewState, ReviewStatus, SentenceId, StatsSnapshot, SummaryState, Timestamp,
-    UiCommand, UiUpdate,
+    CaptionLocale, Config, EntryState, ExportState, Lang, ModelPurpose, NotesExport, NotesView,
+    Provider, ReplyState, ReviewState, ReviewStatus, SentenceId, StatsSnapshot, SummaryState,
+    Timestamp, UiCommand, UiUpdate,
 };
 use rtt_session_core::{
     CaptionLocaleState, LanguageStatus, Level, MicCaptionsState, MicMode, PlayerStatus,
@@ -29,7 +29,8 @@ use crate::explorer::{AudioFileExplorer, ExplorerAction, DEFAULT_SUPPORTED_EXTEN
 use crate::hit::{HitMap, HitTarget, MouseInput, MouseTracker};
 use crate::settings_ui::{
     DestinationPickerAction, DestinationPickerState, KeyInputAction, KeyInputState,
-    ModelPickerAction, ModelPickerState, ModelPickerUpdateResult, SettingsRow, SettingsSubView,
+    ModelPickerAction, ModelPickerState, ModelPickerUpdateResult, ReviewDbPickerAction,
+    ReviewDbPickerState, ReviewMenuAction, ReviewMenuState, SettingsRow, SettingsSubView,
     SettingsTabState,
 };
 use crate::theme::Theme;
@@ -73,6 +74,36 @@ pub const NOTES_WRITING_SUMMARY_TEXT: &str = "Writing summary…";
 
 /// Notes keynote refresh label (`notes-plan` N-C8).
 pub const NOTES_UPDATING_TEXT: &str = "Updating…";
+
+/// Brief generation in-progress label (`review-plan` RV-1).
+pub const REVIEW_DRAFTING_TEXT: &str = "Writing brief…";
+
+/// Empty brief label when no decisions or action items were found (`review-plan` RV-2).
+pub const REVIEW_EMPTY_TEXT: &str = "No decisions or action items";
+
+/// Rejected brief label (`review-plan` RV-5).
+pub const REVIEW_REJECTED_TEXT: &str = "Brief rejected";
+
+/// Local-only brief saved label when export is off (`review-plan` RV-7).
+pub const REVIEW_LOCAL_TEXT: &str = "Brief saved locally";
+
+/// Formats a non-idle [`ReviewState`] into its fixed UI string (`review-plan` 4.6 RV-1..RV-7)
+/// and whether it should be styled as an error (`danger`).
+#[must_use]
+pub fn format_review_state(state: &ReviewState) -> Option<(String, bool)> {
+    match state {
+        ReviewState::Idle => None,
+        ReviewState::Drafting => Some((REVIEW_DRAFTING_TEXT.to_string(), false)),
+        ReviewState::Empty => Some((REVIEW_EMPTY_TEXT.to_string(), false)),
+        ReviewState::Local => Some((REVIEW_LOCAL_TEXT.to_string(), false)),
+        ReviewState::Proposed { target } => {
+            Some((format!("Brief sent for review · {target}"), false))
+        }
+        ReviewState::Merged { target } => Some((format!("Brief merged into {target}"), false)),
+        ReviewState::Rejected => Some((REVIEW_REJECTED_TEXT.to_string(), false)),
+        ReviewState::Failed { message } => Some((format!("Brief failed: {message}"), true)),
+    }
+}
 
 /// Top-level tab shown in the top border of the framed TUI (`session-plan` U-1/U-2,
 /// `onboard-plan` U-4, `liveui-plan` L-1).
@@ -685,11 +716,13 @@ impl TuiState {
         }
     }
 
-    /// Returns `true` when `notes_view` contains at least one keynote or a non-idle summary.
+    /// Returns `true` when `notes_view` contains at least one keynote, a non-idle summary,
+    /// or a non-idle brief review status.
     #[must_use]
     pub fn has_notes_content(&self) -> bool {
         !self.notes_view.keynotes.is_empty()
             || !matches!(self.notes_view.summary, SummaryState::Idle)
+            || !matches!(self.notes_view.review, ReviewState::Idle)
     }
 
     /// Returns `true` when the Live notes pane should be shown if terminal space permits (L-6, L-8).
@@ -1836,6 +1869,12 @@ impl TuiState {
                 let changed = !self.key_state_known || self.settings_status != status;
                 self.settings_status = status;
                 self.key_state_known = true;
+                if self.settings_tab.pending_enable_review {
+                    self.settings_tab.pending_enable_review = false;
+                    if !self.settings_status.notes_review {
+                        return (true, Some(SettingsCommand::SetReview(true)));
+                    }
+                }
                 (changed, None)
             }
             SettingsUpdate::Applied(status) => {
@@ -1955,6 +1994,9 @@ impl TuiState {
                 if !self.reply_generating {
                     self.next_spinner_tick = None;
                 }
+                if task == SettingsTask::SavingNotes {
+                    self.settings_tab.pending_enable_review = false;
+                }
                 match &mut self.settings_tab.sub_view {
                     SettingsSubView::KeyInput(input) if task == SettingsTask::Listing => {
                         input.set_error(reason);
@@ -1971,6 +2013,17 @@ impl TuiState {
                     }
                     SettingsSubView::LoadingDestinations
                         if task == SettingsTask::ListingDestinations =>
+                    {
+                        self.settings_tab.sub_view = SettingsSubView::Overview;
+                        self.settings_tab.alert = Some(AlertLine {
+                            text: reason,
+                            is_error: true,
+                            is_raw: false,
+                        });
+                        (true, None)
+                    }
+                    SettingsSubView::LoadingReviewDatabases { .. }
+                        if task == SettingsTask::ListingReviewDatabases =>
                     {
                         self.settings_tab.sub_view = SettingsSubView::Overview;
                         self.settings_tab.alert = Some(AlertLine {
@@ -2016,9 +2069,29 @@ impl TuiState {
                     (false, None)
                 }
             }
-            SettingsUpdate::ReviewDatabases { .. } => {
-                // M0 stub: W3 wires the review database picker in M1.
-                (false, None)
+            SettingsUpdate::ReviewDatabases { items, problems } => {
+                if let SettingsSubView::LoadingReviewDatabases {
+                    enable_after_select,
+                } = self.settings_tab.sub_view
+                {
+                    let current_db_id = match &self.settings_status.notes_export {
+                        NotesExport::Notion { review_db, .. } => review_db.as_deref(),
+                        _ => None,
+                    };
+                    let picker = ReviewDbPickerState::new(
+                        items,
+                        problems,
+                        current_db_id,
+                        enable_after_select,
+                    );
+                    self.settings_tab.sub_view = SettingsSubView::ReviewDbPicker(picker);
+                    if !self.reply_generating {
+                        self.next_spinner_tick = None;
+                    }
+                    (true, None)
+                } else {
+                    (false, None)
+                }
             }
         }
     }
@@ -2332,6 +2405,66 @@ impl TuiState {
                     }
                 }
             }
+            SettingsSubView::ReviewMenu(menu) => {
+                let (changed, action) = menu.handle_key(key);
+                match action {
+                    ReviewMenuAction::None => (changed, TuiAction::None),
+                    ReviewMenuAction::Cancel => {
+                        self.settings_tab.sub_view = SettingsSubView::Overview;
+                        (true, TuiAction::None)
+                    }
+                    ReviewMenuAction::CheckNow => {
+                        self.settings_tab.sub_view = SettingsSubView::Overview;
+                        (true, TuiAction::Settings(SettingsCommand::CheckReviews))
+                    }
+                    ReviewMenuAction::SelectDatabase => {
+                        self.settings_tab.sub_view = SettingsSubView::LoadingReviewDatabases {
+                            enable_after_select: false,
+                        };
+                        self.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
+                        (
+                            true,
+                            TuiAction::Settings(SettingsCommand::ListReviewDatabases),
+                        )
+                    }
+                    ReviewMenuAction::TurnOff => {
+                        self.settings_tab.sub_view = SettingsSubView::Overview;
+                        (true, TuiAction::Settings(SettingsCommand::SetReview(false)))
+                    }
+                }
+            }
+            SettingsSubView::LoadingReviewDatabases { .. } => {
+                if key.code == KeyCode::Esc {
+                    self.settings_tab.sub_view = SettingsSubView::Overview;
+                    if !self.reply_generating {
+                        self.next_spinner_tick = None;
+                    }
+                    return (true, TuiAction::Settings(SettingsCommand::Cancel));
+                }
+                (false, TuiAction::None)
+            }
+            SettingsSubView::ReviewDbPicker(picker) => {
+                let (changed, action) = picker.handle_key(key);
+                match action {
+                    ReviewDbPickerAction::None => (changed, TuiAction::None),
+                    ReviewDbPickerAction::Cancel => {
+                        self.settings_tab.sub_view = SettingsSubView::Overview;
+                        (true, TuiAction::None)
+                    }
+                    ReviewDbPickerAction::Select {
+                        id,
+                        title,
+                        enable_after_select,
+                    } => {
+                        self.settings_tab.sub_view = SettingsSubView::Overview;
+                        self.settings_tab.pending_enable_review = enable_after_select;
+                        (
+                            true,
+                            TuiAction::Settings(SettingsCommand::SetReviewDatabase { id, title }),
+                        )
+                    }
+                }
+            }
             SettingsSubView::ModelPicker(picker) => {
                 let (changed, action) = picker.handle_key(key);
                 match action {
@@ -2583,6 +2716,42 @@ impl TuiState {
                                 self.settings_tab.sub_view = SettingsSubView::LoadingDestinations;
                                 self.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
                                 (true, TuiAction::Settings(SettingsCommand::ListDestinations))
+                            }
+                            SettingsRow::NotesReview => {
+                                if self.settings_status.notes_review {
+                                    let menu = ReviewMenuState::for_export(
+                                        &self.settings_status.notes_export,
+                                    );
+                                    self.settings_tab.sub_view = SettingsSubView::ReviewMenu(menu);
+                                    (true, TuiAction::None)
+                                } else {
+                                    let needs_notion_db = matches!(
+                                        &self.settings_status.notes_export,
+                                        NotesExport::Notion { review_db, .. }
+                                            if review_db
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .is_none_or(str::is_empty)
+                                    );
+                                    if needs_notion_db {
+                                        self.settings_tab.sub_view =
+                                            SettingsSubView::LoadingReviewDatabases {
+                                                enable_after_select: true,
+                                            };
+                                        self.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
+                                        (
+                                            true,
+                                            TuiAction::Settings(
+                                                SettingsCommand::ListReviewDatabases,
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            true,
+                                            TuiAction::Settings(SettingsCommand::SetReview(true)),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

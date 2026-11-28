@@ -11,7 +11,7 @@ use ratatui::style::Style;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
 use rtt_core::{
     CaptionLocale, Destination, Lang, ModelInfo, ModelPurpose, NotesExport, Price, Provider,
-    SecretText,
+    ReviewDatabase, SecretText,
 };
 use rtt_session_core::{
     CaptionLocaleState, KeyOrigin, LanguageStatus, SettingsCommand, SettingsStatus, SettingsTask,
@@ -44,6 +44,53 @@ pub const KEY_REMOVE_CONFIRM_TEXT: &str = "Press Delete again to remove the save
 
 /// Option label for using the translation model for notes (`notes-plan` N-C10, N-U5).
 pub const SAME_AS_TRANSLATION_LABEL: &str = "Same as translation";
+
+/// Settings Review menu action label for immediate background sync (`review-plan` RV-9, R-10).
+pub const REVIEW_CHECK_NOW_LABEL: &str = "Check now";
+
+/// Explanation shown under the Notion review database picker when any database lacks the required
+/// `Status` property values (`review-plan` RV-10, R-19).
+pub const REVIEW_DB_INVALID_REASON: &str =
+    "Needs a Status property with Pending, Approved, Rejected, Merged";
+
+/// Formats the value displayed on the Settings `Review` row (`review-plan` R-19).
+#[must_use]
+pub fn format_review_setting_value(notes_review: bool, export: &NotesExport) -> String {
+    if !notes_review {
+        return "Off".to_string();
+    }
+    match export {
+        NotesExport::Off => "On · local only".to_string(),
+        NotesExport::Obsidian { folder, .. } => {
+            let trimmed = folder.trim().trim_matches(|c| c == '/' || c == '\\');
+            if trimmed.is_empty() {
+                "On · Review".to_string()
+            } else {
+                format!("On · {trimmed}/Review")
+            }
+        }
+        NotesExport::Notion {
+            review_db,
+            review_db_title,
+            ..
+        } => {
+            if let Some(db_id) = review_db
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let title = review_db_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(db_id);
+                format!("On · {title}")
+            } else {
+                "On · select database".to_string()
+            }
+        }
+    }
+}
 
 /// Currently focused input field inside [`KeyInputState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -946,7 +993,15 @@ impl DestinationPickerState {
                 items.push(dest);
             }
         }
-        let selected = items.iter().position(|d| d.export == *current).unwrap_or(0);
+        let selected = items
+            .iter()
+            .position(|d| match (&d.export, current) {
+                (NotesExport::Notion { parent: a, .. }, NotesExport::Notion { parent: b, .. }) => {
+                    a == b
+                }
+                _ => d.export == *current,
+            })
+            .unwrap_or(0);
         Self {
             items,
             problems,
@@ -1091,7 +1146,390 @@ impl DestinationPickerState {
     }
 }
 
-/// Focusable row inside the Settings tab (`onboard-plan` U-4, `notes-plan` N-U5).
+/// Selectable entry inside the Settings `Review` action menu (`review-plan` R-19, RV-9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewMenuItem {
+    /// Trigger an immediate background review check (`Check now`).
+    CheckNow,
+    /// Open the Notion review database picker.
+    SelectDatabase {
+        /// `true` when replacing an already configured Notion review database.
+        already_configured: bool,
+    },
+    /// Disable automatic meeting brief review (`Off`).
+    TurnOff,
+}
+
+impl ReviewMenuItem {
+    /// English label shown for this entry in the small Review action list.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CheckNow => REVIEW_CHECK_NOW_LABEL,
+            Self::SelectDatabase {
+                already_configured: false,
+            } => "Select database",
+            Self::SelectDatabase {
+                already_configured: true,
+            } => "Change database",
+            Self::TurnOff => "Off",
+        }
+    }
+}
+
+/// Side effect returned by [`ReviewMenuState::handle_key`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewMenuAction {
+    /// No backend command needed.
+    None,
+    /// Send [`SettingsCommand::CheckReviews`].
+    CheckNow,
+    /// Send [`SettingsCommand::ListReviewDatabases`].
+    SelectDatabase,
+    /// Send [`SettingsCommand::SetReview`] with `false`.
+    TurnOff,
+    /// User pressed `Esc` to close the menu.
+    Cancel,
+}
+
+/// Pure state for the small Review action list shown when pressing `Enter` on `Review` while On
+/// (`review-plan` R-19).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewMenuState {
+    items: Vec<ReviewMenuItem>,
+    selected: usize,
+}
+
+impl ReviewMenuState {
+    /// Builds the Review action list for the active [`NotesExport`] target.
+    #[must_use]
+    pub fn for_export(export: &NotesExport) -> Self {
+        let items = match export {
+            NotesExport::Off | NotesExport::Obsidian { .. } => {
+                vec![ReviewMenuItem::CheckNow, ReviewMenuItem::TurnOff]
+            }
+            NotesExport::Notion { review_db, .. } => {
+                let has_db = review_db.as_deref().is_some_and(|s| !s.trim().is_empty());
+                if has_db {
+                    vec![
+                        ReviewMenuItem::CheckNow,
+                        ReviewMenuItem::SelectDatabase {
+                            already_configured: true,
+                        },
+                        ReviewMenuItem::TurnOff,
+                    ]
+                } else {
+                    vec![
+                        ReviewMenuItem::SelectDatabase {
+                            already_configured: false,
+                        },
+                        ReviewMenuItem::CheckNow,
+                        ReviewMenuItem::TurnOff,
+                    ]
+                }
+            }
+        };
+        Self { items, selected: 0 }
+    }
+
+    /// Returns the menu items in display order.
+    #[must_use]
+    pub fn items(&self) -> &[ReviewMenuItem] {
+        &self.items
+    }
+
+    /// Returns the currently highlighted menu index.
+    #[must_use]
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    /// Selects menu row `index` when within bounds (`liveui-plan` 4.1).
+    pub fn select_row(&mut self, index: usize) -> bool {
+        if index >= self.items.len() || self.selected == index {
+            return false;
+        }
+        self.selected = index;
+        true
+    }
+
+    /// Handles a key press inside the small Review menu.
+    pub fn handle_key(&mut self, key: KeyEvent) -> (bool, ReviewMenuAction) {
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+        if key.code == KeyCode::Esc {
+            return (true, ReviewMenuAction::Cancel);
+        }
+        if !no_ctrl_alt {
+            return (false, ReviewMenuAction::None);
+        }
+
+        let len = self.items.len();
+        match key.code {
+            KeyCode::Up => {
+                if len == 0 || self.selected == 0 {
+                    return (false, ReviewMenuAction::None);
+                }
+                self.selected -= 1;
+                (true, ReviewMenuAction::None)
+            }
+            KeyCode::Down => {
+                if len == 0 || self.selected + 1 >= len {
+                    return (false, ReviewMenuAction::None);
+                }
+                self.selected += 1;
+                (true, ReviewMenuAction::None)
+            }
+            KeyCode::Home => {
+                if self.selected == 0 {
+                    return (false, ReviewMenuAction::None);
+                }
+                self.selected = 0;
+                (true, ReviewMenuAction::None)
+            }
+            KeyCode::End => {
+                if len == 0 || self.selected + 1 >= len {
+                    return (false, ReviewMenuAction::None);
+                }
+                self.selected = len - 1;
+                (true, ReviewMenuAction::None)
+            }
+            KeyCode::Enter => {
+                let Some(item) = self.items.get(self.selected).copied() else {
+                    return (false, ReviewMenuAction::None);
+                };
+                let action = match item {
+                    ReviewMenuItem::CheckNow => ReviewMenuAction::CheckNow,
+                    ReviewMenuItem::SelectDatabase { .. } => ReviewMenuAction::SelectDatabase,
+                    ReviewMenuItem::TurnOff => ReviewMenuAction::TurnOff,
+                };
+                (true, action)
+            }
+            _ => (false, ReviewMenuAction::None),
+        }
+    }
+}
+
+/// Side effect returned by [`ReviewDbPickerState::handle_key`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewDbPickerAction {
+    /// No backend command needed.
+    None,
+    /// Persist the selected Notion review database (and optionally enable review afterwards).
+    Select {
+        /// Selected Notion database identifier.
+        id: String,
+        /// Selected Notion database display title.
+        title: String,
+        /// `true` when turning review from Off to On after selecting a database.
+        enable_after_select: bool,
+    },
+    /// User pressed `Esc` to close the picker.
+    Cancel,
+}
+
+/// Pure state for the Notion review database picker (`review-plan` R-19, RV-10).
+///
+/// Databases where `valid == false` are shown dimmed and cannot be selected by keyboard or mouse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewDbPickerState {
+    items: Vec<ReviewDatabase>,
+    problems: Vec<String>,
+    selected: Option<usize>,
+    scroll_top: usize,
+    viewport_height: usize,
+    enable_after_select: bool,
+}
+
+impl ReviewDbPickerState {
+    /// Creates a new Notion review database picker, preselecting `current_db_id` if valid or the
+    /// first valid candidate otherwise.
+    #[must_use]
+    pub fn new(
+        items: Vec<ReviewDatabase>,
+        problems: Vec<String>,
+        current_db_id: Option<&str>,
+        enable_after_select: bool,
+    ) -> Self {
+        let selected = current_db_id
+            .and_then(|cur| items.iter().position(|db| db.valid && db.id == cur))
+            .or_else(|| items.iter().position(|db| db.valid));
+        Self {
+            items,
+            problems,
+            selected,
+            scroll_top: 0,
+            viewport_height: 0,
+            enable_after_select,
+        }
+    }
+
+    /// Returns all discovered Notion databases (both valid and dimmed invalid entries).
+    #[must_use]
+    pub fn items(&self) -> &[ReviewDatabase] {
+        &self.items
+    }
+
+    /// Returns non-selectable discovery problem lines shown below the list in muted text.
+    #[must_use]
+    pub fn problems(&self) -> &[String] {
+        &self.problems
+    }
+
+    /// Returns the currently highlighted valid database index, or `None` when none are valid.
+    #[must_use]
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
+    /// Returns `true` when at least one listed database lacks the required `Status` values.
+    #[must_use]
+    pub fn has_invalid_items(&self) -> bool {
+        self.items.iter().any(|db| !db.valid)
+    }
+
+    /// Returns whether review should be enabled after selecting a database.
+    #[must_use]
+    pub fn enable_after_select(&self) -> bool {
+        self.enable_after_select
+    }
+
+    /// Selects database row `index` only if it is within bounds and `valid == true`.
+    pub fn select_row(&mut self, index: usize) -> bool {
+        if !self.items.get(index).is_some_and(|db| db.valid) {
+            return false;
+        }
+        if self.selected == Some(index) {
+            return false;
+        }
+        self.selected = Some(index);
+        true
+    }
+
+    /// Synchronizes scroll offset so `self.selected` (when present) stays inside `viewport_height`.
+    pub fn sync_scroll(&mut self, viewport_height: usize) -> usize {
+        self.viewport_height = viewport_height;
+        let total = self.items.len();
+        if viewport_height == 0 || total == 0 {
+            self.scroll_top = 0;
+            return 0;
+        }
+        let max_scroll = total.saturating_sub(viewport_height);
+        if let Some(sel) = self.selected {
+            if sel < self.scroll_top {
+                self.scroll_top = sel;
+            } else if sel >= self.scroll_top.saturating_add(viewport_height) {
+                self.scroll_top = sel.saturating_add(1).saturating_sub(viewport_height);
+            }
+        }
+        self.scroll_top = self.scroll_top.min(max_scroll);
+        self.scroll_top
+    }
+
+    fn valid_indices(&self) -> Vec<usize> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, db)| db.valid.then_some(i))
+            .collect()
+    }
+
+    /// Handles a key press inside the Notion review database picker (never selects invalid rows).
+    pub fn handle_key(&mut self, key: KeyEvent) -> (bool, ReviewDbPickerAction) {
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+        if key.code == KeyCode::Esc {
+            return (true, ReviewDbPickerAction::Cancel);
+        }
+        if !no_ctrl_alt {
+            return (false, ReviewDbPickerAction::None);
+        }
+
+        let valid = self.valid_indices();
+        if valid.is_empty() {
+            return (false, ReviewDbPickerAction::None);
+        }
+        let cur_pos = self
+            .selected
+            .and_then(|sel| valid.iter().position(|&idx| idx == sel))
+            .unwrap_or(0);
+
+        match key.code {
+            KeyCode::Up => {
+                if cur_pos == 0 {
+                    return (false, ReviewDbPickerAction::None);
+                }
+                self.selected = Some(valid[cur_pos - 1]);
+                (true, ReviewDbPickerAction::None)
+            }
+            KeyCode::Down => {
+                if cur_pos + 1 >= valid.len() {
+                    return (false, ReviewDbPickerAction::None);
+                }
+                self.selected = Some(valid[cur_pos + 1]);
+                (true, ReviewDbPickerAction::None)
+            }
+            KeyCode::PageUp => {
+                if cur_pos == 0 {
+                    return (false, ReviewDbPickerAction::None);
+                }
+                let step = self.viewport_height.saturating_sub(1).max(1);
+                self.selected = Some(valid[cur_pos.saturating_sub(step)]);
+                (true, ReviewDbPickerAction::None)
+            }
+            KeyCode::PageDown => {
+                let step = self.viewport_height.saturating_sub(1).max(1);
+                let next_pos = cur_pos.saturating_add(step).min(valid.len() - 1);
+                let changed = next_pos != cur_pos;
+                self.selected = Some(valid[next_pos]);
+                (changed, ReviewDbPickerAction::None)
+            }
+            KeyCode::Home => {
+                if cur_pos == 0 {
+                    return (false, ReviewDbPickerAction::None);
+                }
+                self.selected = Some(valid[0]);
+                (true, ReviewDbPickerAction::None)
+            }
+            KeyCode::End => {
+                let last = valid.len() - 1;
+                if cur_pos == last {
+                    return (false, ReviewDbPickerAction::None);
+                }
+                self.selected = Some(valid[last]);
+                (true, ReviewDbPickerAction::None)
+            }
+            KeyCode::Enter => {
+                let Some(idx) = self.selected else {
+                    return (false, ReviewDbPickerAction::None);
+                };
+                let Some(db) = self.items.get(idx).filter(|db| db.valid) else {
+                    return (false, ReviewDbPickerAction::None);
+                };
+                let title = if db.title.trim().is_empty() {
+                    db.id.clone()
+                } else {
+                    db.title.clone()
+                };
+                (
+                    true,
+                    ReviewDbPickerAction::Select {
+                        id: db.id.clone(),
+                        title,
+                        enable_after_select: self.enable_after_select,
+                    },
+                )
+            }
+            _ => (false, ReviewDbPickerAction::None),
+        }
+    }
+}
+
+/// Focusable row inside the Settings tab (`onboard-plan` U-4, `notes-plan` N-U5, `review-plan` R-19).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsRow {
     /// API provider (`Provider`).
@@ -1112,11 +1550,13 @@ pub enum SettingsRow {
     NotesModel,
     /// Notes export destination (`Export to`, N-U5).
     NotesExport,
+    /// Meeting brief review workflow (`Review`, R-19).
+    NotesReview,
 }
 
 impl SettingsRow {
-    /// All nine selectable rows in display order.
-    pub const ALL: [SettingsRow; 9] = [
+    /// All ten selectable rows in display order.
+    pub const ALL: [SettingsRow; 10] = [
         Self::Provider,
         Self::Key,
         Self::TranslateModel,
@@ -1126,6 +1566,7 @@ impl SettingsRow {
         Self::NotesEnabled,
         Self::NotesModel,
         Self::NotesExport,
+        Self::NotesReview,
     ];
 
     /// Moves to the next or previous row (clamped at top/bottom).
@@ -1185,15 +1626,26 @@ pub enum SettingsSubView {
     LoadingDestinations,
     /// Selectable `Export to` destination list with muted non-selectable problems (N-U5).
     DestinationPicker(DestinationPickerState),
+    /// Small `Review` action menu (`Check now` / `Off`, plus Notion database choice) (R-19).
+    ReviewMenu(ReviewMenuState),
+    /// Waiting for `SettingsUpdate::ReviewDatabases` (R-19).
+    LoadingReviewDatabases {
+        /// `true` when turning review from Off to On after picking a database.
+        enable_after_select: bool,
+    },
+    /// Selectable Notion review database list with dimmed invalid entries and RV-10 note (R-19).
+    ReviewDbPicker(ReviewDbPickerState),
 }
 
-/// State owned by [`crate::TuiState`] for the Settings tab (`onboard-plan` U-4, `notes-plan` N-U5/N-U6).
+/// State owned by [`crate::TuiState`] for the Settings tab (`onboard-plan` U-4, `notes-plan` N-U5/N-U6,
+/// `review-plan` R-19).
 #[derive(Debug, Clone)]
 pub struct SettingsTabState {
     /// Currently selected top-level settings row.
     pub selected_row: SettingsRow,
     /// Active sub-view (`Overview`, `KeyInput`, `LoadingModels`, `ModelPicker`, `LangEdit`,
-    /// `LoadingDestinations`, or `DestinationPicker`).
+    /// `LoadingDestinations`, `DestinationPicker`, `ReviewMenu`, `LoadingReviewDatabases`,
+    /// or `ReviewDbPicker`).
     pub sub_view: SettingsSubView,
     /// Two-step `Delete` confirmation expiry on the `Key` row.
     pub pending_key_remove: Option<Instant>,
@@ -1207,6 +1659,8 @@ pub struct SettingsTabState {
     pub overview_scroll_top: usize,
     /// Transient notice or error displayed on the Settings tab.
     pub alert: Option<AlertLine>,
+    /// Follow-up flag set when selecting a Notion review database while turning review On (R-19).
+    pub pending_enable_review: bool,
 }
 
 impl Default for SettingsTabState {
@@ -1228,19 +1682,24 @@ impl SettingsTabState {
             notes_probe: None,
             overview_scroll_top: 0,
             alert: None,
+            pending_enable_review: false,
         }
     }
 
-    /// Returns `true` when an async operation (listing, probing, applying, destination lookup)
-    /// requires spinner ticks.
+    /// Returns `true` when an async operation (listing, probing, applying, destination lookup,
+    /// or review database lookup) requires spinner ticks.
     #[must_use]
     pub fn is_busy(&self) -> bool {
         match &self.sub_view {
             SettingsSubView::Overview
             | SettingsSubView::LangEdit { .. }
-            | SettingsSubView::DestinationPicker(_) => false,
+            | SettingsSubView::DestinationPicker(_)
+            | SettingsSubView::ReviewMenu(_)
+            | SettingsSubView::ReviewDbPicker(_) => false,
             SettingsSubView::KeyInput(input) => input.is_busy(),
-            SettingsSubView::LoadingModels { .. } | SettingsSubView::LoadingDestinations => true,
+            SettingsSubView::LoadingModels { .. }
+            | SettingsSubView::LoadingDestinations
+            | SettingsSubView::LoadingReviewDatabases { .. } => true,
             SettingsSubView::ModelPicker(picker) => picker.is_busy(),
         }
     }
@@ -1897,7 +2356,249 @@ pub fn render_destination_picker(
     }
 }
 
-/// Renders the Settings tab content (`onboard-plan` U-4, `notes-plan` N-U5/N-U6) inside the frame content area.
+/// Renders the small Settings `Review` action menu (`Check now` / `Off`) inside `area` (R-19).
+pub fn render_review_menu(
+    area: Rect,
+    menu: &ReviewMenuState,
+    theme: Theme,
+    hit_map: &mut HitMap,
+    buf: &mut Buffer,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let width = usize::from(area.width);
+    let primary_bold = theme.primary_bold();
+    let body = theme.body();
+    let muted = theme.muted();
+
+    let header_y = area.y;
+    let clipped_title = truncate_to_width("Review", width);
+    buf.set_stringn(area.x, header_y, &clipped_title, width, primary_bold);
+
+    let rem_after_header = area.height.saturating_sub(1);
+    if rem_after_header == 0 {
+        return;
+    }
+
+    let hint_y = area.y.saturating_add(area.height.saturating_sub(1));
+    let hint_rows = u16::from(rem_after_header >= 2);
+    let list_h = usize::from(rem_after_header.saturating_sub(hint_rows));
+    let list_y = header_y.saturating_add(1);
+    let selected = menu.selected();
+
+    for (idx, item) in menu.items().iter().take(list_h).enumerate() {
+        let y = list_y.saturating_add(idx as u16);
+        let style = if idx == selected { primary_bold } else { body };
+        let spans: StyledSpanLine =
+            vec![("  ".to_string(), muted), (item.label().to_string(), style)];
+        render_span_line_clipped(area.x, y, width, &spans, buf);
+        hit_map.push(
+            Rect::new(area.x, y, area.width, 1),
+            HitTarget::PickerRow(idx),
+        );
+    }
+
+    if hint_rows > 0 {
+        let hint_spans: HitSpanLine = vec![
+            ("↑".to_string(), body, Some(HitTarget::Key(KeyCode::Up))),
+            ("↓".to_string(), body, Some(HitTarget::Key(KeyCode::Down))),
+            (" Select   ".to_string(), muted, None),
+            (
+                "Enter".to_string(),
+                body,
+                Some(HitTarget::Key(KeyCode::Enter)),
+            ),
+            (
+                " OK".to_string(),
+                muted,
+                Some(HitTarget::Key(KeyCode::Enter)),
+            ),
+            ("   ".to_string(), muted, None),
+            ("Esc".to_string(), body, Some(HitTarget::Key(KeyCode::Esc))),
+            (
+                " Close".to_string(),
+                muted,
+                Some(HitTarget::Key(KeyCode::Esc)),
+            ),
+        ];
+        render_span_line_clipped_with_hits(area.x, hint_y, width, &hint_spans, hit_map, buf);
+    }
+}
+
+/// Renders the Notion `Review database` picker (`review-plan` R-19, RV-10) inside `area`.
+pub fn render_review_db_picker(
+    area: Rect,
+    sb_area: Option<Rect>,
+    picker: &mut ReviewDbPickerState,
+    theme: Theme,
+    hit_map: &mut HitMap,
+    buf: &mut Buffer,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let width = usize::from(area.width);
+    let primary_bold = theme.primary_bold();
+    let body = theme.body();
+    let muted = theme.muted();
+
+    let header_y = area.y;
+    let clipped_title = truncate_to_width("Review database", width);
+    buf.set_stringn(area.x, header_y, &clipped_title, width, primary_bold);
+
+    let rem_after_header = area.height.saturating_sub(1);
+    if rem_after_header == 0 {
+        return;
+    }
+
+    let hint_y = area.y.saturating_add(area.height.saturating_sub(1));
+    let hint_rows = u16::from(rem_after_header >= 2);
+    let avail_h = rem_after_header.saturating_sub(hint_rows);
+
+    // Pre-wrap RV-10 note (when any DB is invalid) and any discovery problems in muted text.
+    let mut wrapped_notes: Vec<String> = Vec::new();
+    let note_w = width.saturating_sub(2).max(1);
+    if picker.has_invalid_items() {
+        for line in wrap_text(REVIEW_DB_INVALID_REASON, note_w) {
+            wrapped_notes.push(format!("  {line}"));
+        }
+    }
+    for problem in picker.problems() {
+        for line in wrap_text(problem, note_w) {
+            wrapped_notes.push(format!("  {line}"));
+        }
+    }
+
+    let item_count = picker.items().len();
+    // Reserve room for RV-10 / discovery notes even when the database list scrolls.
+    let min_list_h = (item_count.clamp(1, 3) as u16).min(avail_h);
+    let max_note_block = avail_h.saturating_sub(min_list_h);
+    let (note_spacer, note_rows) = if wrapped_notes.is_empty() || max_note_block == 0 {
+        (0u16, 0u16)
+    } else if max_note_block >= 2 {
+        let rows = (wrapped_notes.len() as u16).min(max_note_block.saturating_sub(1));
+        (1u16, rows)
+    } else {
+        (0u16, 1u16)
+    };
+
+    let list_h_u16 = avail_h
+        .saturating_sub(note_spacer)
+        .saturating_sub(note_rows);
+    let list_y = header_y.saturating_add(1);
+    let list_h = usize::from(list_h_u16);
+    let scroll_top = picker.sync_scroll(list_h);
+    let selected = picker.selected();
+
+    let rendered_list_rows = if item_count == 0 {
+        if list_h > 0 {
+            let empty_msg = truncate_to_width("  No Notion databases found", width);
+            buf.set_stringn(area.x, list_y, &empty_msg, width, muted);
+            1u16
+        } else {
+            0u16
+        }
+    } else {
+        for (row_offset, db) in picker
+            .items()
+            .iter()
+            .skip(scroll_top)
+            .take(list_h)
+            .enumerate()
+        {
+            let idx = scroll_top + row_offset;
+            let y = list_y.saturating_add(row_offset as u16);
+            let style = if !db.valid {
+                muted
+            } else if selected == Some(idx) {
+                primary_bold
+            } else {
+                body
+            };
+            let label = if db.title.trim().is_empty() {
+                db.id.clone()
+            } else {
+                db.title.clone()
+            };
+            let spans: StyledSpanLine = vec![("  ".to_string(), muted), (label, style)];
+            render_span_line_clipped(area.x, y, width, &spans, buf);
+            hit_map.push(
+                Rect::new(area.x, y, area.width, 1),
+                HitTarget::PickerRow(idx),
+            );
+        }
+
+        if item_count > list_h {
+            if let Some(sb) = sb_area {
+                let max_scroll = item_count.saturating_sub(list_h);
+                let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
+                    .viewport_content_length(list_h)
+                    .position(scroll_top.min(max_scroll));
+                let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(None)
+                    .end_symbol(None)
+                    .track_symbol(None)
+                    .thumb_symbol(SCROLLBAR_THUMB_SYMBOL)
+                    .thumb_style(theme.rule());
+                StatefulWidget::render(
+                    scrollbar,
+                    Rect::new(sb.x, list_y, 1, list_h_u16),
+                    buf,
+                    &mut sb_state,
+                );
+            }
+        }
+        (item_count.min(list_h)) as u16
+    };
+
+    if note_rows > 0 {
+        let mut py = list_y
+            .saturating_add(rendered_list_rows)
+            .saturating_add(note_spacer);
+        let max_py = if hint_rows > 0 {
+            hint_y
+        } else {
+            area.y.saturating_add(area.height)
+        };
+        for line in wrapped_notes.iter().take(usize::from(note_rows)) {
+            if py >= max_py {
+                break;
+            }
+            let clipped = truncate_to_width(line, width);
+            buf.set_stringn(area.x, py, &clipped, width, muted);
+            py = py.saturating_add(1);
+        }
+    }
+
+    if hint_rows > 0 {
+        let hint_spans: HitSpanLine = vec![
+            ("↑".to_string(), body, Some(HitTarget::Key(KeyCode::Up))),
+            ("↓".to_string(), body, Some(HitTarget::Key(KeyCode::Down))),
+            (" Select   ".to_string(), muted, None),
+            (
+                "Enter".to_string(),
+                body,
+                Some(HitTarget::Key(KeyCode::Enter)),
+            ),
+            (
+                " OK".to_string(),
+                muted,
+                Some(HitTarget::Key(KeyCode::Enter)),
+            ),
+            ("   ".to_string(), muted, None),
+            ("Esc".to_string(), body, Some(HitTarget::Key(KeyCode::Esc))),
+            (
+                " Close".to_string(),
+                muted,
+                Some(HitTarget::Key(KeyCode::Esc)),
+            ),
+        ];
+        render_span_line_clipped_with_hits(area.x, hint_y, width, &hint_spans, hit_map, buf);
+    }
+}
+
+/// Renders the Settings tab content (`onboard-plan` U-4, `notes-plan` N-U5/N-U6, `review-plan` R-19) inside the frame content area.
 #[allow(clippy::too_many_arguments)]
 pub fn render_settings_tab_content(
     text_area: Rect,
@@ -2040,6 +2741,30 @@ pub fn render_settings_tab_content(
         }
         SettingsSubView::DestinationPicker(picker) => {
             render_destination_picker(text_area, Some(sb_area), picker, theme, hit_map, buf);
+            return;
+        }
+        SettingsSubView::ReviewMenu(menu) => {
+            render_review_menu(text_area, menu, theme, hit_map, buf);
+            return;
+        }
+        SettingsSubView::LoadingReviewDatabases { .. } => {
+            let clipped = truncate_to_width("Review database", width);
+            buf.set_stringn(text_area.x, text_area.y, &clipped, width, primary_bold);
+            if text_area.height >= 2 {
+                render_spinner_line(
+                    text_area.x.saturating_add(2),
+                    text_area.y.saturating_add(1),
+                    width.saturating_sub(2),
+                    "Loading databases…",
+                    theme,
+                    throbber_state,
+                    buf,
+                );
+            }
+            return;
+        }
+        SettingsSubView::ReviewDbPicker(picker) => {
+            render_review_db_picker(text_area, Some(sb_area), picker, theme, hit_map, buf);
             return;
         }
         _ => {}
@@ -2421,6 +3146,21 @@ pub fn render_settings_tab_content(
             (
                 status.notes_export.label(),
                 row_val_style(SettingsRow::NotesExport),
+            ),
+        ],
+    ));
+
+    if selected == SettingsRow::NotesReview {
+        selected_line_idx = lines.len();
+        selected_section_idx = lines.len();
+    }
+    lines.push(OverviewLine::SettingsRow(
+        SettingsRow::NotesReview,
+        vec![
+            ("  Review              ".to_string(), muted),
+            (
+                format_review_setting_value(status.notes_review, &status.notes_export),
+                row_val_style(SettingsRow::NotesReview),
             ),
         ],
     ));
