@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use rtt_core::{
     BriefOutput, BriefRequest, CancelToken, Config, KeynoteOutput, KeynoteRequest, LlmError,
-    NoteLine, NoteTaker, ReplyOutput, ReplyRequest, ReplySuggester, Speaker, SummaryOutput,
-    SummaryRequest, TranslateOutput, TranslateRequest, Translator, Usage,
+    NoteLine, NoteTaker, Provider, ReplyOutput, ReplyRequest, ReplySuggester, Speaker,
+    SummaryOutput, SummaryRequest, TranslateOutput, TranslateRequest, Translator, Usage,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -18,10 +18,11 @@ use ureq::{Agent, Body};
 
 use crate::key::{sanitize_message, ApiKey, KeySource};
 use crate::parse::{
-    clean_translation, parse_keynotes, parse_reply, parse_summary, TRANSLATE_MARKER,
+    clean_translation, parse_brief, parse_keynotes, parse_reply, parse_summary, TRANSLATE_MARKER,
 };
 use crate::prompts::{
-    keynotes_system_prompt, reply_system_prompt, summary_system_prompt, translate_system_prompt,
+    brief_system_prompt, keynotes_system_prompt, reply_system_prompt, summary_system_prompt,
+    translate_system_prompt,
 };
 use crate::transport::{build_agent, is_cancelled_io_error, is_cancelled_ureq_error, ActiveCalls};
 
@@ -71,6 +72,7 @@ impl Default for ClientTimeouts {
 }
 
 struct ClientInner {
+    provider: Provider,
     endpoint: String,
     translate_model: String,
     translate_extra: BTreeMap<String, Value>,
@@ -131,6 +133,7 @@ impl OpenAiClient {
 
         Self {
             inner: Arc::new(ClientInner {
+                provider: config.provider,
                 endpoint,
                 translate_model: config.translate_model.clone(),
                 translate_extra: config.translate_extra.clone(),
@@ -262,7 +265,10 @@ impl OpenAiClient {
         );
         root.insert("messages".to_string(), Value::Array(messages));
         for (k, v) in &self.inner.notes_extra {
-            if k != "model" && k != "messages" {
+            if !matches!(
+                k.as_str(),
+                "model" | "messages" | "stream" | "stream_options"
+            ) {
                 root.insert(k.clone(), v.clone());
             }
         }
@@ -308,6 +314,59 @@ impl OpenAiClient {
         root.insert("messages".to_string(), Value::Array(messages));
         root.insert("stream".to_string(), Value::Bool(true));
         root.insert("stream_options".to_string(), Value::Object(stream_options));
+        for (k, v) in &self.inner.notes_extra {
+            if !matches!(
+                k.as_str(),
+                "model" | "messages" | "stream" | "stream_options"
+            ) {
+                root.insert(k.clone(), v.clone());
+            }
+        }
+
+        serde_json::to_vec(&Value::Object(root))
+            .map_err(|e| LlmError::BadResponse(format!("failed to serialize request: {e}")))
+    }
+
+    fn build_brief_body(&self, req: &BriefRequest, retry_hint: bool) -> Result<Vec<u8>, LlmError> {
+        let system_prompt = brief_system_prompt(req.target);
+        let mut user = format!("Title: {}\n\nSummary:\n{}", req.title, req.summary_markdown);
+        if !req.keynotes.is_empty() {
+            user.push_str("\n\nKey points:");
+            for point in &req.keynotes {
+                user.push_str("\n- ");
+                user.push_str(&point.text);
+            }
+        }
+        if !req.lines.is_empty() {
+            user.push_str("\n\nTranscript (oldest first):");
+            for line in &req.lines {
+                user.push_str("\n- ");
+                user.push_str(&format_note_line(line));
+            }
+        }
+
+        let mut messages = vec![
+            json_message("system", &system_prompt),
+            json_message("user", &user),
+        ];
+        if retry_hint {
+            messages.push(json_message(
+                "user",
+                "Your previous response was not valid JSON matching the required schema. Return ONLY the single valid JSON object with keys decisions, actions, and questions.",
+            ));
+        }
+
+        let mut root = Map::new();
+        root.insert(
+            "model".to_string(),
+            Value::String(self.inner.notes_model.clone()),
+        );
+        root.insert("messages".to_string(), Value::Array(messages));
+        if supports_json_object_mode(self.inner.provider) {
+            let mut rf = Map::new();
+            rf.insert("type".to_string(), Value::String("json_object".to_string()));
+            root.insert("response_format".to_string(), Value::Object(rf));
+        }
         for (k, v) in &self.inner.notes_extra {
             if !matches!(
                 k.as_str(),
@@ -782,10 +841,99 @@ impl NoteTaker for OpenAiClient {
         Ok(SummaryOutput { markdown, usage })
     }
 
-    fn brief(&self, _req: &BriefRequest) -> Result<BriefOutput, LlmError> {
-        // M0 stub: W1 implements brief() and brief_system.txt in M1.
-        Err(LlmError::MissingKey)
+    fn brief(&self, req: &BriefRequest) -> Result<BriefOutput, LlmError> {
+        let api_key = self.require_key()?;
+        let cancel = CancelToken::new();
+        let started = Instant::now();
+        let _guard = self.inner.active_calls.register(cancel.clone());
+
+        // R-3 / R-L1: Retry once when the returned JSON is malformed; fail if retry also fails.
+        for attempt in 0..2 {
+            let body_bytes = self.build_brief_body(req, attempt > 0)?;
+            let mut resp =
+                self.post_json(&body_bytes, self.inner.timeouts.summary, api_key, &cancel)?;
+            let status = resp.status().as_u16();
+            if !(200..300).contains(&status) {
+                return Err(self.handle_non_success(resp, api_key, &cancel));
+            }
+
+            let raw_body = resp
+                .body_mut()
+                .with_config()
+                .limit(MAX_TRANSLATE_BODY_BYTES)
+                .read_to_string()
+                .map_err(|e| map_ureq_error(e, Some(api_key), &cancel))?;
+
+            let parsed_resp: Result<ChatCompletionResponse, LlmError> =
+                serde_json::from_str(&raw_body).map_err(|_| {
+                    log::warn!("brief failed to parse chat completion JSON envelope");
+                    LlmError::BadResponse("invalid brief API response JSON".to_string())
+                });
+            let parsed_resp = match parsed_resp {
+                Ok(v) => v,
+                Err(err) if attempt == 0 => {
+                    log::warn!("brief attempt 1 returned invalid envelope; retrying once: {err}");
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+
+            let content = parsed_resp
+                .choices
+                .first()
+                .and_then(|c| c.message.as_ref())
+                .and_then(|m| m.content.as_deref());
+            let Some(content) = content else {
+                let err = LlmError::BadResponse("missing choices[0].message.content".to_string());
+                if attempt == 0 {
+                    log::warn!("brief attempt 1 missing content; retrying once");
+                    continue;
+                }
+                log::warn!("brief missing choices[0].message.content after retry");
+                return Err(err);
+            };
+
+            match parse_brief(content) {
+                Ok(brief) => {
+                    let usage = build_usage(&self.inner.notes_model, parsed_resp.usage);
+                    let latency_ms =
+                        u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+                    // R-L1 / C-SEC-4: log metadata only, never key, transcript, summary, or brief text.
+                    log::debug!(
+                        "brief model={} attempt={} decisions={} actions={} questions={} latency_ms={} tokens={}/{}",
+                        usage.model,
+                        attempt + 1,
+                        brief.decisions.len(),
+                        brief.actions.len(),
+                        brief.questions.len(),
+                        latency_ms,
+                        usage.input_tokens,
+                        usage.output_tokens
+                    );
+                    return Ok(brief);
+                }
+                Err(_) if attempt == 0 => {
+                    log::warn!("brief attempt 1 returned malformed JSON; retrying once");
+                    continue;
+                }
+                Err(err) => {
+                    log::warn!("brief failed JSON parsing after retry");
+                    return Err(err);
+                }
+            }
+        }
+
+        Err(LlmError::BadResponse(
+            "brief generation failed after retry".to_string(),
+        ))
     }
+}
+
+const fn supports_json_object_mode(provider: Provider) -> bool {
+    matches!(
+        provider,
+        Provider::OpenAi | Provider::Gemini | Provider::Groq | Provider::OpenRouter
+    )
 }
 
 fn format_note_line(line: &NoteLine) -> String {
@@ -969,5 +1117,43 @@ mod tests {
         let dbg = format!("{client:?}");
         assert!(!dbg.contains("sk-debug-should-never-appear"));
         assert!(dbg.contains("has_key: true"));
+    }
+
+    #[test]
+    fn build_brief_body_sets_json_mode_only_for_supporting_providers() {
+        let req = BriefRequest {
+            title: "RTT 2026-11-27 12:00".to_string(),
+            target: rtt_core::Lang::Ko,
+            summary_markdown: "## Overview\nDone.".to_string(),
+            keynotes: Vec::new(),
+            lines: Vec::new(),
+        };
+
+        for provider in [
+            Provider::OpenAi,
+            Provider::Gemini,
+            Provider::Groq,
+            Provider::OpenRouter,
+        ] {
+            let cfg = Config {
+                provider,
+                ..Config::default()
+            };
+            let client = OpenAiClient::new(&cfg, KeySource::Missing);
+            let body: Value =
+                serde_json::from_slice(&client.build_brief_body(&req, false).unwrap()).unwrap();
+            assert_eq!(body["response_format"]["type"], "json_object");
+        }
+
+        for provider in [Provider::Anthropic, Provider::Nvidia, Provider::Custom] {
+            let cfg = Config {
+                provider,
+                ..Config::default()
+            };
+            let client = OpenAiClient::new(&cfg, KeySource::Missing);
+            let body: Value =
+                serde_json::from_slice(&client.build_brief_body(&req, false).unwrap()).unwrap();
+            assert!(body.get("response_format").is_none());
+        }
     }
 }

@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use rtt_core::config::MIN_NOTES_INTERVAL_S;
 use rtt_core::{
-    CancelToken, Keynote, KeynoteOutput, KeynoteRequest, Lang, LlmError, NoteEvent, NoteId,
-    NoteLine, NoteSink, NotesExport, NotesSettings, NotesView, NullNoteSink, ReviewState,
-    SentenceId, SharedNotesSettings, Speaker, SummaryOutput, SummaryRequest, SummaryState,
-    Timestamp, UiSink, UiUpdate, Usage, NOTES_MAX_TRANSCRIPT_CHARS,
+    BriefOutput, BriefRequest, CancelToken, Keynote, KeynoteOutput, KeynoteRequest, Lang, LlmError,
+    NoteEvent, NoteId, NoteLine, NoteSink, NotesExport, NotesSettings, NotesView, NullNoteSink,
+    ReviewState, SentenceId, SharedNotesSettings, Speaker, SummaryOutput, SummaryRequest,
+    SummaryState, Timestamp, UiSink, UiUpdate, Usage, NOTES_MAX_TRANSCRIPT_CHARS,
 };
 use rtt_store::{format_rfc3339_millis, UtcOffset};
 
@@ -91,6 +91,7 @@ struct StoredNoteLine {
     sentence_id: SentenceId,
     seq: u64,
     line: NoteLine,
+    translation: Option<String>,
     char_len: usize,
 }
 
@@ -98,6 +99,12 @@ struct StoredNoteLine {
 struct InFlightJob {
     job_id: u64,
     cancel: CancelToken,
+}
+
+#[derive(Debug, Clone)]
+struct InFlightBrief {
+    job_id: u64,
+    superseded: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -124,11 +131,14 @@ struct ActiveNote {
     keynotes: Vec<Keynote>,
     has_summary: bool,
     summary: SummaryState,
+    review: ReviewState,
     last_done_summary: Option<(Timestamp, String)>,
     last_keynote_ref_at: Timestamp,
     consecutive_keynote_failures: u32,
     in_flight_keynotes: Option<InFlightJob>,
     in_flight_summary: Option<InFlightSummary>,
+    in_flight_brief: Option<InFlightBrief>,
+    pending_brief: Option<BriefRequest>,
 }
 
 impl ActiveNote {
@@ -149,11 +159,14 @@ impl ActiveNote {
             keynotes: Vec::new(),
             has_summary: false,
             summary: SummaryState::Idle,
+            review: ReviewState::Idle,
             last_done_summary: None,
             last_keynote_ref_at: now,
             consecutive_keynote_failures: 0,
             in_flight_keynotes: None,
             in_flight_summary: None,
+            in_flight_brief: None,
+            pending_brief: None,
         }
     }
 
@@ -175,6 +188,9 @@ impl ActiveNote {
                 .total_chars
                 .saturating_sub(existing.char_len)
                 .saturating_add(new_len);
+            if existing.line.text != text {
+                existing.translation = None;
+            }
             existing.line.at = at;
             existing.line.speaker = speaker;
             existing.line.text = text;
@@ -186,6 +202,7 @@ impl ActiveNote {
                 sentence_id,
                 seq,
                 line: NoteLine { at, speaker, text },
+                translation: None,
                 char_len: new_len,
             });
             self.total_lines = self.total_lines.saturating_add(1);
@@ -199,6 +216,21 @@ impl ActiveNote {
                 self.total_chars = self.total_chars.saturating_sub(dropped.char_len);
                 self.truncated = true;
             }
+        }
+    }
+
+    fn set_translation(&mut self, sentence_id: SentenceId, translation: &str) {
+        let trimmed = translation.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(existing) = self
+            .lines
+            .iter_mut()
+            .rev()
+            .find(|l| l.sentence_id == sentence_id)
+        {
+            existing.translation = Some(trimmed.to_string());
         }
     }
 
@@ -272,6 +304,47 @@ impl ActiveNote {
         }
     }
 
+    fn build_brief_lines(&self) -> Vec<NoteLine> {
+        let mut selected: Vec<NoteLine> = Vec::with_capacity(self.lines.len());
+        let mut kept_chars: usize = 0;
+
+        for entry in self.lines.iter().rev() {
+            let combined = match &entry.translation {
+                Some(tr) if !tr.is_empty() => format!("{} / {}", entry.line.text, tr),
+                _ => entry.line.text.clone(),
+            };
+            let len = combined.chars().count();
+            if kept_chars.saturating_add(len) > NOTES_MAX_TRANSCRIPT_CHARS {
+                if selected.is_empty() {
+                    selected.push(NoteLine {
+                        at: entry.line.at,
+                        speaker: entry.line.speaker,
+                        text: combined.chars().take(NOTES_MAX_TRANSCRIPT_CHARS).collect(),
+                    });
+                }
+                break;
+            }
+            kept_chars = kept_chars.saturating_add(len);
+            selected.push(NoteLine {
+                at: entry.line.at,
+                speaker: entry.line.speaker,
+                text: combined,
+            });
+        }
+        selected.reverse();
+        selected
+    }
+
+    fn build_brief_request(&self, summary_markdown: String, target: Lang) -> BriefRequest {
+        BriefRequest {
+            title: self.title.clone(),
+            target,
+            summary_markdown,
+            keynotes: self.keynotes.clone(),
+            lines: self.build_brief_lines(),
+        }
+    }
+
     fn emit_started_if_needed(&mut self, sink: &dyn NoteSink) {
         if !self.started_emitted {
             self.started_emitted = true;
@@ -291,7 +364,7 @@ impl ActiveNote {
             keynotes: self.keynotes.clone(),
             updating: self.in_flight_keynotes.is_some(),
             summary: self.summary.clone(),
-            review: ReviewState::Idle,
+            review: self.review.clone(),
         }
     }
 }
@@ -303,8 +376,13 @@ struct EndingNote {
     started_at: Timestamp,
     started_emitted: bool,
     ended_emitted: bool,
+    keynotes: Vec<Keynote>,
+    brief_lines: Vec<NoteLine>,
+    target: Lang,
     in_flight_keynotes: Option<InFlightJob>,
     in_flight_summary: Option<InFlightJob>,
+    in_flight_brief: Option<InFlightBrief>,
+    pending_brief: Option<BriefRequest>,
 }
 
 impl EndingNote {
@@ -319,8 +397,21 @@ impl EndingNote {
         }
     }
 
+    fn build_brief_request(&self, summary_markdown: String) -> BriefRequest {
+        BriefRequest {
+            title: self.title.clone(),
+            target: self.target,
+            summary_markdown,
+            keynotes: self.keynotes.clone(),
+            lines: self.brief_lines.clone(),
+        }
+    }
+
     fn has_pending_jobs(&self) -> bool {
-        self.in_flight_keynotes.is_some() || self.in_flight_summary.is_some()
+        self.in_flight_keynotes.is_some()
+            || self.in_flight_summary.is_some()
+            || self.in_flight_brief.is_some()
+            || self.pending_brief.is_some()
     }
 
     fn emit_ended_if_needed(&mut self, sink: &dyn NoteSink) {
@@ -406,6 +497,13 @@ impl NotesManager {
         note.upsert_line(sentence_id, at, speaker, trimmed.to_string());
         self.lines_ui_dirty = true;
         self.maybe_flush_lines_ui(now, ui);
+    }
+
+    /// Attaches a completed closed-sentence translation to the active note for brief input (R-2).
+    pub(crate) fn record_closed_translation(&mut self, sentence_id: SentenceId, translation: &str) {
+        if let Some(ref mut note) = self.current {
+            note.set_translation(sentence_id, translation);
+        }
     }
 
     /// Checks whether an automatic keynote update should be dispatched (3.2).
@@ -530,6 +628,9 @@ impl NotesManager {
         note.summary = SummaryState::Generating {
             text: String::new(),
         };
+        if note.in_flight_brief.is_none() {
+            note.review = ReviewState::Idle;
+        }
         note.in_flight_summary = Some(InFlightSummary {
             job_id,
             cancel: cancel.clone(),
@@ -567,6 +668,7 @@ impl NotesManager {
                 && note.in_flight_summary.is_none()
                 && llm_available;
 
+            let brief_lines = note.build_brief_lines();
             let summary_job = if should_auto_summarize {
                 let job_id = alloc_job_id();
                 let cancel = CancelToken::new();
@@ -593,8 +695,13 @@ impl NotesManager {
                 started_at: note.started_at,
                 started_emitted: note.started_emitted,
                 ended_emitted: note.ended_emitted,
+                keynotes: note.keynotes,
+                brief_lines,
+                target,
                 in_flight_keynotes: note.in_flight_keynotes,
                 in_flight_summary: summary_job,
+                in_flight_brief: note.in_flight_brief,
+                pending_brief: note.pending_brief,
             };
 
             if ending.has_pending_jobs() {
@@ -702,6 +809,7 @@ impl NotesManager {
                             .collect();
                         if !new_items.is_empty() {
                             ending.emit_started_if_needed(self.note_sink.as_ref());
+                            ending.keynotes.extend(new_items.clone());
                             self.note_sink.send(NoteEvent::Keynotes {
                                 id: ending.id.clone(),
                                 items: new_items,
@@ -767,7 +875,7 @@ impl NotesManager {
         }
     }
 
-    /// Handles a completed summary request (N-E3, N-E5, N-E7, 3.3).
+    /// Handles a completed summary request (N-E3, N-E5, N-E7, 3.3, `review-plan` 4.4 / R-E1).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_summary_result(
         &mut self,
@@ -777,7 +885,11 @@ impl NotesManager {
         title: String,
         outcome: Result<SummaryOutput, LlmError>,
         now: Timestamp,
+        llm_available: bool,
+        target: Lang,
+        alloc_job_id: &mut dyn FnMut() -> u64,
         ui: &dyn UiSink,
+        actions: &mut Vec<PipelineAction>,
     ) -> NoteCallEffect {
         // 1. Check current note.
         let matches_current = self.current.as_ref().is_some_and(|n| {
@@ -788,6 +900,7 @@ impl NotesManager {
         });
 
         if matches_current {
+            let review_enabled = self.settings.snapshot().review;
             let Some(ref mut note) = self.current else {
                 return NoteCallEffect::None;
             };
@@ -805,8 +918,29 @@ impl NotesManager {
                     note.last_done_summary = Some((now, output.markdown.clone()));
                     note.summary = SummaryState::Done {
                         at: now,
-                        markdown: output.markdown,
+                        markdown: output.markdown.clone(),
                     };
+                    if review_enabled && llm_available {
+                        let brief_req = note.build_brief_request(output.markdown, target);
+                        note.review = ReviewState::Drafting;
+                        if let Some(ref mut active_brief) = note.in_flight_brief {
+                            // R-E1: Never run two briefs concurrently for the same note;
+                            // discard the older result and queue the fresh request.
+                            active_brief.superseded = true;
+                            note.pending_brief = Some(brief_req);
+                        } else {
+                            let brief_job_id = alloc_job_id();
+                            note.in_flight_brief = Some(InFlightBrief {
+                                job_id: brief_job_id,
+                                superseded: false,
+                            });
+                            actions.push(PipelineAction::StartBrief {
+                                job_id: brief_job_id,
+                                note_id: note.id.clone(),
+                                request: brief_req,
+                            });
+                        }
+                    }
                     NoteCallEffect::Usage(output.usage)
                 }
                 Err(LlmError::Cancelled) => {
@@ -845,6 +979,7 @@ impl NotesManager {
                     .as_ref()
                     .is_some_and(|j| j.job_id == job_id)
         }) {
+            let review_enabled = self.settings.snapshot().review;
             let effect = {
                 let ending = &mut self.ending[pos];
                 ending.in_flight_summary = None;
@@ -854,10 +989,28 @@ impl NotesManager {
                         self.note_sink.send(NoteEvent::Summary {
                             id: ending.id.clone(),
                             at: now,
-                            markdown: output.markdown,
+                            markdown: output.markdown.clone(),
                         });
                         if auto {
                             ui.send(UiUpdate::Notice(format_summary_saved_notice(&title)));
+                        }
+                        if review_enabled && llm_available {
+                            let brief_req = ending.build_brief_request(output.markdown);
+                            if let Some(ref mut active_brief) = ending.in_flight_brief {
+                                active_brief.superseded = true;
+                                ending.pending_brief = Some(brief_req);
+                            } else {
+                                let brief_job_id = alloc_job_id();
+                                ending.in_flight_brief = Some(InFlightBrief {
+                                    job_id: brief_job_id,
+                                    superseded: false,
+                                });
+                                actions.push(PipelineAction::StartBrief {
+                                    job_id: brief_job_id,
+                                    note_id: ending.id.clone(),
+                                    request: brief_req,
+                                });
+                            }
                         }
                         NoteCallEffect::Usage(output.usage)
                     }
@@ -868,6 +1021,150 @@ impl NotesManager {
                         NoteCallEffect::Error
                     }
                 };
+                if !ending.has_pending_jobs() {
+                    ending.emit_ended_if_needed(self.note_sink.as_ref());
+                }
+                eff
+            };
+            if !self.ending[pos].has_pending_jobs() {
+                self.ending.remove(pos);
+            }
+            return effect;
+        }
+
+        NoteCallEffect::None
+    }
+
+    /// Handles a completed meeting brief request (`review-plan` 4.4, R-E1).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_brief_result(
+        &mut self,
+        job_id: u64,
+        note_id: NoteId,
+        outcome: Result<BriefOutput, LlmError>,
+        now: Timestamp,
+        alloc_job_id: &mut dyn FnMut() -> u64,
+        ui: &dyn UiSink,
+        actions: &mut Vec<PipelineAction>,
+    ) -> NoteCallEffect {
+        // 1. Check current note.
+        let matches_current = self.current.as_ref().is_some_and(|n| {
+            n.id == note_id
+                && n.in_flight_brief
+                    .as_ref()
+                    .is_some_and(|j| j.job_id == job_id)
+        });
+
+        if matches_current {
+            let Some(ref mut note) = self.current else {
+                return NoteCallEffect::None;
+            };
+            let superseded = note.in_flight_brief.take().is_some_and(|j| j.superseded);
+
+            if superseded {
+                if let Some(next_req) = note.pending_brief.take() {
+                    let next_id = alloc_job_id();
+                    note.in_flight_brief = Some(InFlightBrief {
+                        job_id: next_id,
+                        superseded: false,
+                    });
+                    note.review = ReviewState::Drafting;
+                    actions.push(PipelineAction::StartBrief {
+                        job_id: next_id,
+                        note_id: note.id.clone(),
+                        request: next_req,
+                    });
+                }
+                return NoteCallEffect::None;
+            }
+
+            let (effect, push_ui) = match outcome {
+                Ok(brief) => {
+                    if brief.is_empty() {
+                        note.review = ReviewState::Empty;
+                        (NoteCallEffect::None, true)
+                    } else {
+                        note.emit_started_if_needed(self.note_sink.as_ref());
+                        self.note_sink.send(NoteEvent::Brief {
+                            id: note.id.clone(),
+                            at: now,
+                            brief,
+                        });
+                        (NoteCallEffect::None, false)
+                    }
+                }
+                Err(LlmError::Cancelled) => {
+                    note.review = ReviewState::Idle;
+                    (NoteCallEffect::None, true)
+                }
+                Err(LlmError::MissingKey) => {
+                    note.review = ReviewState::Failed {
+                        message: MISSING_KEY_REPLY_MESSAGE.to_string(),
+                    };
+                    (NoteCallEffect::MissingKey, true)
+                }
+                Err(err) => {
+                    log::warn!("brief generation failed: {err}");
+                    note.review = ReviewState::Failed {
+                        message: format_notes_error(&err),
+                    };
+                    (NoteCallEffect::Error, true)
+                }
+            };
+
+            if push_ui {
+                self.push_current_view_now(now, ui);
+            }
+            return effect;
+        }
+
+        // 2. Check ending notes (e.g., ClearLive happened while brief was in flight, 4.4).
+        if let Some(pos) = self.ending.iter().position(|n| {
+            n.id == note_id
+                && n.in_flight_brief
+                    .as_ref()
+                    .is_some_and(|j| j.job_id == job_id)
+        }) {
+            let effect = {
+                let ending = &mut self.ending[pos];
+                let superseded = ending.in_flight_brief.take().is_some_and(|j| j.superseded);
+
+                let eff = if superseded {
+                    if let Some(next_req) = ending.pending_brief.take() {
+                        let next_id = alloc_job_id();
+                        ending.in_flight_brief = Some(InFlightBrief {
+                            job_id: next_id,
+                            superseded: false,
+                        });
+                        actions.push(PipelineAction::StartBrief {
+                            job_id: next_id,
+                            note_id: ending.id.clone(),
+                            request: next_req,
+                        });
+                    }
+                    NoteCallEffect::None
+                } else {
+                    match outcome {
+                        Ok(brief) => {
+                            if !brief.is_empty() {
+                                ending.emit_started_if_needed(self.note_sink.as_ref());
+                                self.note_sink.send(NoteEvent::Brief {
+                                    id: ending.id.clone(),
+                                    at: now,
+                                    brief,
+                                });
+                            }
+                            NoteCallEffect::None
+                        }
+                        Err(LlmError::Cancelled) => NoteCallEffect::None,
+                        Err(LlmError::MissingKey) => NoteCallEffect::MissingKey,
+                        Err(err) => {
+                            log::warn!("brief for ended note failed: {err}");
+                            NoteCallEffect::Error
+                        }
+                    }
+                };
+
                 if !ending.has_pending_jobs() {
                     ending.emit_ended_if_needed(self.note_sink.as_ref());
                 }

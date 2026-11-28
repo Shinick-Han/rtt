@@ -3,7 +3,8 @@
 use std::sync::OnceLock;
 
 use regex::Regex;
-use rtt_core::{LlmError, ReplyPair, ReplySet};
+use rtt_core::{ActionItem, BriefOutput, LlmError, ReplyPair, ReplySet};
+use serde_json::Value;
 
 /// Maximum number of keynote items kept per batch (`notes-plan` N-L5).
 pub const MAX_KEYNOTE_ITEMS: usize = 5;
@@ -193,6 +194,147 @@ pub fn parse_summary(raw: &str) -> Result<String, LlmError> {
         return Err(LlmError::BadResponse("empty summary response".to_string()));
     }
     Ok(normalized)
+}
+
+/// Strictly parses a structured meeting brief JSON response (`review-plan` 3.1 R-3, 4.5, 5.1 R-L2).
+///
+/// Rules:
+/// 1. Extracts the substring from the first `{` to the last `}` (tolerating Markdown fences or
+///    surrounding text when JSON mode is unavailable).
+/// 2. Requires a JSON object with `decisions` (array of strings), `actions` (array of objects
+///    with string `task` and optional string-or-null `owner` and `due`), and `questions` (array
+///    of strings). Any field type mismatch returns `Err(LlmError::BadResponse)`.
+/// 3. Trims leading/trailing whitespace on all strings and drops empty items (empty strings in
+///    `decisions`/`questions`, actions with an empty `task`, and empty `owner`/`due` become `None`).
+pub fn parse_brief(raw: &str) -> Result<BriefOutput, LlmError> {
+    let trimmed = raw.trim();
+    let Some(start) = trimmed.find('{') else {
+        return Err(LlmError::BadResponse(
+            "brief response missing JSON object".to_string(),
+        ));
+    };
+    let Some(end) = trimmed.rfind('}') else {
+        return Err(LlmError::BadResponse(
+            "brief response missing closing brace".to_string(),
+        ));
+    };
+    if start >= end {
+        return Err(LlmError::BadResponse(
+            "brief response has malformed JSON braces".to_string(),
+        ));
+    }
+
+    let slice = &trimmed[start..=end];
+    let root: Value = serde_json::from_str(slice)
+        .map_err(|_| LlmError::BadResponse("invalid brief JSON syntax".to_string()))?;
+    let Some(obj) = root.as_object() else {
+        return Err(LlmError::BadResponse(
+            "brief JSON root must be an object".to_string(),
+        ));
+    };
+
+    let decisions = parse_string_list(obj, "decisions")?;
+    let actions = parse_action_list(obj)?;
+    let questions = parse_string_list(obj, "questions")?;
+
+    Ok(BriefOutput {
+        decisions,
+        actions,
+        questions,
+    })
+}
+
+fn parse_string_list(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<Vec<String>, LlmError> {
+    let Some(val) = obj.get(field) else {
+        return Err(LlmError::BadResponse(format!(
+            "brief JSON missing '{field}' array"
+        )));
+    };
+    let Some(arr) = val.as_array() else {
+        return Err(LlmError::BadResponse(format!(
+            "brief JSON '{field}' must be an array"
+        )));
+    };
+
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err(LlmError::BadResponse(format!(
+                "brief JSON '{field}' items must be strings"
+            )));
+        };
+        let cleaned = s.trim();
+        if !cleaned.is_empty() {
+            out.push(cleaned.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn parse_optional_string_field(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<Option<String>, LlmError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let cleaned = s.trim();
+            if cleaned.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(cleaned.to_string()))
+            }
+        }
+        Some(_) => Err(LlmError::BadResponse(format!(
+            "brief JSON action '{field}' must be a string or null"
+        ))),
+    }
+}
+
+fn parse_action_list(obj: &serde_json::Map<String, Value>) -> Result<Vec<ActionItem>, LlmError> {
+    let Some(val) = obj.get("actions") else {
+        return Err(LlmError::BadResponse(
+            "brief JSON missing 'actions' array".to_string(),
+        ));
+    };
+    let Some(arr) = val.as_array() else {
+        return Err(LlmError::BadResponse(
+            "brief JSON 'actions' must be an array".to_string(),
+        ));
+    };
+
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(action_obj) = item.as_object() else {
+            return Err(LlmError::BadResponse(
+                "brief JSON action entry must be an object".to_string(),
+            ));
+        };
+        let Some(task_val) = action_obj.get("task") else {
+            return Err(LlmError::BadResponse(
+                "brief JSON action missing 'task' string".to_string(),
+            ));
+        };
+        let Some(task_str) = task_val.as_str() else {
+            return Err(LlmError::BadResponse(
+                "brief JSON action 'task' must be a string".to_string(),
+            ));
+        };
+        let owner = parse_optional_string_field(action_obj, "owner")?;
+        let due = parse_optional_string_field(action_obj, "due")?;
+        let cleaned_task = task_str.trim();
+        if !cleaned_task.is_empty() {
+            out.push(ActionItem {
+                task: cleaned_task.to_string(),
+                owner,
+                due,
+            });
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

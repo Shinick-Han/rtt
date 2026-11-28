@@ -5,12 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rtt_core::{
-    CancelToken, CaptionEvent, Clock, Config, ContextPair, EntryState, FixedAvailability,
-    FixedLanguages, KeynoteOutput, KeynoteRequest, Lang, LanguageSettings, LanguageView,
-    LlmAvailability, LlmError, LogEntry, NoteId, NoteSink, Phase, ReplyOutput, ReplyRequest,
-    ReplyState, SentenceId, SentenceUpdate, SharedNotesSettings, SharedPriceTable, Speaker,
-    SummaryOutput, SummaryRequest, Timestamp, TranslateOutput, TranslateRequest, UiCommand, UiSink,
-    UiUpdate,
+    BriefOutput, BriefRequest, CancelToken, CaptionEvent, Clock, Config, ContextPair, EntryState,
+    FixedAvailability, FixedLanguages, KeynoteOutput, KeynoteRequest, Lang, LanguageSettings,
+    LanguageView, LlmAvailability, LlmError, LogEntry, NoteId, NoteSink, Phase, ReplyOutput,
+    ReplyRequest, ReplyState, SentenceId, SentenceUpdate, SharedNotesSettings, SharedPriceTable,
+    Speaker, SummaryOutput, SummaryRequest, Timestamp, TranslateOutput, TranslateRequest,
+    UiCommand, UiSink, UiUpdate,
 };
 use rtt_session_core::{CaptureSource, MicCaptionsState};
 use rtt_store::{local_date_string, DataStore, UtcOffset};
@@ -172,6 +172,15 @@ pub enum PipelineInput {
         /// Outcome of `NoteTaker::summarize`.
         outcome: Result<SummaryOutput, LlmError>,
     },
+    /// Completed meeting brief call returned from the notes worker (`review-plan` 4.4, R-E1).
+    BriefResult {
+        /// Monotonic job identifier for the brief call.
+        job_id: u64,
+        /// Target note identifier.
+        note_id: NoteId,
+        /// Outcome of `NoteTaker::brief`.
+        outcome: Result<BriefOutput, LlmError>,
+    },
     /// Periodic timer tick driving retries, stats snapshots, usage persistence, and budget rechecks.
     Tick,
     /// External one-line notice forwarded to the UI (e.g., hotkey failure or worker panic).
@@ -234,6 +243,15 @@ pub enum PipelineAction {
         request: SummaryRequest,
         /// Cancellation token checked by `NoteTaker::summarize`.
         cancel: CancelToken,
+    },
+    /// Launch a meeting brief extraction call on the notes worker lane (`review-plan` 4.4, R-E1).
+    StartBrief {
+        /// Monotonic job identifier.
+        job_id: u64,
+        /// Target note identifier.
+        note_id: NoteId,
+        /// Brief payload passed to `NoteTaker::brief`.
+        request: BriefRequest,
     },
     /// Stop the pipeline loop cleanly (triggered by `UiCommand::Quit`).
     Shutdown,
@@ -627,7 +645,12 @@ impl PipelineEngine {
                 auto,
                 title,
                 outcome,
-            } => self.on_summary_result(job_id, note_id, auto, title, outcome),
+            } => self.on_summary_result(job_id, note_id, auto, title, outcome, &mut actions),
+            PipelineInput::BriefResult {
+                job_id,
+                note_id,
+                outcome,
+            } => self.on_brief_result(job_id, note_id, outcome, &mut actions),
             PipelineInput::Tick => self.on_tick(&mut actions),
             PipelineInput::Notice(msg) => self.ui.send(UiUpdate::Notice(msg)),
         }
@@ -1180,8 +1203,16 @@ impl PipelineEngine {
         auto: bool,
         title: String,
         outcome: Result<SummaryOutput, LlmError>,
+        actions: &mut Vec<PipelineAction>,
     ) {
         let now = self.clock.now();
+        let llm_available = self.sync_llm_availability();
+        let target = self.languages.current().target;
+        let next_job_id = &mut self.next_job_id;
+        let mut alloc = || {
+            *next_job_id = next_job_id.saturating_add(1);
+            *next_job_id
+        };
         let effect = self.notes.on_summary_result(
             job_id,
             note_id,
@@ -1189,7 +1220,36 @@ impl PipelineEngine {
             title,
             outcome,
             now,
+            llm_available,
+            target,
+            &mut alloc,
             self.ui.as_ref(),
+            actions,
+        );
+        self.apply_note_call_effect(effect, now);
+    }
+
+    fn on_brief_result(
+        &mut self,
+        job_id: u64,
+        note_id: NoteId,
+        outcome: Result<BriefOutput, LlmError>,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        let now = self.clock.now();
+        let next_job_id = &mut self.next_job_id;
+        let mut alloc = || {
+            *next_job_id = next_job_id.saturating_add(1);
+            *next_job_id
+        };
+        let effect = self.notes.on_brief_result(
+            job_id,
+            note_id,
+            outcome,
+            now,
+            &mut alloc,
+            self.ui.as_ref(),
+            actions,
         );
         self.apply_note_call_effect(effect, now);
     }
@@ -1580,6 +1640,8 @@ impl PipelineEngine {
         self.ui.send(UiUpdate::EntryUpsert(entry));
 
         if kind == TranslateKind::Closed {
+            self.notes
+                .record_closed_translation(sentence_id, &output.text);
             self.persist_closed_sentence(
                 sentence_id,
                 seq,

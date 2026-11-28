@@ -26,11 +26,13 @@ pub use keystore::{
     PROVIDER_MISMATCH_NOTICE,
 };
 pub use parse::{
-    parse_keynotes, parse_reply, parse_summary, MAX_KEYNOTE_ITEMS, MAX_KEYNOTE_ITEM_CHARS,
+    parse_brief, parse_keynotes, parse_reply, parse_summary, MAX_KEYNOTE_ITEMS,
+    MAX_KEYNOTE_ITEM_CHARS,
 };
 pub use prompts::{
-    keynotes_system_prompt, reply_system_prompt, summary_system_prompt, translate_system_prompt,
-    KEYNOTES_SYSTEM_TEMPLATE, SUMMARY_SYSTEM_TEMPLATE,
+    brief_system_prompt, keynotes_system_prompt, reply_system_prompt, summary_system_prompt,
+    translate_system_prompt, BRIEF_SYSTEM_TEMPLATE, KEYNOTES_SYSTEM_TEMPLATE,
+    SUMMARY_SYSTEM_TEMPLATE,
 };
 pub use switch::LlmSwitch;
 
