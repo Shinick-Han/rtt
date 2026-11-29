@@ -7,14 +7,14 @@ use rtt_core::{Lang, ModelPurpose, NotesExport};
 use rtt_session_core::{SessionCommand, SettingsCommand};
 
 use crate::keymap::{
-    self, Action, Binding, BindingId, GlobalBinding, HintCandidates, HintItem, KeyContext,
-    KeyMatch, ModMatch,
+    self, Action, Binding, BindingId, HintCandidates, HintItem, KeyContext, KeyMatch, ModMatch,
 };
 use crate::screens::settings::{
     DestinationPickerAction, KeyInputAction, KeyInputState, ModelPickerAction,
-    ReviewDbPickerAction, ReviewMenuAction, ReviewMenuState, SettingsRow, SettingsSubView,
+    ReviewDbPickerAction, ReviewMenuAction, ReviewMenuState, SettingsDropdownAction,
+    SettingsDropdownState, SettingsRow, SettingsSubView,
 };
-use crate::state::{AlertLine, LangPanelRow, TuiAction, TuiState, SPINNER_TICK_INTERVAL};
+use crate::state::{AlertLine, TuiAction, TuiState, SPINNER_TICK_INTERVAL};
 
 /// Semantic actions performed by the Settings screen and its sub-views (`screens-plan` 4.2 A-1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +82,8 @@ pub(crate) enum SettingsBinding {
     ReviewMenuClose,
     ReviewMenuUp,
     ReviewMenuDown,
+    ReviewMenuPageUp,
+    ReviewMenuPageDown,
     ReviewMenuFirst,
     ReviewMenuLast,
     ReviewMenuConfirm,
@@ -96,19 +98,27 @@ pub(crate) enum SettingsBinding {
     ReviewDbLast,
     ReviewDbConfirm,
 
-    // LangEdit
-    LangEditCancel,
-    LangEditPrev,
-    LangEditNext,
-    LangEditApply,
+    // Dropdown (Provider, Caption language, Translate to, Live notes)
+    DropdownClose,
+    DropdownUp,
+    DropdownDown,
+    DropdownPageUp,
+    DropdownPageDown,
+    DropdownFirst,
+    DropdownLast,
+    DropdownConfirm,
 }
-
-const B_GLOBAL_NEXT_TAB: BindingId = BindingId::Global(GlobalBinding::NextTab);
 
 const B_OVERVIEW_UP: BindingId = BindingId::Settings(SettingsBinding::OverviewUp);
 const B_OVERVIEW_DOWN: BindingId = BindingId::Settings(SettingsBinding::OverviewDown);
 const B_OVERVIEW_CHANGE: BindingId = BindingId::Settings(SettingsBinding::OverviewChange);
 const B_OVERVIEW_DELETE_KEY: BindingId = BindingId::Settings(SettingsBinding::OverviewDeleteKey);
+const B_OVERVIEW_DISMISS: BindingId = BindingId::Settings(SettingsBinding::OverviewDismiss);
+
+const B_DROPDOWN_UP: BindingId = BindingId::Settings(SettingsBinding::DropdownUp);
+const B_DROPDOWN_DOWN: BindingId = BindingId::Settings(SettingsBinding::DropdownDown);
+const B_DROPDOWN_CONFIRM: BindingId = BindingId::Settings(SettingsBinding::DropdownConfirm);
+const B_DROPDOWN_CLOSE: BindingId = BindingId::Settings(SettingsBinding::DropdownClose);
 
 const B_KEY_INPUT_CONFIRM: BindingId = BindingId::Settings(SettingsBinding::KeyInputConfirm);
 const B_KEY_INPUT_PREV_PROVIDER: BindingId =
@@ -187,10 +197,10 @@ const SETTINGS_OVERVIEW_BINDINGS: &[Binding] = &[
         action: Action::Settings(SettingsAction::DeleteKey),
     },
     Binding {
-        id: BindingId::Settings(SettingsBinding::OverviewDismiss),
+        id: B_OVERVIEW_DISMISS,
         keys: &[KeyMatch::new(KeyCode::Esc, ModMatch::NoCtrlAlt)],
         hint_key: "Esc",
-        hint_label: "",
+        hint_label: " Close",
         clickable: true,
         action: Action::Settings(SettingsAction::Cancel),
     },
@@ -445,6 +455,22 @@ const SETTINGS_REVIEW_MENU_BINDINGS: &[Binding] = &[
         action: Action::Settings(SettingsAction::MoveDown),
     },
     Binding {
+        id: BindingId::Settings(SettingsBinding::ReviewMenuPageUp),
+        keys: &[KeyMatch::new(KeyCode::PageUp, ModMatch::NoCtrlAlt)],
+        hint_key: "PgUp",
+        hint_label: "",
+        clickable: true,
+        action: Action::Settings(SettingsAction::PageUp),
+    },
+    Binding {
+        id: BindingId::Settings(SettingsBinding::ReviewMenuPageDown),
+        keys: &[KeyMatch::new(KeyCode::PageDown, ModMatch::NoCtrlAlt)],
+        hint_key: "PgDn",
+        hint_label: "",
+        clickable: true,
+        action: Action::Settings(SettingsAction::PageDown),
+    },
+    Binding {
         id: BindingId::Settings(SettingsBinding::ReviewMenuFirst),
         keys: &[KeyMatch::new(KeyCode::Home, ModMatch::NoCtrlAlt)],
         hint_key: "Home",
@@ -537,36 +563,68 @@ const SETTINGS_REVIEW_DB_PICKER_BINDINGS: &[Binding] = &[
     },
 ];
 
-const SETTINGS_LANG_EDIT_BINDINGS: &[Binding] = &[
+const SETTINGS_DROPDOWN_BINDINGS: &[Binding] = &[
     Binding {
-        id: BindingId::Settings(SettingsBinding::LangEditCancel),
+        id: B_DROPDOWN_CLOSE,
         keys: &[KeyMatch::new(KeyCode::Esc, ModMatch::Any)],
         hint_key: "Esc",
-        hint_label: " Cancel",
+        hint_label: " Close",
         clickable: true,
         action: Action::Settings(SettingsAction::Cancel),
     },
     Binding {
-        id: BindingId::Settings(SettingsBinding::LangEditPrev),
-        keys: &[KeyMatch::new(KeyCode::Left, ModMatch::NoCtrlAlt)],
-        hint_key: "←",
+        id: B_DROPDOWN_UP,
+        keys: &[KeyMatch::new(KeyCode::Up, ModMatch::NoCtrlAlt)],
+        hint_key: "↑",
         hint_label: "",
         clickable: true,
-        action: Action::Settings(SettingsAction::PrevValue),
+        action: Action::Settings(SettingsAction::MoveUp),
     },
     Binding {
-        id: BindingId::Settings(SettingsBinding::LangEditNext),
-        keys: &[KeyMatch::new(KeyCode::Right, ModMatch::NoCtrlAlt)],
-        hint_key: "→",
+        id: B_DROPDOWN_DOWN,
+        keys: &[KeyMatch::new(KeyCode::Down, ModMatch::NoCtrlAlt)],
+        hint_key: "↓",
         hint_label: "",
         clickable: true,
-        action: Action::Settings(SettingsAction::NextValue),
+        action: Action::Settings(SettingsAction::MoveDown),
     },
     Binding {
-        id: BindingId::Settings(SettingsBinding::LangEditApply),
+        id: BindingId::Settings(SettingsBinding::DropdownPageUp),
+        keys: &[KeyMatch::new(KeyCode::PageUp, ModMatch::NoCtrlAlt)],
+        hint_key: "PgUp",
+        hint_label: "",
+        clickable: true,
+        action: Action::Settings(SettingsAction::PageUp),
+    },
+    Binding {
+        id: BindingId::Settings(SettingsBinding::DropdownPageDown),
+        keys: &[KeyMatch::new(KeyCode::PageDown, ModMatch::NoCtrlAlt)],
+        hint_key: "PgDn",
+        hint_label: "",
+        clickable: true,
+        action: Action::Settings(SettingsAction::PageDown),
+    },
+    Binding {
+        id: BindingId::Settings(SettingsBinding::DropdownFirst),
+        keys: &[KeyMatch::new(KeyCode::Home, ModMatch::NoCtrlAlt)],
+        hint_key: "Home",
+        hint_label: "",
+        clickable: true,
+        action: Action::Settings(SettingsAction::First),
+    },
+    Binding {
+        id: BindingId::Settings(SettingsBinding::DropdownLast),
+        keys: &[KeyMatch::new(KeyCode::End, ModMatch::NoCtrlAlt)],
+        hint_key: "End",
+        hint_label: "",
+        clickable: true,
+        action: Action::Settings(SettingsAction::Last),
+    },
+    Binding {
+        id: B_DROPDOWN_CONFIRM,
         keys: &[KeyMatch::new(KeyCode::Enter, ModMatch::NoCtrlAlt)],
         hint_key: "Enter",
-        hint_label: " Apply",
+        hint_label: " OK",
         clickable: true,
         action: Action::Settings(SettingsAction::Confirm),
     },
@@ -582,7 +640,7 @@ const SETTINGS_OVERVIEW_HINTS: HintCandidates = &[
         HintItem::Sep,
         HintItem::Full(B_OVERVIEW_DELETE_KEY),
         HintItem::Sep,
-        HintItem::Full(B_GLOBAL_NEXT_TAB),
+        HintItem::Full(B_OVERVIEW_DISMISS),
     ],
     &[
         HintItem::KeyOnly(B_OVERVIEW_UP),
@@ -591,12 +649,12 @@ const SETTINGS_OVERVIEW_HINTS: HintCandidates = &[
         HintItem::Sep,
         HintItem::Full(B_OVERVIEW_CHANGE),
         HintItem::Sep,
-        HintItem::Full(B_GLOBAL_NEXT_TAB),
+        HintItem::Full(B_OVERVIEW_DISMISS),
     ],
     &[
         HintItem::KeyOnly(B_OVERVIEW_CHANGE),
         HintItem::Sep,
-        HintItem::KeyOnly(B_GLOBAL_NEXT_TAB),
+        HintItem::KeyOnly(B_OVERVIEW_DISMISS),
     ],
 ];
 
@@ -609,41 +667,90 @@ const SETTINGS_KEY_INPUT_HINTS: HintCandidates = &[&[
     HintItem::Full(B_KEY_INPUT_CANCEL),
 ]];
 
-const SETTINGS_MODEL_PICKER_HINTS: HintCandidates = &[&[
-    HintItem::KeyOnly(B_MODEL_PICKER_UP),
-    HintItem::KeyOnly(B_MODEL_PICKER_DOWN),
-    HintItem::Text(" Select   "),
-    HintItem::Full(B_MODEL_PICKER_CONFIRM),
-    HintItem::Text("   "),
-    HintItem::Full(B_MODEL_PICKER_CLOSE),
-]];
+const SETTINGS_MODEL_PICKER_HINTS: HintCandidates = &[
+    &[
+        HintItem::KeyOnly(B_MODEL_PICKER_UP),
+        HintItem::KeyOnly(B_MODEL_PICKER_DOWN),
+        HintItem::Text(" Select   "),
+        HintItem::Full(B_MODEL_PICKER_CONFIRM),
+        HintItem::Text("   "),
+        HintItem::Full(B_MODEL_PICKER_CLOSE),
+    ],
+    &[
+        HintItem::Full(B_MODEL_PICKER_CONFIRM),
+        HintItem::Sep,
+        HintItem::Full(B_MODEL_PICKER_CLOSE),
+    ],
+    &[
+        HintItem::KeyOnly(B_MODEL_PICKER_CONFIRM),
+        HintItem::Sep,
+        HintItem::KeyOnly(B_MODEL_PICKER_CLOSE),
+    ],
+];
 
-const SETTINGS_DESTINATION_PICKER_HINTS: HintCandidates = &[&[
-    HintItem::KeyOnly(B_DEST_UP),
-    HintItem::KeyOnly(B_DEST_DOWN),
-    HintItem::Text(" Select   "),
-    HintItem::Full(B_DEST_CONFIRM),
-    HintItem::Text("   "),
-    HintItem::Full(B_DEST_CLOSE),
-]];
+const SETTINGS_DESTINATION_PICKER_HINTS: HintCandidates = &[
+    &[
+        HintItem::KeyOnly(B_DEST_UP),
+        HintItem::KeyOnly(B_DEST_DOWN),
+        HintItem::Text(" Select   "),
+        HintItem::Full(B_DEST_CONFIRM),
+        HintItem::Text("   "),
+        HintItem::Full(B_DEST_CLOSE),
+    ],
+    &[
+        HintItem::Full(B_DEST_CONFIRM),
+        HintItem::Sep,
+        HintItem::Full(B_DEST_CLOSE),
+    ],
+];
 
-const SETTINGS_REVIEW_MENU_HINTS: HintCandidates = &[&[
-    HintItem::KeyOnly(B_REVIEW_MENU_UP),
-    HintItem::KeyOnly(B_REVIEW_MENU_DOWN),
-    HintItem::Text(" Select   "),
-    HintItem::Full(B_REVIEW_MENU_CONFIRM),
-    HintItem::Text("   "),
-    HintItem::Full(B_REVIEW_MENU_CLOSE),
-]];
+const SETTINGS_REVIEW_MENU_HINTS: HintCandidates = &[
+    &[
+        HintItem::KeyOnly(B_REVIEW_MENU_UP),
+        HintItem::KeyOnly(B_REVIEW_MENU_DOWN),
+        HintItem::Text(" Select   "),
+        HintItem::Full(B_REVIEW_MENU_CONFIRM),
+        HintItem::Text("   "),
+        HintItem::Full(B_REVIEW_MENU_CLOSE),
+    ],
+    &[
+        HintItem::Full(B_REVIEW_MENU_CONFIRM),
+        HintItem::Sep,
+        HintItem::Full(B_REVIEW_MENU_CLOSE),
+    ],
+];
 
-const SETTINGS_REVIEW_DB_PICKER_HINTS: HintCandidates = &[&[
-    HintItem::KeyOnly(B_REVIEW_DB_UP),
-    HintItem::KeyOnly(B_REVIEW_DB_DOWN),
-    HintItem::Text(" Select   "),
-    HintItem::Full(B_REVIEW_DB_CONFIRM),
-    HintItem::Text("   "),
-    HintItem::Full(B_REVIEW_DB_CLOSE),
-]];
+const SETTINGS_REVIEW_DB_PICKER_HINTS: HintCandidates = &[
+    &[
+        HintItem::KeyOnly(B_REVIEW_DB_UP),
+        HintItem::KeyOnly(B_REVIEW_DB_DOWN),
+        HintItem::Text(" Select   "),
+        HintItem::Full(B_REVIEW_DB_CONFIRM),
+        HintItem::Text("   "),
+        HintItem::Full(B_REVIEW_DB_CLOSE),
+    ],
+    &[
+        HintItem::Full(B_REVIEW_DB_CONFIRM),
+        HintItem::Sep,
+        HintItem::Full(B_REVIEW_DB_CLOSE),
+    ],
+];
+
+const SETTINGS_DROPDOWN_HINTS: HintCandidates = &[
+    &[
+        HintItem::KeyOnly(B_DROPDOWN_UP),
+        HintItem::KeyOnly(B_DROPDOWN_DOWN),
+        HintItem::Text(" Select   "),
+        HintItem::Full(B_DROPDOWN_CONFIRM),
+        HintItem::Text("   "),
+        HintItem::Full(B_DROPDOWN_CLOSE),
+    ],
+    &[
+        HintItem::Full(B_DROPDOWN_CONFIRM),
+        HintItem::Sep,
+        HintItem::Full(B_DROPDOWN_CLOSE),
+    ],
+];
 
 /// Returns Settings bindings for `ctx` (`screens-plan` 4.1 K-2).
 #[must_use]
@@ -655,7 +762,7 @@ pub(crate) fn bindings(ctx: KeyContext) -> &'static [Binding] {
         KeyContext::SettingsDestinationPicker => SETTINGS_DESTINATION_PICKER_BINDINGS,
         KeyContext::SettingsReviewMenu => SETTINGS_REVIEW_MENU_BINDINGS,
         KeyContext::SettingsReviewDbPicker => SETTINGS_REVIEW_DB_PICKER_BINDINGS,
-        KeyContext::SettingsLangEdit => SETTINGS_LANG_EDIT_BINDINGS,
+        KeyContext::SettingsDropdown => SETTINGS_DROPDOWN_BINDINGS,
         _ => &[],
     }
 }
@@ -670,7 +777,7 @@ pub(crate) fn hint_candidates(ctx: KeyContext, _inner_w: usize) -> HintCandidate
         KeyContext::SettingsDestinationPicker => SETTINGS_DESTINATION_PICKER_HINTS,
         KeyContext::SettingsReviewMenu => SETTINGS_REVIEW_MENU_HINTS,
         KeyContext::SettingsReviewDbPicker => SETTINGS_REVIEW_DB_PICKER_HINTS,
-        KeyContext::SettingsLangEdit => &[],
+        KeyContext::SettingsDropdown => SETTINGS_DROPDOWN_HINTS,
         _ => &[],
     }
 }
@@ -690,7 +797,7 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
         SettingsSubView::ReviewMenu(_) => perform_review_menu(state, action, now),
         SettingsSubView::ReviewDbPicker(_) => perform_review_db_picker(state, action),
         SettingsSubView::ModelPicker(_) => perform_model_picker(state, action, now),
-        SettingsSubView::LangEdit { .. } => perform_lang_edit(state, action),
+        SettingsSubView::Dropdown(_) => perform_dropdown(state, action),
         SettingsSubView::Overview => perform_overview(state, action, now),
     }
 }
@@ -867,81 +974,40 @@ fn perform_model_picker(
     }
 }
 
-fn perform_lang_edit(state: &mut TuiState, action: SettingsAction) -> (bool, TuiAction) {
-    let SettingsSubView::LangEdit {
-        row,
-        selected_caption,
-        original_caption,
-        selected_target,
-        original_target,
-    } = &mut state.settings.sub_view
-    else {
+fn perform_dropdown(state: &mut TuiState, action: SettingsAction) -> (bool, TuiAction) {
+    let SettingsSubView::Dropdown(dropdown) = &mut state.settings.sub_view else {
         return (false, TuiAction::None);
     };
-
-    match action {
-        SettingsAction::Cancel => {
+    let (changed, outcome) = dropdown.perform_action(action);
+    match outcome {
+        SettingsDropdownAction::None => (changed, TuiAction::None),
+        SettingsDropdownAction::Cancel | SettingsDropdownAction::ConfirmUnchanged => {
             state.settings.sub_view = SettingsSubView::Overview;
             (true, TuiAction::None)
         }
-        SettingsAction::PrevValue | SettingsAction::NextValue => {
-            let forward = action == SettingsAction::NextValue;
-            match *row {
-                LangPanelRow::Caption => {
-                    let installed = &state.language_status.installed;
-                    if installed.len() <= 1 {
-                        return (false, TuiAction::None);
-                    }
-                    let cur = selected_caption
-                        .and_then(|loc| installed.iter().position(|&c| c == loc))
-                        .unwrap_or(0);
-                    let next = if forward {
-                        (cur + 1) % installed.len()
-                    } else {
-                        (cur + installed.len() - 1) % installed.len()
-                    };
-                    let next_loc = installed[next];
-                    let changed = *selected_caption != Some(next_loc);
-                    *selected_caption = Some(next_loc);
-                    (changed, TuiAction::None)
-                }
-                LangPanelRow::Target => {
-                    let cur = Lang::ALL
-                        .iter()
-                        .position(|&l| l == *selected_target)
-                        .unwrap_or(0);
-                    let next = if forward {
-                        (cur + 1) % Lang::ALL.len()
-                    } else {
-                        (cur + Lang::ALL.len() - 1) % Lang::ALL.len()
-                    };
-                    let next_lang = Lang::ALL[next];
-                    let changed = *selected_target != next_lang;
-                    *selected_target = next_lang;
-                    (changed, TuiAction::None)
-                }
-            }
+        SettingsDropdownAction::SelectProvider(provider) => {
+            state.settings.sub_view =
+                SettingsSubView::KeyInput(KeyInputState::with_provider(provider));
+            (true, TuiAction::None)
         }
-        SettingsAction::Confirm => {
-            let cmd = match *row {
-                LangPanelRow::Caption => match *selected_caption {
-                    Some(loc) if *original_caption != Some(loc) => {
-                        TuiAction::Session(SessionCommand::SetCaptionLocale(loc))
-                    }
-                    _ => TuiAction::None,
-                },
-                LangPanelRow::Target => {
-                    if *selected_target != *original_target {
-                        TuiAction::Session(SessionCommand::SetTarget(*selected_target))
-                    } else {
-                        TuiAction::None
-                    }
-                }
-            };
+        SettingsDropdownAction::SelectCaptionLocale(loc) => {
             state.settings.sub_view = SettingsSubView::Overview;
-            (true, cmd)
+            (
+                true,
+                TuiAction::Session(SessionCommand::SetCaptionLocale(loc)),
+            )
         }
-        _ => (false, TuiAction::None),
+        SettingsDropdownAction::SelectTargetLang(lang) => {
+            state.settings.sub_view = SettingsSubView::Overview;
+            (true, TuiAction::Session(SessionCommand::SetTarget(lang)))
+        }
+        SettingsDropdownAction::SelectLiveNotes(enabled) => {
+            state.settings.sub_view = SettingsSubView::Overview;
+            (
+                true,
+                TuiAction::Settings(SettingsCommand::SetNotesEnabled(enabled)),
+            )
+        }
     }
 }
 
@@ -954,9 +1020,8 @@ fn perform_overview(
         SettingsAction::MoveUp => step_overview_row(state, -1),
         SettingsAction::MoveDown => step_overview_row(state, 1),
         SettingsAction::Cancel => {
-            let c1 = state.settings.pending_key_remove.take().is_some();
-            let c2 = state.settings.alert.take().is_some();
-            (c1 || c2, TuiAction::None)
+            let cmd = state.close_settings();
+            (true, cmd.map_or(TuiAction::None, TuiAction::Settings))
         }
         SettingsAction::DeleteKey => {
             let has_key = state.settings_status.key.is_some();
@@ -1028,7 +1093,13 @@ fn activate_overview_row(state: &mut TuiState, now: Instant) -> (bool, TuiAction
     state.settings.pending_key_remove = None;
     state.settings.alert = None;
     match state.settings.selected_row {
-        SettingsRow::Provider | SettingsRow::Key => {
+        SettingsRow::Provider => {
+            state.settings.sub_view = SettingsSubView::Dropdown(SettingsDropdownState::provider(
+                state.settings_status.provider,
+            ));
+            (true, TuiAction::None)
+        }
+        SettingsRow::Key => {
             state.settings.sub_view = SettingsSubView::KeyInput(KeyInputState::new());
             (true, TuiAction::None)
         }
@@ -1052,32 +1123,22 @@ fn activate_overview_row(state: &mut TuiState, now: Instant) -> (bool, TuiAction
         }
         SettingsRow::CaptionLocale => {
             let cur = state.current_caption_locale();
-            state.settings.sub_view = SettingsSubView::LangEdit {
-                row: LangPanelRow::Caption,
-                selected_caption: cur,
-                original_caption: cur,
-                selected_target: state.language_status.target,
-                original_target: state.language_status.target,
-            };
+            state.settings.sub_view = SettingsSubView::Dropdown(
+                SettingsDropdownState::caption_locale(&state.language_status, cur),
+            );
             (true, TuiAction::None)
         }
         SettingsRow::TargetLang => {
-            let cur = state.current_caption_locale();
-            state.settings.sub_view = SettingsSubView::LangEdit {
-                row: LangPanelRow::Target,
-                selected_caption: cur,
-                original_caption: cur,
-                selected_target: state.language_status.target,
-                original_target: state.language_status.target,
-            };
+            state.settings.sub_view = SettingsSubView::Dropdown(
+                SettingsDropdownState::target_lang(state.language_status.target),
+            );
             (true, TuiAction::None)
         }
         SettingsRow::NotesEnabled => {
-            let next = !state.settings_status.notes_enabled;
-            (
-                true,
-                TuiAction::Settings(SettingsCommand::SetNotesEnabled(next)),
-            )
+            state.settings.sub_view = SettingsSubView::Dropdown(SettingsDropdownState::live_notes(
+                state.settings_status.notes_enabled,
+            ));
+            (true, TuiAction::None)
         }
         SettingsRow::NotesExport => {
             state.settings.sub_view = SettingsSubView::LoadingDestinations;

@@ -7,6 +7,7 @@ use rtt_core::NotesExport;
 
 use crate::hit::{HitMap, HitTarget};
 use crate::keymap::{self, Action, KeyContext};
+use crate::screens::settings::dropdown::DropdownItem;
 use crate::screens::settings::keys::SettingsAction;
 use crate::screens::settings::render::{render_settings_subview_hints, StyledSpanLine};
 use crate::screens::settings::REVIEW_CHECK_NOW_LABEL;
@@ -64,6 +65,7 @@ pub enum ReviewMenuAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewMenuState {
     items: Vec<ReviewMenuItem>,
+    dropdown_items: Vec<DropdownItem>,
     selected: usize,
 }
 
@@ -96,7 +98,21 @@ impl ReviewMenuState {
                 }
             }
         };
-        Self { items, selected: 0 }
+        let dropdown_items = items
+            .iter()
+            .map(|item| DropdownItem::enabled(item.label()))
+            .collect();
+        Self {
+            items,
+            dropdown_items,
+            selected: 0,
+        }
+    }
+
+    /// Returns the pre-built dropdown items (zero per-frame allocations).
+    #[must_use]
+    pub(crate) fn dropdown_items(&self) -> &[DropdownItem] {
+        &self.dropdown_items
     }
 
     /// Returns the menu items in display order.
@@ -152,14 +168,14 @@ impl ReviewMenuState {
                 self.selected += 1;
                 (true, ReviewMenuAction::None)
             }
-            SettingsAction::First => {
+            SettingsAction::PageUp | SettingsAction::First => {
                 if self.selected == 0 {
                     return (false, ReviewMenuAction::None);
                 }
                 self.selected = 0;
                 (true, ReviewMenuAction::None)
             }
-            SettingsAction::Last => {
+            SettingsAction::PageDown | SettingsAction::Last => {
                 if len == 0 || self.selected + 1 >= len {
                     return (false, ReviewMenuAction::None);
                 }

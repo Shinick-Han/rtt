@@ -1,38 +1,50 @@
-//! Settings tab overview rendering and shared settings render helpers.
+//! Settings popup frame, overview rendering, dropdown overlay dispatch, and shared render helpers
+//! (`onboard-plan` U-4, `notes-plan` N-U5/N-U6, `review-plan` R-19, `setpop-plan` 3.2 & 3.3).
 
 use std::time::Instant;
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
-use rtt_core::{CaptionLocale, ModelPurpose, Provider};
+use rtt_core::Provider;
+use rtt_runtime::APP_VERSION;
 use rtt_session_core::{CaptionLocaleState, KeyOrigin, LanguageStatus, SettingsStatus};
 use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 
 use crate::chrome::ctx::RenderCtx;
-use crate::chrome::hints::expand_hint_items;
-use crate::chrome::SCROLLBAR_THUMB_SYMBOL;
-use crate::hit::{HitMap, HitTarget};
-use crate::keymap::{self, KeyContext};
-use crate::screens::settings::destination_picker::render_destination_picker;
-use crate::screens::settings::key_input::render_key_input_rows;
-use crate::screens::settings::model_picker::{
-    format_probe_seconds, render_inline_model_subview, render_model_picker_with_ctx,
-    ModelPickerState,
+use crate::chrome::hints::{
+    border_hint_segments_to_spans, border_hint_segments_width, expand_hint_items,
+    register_hint_segment_hits, select_hint_candidate_with,
 };
-use crate::screens::settings::review_db_picker::render_review_db_picker;
-use crate::screens::settings::review_menu::render_review_menu;
+use crate::chrome::{MIN_FRAMED_HEIGHT, MIN_FRAMED_WIDTH, SCROLLBAR_THUMB_SYMBOL};
+use crate::hit::{HitMap, HitTarget};
+use crate::key_config::DEFAULT_KEYMAP;
+use crate::keymap::{self, KeyContext};
+use crate::screens::settings::dropdown::{
+    clear_box_area, draw_rounded_box, render_dropdown, render_loading_dropdown, DropdownHeader,
+    DropdownView,
+};
+use crate::screens::settings::key_input::render_key_input_rows;
+use crate::screens::settings::model_picker::{format_probe_seconds, render_model_picker_with_ctx};
 use crate::screens::settings::{
     format_review_setting_value, SettingsRow, SettingsSubView, SettingsTabState,
     KEY_REMOVE_CONFIRM_TEXT, SAME_AS_TRANSLATION_LABEL,
 };
-use crate::state::LangPanelRow;
+use crate::state::TuiState;
 use crate::theme::Theme;
 use crate::wrap::{
     display_width, middle_truncate_path, render_span_line_clipped, truncate_to_width, wrap_text,
 };
+
+/// Number of inner lines in the full Settings overview (15 section/row lines + spacer + version).
+const OVERVIEW_CONTENT_LINES: u16 = 17;
+
+/// Maximum width of the centered Settings popup (`setpop-plan` 3.2).
+const POPUP_MAX_WIDTH: u16 = 78;
+
+/// Column offset from `text_area.x` where row values begin (22-column alignment).
+const VALUE_COLUMN_OFFSET: u16 = 22;
 
 // ---- Shared rendering helpers (U-2, U-3, U-4) ----
 
@@ -50,13 +62,34 @@ pub(crate) struct SettingsTabView<'a> {
 enum OverviewLine {
     Plain(StyledSpanLine),
     SettingsRow(SettingsRow, StyledSpanLine),
-    HitSpans(HitSpanLine),
 }
 
 struct OverviewLines {
     lines: Vec<OverviewLine>,
     selected_line_idx: usize,
     selected_section_idx: usize,
+}
+
+/// Computes the Settings popup rectangle for terminal `area` (`setpop-plan` 3.2):
+/// - Full screen when `width < 40` or `height < 10`.
+/// - Centered otherwise, with `width = min(78, W - 4)` and `height = min(content + 2, H - 4)`.
+#[must_use]
+pub fn compute_settings_popup_rect(area: Rect) -> Rect {
+    if area.width == 0 || area.height == 0 {
+        return Rect::new(area.x, area.y, 0, 0);
+    }
+    if area.width < MIN_FRAMED_WIDTH || area.height < MIN_FRAMED_HEIGHT {
+        return area;
+    }
+    let width = POPUP_MAX_WIDTH.min(area.width.saturating_sub(4));
+    let height = OVERVIEW_CONTENT_LINES
+        .saturating_add(2)
+        .min(area.height.saturating_sub(4));
+    let x = area.x.saturating_add(area.width.saturating_sub(width) / 2);
+    let y = area
+        .y
+        .saturating_add(area.height.saturating_sub(height) / 2);
+    Rect::new(x, y, width, height)
 }
 
 pub(crate) fn render_span_line_clipped_with_hits(
@@ -148,8 +181,179 @@ pub(crate) fn render_spinner_line(
     }
 }
 
-/// Renders the Settings tab content (`onboard-plan` U-4, `notes-plan` N-U5/N-U6, `review-plan` R-19) inside the frame content area.
-// Thin public adapter preserving the `lib.rs` P-1 signature (internal callers use `render_settings_tab_with_ctx`).
+/// Renders the centered (or full-screen on tiny terminals) Settings popup on top of the active
+/// background screen (`setpop-plan` 3.1..3.3).
+pub(crate) fn render_settings_popup(area: Rect, state: &mut TuiState, buf: &mut Buffer) {
+    let popup = compute_settings_popup_rect(area);
+    if popup.width == 0 || popup.height == 0 {
+        return;
+    }
+
+    let theme = state.theme();
+    let status = state.settings_status().clone();
+    let languages = state.language_status().clone();
+    let exe_path = state.exe_path_display().to_string();
+    let mut settings_tab = state.settings_tab().clone();
+    let active_ctx = state.active_key_context();
+    let dropdown_open = settings_tab.is_dropdown_open();
+
+    let (throbber_state, hit_map) = state.throbber_and_hit_map_mut();
+    let mut ctx = RenderCtx {
+        theme,
+        hit_map,
+        throbber: throbber_state,
+        now: Instant::now(),
+    };
+
+    // Drop occluded hit regions from the underlying screen so background clicks close the popup.
+    ctx.hit_map.clear();
+    ctx.hit_map.push(area, HitTarget::SettingsBackdrop);
+    clear_box_area(popup, area.x, buf);
+
+    let has_frame = popup.width >= 6 && popup.height >= 3;
+    if has_frame {
+        draw_rounded_box(popup, theme, buf);
+        render_popup_title(popup, theme, buf);
+    }
+    ctx.hit_map.push(popup, HitTarget::SettingsPopup);
+
+    let (text_area, sb_area, dropdown_bounds) = if has_frame {
+        let inner_h = popup.height.saturating_sub(2);
+        let text_area = Rect::new(
+            popup.x.saturating_add(2),
+            popup.y.saturating_add(1),
+            popup.width.saturating_sub(4),
+            inner_h,
+        );
+        let sb_area = Rect::new(
+            popup.right().saturating_sub(2),
+            popup.y.saturating_add(1),
+            1,
+            inner_h,
+        );
+        let dd_bounds = if inner_h >= 6 {
+            Rect::new(
+                popup.x.saturating_add(1),
+                popup.y.saturating_add(1),
+                popup.width.saturating_sub(2),
+                inner_h,
+            )
+        } else {
+            area
+        };
+        (text_area, sb_area, dd_bounds)
+    } else {
+        (
+            popup,
+            Rect::new(popup.right().saturating_sub(1), popup.y, 1, popup.height),
+            area,
+        )
+    };
+
+    let view = SettingsTabView {
+        status: &status,
+        languages: &languages,
+        app_version: APP_VERSION,
+        exe_path_display: &exe_path,
+    };
+
+    if render_full_popup_subview(
+        text_area,
+        sb_area,
+        &mut settings_tab.sub_view,
+        &mut ctx,
+        buf,
+    ) {
+        *state.settings_tab_mut() = settings_tab;
+        return;
+    }
+
+    let anchor_row_y =
+        render_overview_body(text_area, sb_area, &mut settings_tab, &view, &mut ctx, buf);
+
+    if dropdown_open {
+        // Clicking anywhere outside the dropdown closes only the dropdown (keeping popup open).
+        ctx.hit_map.push(area, HitTarget::SettingsDropdownBackdrop);
+        if has_frame && !is_loading_subview(&settings_tab.sub_view) {
+            render_popup_bottom_hints(popup, active_ctx, &mut ctx, buf);
+        }
+        let preferred_x = text_area.x.saturating_add(VALUE_COLUMN_OFFSET);
+        render_active_dropdown(
+            dropdown_bounds,
+            anchor_row_y,
+            preferred_x,
+            &mut settings_tab.sub_view,
+            &mut ctx,
+            buf,
+        );
+    } else if has_frame {
+        render_popup_bottom_hints(popup, KeyContext::SettingsOverview, &mut ctx, buf);
+    }
+
+    *state.settings_tab_mut() = settings_tab;
+}
+
+fn is_loading_subview(sub_view: &SettingsSubView) -> bool {
+    matches!(
+        sub_view,
+        SettingsSubView::LoadingModels { .. }
+            | SettingsSubView::LoadingDestinations
+            | SettingsSubView::LoadingReviewDatabases { .. }
+    )
+}
+
+fn render_popup_title(popup: Rect, theme: Theme, buf: &mut Buffer) {
+    let inner_w = usize::from(popup.width.saturating_sub(2));
+    if inner_w < 10 {
+        return;
+    }
+    let spans: StyledSpanLine = vec![
+        (" ".to_string(), theme.rule()),
+        ("Settings".to_string(), theme.primary_bold()),
+        (" ".to_string(), theme.rule()),
+    ];
+    render_span_line_clipped(popup.x.saturating_add(1), popup.y, inner_w, &spans, buf);
+}
+
+fn render_popup_bottom_hints(
+    popup: Rect,
+    key_ctx: KeyContext,
+    ctx: &mut RenderCtx<'_>,
+    buf: &mut Buffer,
+) {
+    if popup.width < 4 || popup.height < 2 {
+        return;
+    }
+    let y = popup.bottom().saturating_sub(1);
+    let inner_w = usize::from(popup.width.saturating_sub(2));
+    let trailing_rule = 1usize;
+    let max_hint_w = inner_w.saturating_sub(trailing_rule.saturating_add(2));
+    if max_hint_w == 0 {
+        return;
+    }
+    let Some(segments) = select_hint_candidate_with(&DEFAULT_KEYMAP, key_ctx, inner_w, max_hint_w)
+    else {
+        return;
+    };
+    let rule = ctx.theme.rule();
+    let hint_w = border_hint_segments_width(&segments);
+    let padded_w = hint_w.saturating_add(2);
+    let start_x = popup
+        .x
+        .saturating_add(popup.width.saturating_sub(1 + trailing_rule as u16))
+        .saturating_sub(padded_w as u16);
+
+    let mut spans: StyledSpanLine = Vec::with_capacity(segments.len() + 2);
+    spans.push((" ".to_string(), rule));
+    spans.extend(border_hint_segments_to_spans(&segments, ctx.theme));
+    spans.push((" ".to_string(), rule));
+    render_span_line_clipped(start_x, y, padded_w, &spans, buf);
+    register_hint_segment_hits(start_x.saturating_add(1), y, hint_w, &segments, ctx.hit_map);
+}
+
+/// Renders the Settings content (`onboard-plan` U-4, `notes-plan` N-U5/N-U6, `review-plan` R-19,
+/// `setpop-plan` 3.3) inside `text_area`.
+// Thin public adapter preserving the `lib.rs` P-1 signature.
 #[allow(clippy::too_many_arguments)]
 pub fn render_settings_tab_content(
     text_area: Rect,
@@ -176,76 +380,33 @@ pub fn render_settings_tab_content(
         throbber: throbber_state,
         now: Instant::now(),
     };
-    render_settings_tab_with_ctx(text_area, sb_area, settings_tab, &view, &mut ctx, buf);
-}
-
-/// Renders the Settings tab content using [`RenderCtx`] (`screens-plan` 4.3 R-1).
-pub(crate) fn render_settings_tab_with_ctx(
-    text_area: Rect,
-    sb_area: Rect,
-    settings_tab: &mut SettingsTabState,
-    view: &SettingsTabView<'_>,
-    ctx: &mut RenderCtx<'_>,
-    buf: &mut Buffer,
-) {
     if text_area.width == 0 || text_area.height == 0 {
         return;
     }
-
-    if render_full_pane_subview(text_area, sb_area, &mut settings_tab.sub_view, ctx, buf) {
-        return;
-    }
-
-    let (content_end_y, has_bottom_notice) =
-        render_bottom_notice(text_area, settings_tab, ctx.theme, buf);
-
-    let expand_under_translate = matches!(
-        &settings_tab.sub_view,
-        SettingsSubView::LoadingModels {
-            purpose: ModelPurpose::Translate
-        } | SettingsSubView::ModelPicker(ModelPickerState {
-            purpose: ModelPurpose::Translate,
-            ..
-        })
-    );
-    let expand_under_reply = matches!(
-        &settings_tab.sub_view,
-        SettingsSubView::LoadingModels {
-            purpose: ModelPurpose::Reply
-        } | SettingsSubView::ModelPicker(ModelPickerState {
-            purpose: ModelPurpose::Reply,
-            ..
-        })
-    );
-
-    if expand_under_translate || expand_under_reply {
-        render_inline_model_overview(
-            text_area,
-            sb_area,
-            content_end_y,
-            settings_tab,
-            view.status,
-            ctx,
-            buf,
-        );
-        return;
-    }
-
-    let width = usize::from(text_area.width);
-    let overview =
-        build_overview_lines(width, settings_tab, view.status, view.languages, ctx.theme);
-    let version_line = format_version_line(view.app_version, view.exe_path_display, width);
-    let viewport = OverviewViewport {
+    if render_full_popup_subview(
         text_area,
         sb_area,
-        content_end_y,
-        version_line,
-        has_bottom_notice,
-    };
-    render_overview_viewport(viewport, settings_tab, overview, ctx, buf);
+        &mut settings_tab.sub_view,
+        &mut ctx,
+        buf,
+    ) {
+        return;
+    }
+    let anchor_row_y = render_overview_body(text_area, sb_area, settings_tab, &view, &mut ctx, buf);
+    if settings_tab.is_dropdown_open() {
+        let preferred_x = text_area.x.saturating_add(VALUE_COLUMN_OFFSET);
+        render_active_dropdown(
+            text_area,
+            anchor_row_y,
+            preferred_x,
+            &mut settings_tab.sub_view,
+            &mut ctx,
+            buf,
+        );
+    }
 }
 
-fn render_full_pane_subview(
+fn render_full_popup_subview(
     text_area: Rect,
     sb_area: Rect,
     sub_view: &mut SettingsSubView,
@@ -257,54 +418,154 @@ fn render_full_pane_subview(
             render_key_input_subview(text_area, input, ctx, buf);
             true
         }
-        SettingsSubView::ModelPicker(picker)
-            if picker.probe_both_then_apply() || picker.purpose() == ModelPurpose::Notes =>
-        {
+        SettingsSubView::ModelPicker(picker) if picker.probe_both_then_apply() => {
             render_model_picker_with_ctx(text_area, Some(sb_area), picker, true, ctx, buf);
-            true
-        }
-        SettingsSubView::LoadingModels {
-            purpose: ModelPurpose::Notes,
-        } => {
-            render_loading_subview(text_area, "Notes model", "Loading models…", ctx, buf);
-            true
-        }
-        SettingsSubView::LoadingDestinations => {
-            render_loading_subview(text_area, "Export to", "Loading destinations…", ctx, buf);
-            true
-        }
-        SettingsSubView::DestinationPicker(picker) => {
-            render_destination_picker(
-                text_area,
-                Some(sb_area),
-                picker,
-                ctx.theme,
-                ctx.hit_map,
-                buf,
-            );
-            true
-        }
-        SettingsSubView::ReviewMenu(menu) => {
-            render_review_menu(text_area, menu, ctx.theme, ctx.hit_map, buf);
-            true
-        }
-        SettingsSubView::LoadingReviewDatabases { .. } => {
-            render_loading_subview(text_area, "Review database", "Loading databases…", ctx, buf);
-            true
-        }
-        SettingsSubView::ReviewDbPicker(picker) => {
-            render_review_db_picker(
-                text_area,
-                Some(sb_area),
-                picker,
-                ctx.theme,
-                ctx.hit_map,
-                buf,
-            );
             true
         }
         _ => false,
     }
+}
+
+fn render_active_dropdown(
+    bounds: Rect,
+    anchor_row_y: u16,
+    preferred_x: u16,
+    sub_view: &mut SettingsSubView,
+    ctx: &mut RenderCtx<'_>,
+    buf: &mut Buffer,
+) {
+    match sub_view {
+        SettingsSubView::Dropdown(dropdown) => {
+            let view = DropdownView {
+                anchor_row_y,
+                items: dropdown.items(),
+                selected: dropdown.selected(),
+                scroll_top: dropdown.scroll_top(),
+                header: None,
+                footer_lines: dropdown.footer_lines(),
+                empty_text: Some("No options available"),
+            };
+            let placement =
+                render_dropdown(bounds, preferred_x, &view, ctx.theme, ctx.hit_map, buf);
+            let _ = dropdown.sync_scroll(placement.visible_item_rows);
+        }
+        SettingsSubView::ModelPicker(picker) => {
+            let total = picker.dropdown_items().len();
+            let view = DropdownView {
+                anchor_row_y,
+                items: picker.dropdown_items(),
+                selected: (total > 0).then_some(picker.selected()),
+                scroll_top: picker.scroll_top(),
+                header: Some(DropdownHeader {
+                    prefix: picker.dropdown_header_prefix(),
+                    query: picker.filter_display(),
+                    right_hint: "Type to filter",
+                }),
+                footer_lines: picker.dropdown_footer(),
+                empty_text: Some("No matching models"),
+            };
+            let placement =
+                render_dropdown(bounds, preferred_x, &view, ctx.theme, ctx.hit_map, buf);
+            let _ = picker.sync_scroll(placement.visible_item_rows, total);
+        }
+        SettingsSubView::DestinationPicker(picker) => {
+            let total = picker.dropdown_items().len();
+            let view = DropdownView {
+                anchor_row_y,
+                items: picker.dropdown_items(),
+                selected: (total > 0).then_some(picker.selected()),
+                scroll_top: picker.scroll_top(),
+                header: None,
+                footer_lines: picker.dropdown_footer(),
+                empty_text: None,
+            };
+            let placement =
+                render_dropdown(bounds, preferred_x, &view, ctx.theme, ctx.hit_map, buf);
+            let _ = picker.sync_scroll(placement.visible_item_rows);
+        }
+        SettingsSubView::ReviewMenu(menu) => {
+            let total = menu.dropdown_items().len();
+            let view = DropdownView {
+                anchor_row_y,
+                items: menu.dropdown_items(),
+                selected: (total > 0).then_some(menu.selected()),
+                scroll_top: 0,
+                header: None,
+                footer_lines: &[],
+                empty_text: None,
+            };
+            let _ = render_dropdown(bounds, preferred_x, &view, ctx.theme, ctx.hit_map, buf);
+        }
+        SettingsSubView::ReviewDbPicker(picker) => {
+            let view = DropdownView {
+                anchor_row_y,
+                items: picker.dropdown_items(),
+                selected: picker.selected(),
+                scroll_top: picker.scroll_top(),
+                header: None,
+                footer_lines: picker.dropdown_footer(),
+                empty_text: Some("No Notion databases found"),
+            };
+            let placement =
+                render_dropdown(bounds, preferred_x, &view, ctx.theme, ctx.hit_map, buf);
+            let _ = picker.sync_scroll(placement.visible_item_rows);
+        }
+        SettingsSubView::LoadingModels { .. } => {
+            let _ = render_loading_dropdown(
+                bounds,
+                anchor_row_y,
+                preferred_x,
+                "Loading models…",
+                ctx,
+                buf,
+            );
+        }
+        SettingsSubView::LoadingDestinations => {
+            let _ = render_loading_dropdown(
+                bounds,
+                anchor_row_y,
+                preferred_x,
+                "Loading destinations…",
+                ctx,
+                buf,
+            );
+        }
+        SettingsSubView::LoadingReviewDatabases { .. } => {
+            let _ = render_loading_dropdown(
+                bounds,
+                anchor_row_y,
+                preferred_x,
+                "Loading databases…",
+                ctx,
+                buf,
+            );
+        }
+        SettingsSubView::Overview | SettingsSubView::KeyInput(_) => {}
+    }
+}
+
+fn render_overview_body(
+    text_area: Rect,
+    sb_area: Rect,
+    settings_tab: &mut SettingsTabState,
+    view: &SettingsTabView<'_>,
+    ctx: &mut RenderCtx<'_>,
+    buf: &mut Buffer,
+) -> u16 {
+    let (content_end_y, has_bottom_notice) =
+        render_bottom_notice(text_area, settings_tab, ctx.theme, buf);
+
+    let width = usize::from(text_area.width);
+    let overview = build_overview_lines(settings_tab, view.status, view.languages, ctx.theme);
+    let version_line = format_version_line(view.app_version, view.exe_path_display, width);
+    let viewport = OverviewViewport {
+        text_area,
+        sb_area,
+        content_end_y,
+        version_line,
+        has_bottom_notice,
+    };
+    render_overview_viewport(viewport, settings_tab, overview, ctx, buf)
 }
 
 fn render_key_input_subview(
@@ -358,35 +619,6 @@ fn render_key_input_subview(
     }
 }
 
-fn render_loading_subview(
-    text_area: Rect,
-    title: &str,
-    spinner_label: &str,
-    ctx: &mut RenderCtx<'_>,
-    buf: &mut Buffer,
-) {
-    let width = usize::from(text_area.width);
-    let clipped = truncate_to_width(title, width);
-    buf.set_stringn(
-        text_area.x,
-        text_area.y,
-        &clipped,
-        width,
-        ctx.theme.primary_bold(),
-    );
-    if text_area.height >= 2 {
-        render_spinner_line(
-            text_area.x.saturating_add(2),
-            text_area.y.saturating_add(1),
-            width.saturating_sub(2),
-            spinner_label,
-            ctx.theme,
-            ctx.throbber,
-            buf,
-        );
-    }
-}
-
 fn render_bottom_notice(
     text_area: Rect,
     settings_tab: &SettingsTabState,
@@ -429,99 +661,7 @@ fn row_value_style(selected: SettingsRow, row: SettingsRow, theme: Theme) -> Sty
     }
 }
 
-fn render_inline_model_overview(
-    text_area: Rect,
-    sb_area: Rect,
-    content_end_y: u16,
-    settings_tab: &mut SettingsTabState,
-    status: &SettingsStatus,
-    ctx: &mut RenderCtx<'_>,
-    buf: &mut Buffer,
-) {
-    let width = usize::from(text_area.width);
-    let theme = ctx.theme;
-    let primary_bold = theme.primary_bold();
-    let muted = theme.muted();
-    let selected = settings_tab.selected_row;
-    let row_val_style = |row: SettingsRow| row_value_style(selected, row, theme);
-
-    let expand_under_translate = matches!(
-        &settings_tab.sub_view,
-        SettingsSubView::LoadingModels {
-            purpose: ModelPurpose::Translate
-        } | SettingsSubView::ModelPicker(ModelPickerState {
-            purpose: ModelPurpose::Translate,
-            ..
-        })
-    );
-    let expand_under_reply = matches!(
-        &settings_tab.sub_view,
-        SettingsSubView::LoadingModels {
-            purpose: ModelPurpose::Reply
-        } | SettingsSubView::ModelPicker(ModelPickerState {
-            purpose: ModelPurpose::Reply,
-            ..
-        })
-    );
-
-    let mut y = text_area.y;
-    if y < content_end_y {
-        buf.set_stringn(text_area.x, y, "API", width, muted);
-        y = y.saturating_add(1);
-    }
-    if y < content_end_y {
-        let mut spans: StyledSpanLine = vec![
-            ("  Provider            ".to_string(), muted),
-            (
-                status.provider.label().to_string(),
-                row_val_style(SettingsRow::Provider),
-            ),
-        ];
-        if status.provider == Provider::Custom && !status.base_url.is_empty() {
-            spans.push((format!("   {}", status.base_url), muted));
-        }
-        render_span_line_clipped(text_area.x, y, width, &spans, buf);
-        y = y.saturating_add(1);
-    }
-    if y < content_end_y {
-        let key_spans = build_key_row_spans(status, selected, row_val_style, primary_bold, muted);
-        render_span_line_clipped(text_area.x, y, width, &key_spans, buf);
-        y = y.saturating_add(1);
-    }
-    if y < content_end_y {
-        let translate_spans =
-            build_translate_model_spans(status, settings_tab, row_val_style, muted);
-        render_span_line_clipped(text_area.x, y, width, &translate_spans, buf);
-        y = y.saturating_add(1);
-    }
-    if expand_under_translate && y < content_end_y {
-        let sub_area = Rect::new(
-            text_area.x,
-            y,
-            text_area.width,
-            content_end_y.saturating_sub(y),
-        );
-        render_inline_model_subview(sub_area, sb_area, &mut settings_tab.sub_view, ctx, buf);
-        return;
-    }
-    if y < content_end_y {
-        let reply_spans = build_reply_model_spans(status, settings_tab, row_val_style, muted);
-        render_span_line_clipped(text_area.x, y, width, &reply_spans, buf);
-        y = y.saturating_add(1);
-    }
-    if expand_under_reply && y < content_end_y {
-        let sub_area = Rect::new(
-            text_area.x,
-            y,
-            text_area.width,
-            content_end_y.saturating_sub(y),
-        );
-        render_inline_model_subview(sub_area, sb_area, &mut settings_tab.sub_view, ctx, buf);
-    }
-}
-
 fn build_overview_lines(
-    width: usize,
     settings_tab: &SettingsTabState,
     status: &SettingsStatus,
     languages: &LanguageStatus,
@@ -535,7 +675,7 @@ fn build_overview_lines(
 
     push_api_section_lines(&mut out, settings_tab, status, theme);
     out.lines.push(OverviewLine::Plain(Vec::new()));
-    push_language_section_lines(&mut out, width, settings_tab, languages, theme);
+    push_language_section_lines(&mut out, settings_tab, languages, theme);
     out.lines.push(OverviewLine::Plain(Vec::new()));
     push_notes_section_lines(&mut out, settings_tab, status, theme);
 
@@ -606,13 +746,11 @@ fn push_api_section_lines(
 
 fn push_language_section_lines(
     out: &mut OverviewLines,
-    width: usize,
     settings_tab: &SettingsTabState,
     languages: &LanguageStatus,
     theme: Theme,
 ) {
     let selected = settings_tab.selected_row;
-    let primary_bold = theme.primary_bold();
     let muted = theme.muted();
     let row_val_style = |row: SettingsRow| row_value_style(selected, row, theme);
 
@@ -624,118 +762,36 @@ fn push_language_section_lines(
         out.selected_line_idx = out.lines.len();
         out.selected_section_idx = lang_section_idx;
     }
-    let editing_caption = matches!(
-        settings_tab.sub_view,
-        SettingsSubView::LangEdit {
-            row: LangPanelRow::Caption,
-            ..
+    let caption_text = match &languages.caption {
+        CaptionLocaleState::Set(loc) => loc.label().to_string(),
+        CaptionLocaleState::Applying { to } => format!("{}…", to.label()),
+        CaptionLocaleState::NeedsRestart { to } | CaptionLocaleState::Failed { to, .. } => {
+            to.label().to_string()
         }
-    );
-    let caption_text = if let SettingsSubView::LangEdit {
-        row: LangPanelRow::Caption,
-        selected_caption,
-        ..
-    } = settings_tab.sub_view
-    {
-        selected_caption
-            .map(CaptionLocale::label)
-            .unwrap_or("-")
-            .to_string()
-    } else {
-        match &languages.caption {
-            CaptionLocaleState::Set(loc) => loc.label().to_string(),
-            CaptionLocaleState::Applying { to } => format!("{}…", to.label()),
-            CaptionLocaleState::NeedsRestart { to } | CaptionLocaleState::Failed { to, .. } => {
-                to.label().to_string()
-            }
-            CaptionLocaleState::Unknown => "-".to_string(),
-        }
+        CaptionLocaleState::Unknown => "-".to_string(),
     };
-    if editing_caption {
-        out.lines.push(OverviewLine::HitSpans(vec![
-            ("  Caption language    ".to_string(), muted, None),
-            ("← ".to_string(), muted, Some(HitTarget::Key(KeyCode::Left))),
-            (
-                caption_text,
-                primary_bold,
-                Some(HitTarget::Key(KeyCode::Right)),
-            ),
-            (
-                " →".to_string(),
-                muted,
-                Some(HitTarget::Key(KeyCode::Right)),
-            ),
-        ]));
-    } else {
-        out.lines.push(OverviewLine::SettingsRow(
-            SettingsRow::CaptionLocale,
-            vec![
-                ("  Caption language    ".to_string(), muted),
-                (caption_text, row_val_style(SettingsRow::CaptionLocale)),
-            ],
-        ));
-    }
+    out.lines.push(OverviewLine::SettingsRow(
+        SettingsRow::CaptionLocale,
+        vec![
+            ("  Caption language    ".to_string(), muted),
+            (caption_text, row_val_style(SettingsRow::CaptionLocale)),
+        ],
+    ));
 
     if selected == SettingsRow::TargetLang {
         out.selected_line_idx = out.lines.len();
         out.selected_section_idx = out.lines.len();
     }
-    let editing_target = matches!(
-        settings_tab.sub_view,
-        SettingsSubView::LangEdit {
-            row: LangPanelRow::Target,
-            ..
-        }
-    );
-    let target_label = if let SettingsSubView::LangEdit {
-        row: LangPanelRow::Target,
-        selected_target,
-        ..
-    } = settings_tab.sub_view
-    {
-        selected_target.label()
-    } else {
-        languages.target.label()
-    };
-    if editing_target {
-        out.lines.push(OverviewLine::HitSpans(vec![
-            ("  Translate to        ".to_string(), muted, None),
-            ("← ".to_string(), muted, Some(HitTarget::Key(KeyCode::Left))),
+    out.lines.push(OverviewLine::SettingsRow(
+        SettingsRow::TargetLang,
+        vec![
+            ("  Translate to        ".to_string(), muted),
             (
-                target_label.to_string(),
-                primary_bold,
-                Some(HitTarget::Key(KeyCode::Right)),
+                languages.target.label().to_string(),
+                row_val_style(SettingsRow::TargetLang),
             ),
-            (
-                " →".to_string(),
-                muted,
-                Some(HitTarget::Key(KeyCode::Right)),
-            ),
-        ]));
-    } else {
-        out.lines.push(OverviewLine::SettingsRow(
-            SettingsRow::TargetLang,
-            vec![
-                ("  Translate to        ".to_string(), muted),
-                (
-                    target_label.to_string(),
-                    row_val_style(SettingsRow::TargetLang),
-                ),
-            ],
-        ));
-    }
-
-    // Optional speech-pack note when editing caption locale with <= 1 installed packs
-    if editing_caption && languages.installed.len() <= 1 {
-        let wrap_w = width.saturating_sub(2).max(1);
-        for line in wrap_text(
-            "Other languages appear after you install their speech language pack in Windows Settings",
-            wrap_w,
-        ) {
-            out.lines
-                .push(OverviewLine::Plain(vec![(format!("  {line}"), muted)]));
-        }
-    }
+        ],
+    ));
 }
 
 fn push_notes_section_lines(
@@ -853,7 +909,7 @@ fn render_overview_viewport(
     mut overview: OverviewLines,
     ctx: &mut RenderCtx<'_>,
     buf: &mut Buffer,
-) {
+) -> u16 {
     let OverviewViewport {
         text_area,
         sb_area,
@@ -864,15 +920,13 @@ fn render_overview_viewport(
     let width = usize::from(text_area.width);
     let muted = ctx.theme.muted();
     let is_overview = matches!(settings_tab.sub_view, SettingsSubView::Overview);
+    let selected_row = settings_tab.selected_row;
 
     let avail_h = usize::from(content_end_y.saturating_sub(text_area.y));
     if avail_h == 0 {
-        return;
+        return text_area.y;
     }
 
-    // When everything fits comfortably (e.g. 80x24), place blank spacer + version line below Notes.
-    // On tight viewports (e.g. 80x16, 52x16), pin the version line on the bottom row (when no
-    // bottom alert is active) and scroll the settings rows above it so the selected row is visible.
     let viewport_h = if overview.lines.len().saturating_add(2) <= avail_h {
         overview.lines.push(OverviewLine::Plain(Vec::new()));
         overview
@@ -904,6 +958,7 @@ fn render_overview_viewport(
     scroll_top = scroll_top.min(max_scroll);
     settings_tab.overview_scroll_top = scroll_top;
 
+    let mut anchor_row_y = text_area.y;
     for (row_offset, line) in overview
         .lines
         .iter()
@@ -919,6 +974,9 @@ fn render_overview_viewport(
                 }
             }
             OverviewLine::SettingsRow(row, spans) => {
+                if *row == selected_row {
+                    anchor_row_y = y;
+                }
                 if !spans.is_empty() {
                     render_span_line_clipped(text_area.x, y, width, spans, buf);
                 }
@@ -926,18 +984,6 @@ fn render_overview_viewport(
                     ctx.hit_map.push(
                         Rect::new(text_area.x, y, text_area.width, 1),
                         HitTarget::SettingsRow(row.index()),
-                    );
-                }
-            }
-            OverviewLine::HitSpans(spans) => {
-                if !spans.is_empty() {
-                    render_span_line_clipped_with_hits(
-                        text_area.x,
-                        y,
-                        width,
-                        spans,
-                        ctx.hit_map,
-                        buf,
                     );
                 }
             }
@@ -961,6 +1007,8 @@ fn render_overview_viewport(
             &mut sb_state,
         );
     }
+
+    anchor_row_y
 }
 
 fn build_key_row_spans(

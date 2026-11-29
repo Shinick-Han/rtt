@@ -12,7 +12,7 @@ use crate::chrome::render_tui;
 use crate::current_renderer::BoldCurrentRenderer;
 use crate::onboarding::{render_onboarding, OnboardingAction, OnboardingState};
 use crate::state::{TuiAction, TuiState};
-use crate::wrap::display_width;
+use crate::wrap::{display_width, middle_truncate_path, truncate_to_width};
 
 /// Default delay between the first and second click in [`double_click`] helpers (well within 400ms).
 const DOUBLE_CLICK_STEP: Duration = Duration::from_millis(50);
@@ -234,21 +234,54 @@ pub fn normalize_capture_version_for(text: &str, version: &str) -> String {
             }
             let replaced = line.replace(&needle, PLACEHOLDER);
             let count = line.matches(&needle).count();
-            if let Some(before_border) = replaced.strip_suffix('│') {
-                if placeholder_w > needle_w {
-                    let shrink = (placeholder_w - needle_w) * count;
-                    let trailing_spaces = before_border
-                        .bytes()
-                        .rev()
-                        .take_while(|&b| b == b' ')
-                        .count();
-                    let trim = shrink.min(trailing_spaces);
-                    let kept = &before_border[..before_border.len() - trim];
-                    return format!("{kept}│");
-                }
-                if needle_w > placeholder_w {
-                    let grow = (needle_w - placeholder_w) * count;
-                    return format!("{before_border}{}│", " ".repeat(grow));
+            if let Some(pos) = replaced.find(PLACEHOLDER) {
+                let after_placeholder = pos + PLACEHOLDER.len();
+                if let Some(rel_border) = replaced[after_placeholder..].find(['│', '╭', '╰'])
+                {
+                    let border_idx = after_placeholder + rel_border;
+                    let before_border = &replaced[..border_idx];
+                    let from_border = &replaced[border_idx..];
+                    if placeholder_w > needle_w {
+                        let shrink = (placeholder_w - needle_w) * count;
+                        let orig_before_w = display_width(before_border).saturating_sub(shrink);
+                        let trailing_spaces = before_border
+                            .bytes()
+                            .rev()
+                            .take_while(|&b| b == b' ')
+                            .count();
+                        let min_margin = usize::from(trailing_spaces > 0);
+                        if trailing_spaces >= shrink + min_margin {
+                            let kept = &before_border[..before_border.len() - shrink];
+                            return format!("{kept}{from_border}");
+                        }
+                        if min_margin > 0 {
+                            if let Some(after_sep) =
+                                before_border[after_placeholder..].strip_prefix(" · ")
+                            {
+                                let prefix_end = after_placeholder + " · ".len();
+                                let prefix = &before_border[..prefix_end];
+                                let prefix_w = display_width(prefix);
+                                let path_budget = orig_before_w
+                                    .saturating_sub(prefix_w)
+                                    .saturating_sub(min_margin);
+                                let clipped =
+                                    middle_truncate_path(after_sep.trim_end(), path_budget);
+                                let used_w = prefix_w + display_width(&clipped);
+                                let pad = orig_before_w.saturating_sub(used_w);
+                                return format!(
+                                    "{prefix}{clipped}{}{from_border}",
+                                    " ".repeat(pad)
+                                );
+                            }
+                        }
+                        let kept = truncate_to_width(before_border, orig_before_w);
+                        let pad = orig_before_w.saturating_sub(display_width(&kept));
+                        return format!("{kept}{}{from_border}", " ".repeat(pad));
+                    }
+                    if needle_w > placeholder_w {
+                        let grow = (needle_w - placeholder_w) * count;
+                        return format!("{before_border}{}{from_border}", " ".repeat(grow));
+                    }
                 }
             }
             replaced
@@ -286,5 +319,12 @@ mod tests {
             normalize_capture_version_for(narrow_52, "0.7.0"),
             expected_52
         );
+
+        let popup_52 = r"│ │ rtt 0.10.0 · C:\Users\demo\Tools\rtt\rtt.exe │ │";
+        assert_eq!(display_width(popup_52), 52);
+        let norm_popup_52 = normalize_capture_version_for(popup_52, "0.10.0");
+        assert_eq!(display_width(&norm_popup_52), 52);
+        assert!(norm_popup_52.contains("rtt <version> · "));
+        assert!(norm_popup_52.ends_with(" │ │"));
     }
 }

@@ -16,17 +16,18 @@ use crate::hit::HitTarget;
 use crate::keymap::{self, HintItem, KeyContext, KeyMatch, ModMatch};
 use crate::screens::settings::{
     DestinationPickerState, KeyInputState, ModelPickerState, ReviewDbPickerState, ReviewMenuState,
-    SettingsRow, SettingsSubView, KEY_REMOVE_CONFIRM_TEXT, REVIEW_DB_INVALID_REASON,
+    SettingsDropdownState, SettingsRow, SettingsSubView, KEY_REMOVE_CONFIRM_TEXT,
+    REVIEW_DB_INVALID_REASON,
 };
 use crate::state::tests::{buffer_to_text, press, render_to_buffer};
-use crate::state::{ActiveTab, AlertLine, LangPanelRow, TuiAction, TuiState};
+use crate::state::{AlertLine, TuiAction, TuiState};
 use crate::theme::Theme;
 use crate::wrap::display_width;
 
 fn make_settings_state() -> TuiState {
     let mut st = TuiState::new(UtcOffset::UTC);
     st.set_theme(Theme::Dark);
-    st.set_active_tab(ActiveTab::Settings);
+    st.open_settings();
     st.set_exe_path_display(r"C:\Users\demo\bin\rtt.exe".to_string());
     st.set_settings_status(SettingsStatus {
         provider: Provider::OpenAi,
@@ -93,19 +94,23 @@ fn find_row_containing(buf: &ratatui::buffer::Buffer, needle: &str) -> Option<u1
 fn settings_overview_bottom_hints_pin_all_width_tiers_and_hits() {
     let mut st = make_settings_state();
 
-    // Wide (80x24): full hint candidate
+    // Wide (80x24): full hint candidate on popup bottom border (popup y=2..21 -> bottom y=20)
     let buf_wide = render_to_buffer(&mut st, 80, 24);
-    let border_y = 22u16;
+    let border_y = find_row_containing(
+        &buf_wide,
+        "↑↓ Move · Enter Change · Del Delete key · Esc Close ─╯",
+    )
+    .expect("wide popup bottom border hints");
     let wide_line = row_text(&buf_wide, border_y);
     assert!(
-        wide_line.contains(" ↑↓ Move · Enter Change · Del Delete key · Tab Next tab ─╯"),
+        wide_line.contains(" ↑↓ Move · Enter Change · Del Delete key · Esc Close ─╯"),
         "unexpected wide settings border hints: {wide_line}"
     );
     let hit_up = find_substr_x(&buf_wide, border_y, "↑").expect("up hint");
     let hit_down = find_substr_x(&buf_wide, border_y, "↓").expect("down hint");
     let hit_enter = find_substr_x(&buf_wide, border_y, "Enter").expect("enter hint");
     let hit_del = find_substr_x(&buf_wide, border_y, "Del").expect("del hint");
-    let hit_tab = find_substr_x(&buf_wide, border_y, "Tab").expect("tab hint");
+    let hit_esc = find_substr_x(&buf_wide, border_y, "Esc").expect("esc hint");
     assert_eq!(
         st.hit_map().hit(hit_up, border_y),
         Some(HitTarget::Key(KeyCode::Up))
@@ -123,36 +128,38 @@ fn settings_overview_bottom_hints_pin_all_width_tiers_and_hits() {
         Some(HitTarget::Key(KeyCode::Delete))
     );
     assert_eq!(
-        st.hit_map().hit(hit_tab, border_y),
-        Some(HitTarget::Key(KeyCode::Tab))
+        st.hit_map().hit(hit_esc, border_y),
+        Some(HitTarget::Key(KeyCode::Esc))
     );
 
-    // Medium (52x16): drops Del Delete key
+    // Medium (52x16): popup width 48 drops Del Delete key
     let buf_med = render_to_buffer(&mut st, 52, 16);
-    let med_y = 14u16;
+    let med_y = find_row_containing(&buf_med, "↑↓ Move · Enter Change · Esc Close ─╯")
+        .expect("medium popup bottom border hints");
     let med_line = row_text(&buf_med, med_y);
     assert!(
-        med_line.contains(" ↑↓ Move · Enter Change · Tab Next tab ─╯"),
+        med_line.contains(" ↑↓ Move · Enter Change · Esc Close ─╯"),
         "unexpected medium settings border hints: {med_line}"
     );
 
-    // Narrow (40x12): drops labels to "Enter · Tab"
+    // Narrow (40x12): popup width 36 drops labels to "Enter · Esc"
     let buf_narrow = render_to_buffer(&mut st, 40, 12);
-    let narrow_y = 10u16;
+    let narrow_y = find_row_containing(&buf_narrow, " Enter · Esc ─╯")
+        .expect("narrow popup bottom border hints");
     let narrow_line = row_text(&buf_narrow, narrow_y);
     assert!(
-        narrow_line.contains(" Enter · Tab ─╯"),
+        narrow_line.contains(" Enter · Esc ─╯"),
         "unexpected narrow settings border hints: {narrow_line}"
     );
     let n_enter = find_substr_x(&buf_narrow, narrow_y, "Enter").expect("narrow enter");
-    let n_tab = find_substr_x(&buf_narrow, narrow_y, "Tab").expect("narrow tab");
+    let n_esc = find_substr_x(&buf_narrow, narrow_y, "Esc").expect("narrow esc");
     assert_eq!(
         st.hit_map().hit(n_enter, narrow_y),
         Some(HitTarget::Key(KeyCode::Enter))
     );
     assert_eq!(
-        st.hit_map().hit(n_tab, narrow_y),
-        Some(HitTarget::Key(KeyCode::Tab))
+        st.hit_map().hit(n_esc, narrow_y),
+        Some(HitTarget::Key(KeyCode::Esc))
     );
 }
 
@@ -162,11 +169,10 @@ fn settings_key_input_subview_pins_in_pane_hints_and_hits() {
     st.settings_tab_mut().sub_view = SettingsSubView::KeyInput(KeyInputState::new());
 
     let buf = render_to_buffer(&mut st, 80, 24);
-    let border_line = row_text(&buf, 22);
-    assert_eq!(
-        border_line,
-        format!("╰{}╯", "─".repeat(78)),
-        "subview must leave bottom border empty"
+    let popup_bottom_line = row_text(&buf, 20);
+    assert!(
+        popup_bottom_line.contains(&format!("╰{}╯", "─".repeat(74))),
+        "KeyInput must leave popup bottom border empty: {popup_bottom_line}"
     );
 
     let hint_y = find_row_containing(&buf, "Enter OK").expect("in-pane key input hint row");
@@ -247,7 +253,6 @@ fn settings_model_picker_subview_pins_inline_and_notes_hints_and_hits() {
         Some("gpt-4.1-mini"),
     ));
     let buf = render_to_buffer(&mut st, 80, 24);
-    assert_eq!(row_text(&buf, 22), format!("╰{}╯", "─".repeat(78)));
     let text = buffer_to_text(&buf);
     assert!(text.contains("Translation model  _"));
     assert!(text.contains("Type to filter"));
@@ -280,7 +285,7 @@ fn settings_model_picker_subview_pins_inline_and_notes_hints_and_hits() {
         Some(HitTarget::Key(KeyCode::Esc))
     );
 
-    // 2. Full-pane Notes model picker
+    // 2. Notes model dropdown
     let mut st_notes = make_settings_state();
     st_notes.settings_tab_mut().selected_row = SettingsRow::NotesModel;
     st_notes.settings_tab_mut().sub_view = SettingsSubView::ModelPicker(ModelPickerState::new(
@@ -316,7 +321,6 @@ fn settings_destination_picker_subview_pins_buffer_hints_and_hits() {
     st.settings_tab_mut().sub_view = SettingsSubView::DestinationPicker(picker);
 
     let buf = render_to_buffer(&mut st, 80, 24);
-    assert_eq!(row_text(&buf, 22), format!("╰{}╯", "─".repeat(78)));
     let text = buffer_to_text(&buf);
     assert!(text.contains("Export to"));
     assert!(text.contains("Obsidian · Work/Meetings"));
@@ -363,7 +367,6 @@ fn settings_review_menu_subview_pins_buffer_hints_and_hits() {
     st.settings_tab_mut().sub_view = SettingsSubView::ReviewMenu(menu);
 
     let buf = render_to_buffer(&mut st, 80, 24);
-    assert_eq!(row_text(&buf, 22), format!("╰{}╯", "─".repeat(78)));
     let text = buffer_to_text(&buf);
     assert!(text.contains("Review"));
     assert!(text.contains("Check now"));
@@ -422,9 +425,8 @@ fn settings_review_db_picker_subview_pins_buffer_hints_and_hits() {
     st.settings_tab_mut().sub_view = SettingsSubView::ReviewDbPicker(picker);
 
     let buf = render_to_buffer(&mut st, 80, 24);
-    assert_eq!(row_text(&buf, 22), format!("╰{}╯", "─".repeat(78)));
     let text = buffer_to_text(&buf);
-    assert!(text.contains("Review database"));
+    assert!(text.contains("Review"));
     assert!(text.contains("Tasks"));
     assert!(text.contains("Meeting Reviews"));
     assert!(text.contains(REVIEW_DB_INVALID_REASON));
@@ -467,30 +469,21 @@ fn settings_lang_edit_subview_pins_inline_arrows_and_empty_border() {
         target: Lang::Ko,
     });
     st.settings_tab_mut().selected_row = SettingsRow::CaptionLocale;
-    st.settings_tab_mut().sub_view = SettingsSubView::LangEdit {
-        row: LangPanelRow::Caption,
-        selected_caption: Some(CaptionLocale::EnUs),
-        original_caption: Some(CaptionLocale::EnUs),
-        selected_target: Lang::Ko,
-        original_target: Lang::Ko,
-    };
+    let languages = st.language_status().clone();
+    st.settings_tab_mut().sub_view = SettingsSubView::Dropdown(
+        SettingsDropdownState::caption_locale(&languages, Some(CaptionLocale::EnUs)),
+    );
 
     let buf = render_to_buffer(&mut st, 80, 24);
-    assert_eq!(row_text(&buf, 22), format!("╰{}╯", "─".repeat(78)));
     let text = buffer_to_text(&buf);
-    assert!(text.contains("← English (US) →"));
-    assert!(text.contains("Other languages appear after you install their speech language pack"));
+    assert!(text.contains("English (US)"));
+    assert!(text.contains("Other languages appear after you install"));
 
-    let cap_y = find_row_containing(&buf, "← English (US) →").expect("caption lang edit row");
-    let x_left = find_substr_x(&buf, cap_y, "←").expect("left arrow");
-    let x_right = find_substr_x(&buf, cap_y, "→").expect("right arrow");
+    let hint_y = find_row_containing(&buf, "Enter OK").expect("dropdown hint row");
+    let x_esc = find_substr_x(&buf, hint_y, "Esc").expect("Esc");
     assert_eq!(
-        st.hit_map().hit(x_left, cap_y),
-        Some(HitTarget::Key(KeyCode::Left))
-    );
-    assert_eq!(
-        st.hit_map().hit(x_right, cap_y),
-        Some(HitTarget::Key(KeyCode::Right))
+        st.hit_map().hit(x_esc, hint_y),
+        Some(HitTarget::Key(KeyCode::Esc))
     );
 }
 
@@ -539,14 +532,13 @@ fn settings_loading_subviews_pin_spinner_and_esc_cancel() {
         st.settings_tab_mut().sub_view = sub_view;
 
         let buf = render_to_buffer(&mut st, 80, 24);
-        assert_eq!(row_text(&buf, 22), format!("╰{}╯", "─".repeat(78)));
         let text = buffer_to_text(&buf);
         assert!(
             text.contains(expected_text),
             "expected '{expected_text}' in loading subview:\n{text}"
         );
 
-        // Esc cancels with SettingsCommand::Cancel even with Ctrl modifier.
+        // Esc cancels with SettingsCommand::Cancel.
         let (changed, action) = st.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
         assert!(changed);
         assert_eq!(action, TuiAction::Settings(SettingsCommand::Cancel));
@@ -592,7 +584,7 @@ fn settings_keymap_invariants_i1_i2_i3() {
         KeyContext::SettingsDestinationPicker,
         KeyContext::SettingsReviewMenu,
         KeyContext::SettingsReviewDbPicker,
-        KeyContext::SettingsLangEdit,
+        KeyContext::SettingsDropdown,
     ];
 
     let sample_key_event = |km: KeyMatch| -> KeyEvent {
@@ -636,11 +628,7 @@ fn settings_keymap_invariants_i1_i2_i3() {
                         if binding.clickable {
                             let km = binding.keys[0];
                             let ev = sample_key_event(km);
-                            let resolved = keymap::lookup(ctx, &ev).or_else(|| {
-                                (ctx == KeyContext::SettingsOverview)
-                                    .then(|| keymap::lookup(KeyContext::Global, &ev))
-                                    .flatten()
-                            });
+                            let resolved = keymap::lookup(ctx, &ev);
                             assert_eq!(
                                 resolved.map(|b| b.id),
                                 Some(binding.id),

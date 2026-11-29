@@ -1104,8 +1104,8 @@ fn w1_save_panel_keys_mouse_inflight_guard_and_outcome_alerts() {
 
 #[test]
 fn w1_save_action_rebinding_conflicts_korean_alias_and_keys_report() {
-    assert_eq!(RebindableAction::COUNT, 11);
-    assert_eq!(RebindableAction::ALL.len(), 11);
+    assert_eq!(RebindableAction::COUNT, 12);
+    assert_eq!(RebindableAction::ALL.len(), 12);
     assert_eq!(RebindableAction::Save.name(), "save");
     assert_eq!(RebindableAction::Save.default_key(), "Ctrl+S");
     assert_eq!(

@@ -592,31 +592,21 @@ fn t4_settings_tab_navigation_enter_delete_twice_envvar_and_language_commands() 
     let mut backend = FakeSettingsBackend::with_stored_key().with_probe_latency_ms(800);
     st.set_settings_status(backend.status());
 
-    // 1. Tab order: Live · Sessions · Settings (without Player),
-    //    Live · Sessions · Playback · Settings (with Player) (liveui-plan L-1).
-    assert_eq!(
-        st.visible_tabs(),
-        &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Settings]
-    );
+    // 1. Tab order: Live · Sessions (without Player), Live · Sessions · Playback (with Player).
+    assert_eq!(st.visible_tabs(), &[ActiveTab::Live, ActiveTab::Sessions]);
     st.set_player_open(true);
     assert_eq!(
         st.visible_tabs(),
-        &[
-            ActiveTab::Live,
-            ActiveTab::Sessions,
-            ActiveTab::Player,
-            ActiveTab::Settings,
-        ]
+        &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Player]
     );
     st.set_player_open(false);
 
-    // Switch to Settings tab via Tab twice: Live -> Sessions -> Settings.
-    let _ = st.handle_key(press(KeyCode::Tab), t0);
-    let _ = st.handle_key(press(KeyCode::Tab), t0);
-    assert_eq!(st.active_tab(), ActiveTab::Settings);
+    // Open Settings popup via F1.
+    let _ = st.handle_key(press(KeyCode::F(1)), t0);
+    assert!(st.is_settings_open());
 
-    // Render overview and verify exact U-4 copy, version/path, bold selected row, and zero backgrounds.
-    let buf_overview = render_tui_buffer(&mut st, 80, 18);
+    // Render overview popup and verify U-4 copy, version/path, bold selected row, and zero backgrounds.
+    let buf_overview = render_tui_buffer(&mut st, 80, 24);
     assert_no_background_colors(&buf_overview);
     let provider_row = (0..buf_overview.area.height)
         .find(|&y| find_substr_x(&buf_overview, y, "OpenAI").is_some())
@@ -626,7 +616,8 @@ fn t4_settings_tab_navigation_enter_delete_twice_envvar_and_language_commands() 
         .modifier
         .contains(Modifier::BOLD));
     let txt_overview = buffer_to_text(&buf_overview);
-    assert!(txt_overview.contains("Live · Sessions · Settings"));
+    assert!(txt_overview.contains("Live · Sessions "));
+    assert!(txt_overview.contains(" Settings ─╮"));
     assert!(txt_overview.contains("API"));
     assert!(txt_overview.contains("Provider"));
     assert!(txt_overview.contains("OpenAI"));
@@ -644,7 +635,7 @@ fn t4_settings_tab_navigation_enter_delete_twice_envvar_and_language_commands() 
         r"rtt {} · C:\Users\user\Tools\rtt\rtt.exe",
         rtt_runtime::APP_VERSION
     )));
-    assert!(txt_overview.contains("↑↓ Move · Enter Change · Del Delete key · Tab Next tab"));
+    assert!(txt_overview.contains("↑↓ Move · Enter Change · Del Delete key · Esc Close"));
 
     // 2. Move down to Key row, test two-step Delete confirmation.
     let _ = st.handle_key(press(KeyCode::Down), t0);
@@ -717,7 +708,7 @@ fn t4_settings_tab_navigation_enter_delete_twice_envvar_and_language_commands() 
     assert_eq!(st.settings_tab().selected_row, SettingsRow::CaptionLocale);
     let (_, cap_enter) = st.handle_key(press(KeyCode::Enter), t1);
     assert_eq!(cap_enter, TuiAction::None);
-    let _ = st.handle_key(press(KeyCode::Right), t1); // EnUs -> KoKr
+    let _ = st.handle_key(press(KeyCode::Down), t1); // EnUs -> KoKr in dropdown
     let (_, cap_apply) = st.handle_key(press(KeyCode::Enter), t1);
     assert_eq!(
         cap_apply,
@@ -737,11 +728,16 @@ fn t4_settings_tab_navigation_enter_delete_twice_envvar_and_language_commands() 
         TuiAction::Session(SessionCommand::SetTarget(Lang::En))
     );
 
-    // 5. Enter on Provider row opens U-2 KeyInput sub-view; Esc closes it cleanly.
+    // 5. Enter on Provider opens Provider dropdown; confirming a provider opens U-2 KeyInput; Esc closes.
     for _ in 0..5 {
         let _ = st.handle_key(press(KeyCode::Up), t1);
     }
     assert_eq!(st.settings_tab().selected_row, SettingsRow::Provider);
+    let _ = st.handle_key(press(KeyCode::Enter), t1);
+    assert!(matches!(
+        st.settings_tab().sub_view,
+        SettingsSubView::Dropdown(_)
+    ));
     let _ = st.handle_key(press(KeyCode::Enter), t1);
     assert!(matches!(
         st.settings_tab().sub_view,
@@ -943,38 +939,45 @@ fn t7_ctrl_c_quits_and_other_shortcuts_are_ignored_in_onboarding_and_settings() 
     assert_eq!(q4, OnboardingAction::Quit);
     assert_eq!(ob_model.outcome(), Some(&FirstRunOutcome::Quit));
 
-    // 5. Settings tab overview: F2/F3/F4/F9/F10/q ignored; Ctrl+C is copy-only (does not quit, keep-plan 3.5).
+    // 5. Settings popup overview: F2/F3/F4/F9/F10/Tab ignored; `q` quits (`setpop-plan` 3.1);
+    //    Ctrl+C is copy-only (does not quit, keep-plan 3.5).
     let mut st = TuiState::new(UtcOffset::UTC);
-    st.set_active_tab(ActiveTab::Settings);
+    st.open_settings();
     for k in [
         press(KeyCode::F(2)),
         press(KeyCode::F(3)),
         press(KeyCode::F(4)),
         press(KeyCode::F(9)),
         press(KeyCode::F(10)),
-        press(KeyCode::Char('q')),
+        press(KeyCode::Tab),
     ] {
         assert_eq!(st.handle_key(k, t0), (false, TuiAction::None));
     }
     assert_eq!(st.handle_key(ctrl('c'), t0), (false, TuiAction::None));
-    // Switching back to Live via Tab restores `q` -> Quit as before.
+    assert_eq!(
+        st.handle_key(press(KeyCode::Char('q')), t0),
+        (false, TuiAction::Command(UiCommand::Quit))
+    );
+    // Closing popup with Esc returns to Live where `q` -> Quit as before.
     let mut st_live = TuiState::new(UtcOffset::UTC);
-    st_live.set_active_tab(ActiveTab::Settings);
-    let _ = st_live.handle_key(press(KeyCode::Tab), t0);
+    st_live.open_settings();
+    let _ = st_live.handle_key(press(KeyCode::Esc), t0);
+    assert!(!st_live.is_settings_open());
     assert_eq!(st_live.active_tab(), ActiveTab::Live);
     assert_eq!(
         st_live.handle_key(press(KeyCode::Char('q')), t0),
         (false, TuiAction::Command(UiCommand::Quit))
     );
 
-    // 6. Settings tab KeyInput sub-view: Tab/F2/q do not switch tabs or quit, Ctrl+C quits.
+    // 6. Settings popup KeyInput sub-view: Tab/F2/q do not switch tabs or quit, Ctrl+C quits.
+    st.settings_tab_mut().selected_row = SettingsRow::Key;
     let _ = st.handle_key(press(KeyCode::Enter), t0);
     assert!(matches!(
         st.settings_tab().sub_view,
         SettingsSubView::KeyInput(_)
     ));
     let _ = st.handle_key(press(KeyCode::Tab), t0);
-    assert_eq!(st.active_tab(), ActiveTab::Settings);
+    assert!(st.is_settings_open());
     assert_eq!(
         st.handle_key(press(KeyCode::F(2)), t0),
         (false, TuiAction::None)
@@ -1039,9 +1042,9 @@ fn onboard_captures_all_report_renders_without_panicking() {
     let r_model = buffer_to_text(&render_onboarding_buffer(&mut s_model, 80, 14));
     assert!(r_model.contains("gpt-5.4-mini"));
 
-    // 5. Settings tab (U-4)
+    // 5. Settings popup (U-4 / setpop)
     let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Plain);
-    st.set_active_tab(ActiveTab::Settings);
+    st.open_settings();
     st.set_exe_path_display(r"C:\Users\user\Tools\rtt\rtt.exe");
     st.set_language_status(LanguageStatus {
         caption: CaptionLocaleState::Set(CaptionLocale::EnUs),

@@ -46,8 +46,18 @@ pub enum HitTarget {
     },
     /// Row index inside the Settings overview list.
     SettingsRow(usize),
-    /// Row index inside a model or export destination picker (or onboarding model picker).
+    /// Row index inside a model, export destination, review, or settings dropdown picker.
     PickerRow(usize),
+    /// Top-border `Settings` trigger text opening the Settings popup (`setpop-plan` 3.1).
+    SettingsButton,
+    /// Non-interactive interior/border area of the Settings popup (`setpop-plan` 3.1).
+    SettingsPopup,
+    /// Full-screen backdrop behind the Settings popup; clicking closes the popup (`setpop-plan` 3.1).
+    SettingsBackdrop,
+    /// Non-interactive border/header/note area of an open Settings dropdown (`setpop-plan` 3.3).
+    SettingsDropdownFrame,
+    /// Area outside an open Settings dropdown; clicking closes only the dropdown (`setpop-plan` 3.3).
+    SettingsDropdownBackdrop,
     /// Draggable pane border splitter in the Live tab (`say-plan` 3.5).
     Splitter(Splitter),
     /// Live Say pane area (input line, empty list, or divider; focus on click, scroll on wheel).

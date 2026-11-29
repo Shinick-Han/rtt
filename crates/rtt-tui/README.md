@@ -45,7 +45,8 @@ cargo run -p rtt-tui --release --example tui-demo -- --exit-after-ms 60000
 
 | Key | Action |
 |---|---|
-| `Tab` | Switch tabs (`Live`, `Sessions`, `Playback`, `Settings`) |
+| `Tab` | Switch tabs (`Live`, `Sessions`, `Playback`) |
+| `F1` | Open or close the `Settings` popup |
 | `Enter`, `Space`, `r`, `R` | Request reply suggestions for recent captions (ignored while generating) |
 | Global hotkey (`config.hotkey`, default `ctrl+alt+r`) | Same as above; shows `Hotkey registration failed` if registration fails |
 | `1`, `2`, `3` | Copy the selected reply to the clipboard and briefly show `Copied` |
@@ -66,7 +67,7 @@ Mouse capture is enabled by default for clicks, scroll wheel, border resizing, a
 
 ## UI notes
 
-- **Renderer**: `ratatui` alternate screen with `Live`, `Sessions`, `Playback`, and `Settings` tabs.
+- **Renderer**: `ratatui` alternate screen with `Live`, `Sessions`, and `Playback` tabs plus a centered `Settings` popup (`F1`) with dropdown pickers.
 - **Visual hierarchy**: role-based gray-scale theme (`primary`, `body`, `muted`, `rule`, `danger`, `recording`, `selected`), horizontal divider (`─`) above replies, and 1-column left/right margins (right column reserved for the scrollbar).
 - **Reply generation indicator**: displays a 1-cell Braille spinner (`Suggesting… · q Quit`) in the bottom key-hint row at ~100ms cadence only while generating; no periodic redraw when idle.
 - **History scrollbar**: reserves the rightmost column (`wrap_width = width - 2`) to prevent re-wrapping on scroll; displays a vertical thumb (`│`) only when scrolled up with overflowing history.

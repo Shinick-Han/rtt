@@ -14,11 +14,12 @@ use crate::chrome::ctx::RenderCtx;
 use crate::chrome::SCROLLBAR_THUMB_SYMBOL;
 use crate::hit::{HitMap, HitTarget};
 use crate::keymap::{self, Action, KeyContext};
+use crate::screens::settings::dropdown::DropdownItem;
 use crate::screens::settings::keys::SettingsAction;
 use crate::screens::settings::render::{
     render_settings_subview_hints, render_spinner_line, StyledSpanLine,
 };
-use crate::screens::settings::{SettingsSubView, SAME_AS_TRANSLATION_LABEL};
+use crate::screens::settings::SAME_AS_TRANSLATION_LABEL;
 use crate::theme::Theme;
 use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width};
 
@@ -53,6 +54,9 @@ pub struct ModelPickerState {
     chat: Vec<ModelInfo>,
     speech_count: usize,
     filter: String,
+    filter_display: String,
+    dropdown_items: Vec<DropdownItem>,
+    dropdown_footer: Vec<(String, bool)>,
     selected: usize,
     scroll_top: usize,
     viewport_height: usize,
@@ -87,13 +91,16 @@ impl ModelPickerState {
                 .or_else(|| chat.iter().position(|m| m.suggested))
                 .unwrap_or(0)
         };
-        Self {
+        let mut picker = Self {
             purpose,
             probe_both_then_apply,
             include_same_as_translation,
             chat,
             speech_count,
             filter: String::new(),
+            filter_display: "_".to_string(),
+            dropdown_items: Vec::new(),
+            dropdown_footer: Vec::new(),
             selected,
             scroll_top: 0,
             viewport_height: 0,
@@ -101,7 +108,107 @@ impl ModelPickerState {
             last_probed: None,
             applying: false,
             error: None,
+        };
+        picker.rebuild_dropdown_cache();
+        picker
+    }
+
+    /// Rebuilds cached dropdown items and footer lines whenever filter, probing, or error changes.
+    fn rebuild_dropdown_cache(&mut self) {
+        self.filter_display = format!("{}_", self.filter);
+        self.dropdown_items.clear();
+        if self.has_same_as_translation_row() {
+            self.dropdown_items
+                .push(DropdownItem::enabled(SAME_AS_TRANSLATION_LABEL));
         }
+        let needle = self.filter.to_ascii_lowercase();
+        for m in &self.chat {
+            if !needle.is_empty() && !m.id.to_ascii_lowercase().contains(&needle) {
+                continue;
+            }
+            let is_probing = self
+                .probing
+                .as_ref()
+                .is_some_and(|(_, id)| id.as_str() == m.id.as_str());
+            let detail = if is_probing {
+                "Testing…".to_string()
+            } else {
+                let mut parts: Vec<String> = Vec::new();
+                if m.suggested {
+                    parts.push("Default".to_string());
+                }
+                if let Some(p) = m.price {
+                    parts.push(format_model_price(&p));
+                }
+                if let Some((ref probed_id, ms)) = self.last_probed {
+                    if probed_id == &m.id {
+                        parts.push(format_probe_seconds(ms));
+                    }
+                }
+                parts.join("   ")
+            };
+            self.dropdown_items
+                .push(DropdownItem::with_detail(m.id.clone(), detail, true));
+        }
+
+        self.dropdown_footer.clear();
+        if let Some(ref err) = self.error {
+            self.dropdown_footer.push((err.clone(), true));
+        }
+        let chat_n = self.chat.len();
+        let chat_word = if chat_n == 1 {
+            "chat model"
+        } else {
+            "chat models"
+        };
+        let summary = if self.speech_count > 0 {
+            let speech_word = if self.speech_count == 1 {
+                "speech-to-text model"
+            } else {
+                "speech-to-text models"
+            };
+            format!(
+                "{chat_n} {chat_word} · {} {speech_word} (for future use)",
+                self.speech_count
+            )
+        } else {
+            format!("{chat_n} {chat_word}")
+        };
+        self.dropdown_footer.push((summary, false));
+    }
+
+    /// Returns the pre-built dropdown items (zero per-frame allocations).
+    #[must_use]
+    pub(crate) fn dropdown_items(&self) -> &[DropdownItem] {
+        &self.dropdown_items
+    }
+
+    /// Returns the pre-built dropdown footer lines `(text, is_error)`.
+    #[must_use]
+    pub(crate) fn dropdown_footer(&self) -> &[(String, bool)] {
+        &self.dropdown_footer
+    }
+
+    /// Returns the cached `"<filter>_"` header query text.
+    #[must_use]
+    pub(crate) fn filter_display(&self) -> &str {
+        &self.filter_display
+    }
+
+    /// Returns the header prefix for dropdown mode (`"<purpose>  "`).
+    #[must_use]
+    pub(crate) const fn dropdown_header_prefix(&self) -> &'static str {
+        match self.purpose {
+            ModelPurpose::Translate => "Translation model  ",
+            ModelPurpose::Reply => "Reply model  ",
+            ModelPurpose::Notes => "Notes model  ",
+        }
+    }
+
+    /// Returns the current vertical scroll offset.
+    #[must_use]
+    pub(crate) fn scroll_top(&self) -> usize {
+        self.scroll_top
     }
 
     /// Returns the model purpose (`Translate` or `Reply`).
@@ -138,6 +245,12 @@ impl ModelPickerState {
         self.selected
     }
 
+    fn clear_error(&mut self) {
+        if self.error.take().is_some() {
+            self.rebuild_dropdown_cache();
+        }
+    }
+
     /// Selects filtered row `index` when not busy and within bounds (`liveui-plan` 4.1).
     ///
     /// Returns `true` when the highlighted row changed.
@@ -146,7 +259,7 @@ impl ModelPickerState {
             return false;
         }
         self.selected = index;
-        self.error = None;
+        self.clear_error();
         true
     }
 
@@ -276,6 +389,7 @@ impl ModelPickerState {
         self.selected = 0;
         self.scroll_top = 0;
         self.error = None;
+        self.rebuild_dropdown_cache();
         true
     }
 
@@ -308,6 +422,7 @@ impl ModelPickerState {
             self.selected = 0;
             self.scroll_top = 0;
             self.error = None;
+            self.rebuild_dropdown_cache();
             return (true, ModelPickerAction::None);
         }
 
@@ -319,7 +434,7 @@ impl ModelPickerState {
                     return (false, ModelPickerAction::None);
                 }
                 self.selected -= 1;
-                self.error = None;
+                self.clear_error();
                 (true, ModelPickerAction::None)
             }
             SettingsAction::MoveDown => {
@@ -327,7 +442,7 @@ impl ModelPickerState {
                     return (false, ModelPickerAction::None);
                 }
                 self.selected += 1;
-                self.error = None;
+                self.clear_error();
                 (true, ModelPickerAction::None)
             }
             SettingsAction::PageUp => {
@@ -336,7 +451,7 @@ impl ModelPickerState {
                 }
                 let step = self.viewport_height.saturating_sub(1).max(1);
                 self.selected = self.selected.saturating_sub(step);
-                self.error = None;
+                self.clear_error();
                 (true, ModelPickerAction::None)
             }
             SettingsAction::PageDown => {
@@ -348,7 +463,7 @@ impl ModelPickerState {
                 let changed = next != self.selected;
                 self.selected = next;
                 if changed {
-                    self.error = None;
+                    self.clear_error();
                 }
                 (changed, ModelPickerAction::None)
             }
@@ -357,7 +472,7 @@ impl ModelPickerState {
                     return (false, ModelPickerAction::None);
                 }
                 self.selected = 0;
-                self.error = None;
+                self.clear_error();
                 (true, ModelPickerAction::None)
             }
             SettingsAction::Last => {
@@ -369,7 +484,7 @@ impl ModelPickerState {
                     return (false, ModelPickerAction::None);
                 }
                 self.selected = last;
-                self.error = None;
+                self.clear_error();
                 (true, ModelPickerAction::None)
             }
             SettingsAction::Backspace => {
@@ -378,6 +493,7 @@ impl ModelPickerState {
                     self.selected = 0;
                     self.scroll_top = 0;
                     self.error = None;
+                    self.rebuild_dropdown_cache();
                 }
                 (popped, ModelPickerAction::None)
             }
@@ -387,6 +503,7 @@ impl ModelPickerState {
                     self.last_probed = None;
                     self.applying = true;
                     self.error = None;
+                    self.rebuild_dropdown_cache();
                     return (
                         true,
                         ModelPickerAction::Send(SettingsCommand::Choose {
@@ -402,6 +519,7 @@ impl ModelPickerState {
                 self.probing = Some((self.purpose, model_id.clone()));
                 self.last_probed = None;
                 self.error = None;
+                self.rebuild_dropdown_cache();
                 (
                     true,
                     ModelPickerAction::Send(SettingsCommand::Choose {
@@ -428,6 +546,7 @@ impl ModelPickerState {
                 self.selected = 0;
                 self.scroll_top = 0;
                 self.error = None;
+                self.rebuild_dropdown_cache();
                 (true, ModelPickerAction::None)
             }
             _ => (false, ModelPickerAction::None),
@@ -462,6 +581,7 @@ impl ModelPickerState {
                 }
                 if self.probe_both_then_apply && *purpose == ModelPurpose::Translate {
                     self.probing = Some((ModelPurpose::Reply, model.clone()));
+                    self.rebuild_dropdown_cache();
                     (
                         true,
                         ModelPickerUpdateResult::SendNext(SettingsCommand::Choose {
@@ -472,6 +592,7 @@ impl ModelPickerState {
                 } else {
                     self.probing = None;
                     self.applying = true;
+                    self.rebuild_dropdown_cache();
                     (
                         true,
                         ModelPickerUpdateResult::SendNext(SettingsCommand::Apply),
@@ -482,6 +603,7 @@ impl ModelPickerState {
                 self.probing = None;
                 self.applying = false;
                 self.error = None;
+                self.rebuild_dropdown_cache();
                 (true, ModelPickerUpdateResult::Applied(status.clone()))
             }
             SettingsUpdate::Failed {
@@ -491,6 +613,7 @@ impl ModelPickerState {
                 self.probing = None;
                 self.applying = false;
                 self.error = Some(reason.clone());
+                self.rebuild_dropdown_cache();
                 (true, ModelPickerUpdateResult::None)
             }
             _ => (false, ModelPickerUpdateResult::None),
@@ -829,32 +952,5 @@ fn render_model_picker_footer(
             ctx.hit_map,
             buf,
         );
-    }
-}
-
-pub(crate) fn render_inline_model_subview(
-    area: Rect,
-    sb_area: Rect,
-    sub_view: &mut SettingsSubView,
-    ctx: &mut RenderCtx<'_>,
-    buf: &mut Buffer,
-) {
-    let width = usize::from(area.width);
-    match sub_view {
-        SettingsSubView::LoadingModels { .. } => {
-            render_spinner_line(
-                area.x.saturating_add(2),
-                area.y,
-                width.saturating_sub(2),
-                "Loading models…",
-                ctx.theme,
-                ctx.throbber,
-                buf,
-            );
-        }
-        SettingsSubView::ModelPicker(picker) => {
-            render_model_picker_with_ctx(area, Some(sb_area), picker, true, ctx, buf);
-        }
-        _ => {}
     }
 }

@@ -102,6 +102,7 @@ pub(crate) enum BindingId {
 pub(crate) enum GlobalBinding {
     NextTab,
     PrevTab,
+    Settings,
     Record,
     CycleMode,
     NewSession,
@@ -125,6 +126,7 @@ pub(crate) enum Action {
     // Global actions
     NextTab,
     PrevTab,
+    ToggleSettings,
     ToggleRecording,
     CycleMode,
     NewSession,
@@ -252,8 +254,8 @@ pub(crate) enum KeyContext {
     SettingsDestinationPicker,
     SettingsReviewMenu,
     SettingsReviewDbPicker,
-    /// Inline language edit sub-view inside the Settings tab.
-    SettingsLangEdit,
+    /// Shared dropdown selector inside the Settings popup (`setpop-plan` 3.3).
+    SettingsDropdown,
     /// First-run onboarding: Windows Live Captions unavailable.
     OnboardingCaptionsMissing,
     /// First-run onboarding: waiting for Live Captions consent / download.
@@ -303,6 +305,14 @@ pub(crate) const GLOBAL_BINDINGS: &[Binding] = &[
         hint_label: " Next tab",
         clickable: true,
         action: Action::NextTab,
+    },
+    Binding {
+        id: BindingId::Global(GlobalBinding::Settings),
+        keys: &[KeyMatch::new(KeyCode::F(1), ModMatch::NoCtrlAltNoShift)],
+        hint_key: "F1",
+        hint_label: " Settings",
+        clickable: true,
+        action: Action::ToggleSettings,
     },
     Binding {
         id: BindingId::Global(GlobalBinding::Record),
@@ -382,7 +392,7 @@ pub(crate) fn bindings(ctx: KeyContext) -> &'static [Binding] {
         | KeyContext::SettingsDestinationPicker
         | KeyContext::SettingsReviewMenu
         | KeyContext::SettingsReviewDbPicker
-        | KeyContext::SettingsLangEdit => crate::screens::settings::keys::bindings(ctx),
+        | KeyContext::SettingsDropdown => crate::screens::settings::keys::bindings(ctx),
         KeyContext::OnboardingCaptionsMissing
         | KeyContext::OnboardingCaptionsConsent
         | KeyContext::OnboardingCaptionsClosed
@@ -413,7 +423,7 @@ pub(crate) fn hint_candidates(ctx: KeyContext, inner_w: usize) -> HintCandidates
         | KeyContext::SettingsDestinationPicker
         | KeyContext::SettingsReviewMenu
         | KeyContext::SettingsReviewDbPicker
-        | KeyContext::SettingsLangEdit => {
+        | KeyContext::SettingsDropdown => {
             crate::screens::settings::keys::hint_candidates(ctx, inner_w)
         }
         KeyContext::OnboardingCaptionsMissing
@@ -439,19 +449,13 @@ pub(crate) fn lookup(ctx: KeyContext, key: &KeyEvent) -> Option<&'static Binding
 }
 
 /// Resolves a [`BindingId`] referenced by a [`HintItem`] in `ctx`, consulting `Global`
-/// when `ctx` inherits global shortcuts (or Tab/Shift+Tab in `SettingsOverview`).
+/// when `ctx` inherits global shortcuts.
 #[must_use]
 pub(crate) fn find_binding(ctx: KeyContext, id: BindingId) -> Option<&'static Binding> {
     if let Some(b) = bindings(ctx).iter().find(|b| b.id == id) {
         return Some(b);
     }
-    if ctx.inherits_global()
-        || (ctx == KeyContext::SettingsOverview
-            && matches!(
-                id,
-                BindingId::Global(GlobalBinding::NextTab | GlobalBinding::PrevTab)
-            ))
-    {
+    if ctx.inherits_global() {
         return GLOBAL_BINDINGS.iter().find(|b| b.id == id);
     }
     None

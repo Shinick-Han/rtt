@@ -266,12 +266,9 @@ fn tab_and_shift_tab_cycle_visible_tabs_and_hide_player_when_closed() {
     let now = Instant::now();
 
     assert_eq!(st.active_tab(), ActiveTab::Live);
-    assert_eq!(
-        st.visible_tabs(),
-        &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Settings]
-    );
+    assert_eq!(st.visible_tabs(), &[ActiveTab::Live, ActiveTab::Sessions]);
 
-    // Tab cycles Live -> Sessions -> Settings -> Live when player is closed
+    // Tab cycles Live -> Sessions -> Live when player is closed (Settings is a popup, not a tab).
     assert_eq!(
         st.handle_key(press(KeyCode::Tab), now),
         (true, TuiAction::None)
@@ -291,31 +288,16 @@ fn tab_and_shift_tab_cycle_visible_tabs_and_hide_player_when_closed() {
         st.handle_key(press(KeyCode::Tab), now),
         (true, TuiAction::None)
     );
-    assert_eq!(st.active_tab(), ActiveTab::Settings);
-    assert_eq!(
-        st.handle_key(press(KeyCode::Tab), now),
-        (true, TuiAction::None)
-    );
     assert_eq!(st.active_tab(), ActiveTab::Live);
 
-    // Open player -> 4 tabs visible; Shift+Tab (BackTab) moves backward Live -> Settings -> Player -> Sessions
+    // Open player -> 3 tabs visible; Shift+Tab (BackTab) moves backward Live -> Player -> Sessions
     st.set_player_open(true);
     assert_eq!(
         st.visible_tabs(),
-        &[
-            ActiveTab::Live,
-            ActiveTab::Sessions,
-            ActiveTab::Player,
-            ActiveTab::Settings,
-        ]
+        &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Player]
     );
     assert_eq!(
         st.handle_key(press(KeyCode::BackTab), now),
-        (true, TuiAction::None)
-    );
-    assert_eq!(st.active_tab(), ActiveTab::Settings);
-    assert_eq!(
-        st.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT), now),
         (true, TuiAction::None)
     );
     assert_eq!(st.active_tab(), ActiveTab::Player);
@@ -994,14 +976,16 @@ fn s3a_tabs_show_player_only_when_open_and_status_bar_shrinks_in_u3_priority() {
         mic_level_bars: None,
     }));
 
-    // Player closed -> Live · Sessions · Settings.
+    // Player closed -> Live · Sessions on left, Settings on right.
     let buf_closed = render_to_buffer(&mut st, 80, 12);
     let top_closed = buffer_to_text(&buf_closed)
         .lines()
         .next()
         .unwrap_or("")
         .to_string();
-    assert!(top_closed.contains("Live · Sessions · Settings"));
+    assert!(top_closed.contains("Live · Sessions "));
+    assert!(!top_closed.contains("Live · Sessions · Settings"));
+    assert!(top_closed.contains(" Settings ─╮"));
     assert!(!top_closed.contains("Playback"));
 
     // Player open -> Playback tab shown, switching to Sessions highlights Sessions tab.
@@ -1013,7 +997,9 @@ fn s3a_tabs_show_player_only_when_open_and_status_bar_shrinks_in_u3_priority() {
         .next()
         .unwrap_or("")
         .to_string();
-    assert!(top_open.contains("Live · Sessions · Playback · Settings"));
+    assert!(top_open.contains("Live · Sessions · Playback "));
+    assert!(!top_open.contains("Playback · Settings"));
+    assert!(top_open.contains(" Settings ─╮"));
     let x_sess = find_substr_x(&buf_open, 0, "Sessions").expect("sessions tab");
     assert!(buf_open[(x_sess, 0)].modifier.contains(Modifier::BOLD));
 
@@ -1441,7 +1427,7 @@ mod keymap_invariants {
         KeyContext::SettingsDestinationPicker,
         KeyContext::SettingsReviewMenu,
         KeyContext::SettingsReviewDbPicker,
-        KeyContext::SettingsLangEdit,
+        KeyContext::SettingsDropdown,
         KeyContext::OnboardingCaptionsMissing,
         KeyContext::OnboardingCaptionsConsent,
         KeyContext::OnboardingCaptionsClosed,
@@ -1480,7 +1466,7 @@ mod keymap_invariants {
             | KeyContext::SettingsDestinationPicker
             | KeyContext::SettingsReviewMenu
             | KeyContext::SettingsReviewDbPicker
-            | KeyContext::SettingsLangEdit
+            | KeyContext::SettingsDropdown
             | KeyContext::OnboardingCaptionsMissing
             | KeyContext::OnboardingCaptionsConsent
             | KeyContext::OnboardingCaptionsClosed
@@ -1626,14 +1612,14 @@ mod keymap_invariants {
                 st.set_active_tab(ActiveTab::Player);
             }
             KeyContext::SettingsOverview => {
-                st.set_active_tab(ActiveTab::Settings);
+                st.open_settings();
             }
             KeyContext::SettingsKeyInput => {
-                st.set_active_tab(ActiveTab::Settings);
+                st.open_settings();
                 st.settings.sub_view = SettingsSubView::KeyInput(KeyInputState::new());
             }
             KeyContext::SettingsModelPicker => {
-                st.set_active_tab(ActiveTab::Settings);
+                st.open_settings();
                 st.settings.sub_view = SettingsSubView::ModelPicker(ModelPickerState::new(
                     ModelPurpose::Translate,
                     false,
@@ -1643,18 +1629,18 @@ mod keymap_invariants {
                 ));
             }
             KeyContext::SettingsDestinationPicker => {
-                st.set_active_tab(ActiveTab::Settings);
+                st.open_settings();
                 st.settings.sub_view = SettingsSubView::DestinationPicker(
                     DestinationPickerState::new(vec![], vec![], &NotesExport::Off),
                 );
             }
             KeyContext::SettingsReviewMenu => {
-                st.set_active_tab(ActiveTab::Settings);
+                st.open_settings();
                 st.settings.sub_view =
                     SettingsSubView::ReviewMenu(ReviewMenuState::for_export(&NotesExport::Off));
             }
             KeyContext::SettingsReviewDbPicker => {
-                st.set_active_tab(ActiveTab::Settings);
+                st.open_settings();
                 st.settings.sub_view = SettingsSubView::ReviewDbPicker(ReviewDbPickerState::new(
                     vec![],
                     vec![],
@@ -1662,15 +1648,11 @@ mod keymap_invariants {
                     false,
                 ));
             }
-            KeyContext::SettingsLangEdit => {
-                st.set_active_tab(ActiveTab::Settings);
-                st.settings.sub_view = SettingsSubView::LangEdit {
-                    row: LangPanelRow::Target,
-                    selected_caption: Some(CaptionLocale::EnUs),
-                    original_caption: Some(CaptionLocale::EnUs),
-                    selected_target: Lang::Ko,
-                    original_target: Lang::Ko,
-                };
+            KeyContext::SettingsDropdown => {
+                st.open_settings();
+                st.settings.sub_view = SettingsSubView::Dropdown(
+                    crate::screens::settings::SettingsDropdownState::target_lang(Lang::Ko),
+                );
             }
             KeyContext::OnboardingCaptionsMissing
             | KeyContext::OnboardingCaptionsConsent
@@ -1694,11 +1676,7 @@ mod keymap_invariants {
         key: &KeyEvent,
     ) -> Option<&'a keymap::Binding> {
         let active = state.active_key_context();
-        if active == KeyContext::SettingsOverview {
-            km.lookup(KeyContext::Global, key)
-                .filter(|b| matches!(b.action, Action::NextTab | Action::PrevTab))
-                .or_else(|| km.lookup(active, key))
-        } else if active.inherits_global() {
+        if active.inherits_global() {
             km.lookup(KeyContext::Global, key)
                 .or_else(|| km.lookup(active, key))
         } else {

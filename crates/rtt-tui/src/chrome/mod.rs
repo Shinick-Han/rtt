@@ -12,7 +12,6 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
 use ratatui::Frame;
-use rtt_runtime::APP_VERSION;
 
 use crate::chrome::ctx::RenderCtx;
 use crate::chrome::hints::{render_bottom_border_hints, render_frameless_footer, BorderHintState};
@@ -26,7 +25,7 @@ use crate::screens::live::render::render_live_content;
 use crate::screens::live::say::{render_say_content, say_border_label};
 use crate::screens::player::render::render_player_content;
 use crate::screens::sessions::render::render_sessions_content;
-use crate::screens::settings::render::{render_settings_tab_with_ctx, SettingsTabView};
+use crate::screens::settings::render::render_settings_popup;
 use crate::state::{ActiveTab, AlertLine, LiveFocus, TuiState};
 use crate::theme::Theme;
 use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width, wrap_text};
@@ -66,6 +65,10 @@ pub fn render_tui<R: CurrentSentenceRenderer>(
         render_framed(frame, state, current_renderer);
     } else {
         render_frameless_live(frame, state, current_renderer);
+    }
+    if state.is_settings_open() {
+        let buf = frame.buffer_mut();
+        render_settings_popup(area, state, buf);
     }
     if !state.mouse_enabled() {
         state.hit_map_mut().clear();
@@ -109,15 +112,13 @@ fn render_framed<R: CurrentSentenceRenderer>(
 
     // 3. Bottom border with right-aligned key hints (U-1, R4-4, U-L3, onboard U-4, M-5).
     let mode = state.display_mode();
-    let active_ctx = state.active_key_context();
+    let active_ctx = state.background_key_context();
     let lang_panel_open = state.is_lang_panel_open() || state.is_save_panel_open();
-    let settings_subview_open = state.settings_tab().captures_all_keys();
     let (throbber_state, hit_map, keymap) = state.render_parts_mut();
     let hint_state = BorderHintState {
         context: active_ctx,
         active_tab,
         lang_panel_open,
-        settings_subview_open,
         keymap,
     };
     let mut render_ctx = RenderCtx {
@@ -194,36 +195,9 @@ fn render_framed<R: CurrentSentenceRenderer>(
         ActiveTab::Player => {
             render_player_content(interior.text_rect(), interior.sb_rect(), state, buf);
         }
-        ActiveTab::Settings => {
-            let status = state.settings_status().clone();
-            let exe_path = state.exe_path_display().to_string();
-            let mut settings_tab = state.settings_tab().clone();
-            let view = SettingsTabView {
-                status: &status,
-                languages: &languages,
-                app_version: APP_VERSION,
-                exe_path_display: &exe_path,
-            };
-            let (throbber_state, hit_map) = state.throbber_and_hit_map_mut();
-            let mut render_ctx = RenderCtx {
-                theme,
-                hit_map,
-                throbber: throbber_state,
-                now: Instant::now(),
-            };
-            render_settings_tab_with_ctx(
-                interior.text_rect(),
-                interior.sb_rect(),
-                &mut settings_tab,
-                &view,
-                &mut render_ctx,
-                buf,
-            );
-            *state.settings_tab_mut() = settings_tab;
-        }
     }
 
-    if active_tab == ActiveTab::Live {
+    if active_tab == ActiveTab::Live && !state.is_settings_open() {
         if let Some((cx, cy)) = state.say_cursor_position() {
             frame.set_cursor_position((cx, cy));
         }

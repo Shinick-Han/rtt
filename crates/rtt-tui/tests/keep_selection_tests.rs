@@ -753,11 +753,12 @@ fn w3_paste_on_live_tab_focuses_say_replaces_newlines_caps_500_and_keeps_setting
         (false, TuiAction::PasteFromClipboard)
     );
 
-    // Settings tab paste remains unchanged (still pastes into Settings KeyInput).
-    assert!(st.select_tab(ActiveTab::Settings));
+    // Settings popup paste remains unchanged (still pastes into Settings KeyInput).
+    assert!(st.open_settings());
+    st.settings_tab_mut().selected_row = rtt_tui::SettingsRow::Key;
     let _ = st.handle_key(press(KeyCode::Enter), t0);
     assert!(st.handle_paste("sk-test-settings-key"));
-    assert_eq!(st.active_tab(), ActiveTab::Settings);
+    assert!(st.is_settings_open());
 }
 
 // ============================================================================

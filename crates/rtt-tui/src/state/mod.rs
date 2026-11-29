@@ -101,7 +101,7 @@ pub fn format_review_state(state: &ReviewState) -> Option<(String, bool)> {
 }
 
 /// Top-level tab shown in the top border of the framed TUI (`session-plan` U-1/U-2,
-/// `onboard-plan` U-4, `liveui-plan` L-1).
+/// `liveui-plan` L-1, `setpop-plan` 3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveTab {
     /// Real-time caption, translation, reply, and live notes screen.
@@ -111,8 +111,6 @@ pub enum ActiveTab {
     Sessions,
     /// Audio/transcript player screen (visible only while a player session is open).
     Player,
-    /// API provider/key/model, language, and notes settings screen (`onboard-plan` U-4, N-U5).
-    Settings,
 }
 
 impl ActiveTab {
@@ -123,7 +121,6 @@ impl ActiveTab {
             Self::Live => "Live",
             Self::Sessions => "Sessions",
             Self::Player => "Playback",
-            Self::Settings => "Settings",
         }
     }
 }
@@ -372,6 +369,7 @@ pub struct TuiState {
     pub(crate) live: LiveScreen,
     pub(crate) sessions: SessionsScreen,
     pub(crate) player: PlayerScreen,
+    pub(crate) settings_open: bool,
     pub(crate) settings: SettingsTabState,
 }
 
@@ -436,6 +434,7 @@ impl TuiState {
             live: LiveScreen::new(),
             sessions: SessionsScreen::new(),
             player: PlayerScreen::new(),
+            settings_open: false,
             settings: SettingsTabState::new(),
         }
     }
@@ -471,19 +470,74 @@ impl TuiState {
         self.active_tab = tab;
     }
 
+    /// Returns `true` when the centered Settings popup is open (`setpop-plan` 3.1).
+    #[must_use]
+    pub fn is_settings_open(&self) -> bool {
+        self.settings_open
+    }
+
+    /// Opens the centered Settings popup (`setpop-plan` 3.1), preserving the last `selected_row`
+    /// and resetting `sub_view` to `Overview`.
+    pub fn open_settings(&mut self) -> bool {
+        if self.settings_open {
+            return false;
+        }
+        self.settings_open = true;
+        self.settings.sub_view = SettingsSubView::Overview;
+        self.settings.pending_key_remove = None;
+        self.settings.alert = None;
+        self.live.active_drag = None;
+        self.live.selection.clear();
+        self.sessions.pending_trash = None;
+        true
+    }
+
+    /// Closes the Settings popup (`setpop-plan` 3.1), discarding any open sub-view (including
+    /// uncommitted key input) and returning `Some(SettingsCommand::Cancel)` if an active backend
+    /// settings operation or model picker should be canceled.
+    pub fn close_settings(&mut self) -> Option<SettingsCommand> {
+        if !self.settings_open {
+            return None;
+        }
+        let needs_cancel = match &self.settings.sub_view {
+            SettingsSubView::KeyInput(input) => input.is_busy(),
+            SettingsSubView::LoadingModels { .. }
+            | SettingsSubView::ModelPicker(_)
+            | SettingsSubView::LoadingDestinations
+            | SettingsSubView::LoadingReviewDatabases { .. } => true,
+            SettingsSubView::Overview
+            | SettingsSubView::Dropdown(_)
+            | SettingsSubView::DestinationPicker(_)
+            | SettingsSubView::ReviewMenu(_)
+            | SettingsSubView::ReviewDbPicker(_) => false,
+        };
+        self.settings_open = false;
+        self.settings.sub_view = SettingsSubView::Overview;
+        self.settings.pending_key_remove = None;
+        self.settings.alert = None;
+        if !self.live.reply_generating {
+            self.next_spinner_tick = None;
+        }
+        needs_cancel.then_some(SettingsCommand::Cancel)
+    }
+
+    pub(crate) fn toggle_settings(&mut self) -> (bool, TuiAction) {
+        if self.settings_open {
+            let cmd = self.close_settings();
+            (true, cmd.map_or(TuiAction::None, TuiAction::Settings))
+        } else {
+            (self.open_settings(), TuiAction::None)
+        }
+    }
+
     /// Returns the ordered list of currently visible tabs (omitting `Player` when closed,
-    /// `session-plan` U-2, `onboard-plan` U-4, `liveui-plan` L-1).
+    /// `session-plan` U-2, `liveui-plan` L-1, `setpop-plan` 3.1).
     #[must_use]
     pub fn visible_tabs(&self) -> &'static [ActiveTab] {
         if self.player.open {
-            &[
-                ActiveTab::Live,
-                ActiveTab::Sessions,
-                ActiveTab::Player,
-                ActiveTab::Settings,
-            ]
+            &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Player]
         } else {
-            &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Settings]
+            &[ActiveTab::Live, ActiveTab::Sessions]
         }
     }
 
@@ -580,14 +634,24 @@ impl TuiState {
         if !self.mouse_enabled {
             return false;
         }
-        !(self.active_tab == ActiveTab::Settings
-            && matches!(self.settings.sub_view, SettingsSubView::KeyInput(_)))
+        !(self.settings_open && matches!(self.settings.sub_view, SettingsSubView::KeyInput(_)))
     }
 
     /// Evaluates whether the active modal (if any) permits a mouse interaction on `target` (M-8).
     fn modal_allows_target(&self, target: HitTarget) -> bool {
         if matches!(target, HitTarget::Key(_) | HitTarget::KeyWith(_, _)) {
             return true;
+        }
+        if self.settings_open {
+            return matches!(
+                target,
+                HitTarget::SettingsRow(_)
+                    | HitTarget::PickerRow(_)
+                    | HitTarget::SettingsPopup
+                    | HitTarget::SettingsBackdrop
+                    | HitTarget::SettingsDropdownFrame
+                    | HitTarget::SettingsDropdownBackdrop
+            );
         }
         if self.sessions.rename_input.is_some() {
             return false;
@@ -600,9 +664,6 @@ impl TuiState {
         }
         if self.live.lang_panel.is_some() {
             return matches!(target, HitTarget::LangPanelRow(_));
-        }
-        if self.active_tab == ActiveTab::Settings && self.settings.captures_all_keys() {
-            return matches!(target, HitTarget::PickerRow(_));
         }
         true
     }
@@ -670,6 +731,10 @@ impl TuiState {
                 }
                 _ => (false, TuiAction::None),
             },
+            HitTarget::SettingsButton => match input {
+                MouseInput::Click { .. } | MouseInput::DoubleClick { .. } => self.toggle_settings(),
+                _ => (false, TuiAction::None),
+            },
             HitTarget::LivePane if matches!(input, MouseInput::Wheel { down: false, .. }) => {
                 self.scroll_up_live(WHEEL_STEP)
             }
@@ -684,11 +749,18 @@ impl TuiState {
                 self.mouse_player(input, now)
             }
             HitTarget::PickerRow(_)
-                if self.active_tab == ActiveTab::Live && self.live.save_panel.is_some() =>
+                if !self.settings_open
+                    && self.active_tab == ActiveTab::Live
+                    && self.live.save_panel.is_some() =>
             {
                 self.mouse_live_save(input)
             }
-            HitTarget::SettingsRow(_) | HitTarget::PickerRow(_) => self.mouse_settings(input, now),
+            HitTarget::SettingsRow(_)
+            | HitTarget::PickerRow(_)
+            | HitTarget::SettingsPopup
+            | HitTarget::SettingsBackdrop
+            | HitTarget::SettingsDropdownFrame
+            | HitTarget::SettingsDropdownBackdrop => self.mouse_settings(input, now),
             HitTarget::Splitter(_) => self.mouse_live(input, now),
         };
         (changed || cleared_selection, action)
@@ -1131,6 +1203,28 @@ impl TuiState {
     /// Returns the primary active [`KeyContext`] in resolution order (`screens-plan` section 2 & A-2).
     #[must_use]
     pub(crate) fn active_key_context(&self) -> KeyContext {
+        if self.settings_open {
+            return match &self.settings.sub_view {
+                SettingsSubView::Overview => KeyContext::SettingsOverview,
+                SettingsSubView::KeyInput(_) => KeyContext::SettingsKeyInput,
+                SettingsSubView::Dropdown(_) => KeyContext::SettingsDropdown,
+                SettingsSubView::LoadingModels { .. } | SettingsSubView::ModelPicker(_) => {
+                    KeyContext::SettingsModelPicker
+                }
+                SettingsSubView::LoadingDestinations | SettingsSubView::DestinationPicker(_) => {
+                    KeyContext::SettingsDestinationPicker
+                }
+                SettingsSubView::ReviewMenu(_) => KeyContext::SettingsReviewMenu,
+                SettingsSubView::LoadingReviewDatabases { .. }
+                | SettingsSubView::ReviewDbPicker(_) => KeyContext::SettingsReviewDbPicker,
+            };
+        }
+        self.background_key_context()
+    }
+
+    /// Returns the [`KeyContext`] of the underlying tab/modal behind the Settings popup.
+    #[must_use]
+    pub(crate) fn background_key_context(&self) -> KeyContext {
         if self.sessions.rename_input.is_some() {
             return KeyContext::SessionsRename;
         }
@@ -1144,20 +1238,6 @@ impl TuiState {
             return KeyContext::LangPanel;
         }
         match self.active_tab {
-            ActiveTab::Settings => match &self.settings.sub_view {
-                SettingsSubView::Overview => KeyContext::SettingsOverview,
-                SettingsSubView::KeyInput(_) => KeyContext::SettingsKeyInput,
-                SettingsSubView::LoadingModels { .. } | SettingsSubView::ModelPicker(_) => {
-                    KeyContext::SettingsModelPicker
-                }
-                SettingsSubView::LangEdit { .. } => KeyContext::SettingsLangEdit,
-                SettingsSubView::LoadingDestinations | SettingsSubView::DestinationPicker(_) => {
-                    KeyContext::SettingsDestinationPicker
-                }
-                SettingsSubView::ReviewMenu(_) => KeyContext::SettingsReviewMenu,
-                SettingsSubView::LoadingReviewDatabases { .. }
-                | SettingsSubView::ReviewDbPicker(_) => KeyContext::SettingsReviewDbPicker,
-            },
             ActiveTab::Live => {
                 if self.live_focus() == LiveFocus::Say {
                     KeyContext::LiveSay
@@ -1198,6 +1278,7 @@ impl TuiState {
         match action {
             Action::PrevTab => (self.cycle_tab(false), TuiAction::None),
             Action::NextTab => (self.cycle_tab(true), TuiAction::None),
+            Action::ToggleSettings => self.toggle_settings(),
             Action::ToggleRecording => {
                 self.session_alert = None;
                 self.lang_alert_active = false;
@@ -1312,18 +1393,33 @@ impl TuiState {
                 }
                 return (false, TuiAction::None);
             }
-            // Settings sub-views capture all keys (U-4, U-7).
-            KeyContext::SettingsKeyInput
+            // Settings popup intercepts all keys; unused keys are dropped (never leak to
+            // background tabs). Exceptions (`setpop-plan` 3.1):
+            // - The `settings` toggle key (default F1) closes the popup unless typing a plain char
+            //   inside KeyInput/ModelPicker.
+            // - `q` quits unless the popup is in a free-text input (KeyInput/ModelPicker).
+            KeyContext::SettingsOverview
+            | KeyContext::SettingsKeyInput
             | KeyContext::SettingsModelPicker
             | KeyContext::SettingsDestinationPicker
             | KeyContext::SettingsReviewMenu
             | KeyContext::SettingsReviewDbPicker
-            | KeyContext::SettingsLangEdit => return self.handle_settings_key(key, now),
-            // Settings overview ignores unrelated global shortcuts (F2..F10, q) while allowing Tab/Shift+Tab.
-            KeyContext::SettingsOverview => {
-                if let Some(binding) = keymap::lookup(KeyContext::Global, &key) {
-                    if matches!(binding.action, Action::NextTab | Action::PrevTab) {
-                        return self.perform_global(binding.action);
+            | KeyContext::SettingsDropdown => {
+                let is_plain_char = matches!(key.code, KeyCode::Char(_))
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+                if let Some(binding) = self.keymap.lookup(KeyContext::Global, &key) {
+                    match binding.action {
+                        Action::ToggleSettings
+                            if !(self.settings.is_text_input() && is_plain_char) =>
+                        {
+                            return self.toggle_settings();
+                        }
+                        Action::Quit if !self.settings.is_text_input() => {
+                            return (false, TuiAction::Command(UiCommand::Quit));
+                        }
+                        _ => {}
                     }
                 }
                 return self.handle_settings_key(key, now);

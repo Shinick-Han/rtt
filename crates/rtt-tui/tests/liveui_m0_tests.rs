@@ -462,12 +462,12 @@ fn ut2_tui_hint_bar_buttons_match_keyboard_at_80x24_and_120x30() {
         t0,
     );
 
-    // 9. Settings (overview)
+    // 9. Settings (popup overview)
     assert_all_tui_hint_buttons_match_keys(
         "Settings Overview",
         || {
             let mut st = make_demo_tui_state(None);
-            st.set_active_tab(ActiveTab::Settings);
+            st.open_settings();
             st
         },
         t0,
@@ -614,14 +614,17 @@ fn ut3_tab_clicks_cleanup_and_modal_blocking() {
     assert_eq!(click(&mut st, sx, sy, t0), (true, TuiAction::None));
     assert_eq!(st.active_tab(), ActiveTab::Sessions);
 
-    // Arm pending_trash via Delete once, then click Settings tab -> M-6 clears pending_trash.
+    // Arm pending_trash via Delete once, then click top-border Settings -> opens popup & clears pending_trash.
     let _ = st.handle_key(press(KeyCode::Delete), t0);
     assert!(st.pending_trash_id().is_some());
     let buf2 = render_to_buffer(&mut st, 80, 24);
-    let (set_x, set_y) = find_text(&buf2, "Settings").expect("Settings tab");
+    let (set_x, set_y) = find_text(&buf2, "Settings").expect("Settings button");
     assert_eq!(click(&mut st, set_x, set_y, t0), (true, TuiAction::None));
-    assert_eq!(st.active_tab(), ActiveTab::Settings);
+    assert!(st.is_settings_open());
     assert!(st.pending_trash_id().is_none());
+    // Close Settings popup with Esc to resume tab switching.
+    let _ = st.handle_key(press(KeyCode::Esc), t0);
+    assert!(!st.is_settings_open());
 
     // Click Playback tab -> switches to Player.
     let buf3 = render_to_buffer(&mut st, 80, 24);
@@ -638,13 +641,14 @@ fn ut3_tab_clicks_cleanup_and_modal_blocking() {
     // Clicking the already-active tab returns (false, None).
     assert_eq!(click(&mut st, lx, ly, t0), (false, TuiAction::None));
 
-    // M-8: F10 language panel blocks tab clicks.
+    // M-8: F10 language panel blocks Settings button click.
     let _ = st.handle_key(press(KeyCode::F(10)), t0);
     assert!(st.is_lang_panel_open());
     let buf_lang = render_to_buffer(&mut st, 80, 24);
-    let (set_x2, set_y2) = find_text(&buf_lang, "Settings").expect("Settings tab");
+    let (set_x2, set_y2) = find_text(&buf_lang, "Settings").expect("Settings button");
     assert_eq!(click(&mut st, set_x2, set_y2, t0), (false, TuiAction::None));
     assert_eq!(st.active_tab(), ActiveTab::Live);
+    assert!(!st.is_settings_open());
     assert!(st.is_lang_panel_open());
     let _ = st.handle_key(press(KeyCode::Esc), t0);
 
@@ -662,17 +666,19 @@ fn ut3_tab_clicks_cleanup_and_modal_blocking() {
     assert_eq!(click(&mut st, esc_x, esc_y, t0), (true, TuiAction::None));
     assert!(st.rename_buffer().is_none());
 
-    // M-8: Settings sub-view blocks tab clicks.
-    st.select_tab(ActiveTab::Settings);
+    // M-8: Settings popup KeyInput intercepts clicks outside (closes popup without switching tabs).
+    st.open_settings();
+    st.settings_tab_mut().selected_row = rtt_tui::SettingsRow::Key;
     let _ = st.handle_key(press(KeyCode::Enter), t0);
     assert!(matches!(
         st.settings_tab().sub_view,
         SettingsSubView::KeyInput(_)
     ));
     let buf_sub = render_to_buffer(&mut st, 80, 24);
-    let (lx3, ly3) = find_text(&buf_sub, "Live").expect("Live tab");
-    assert_eq!(click(&mut st, lx3, ly3, t0), (false, TuiAction::None));
-    assert_eq!(st.active_tab(), ActiveTab::Settings);
+    let (lx3, ly3) = find_text(&buf_sub, "Live").expect("Live tab behind popup");
+    assert_eq!(click(&mut st, lx3, ly3, t0), (true, TuiAction::None));
+    assert!(!st.is_settings_open());
+    assert_eq!(st.active_tab(), ActiveTab::Sessions);
 }
 
 #[test]
@@ -688,15 +694,17 @@ fn ut3_mouse_disabled_and_m9_key_input_capture_flags() {
         st.hit_map().is_empty(),
         "hit_map must stay empty when mouse=false"
     );
-    let (sx, sy) = find_text(&buf, "Settings").expect("Settings tab text");
+    let (sx, sy) = find_text(&buf, "Settings").expect("Settings button text");
     assert_eq!(click(&mut st, sx, sy, t0), (false, TuiAction::None));
+    assert!(!st.is_settings_open());
     assert_eq!(st.active_tab(), ActiveTab::Live);
 
     // M-9 on TuiState: wants_mouse_capture is false only in Settings KeyInput sub-view.
     st.set_mouse_enabled(true);
     assert!(st.wants_mouse_capture());
-    st.select_tab(ActiveTab::Settings);
+    st.open_settings();
     assert!(st.wants_mouse_capture());
+    st.settings_tab_mut().selected_row = rtt_tui::SettingsRow::Key;
     let _ = st.handle_key(press(KeyCode::Enter), t0); // open KeyInput
     assert!(matches!(
         st.settings_tab().sub_view,

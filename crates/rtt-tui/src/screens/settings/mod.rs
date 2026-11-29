@@ -1,6 +1,7 @@
-//! Settings tab state, sub-views, key handling, rendering, and mouse handling.
+//! Settings popup state, dropdowns, sub-views, key handling, rendering, and mouse handling.
 
 pub(crate) mod destination_picker;
+pub(crate) mod dropdown;
 pub(crate) mod key_input;
 pub(crate) mod keys;
 pub(crate) mod model_picker;
@@ -13,25 +14,25 @@ mod tests;
 
 use std::time::Instant;
 
-use rtt_core::{
-    CaptionLocale, Destination, Lang, ModelInfo, ModelPurpose, NotesExport, Provider,
-    ReviewDatabase,
-};
+use rtt_core::{Destination, ModelInfo, ModelPurpose, NotesExport, Provider, ReviewDatabase};
 use rtt_session_core::{SettingsCommand, SettingsTask, SettingsUpdate};
 
-use crate::state::{
-    ActiveTab, AlertLine, LangPanelRow, TuiState, SPINNER_TICK_INTERVAL, TRASH_CONFIRM_DURATION,
-};
+use crate::state::{ActiveTab, AlertLine, TuiState, SPINNER_TICK_INTERVAL, TRASH_CONFIRM_DURATION};
 
 pub use destination_picker::{
     render_destination_picker, DestinationPickerAction, DestinationPickerState,
+};
+pub use dropdown::{
+    compute_dropdown_rect, render_dropdown, DropdownHeader, DropdownItem, DropdownPlacement,
+    DropdownView, SettingsDropdownAction, SettingsDropdownKind, SettingsDropdownState,
+    DROPDOWN_MAX_VISIBLE_ROWS,
 };
 pub use key_input::{render_key_input_rows, KeyInputAction, KeyInputFocus, KeyInputState};
 pub use model_picker::{
     format_model_price, format_probe_seconds, render_model_picker, ModelPickerAction,
     ModelPickerState, ModelPickerUpdateResult,
 };
-pub use render::render_settings_tab_content;
+pub use render::{compute_settings_popup_rect, render_settings_tab_content};
 pub use review_db_picker::{render_review_db_picker, ReviewDbPickerAction, ReviewDbPickerState};
 pub use review_menu::{render_review_menu, ReviewMenuAction, ReviewMenuItem, ReviewMenuState};
 
@@ -180,21 +181,11 @@ pub enum SettingsSubView {
         /// Purpose whose model list is being fetched.
         purpose: ModelPurpose,
     },
-    /// U-3 model picker expanded under the selected model row (or after a new key).
+    /// U-3 model picker rendered as a dropdown under a model row (or full popup after a new key).
     ModelPicker(ModelPickerState),
-    /// Inline language selector on the `Caption language` or `Translate to` row.
-    LangEdit {
-        /// Which language row is being edited.
-        row: LangPanelRow,
-        /// Currently highlighted caption recognition locale.
-        selected_caption: Option<CaptionLocale>,
-        /// Original caption locale when edit opened.
-        original_caption: Option<CaptionLocale>,
-        /// Currently highlighted translation target language.
-        selected_target: Lang,
-        /// Original target language when edit opened.
-        original_target: Lang,
-    },
+    /// Shared dropdown selector for `Provider`, `Caption language`, `Translate to`, or `Live notes`
+    /// (`setpop-plan` 3.3).
+    Dropdown(SettingsDropdownState),
     /// Waiting for `SettingsUpdate::Destinations` after `Enter` on `Export to` (N-U5).
     LoadingDestinations,
     /// Selectable `Export to` destination list with muted non-selectable problems (N-U5).
@@ -265,7 +256,7 @@ impl SettingsTabState {
     pub fn is_busy(&self) -> bool {
         match &self.sub_view {
             SettingsSubView::Overview
-            | SettingsSubView::LangEdit { .. }
+            | SettingsSubView::Dropdown(_)
             | SettingsSubView::DestinationPicker(_)
             | SettingsSubView::ReviewMenu(_)
             | SettingsSubView::ReviewDbPicker(_) => false,
@@ -277,10 +268,36 @@ impl SettingsTabState {
         }
     }
 
-    /// Returns `true` when a sub-view captures all keyboard input (including `Tab` and `q`).
+    /// Returns `true` when a sub-view captures all keyboard input (any sub-view other than Overview).
     #[must_use]
     pub fn captures_all_keys(&self) -> bool {
         !matches!(self.sub_view, SettingsSubView::Overview)
+    }
+
+    /// Returns `true` when the active Settings sub-view accepts free-text character typing
+    /// (`KeyInput` or `ModelPicker` filter), so plain letters such as `q` type instead of quitting.
+    #[must_use]
+    pub fn is_text_input(&self) -> bool {
+        matches!(
+            self.sub_view,
+            SettingsSubView::KeyInput(_) | SettingsSubView::ModelPicker(_)
+        )
+    }
+
+    /// Returns `true` when a floating dropdown or loading spinner box is open over the overview.
+    #[must_use]
+    pub fn is_dropdown_open(&self) -> bool {
+        match &self.sub_view {
+            SettingsSubView::Dropdown(_)
+            | SettingsSubView::LoadingModels { .. }
+            | SettingsSubView::LoadingDestinations
+            | SettingsSubView::DestinationPicker(_)
+            | SettingsSubView::ReviewMenu(_)
+            | SettingsSubView::LoadingReviewDatabases { .. }
+            | SettingsSubView::ReviewDbPicker(_) => true,
+            SettingsSubView::ModelPicker(picker) => !picker.probe_both_then_apply(),
+            SettingsSubView::Overview | SettingsSubView::KeyInput(_) => false,
+        }
     }
 
     /// Arms or confirms the two-step key deletion timer (U-4).
@@ -578,7 +595,7 @@ impl TuiState {
     /// On the Live tab (when no modal overlay is active and the Say pane is visible), focuses Say,
     /// clears any active text selection, and inserts the sanitized text into the Say input line.
     pub fn handle_paste(&mut self, text: &str) -> bool {
-        if self.active_tab == ActiveTab::Settings {
+        if self.settings_open {
             return match &mut self.settings.sub_view {
                 SettingsSubView::KeyInput(input) => input.handle_paste(text),
                 SettingsSubView::ModelPicker(picker) => picker.handle_paste(text),

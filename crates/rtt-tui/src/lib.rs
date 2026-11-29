@@ -75,13 +75,15 @@ pub use screens::live::{
     HISTORY_EARLIER_DIVIDER, HISTORY_LOADING_TEXT, HISTORY_START_TEXT, OLDER_HISTORY_PAGE_LIMIT,
 };
 pub use screens::settings::{
-    format_model_price, format_probe_seconds, format_review_setting_value,
-    render_destination_picker, render_key_input_rows, render_model_picker, render_review_db_picker,
-    render_review_menu, render_settings_tab_content, DestinationPickerAction,
-    DestinationPickerState, KeyInputAction, KeyInputFocus, KeyInputState, ModelPickerAction,
-    ModelPickerState, ModelPickerUpdateResult, ReviewDbPickerAction, ReviewDbPickerState,
-    ReviewMenuAction, ReviewMenuItem, ReviewMenuState, SettingsRow, SettingsSubView,
-    SettingsTabState, ALL_PROVIDERS, KEY_REMOVE_CONFIRM_TEXT, NON_ASCII_KEY_HINT,
+    compute_dropdown_rect, compute_settings_popup_rect, format_model_price, format_probe_seconds,
+    format_review_setting_value, render_destination_picker, render_dropdown, render_key_input_rows,
+    render_model_picker, render_review_db_picker, render_review_menu, render_settings_tab_content,
+    DestinationPickerAction, DestinationPickerState, DropdownHeader, DropdownItem,
+    DropdownPlacement, DropdownView, KeyInputAction, KeyInputFocus, KeyInputState,
+    ModelPickerAction, ModelPickerState, ModelPickerUpdateResult, ReviewDbPickerAction,
+    ReviewDbPickerState, ReviewMenuAction, ReviewMenuItem, ReviewMenuState, SettingsDropdownAction,
+    SettingsDropdownKind, SettingsDropdownState, SettingsRow, SettingsSubView, SettingsTabState,
+    ALL_PROVIDERS, DROPDOWN_MAX_VISIBLE_ROWS, KEY_REMOVE_CONFIRM_TEXT, NON_ASCII_KEY_HINT,
     REVIEW_CHECK_NOW_LABEL, REVIEW_DB_INVALID_REASON, SAME_AS_TRANSLATION_LABEL,
 };
 pub use selection::{

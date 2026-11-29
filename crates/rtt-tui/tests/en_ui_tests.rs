@@ -327,14 +327,22 @@ fn en_t4_every_key_hint_tier_renders_intact_at_its_narrowest_width() {
     assert!(bottom_border(&mut st_pl, 49).contains("Space Play · ←→ · Esc Close"));
     assert!(bottom_border(&mut st_pl, 40).contains("Space Play · ←→ · Esc Close"));
 
-    // 6. Settings
+    // 6. Settings popup bottom border hints
     let mut st_set = TuiState::new(UtcOffset::UTC);
-    st_set.set_active_tab(ActiveTab::Settings);
-    assert!(bottom_border(&mut st_set, 59)
-        .contains("↑↓ Move · Enter Change · Del Delete key · Tab Next tab"));
-    assert!(bottom_border(&mut st_set, 58).contains("↑↓ Move · Enter Change · Tab Next tab"));
-    assert!(bottom_border(&mut st_set, 42).contains("↑↓ Move · Enter Change · Tab Next tab"));
-    assert!(bottom_border(&mut st_set, 41).contains("Enter · Tab"));
+    st_set.open_settings();
+    let popup_bottom = |st: &mut TuiState, w: u16, h: u16| -> String {
+        let popup = rtt_tui::compute_settings_popup_rect(ratatui::layout::Rect::new(0, 0, w, h));
+        render_tui_text(st, w, h)
+            .lines()
+            .nth(usize::from(popup.bottom().saturating_sub(1)))
+            .unwrap_or("")
+            .to_string()
+    };
+    assert!(popup_bottom(&mut st_set, 61, 24)
+        .contains("↑↓ Move · Enter Change · Del Delete key · Esc Close"));
+    assert!(popup_bottom(&mut st_set, 56, 24).contains("↑↓ Move · Enter Change · Esc Close"));
+    assert!(popup_bottom(&mut st_set, 44, 24).contains("↑↓ Move · Enter Change · Esc Close"));
+    assert!(popup_bottom(&mut st_set, 40, 24).contains("Enter · Esc"));
 }
 
 #[test]
@@ -501,8 +509,8 @@ fn en_t5_no_hangul_on_live_settings_lang_panel_and_onboarding_screens() {
         );
         let _ = st.handle_key(press(KeyCode::Esc), t0);
 
-        // Settings tab (with key, without key, key input, model list)
-        st.set_active_tab(ActiveTab::Settings);
+        // Settings popup (with key, without key, key input, model list)
+        st.open_settings();
         st.set_exe_path_display(r"C:\Users\user\Tools\rtt\rtt.exe");
         let mut fb_key = FakeSettingsBackend::with_stored_key().with_probe_latency_ms(800);
         st.set_settings_status(fb_key.status());
@@ -521,6 +529,7 @@ fn en_t5_no_hangul_on_live_settings_lang_panel_and_onboarding_screens() {
         );
 
         // Key input sub-view
+        st.settings_tab_mut().selected_row = SettingsRow::Key;
         let _ = st.handle_key(press(KeyCode::Enter), t0);
         assert!(st.handle_paste("sk-proj-testkey1234f2a9"));
         let txt_key_edit = render_tui_text(&mut st, w, h);
@@ -767,10 +776,10 @@ fn en_u6_captures_all_screens_at_80x24_and_52x16() {
         );
     }
 
-    report.push_str("## 3. Settings Tab\n\n");
+    report.push_str("## 3. Settings Popup\n\n");
     for &(w, h) in &sizes {
         let mut st_key = TuiState::with_theme(UtcOffset::UTC, Theme::Plain);
-        st_key.set_active_tab(ActiveTab::Settings);
+        st_key.open_settings();
         st_key.set_exe_path_display(r"C:\Users\demo\Tools\rtt\rtt.exe");
         st_key.set_language_status(LanguageStatus {
             caption: CaptionLocaleState::Set(CaptionLocale::EnUs),
@@ -790,7 +799,7 @@ fn en_u6_captures_all_screens_at_80x24_and_52x16() {
 
         // No key
         let mut st_nokey = TuiState::with_theme(UtcOffset::UTC, Theme::Plain);
-        st_nokey.set_active_tab(ActiveTab::Settings);
+        st_nokey.open_settings();
         st_nokey.set_exe_path_display(r"C:\Users\demo\Tools\rtt\rtt.exe");
         st_nokey.set_language_status(LanguageStatus {
             caption: CaptionLocaleState::Set(CaptionLocale::EnUs),

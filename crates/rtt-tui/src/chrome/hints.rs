@@ -19,7 +19,6 @@ pub(crate) struct BorderHintState<'a> {
     pub(crate) context: KeyContext,
     pub(crate) active_tab: ActiveTab,
     pub(crate) lang_panel_open: bool,
-    pub(crate) settings_subview_open: bool,
     pub(crate) keymap: &'a RuntimeKeymap,
 }
 
@@ -32,7 +31,6 @@ impl BorderHintState<'static> {
             context,
             active_tab,
             lang_panel_open: false,
-            settings_subview_open: false,
             keymap: &DEFAULT_KEYMAP,
         }
     }
@@ -293,10 +291,8 @@ pub(crate) fn render_bottom_border_hints(
         return;
     }
 
-    if (hint_state.active_tab == ActiveTab::Live && hint_state.lang_panel_open)
-        || (hint_state.active_tab == ActiveTab::Settings && hint_state.settings_subview_open)
-    {
-        // F10 language panel and Settings sub-views display their own key hints inside the pane.
+    if hint_state.active_tab == ActiveTab::Live && hint_state.lang_panel_open {
+        // F10 language panel and Ctrl+S save panel display their own key hints inside the pane.
         return;
     }
 
