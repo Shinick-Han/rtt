@@ -201,11 +201,16 @@ pub fn load_tui_config(data_dir: &Path) -> TuiConfigLoadResult {
     }
 }
 
+/// Strips at most one leading UTF-8 BOM (`U+FEFF`, bytes `EF BB BF`) from `raw`.
+fn strip_utf8_bom(raw: &str) -> &str {
+    raw.strip_prefix('\u{feff}').unwrap_or(raw)
+}
+
 /// Parses a JSON string into [`TuiConfigLoadResult`], ignoring unknown keys and falling back per field.
 #[must_use]
 pub fn parse_tui_config_str(raw: &str) -> TuiConfigLoadResult {
     let mut notices = Vec::new();
-    let value: Value = match serde_json::from_str(raw) {
+    let value: Value = match serde_json::from_str(strip_utf8_bom(raw)) {
         Ok(v) => v,
         Err(_) => {
             log::warn!("tui.json parse error; using defaults");
@@ -280,7 +285,7 @@ pub fn update_tui_config_key(
 ) -> Result<bool, SessionError> {
     let path = data_dir.join("tui.json");
     let mut map = match fs::read_to_string(&path) {
-        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+        Ok(raw) => match serde_json::from_str::<Value>(strip_utf8_bom(&raw)) {
             Ok(Value::Object(obj)) => obj,
             Ok(_) => {
                 log::warn!("tui.json root is not a JSON object; refusing to overwrite");
@@ -318,7 +323,7 @@ pub fn update_tui_layout_config(
 ) -> Result<bool, SessionError> {
     let path = data_dir.join("tui.json");
     let mut root = match fs::read_to_string(&path) {
-        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+        Ok(raw) => match serde_json::from_str::<Value>(strip_utf8_bom(&raw)) {
             Ok(Value::Object(obj)) => obj,
             Ok(_) => {
                 log::warn!("tui.json root is not a JSON object; refusing to overwrite");
