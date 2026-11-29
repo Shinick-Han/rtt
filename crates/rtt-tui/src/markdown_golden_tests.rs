@@ -2503,14 +2503,26 @@ fn golden_screen_matches_expected() {
     }
 }
 
+fn selectable_for_markdown(markdown: &str, width: usize) -> SelectableLines {
+    let notes = rtt_core::NotesView {
+        summary: rtt_core::SummaryState::Done {
+            at: rtt_core::Timestamp::from_millis(0),
+            markdown: markdown.to_string(),
+        },
+        ..rtt_core::NotesView::default()
+    };
+    let mut sel = SelectableLines::new();
+    crate::selection::fill_summary_body_selectable(&mut sel, &notes, width);
+    sel
+}
+
 #[test]
 fn golden_selectable_matches_expected() {
     assert_eq!(CASES.len(), EXPECTED_SELECTABLE.len());
     for (idx, (&(markdown, width), &expected)) in
         CASES.iter().zip(EXPECTED_SELECTABLE.iter()).enumerate()
     {
-        let mut sel = SelectableLines::new();
-        crate::selection::append_notes_markdown_selectable(&mut sel, markdown, width);
+        let sel = selectable_for_markdown(markdown, width);
         let actual = dump_selectable(&sel);
         assert_eq!(
             actual, expected,
@@ -2524,8 +2536,7 @@ fn invariant_i1_screen_and_selectable_lockstep() {
     let theme = Theme::Dark;
     for (idx, &(markdown, width)) in CASES.iter().enumerate() {
         let screen = crate::markdown::markdown_styled_lines(markdown, width, theme);
-        let mut sel = SelectableLines::new();
-        crate::selection::append_notes_markdown_selectable(&mut sel, markdown, width);
+        let sel = selectable_for_markdown(markdown, width);
 
         assert_eq!(
             screen.len(),

@@ -12,14 +12,13 @@ use rtt_uicommon::format::{FormattedRow, RowStateKind};
 use time::UtcOffset;
 use unicode_width::UnicodeWidthChar;
 
-use crate::key_config::RebindableAction;
-use crate::markdown::{layout_markdown, MarkdownLineKind};
+use crate::notes_layout::{
+    layout_keynotes, layout_summary_body, layout_summary_section, NotesLayoutCtx, NotesLine,
+    NotesLineRole,
+};
 use crate::screens::live::say::{SayEntry, SAY_TRANSLATING_TEXT};
 use crate::screens::live::{format_date_divider_ymd, local_ymd, RowMeta, HISTORY_EARLIER_DIVIDER};
-use crate::state::{
-    format_note_hm, format_review_state, TuiAction, TuiState, COPIED_LABEL,
-    NOTES_EMPTY_DISABLED_TEXT, NOTES_EMPTY_ENABLED_TEXT, NOTES_WRITING_SUMMARY_TEXT,
-};
+use crate::state::{format_review_state, TuiAction, TuiState, COPIED_LABEL};
 use crate::theme::Theme;
 use crate::wrap::{
     dialogue_item_width, display_width, truncate_to_width, wrap_right_aligned, wrap_text,
@@ -1097,110 +1096,46 @@ pub(crate) fn sync_summary_selectable_lines(
     cache.fingerprint = Some(fp);
 }
 
+fn push_notes_lines(out: &mut SelectableLines, lines: Vec<NotesLine>) {
+    for line in lines {
+        if line.role == NotesLineRole::Blank {
+            out.push_blank();
+        } else {
+            out.push(SelectableLine {
+                text: line.text,
+                x_offset: line.x_offset,
+                continued: line.continued,
+                join_with_space: line.join_with_space,
+                timestamp: None,
+                row_index: None,
+                copyable: true,
+            });
+        }
+    }
+}
+
 fn fill_notes_keynotes_selectable_lines(
     out: &mut SelectableLines,
     params: &NotesSelectableParams<'_>,
     width: usize,
 ) {
-    let notes = params.notes;
-    let notes_enabled = params.notes_enabled;
-    let summary_key = params.summary_key;
-    let local_offset = params.local_offset;
-    let empty_copy = || {
-        if notes_enabled {
-            NOTES_EMPTY_ENABLED_TEXT.to_string()
-        } else if summary_key == RebindableAction::Summary.default_key() {
-            NOTES_EMPTY_DISABLED_TEXT.to_string()
-        } else {
-            format!("Live notes are off. Press {summary_key} for a summary.")
-        }
-    };
-
-    if notes.id.is_none()
-        && notes.keynotes.is_empty()
-        && matches!(notes.summary, SummaryState::Idle)
-    {
-        let copy = empty_copy();
-        let wrapped = wrap_text(&copy, width);
-        out.push_wrapped(&copy, wrapped, 0, None, None);
-        return;
-    }
-
-    for kn in &notes.keynotes {
-        let hm = format_note_hm(kn.at, local_offset);
-        let prefix = crate::screens::live::notes::keynote_prefix_text(&hm, kn.kind);
-        let prefix_w = display_width(&prefix);
-        let indent_w = if width > prefix_w + 4 { prefix_w } else { 0 };
-        let text_w = width.saturating_sub(indent_w).max(1);
-        let wrapped = wrap_text(&kn.text, text_w);
-        if wrapped.is_empty() {
-            out.push_single(prefix, 0, None, None);
-        } else {
-            let breaks = annotate_wrapped_lines(&kn.text, &wrapped);
-            for (idx, (chunk, (continued, join_with_space))) in
-                wrapped.into_iter().zip(breaks).enumerate()
-            {
-                if idx == 0 {
-                    out.push(SelectableLine {
-                        text: format!("{prefix}{chunk}"),
-                        x_offset: 0,
-                        continued: false,
-                        join_with_space: false,
-                        timestamp: None,
-                        row_index: None,
-                        copyable: true,
-                    });
-                } else {
-                    out.push(SelectableLine {
-                        text: chunk,
-                        x_offset: indent_w,
-                        continued,
-                        join_with_space,
-                        timestamp: None,
-                        row_index: None,
-                        copyable: true,
-                    });
-                }
-            }
-        }
-    }
-
-    if notes.keynotes.is_empty()
-        && matches!(notes.summary, SummaryState::Idle)
-        && matches!(notes.review, rtt_core::ReviewState::Idle)
-    {
-        let copy = empty_copy();
-        let wrapped = wrap_text(&copy, width);
-        out.push_wrapped(&copy, wrapped, 0, None, None);
-    }
+    let lines = layout_keynotes(&NotesLayoutCtx {
+        notes: params.notes,
+        notes_enabled: params.notes_enabled,
+        summary_key: params.summary_key,
+        local_offset: params.local_offset,
+        width,
+    });
+    push_notes_lines(out, lines);
 }
 
-fn fill_summary_body_selectable(out: &mut SelectableLines, notes: &NotesView, width: usize) {
-    match &notes.summary {
-        SummaryState::Idle => {}
-        SummaryState::Generating { text } => {
-            if !text.trim().is_empty() {
-                append_notes_markdown_selectable(out, text, width);
-            }
-        }
-        SummaryState::Done { markdown, .. } => {
-            if !markdown.trim().is_empty() {
-                append_notes_markdown_selectable(out, markdown, width);
-            }
-        }
-        SummaryState::Failed { message } => {
-            let wrapped = wrap_text(message, width);
-            out.push_wrapped(message, wrapped, 0, None, None);
-        }
-    }
-
-    if let Some((review_text, _)) = format_review_state(&notes.review) {
-        if !out.is_empty() {
-            out.push_blank();
-        }
-        let wrapped = wrap_text(&review_text, width);
-        out.push_wrapped(&review_text, wrapped, 0, None, None);
-    }
+pub(crate) fn fill_summary_body_selectable(
+    out: &mut SelectableLines,
+    notes: &NotesView,
+    width: usize,
+) {
+    let lines = layout_summary_body(notes, width);
+    push_notes_lines(out, lines);
 }
 
 fn append_notes_summary_selectable(
@@ -1209,67 +1144,8 @@ fn append_notes_summary_selectable(
     local_offset: UtcOffset,
     width: usize,
 ) {
-    match &notes.summary {
-        SummaryState::Idle => {}
-        SummaryState::Generating { text } => {
-            if !out.is_empty() {
-                out.push_blank();
-            }
-            out.push_single(NOTES_WRITING_SUMMARY_TEXT.to_string(), 0, None, None);
-            if !text.trim().is_empty() {
-                out.push_blank();
-                append_notes_markdown_selectable(out, text, width);
-            }
-        }
-        SummaryState::Done { at, markdown } => {
-            if !out.is_empty() {
-                out.push_blank();
-            }
-            let hm = format_note_hm(*at, local_offset);
-            let label = format!("Summary · {hm}");
-            out.push_single(label, 0, None, None);
-            if !markdown.trim().is_empty() {
-                out.push_blank();
-                append_notes_markdown_selectable(out, markdown, width);
-            }
-        }
-        SummaryState::Failed { message } => {
-            if !out.is_empty() {
-                out.push_blank();
-            }
-            let wrapped = wrap_text(message, width);
-            out.push_wrapped(message, wrapped, 0, None, None);
-        }
-    }
-
-    if let Some((review_text, _)) = format_review_state(&notes.review) {
-        if !out.is_empty() {
-            out.push_blank();
-        }
-        let wrapped = wrap_text(&review_text, width);
-        out.push_wrapped(&review_text, wrapped, 0, None, None);
-    }
-}
-
-pub(crate) fn append_notes_markdown_selectable(
-    out: &mut SelectableLines,
-    markdown: &str,
-    width: usize,
-) {
-    for line in layout_markdown(markdown, width) {
-        match line.kind {
-            MarkdownLineKind::Blank => out.push_blank(),
-            MarkdownLineKind::Heading | MarkdownLineKind::Body => out.push(SelectableLine {
-                text: line.text,
-                x_offset: line.x_offset,
-                continued: line.continued,
-                join_with_space: line.join_with_space,
-                timestamp: None,
-                row_index: None,
-                copyable: true,
-            }),
-        }
-    }
+    let lines = layout_summary_section(notes, local_offset, width, !out.is_empty());
+    push_notes_lines(out, lines);
 }
 
 /// Builds [`SelectableLines`] for the Say entry list in exact line-index lockstep with

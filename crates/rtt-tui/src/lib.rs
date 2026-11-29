@@ -19,6 +19,9 @@ pub mod layout;
 pub(crate) mod markdown;
 #[cfg(test)]
 mod markdown_golden_tests;
+#[cfg(test)]
+mod notes_golden_tests;
+pub(crate) mod notes_layout;
 pub mod onboarding;
 pub mod runner;
 pub(crate) mod screens;
