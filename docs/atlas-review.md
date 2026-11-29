@@ -122,7 +122,7 @@ atlas 수치는 그대로 믿지 않았다. 아래 "검수 결과"의 모든 항
 | `too_many_arguments` | 여럿 | 3 (`runner.rs` 1, 공개 시그니처 유지용 어댑터 2) | `rg` |
 | 안내 줄 문구 위치 | 화면·폭마다 직접 적은 표(`F8` 4곳) | 바인딩 한 곳(`keymap.rs:302` `" Summary"`) | `rg '" Summary"'` |
 | 키맵 불변식 | 없음 | I-1·I-2·I-3, 17개 컨텍스트 전수 | `state/tests.rs` `keymap_invariants` |
-| atlas 함수 수 / 닿지 않는 함수 | 1,756 / 238 | 1,870 / [object Object] | `repo-atlas build` |
+| atlas 함수 수 / 닿지 않는 함수 | 1,756 / 238 | 1,870 / 247 | `repo-atlas build` |
 | 테스트 | 570 통과 | 589 통과, 0 실패, 17 무시 | `cargo test --workspace` |
 
 동작 변화 없음: 커밋된 화면 캡처와 통합 테스트가 한 글자도 바뀌지 않은 채 통과, M0 뒤 옮긴 함수 본문 표본 비교(필드 경로 외 차이 없음), 릴리스 빌드·`check-imports`(DLL 15개)·`npm-smoke` 5/5 통과. 이 PC 설치본을 이 빌드(SHA256 `BDD388CE…9954`)로 교체.
