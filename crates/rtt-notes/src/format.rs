@@ -1,6 +1,8 @@
 //! Note data model, Markdown rendering, and chunk splitting (`notes-plan` N-X2, N-X3, N-C13).
 
-use rtt_core::{Keynote, NoteId, NotesExport, NotesView, ReviewState, SummaryState, Timestamp};
+use rtt_core::{
+    Keynote, KeynoteKind, NoteId, NotesExport, NotesView, ReviewState, SummaryState, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, UtcOffset};
 
@@ -77,6 +79,36 @@ impl NoteExportRecord {
     }
 }
 
+/// Result of removing a keynote item from a [`NoteRecord`] (`annot-plan` D-4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedNoteItem {
+    /// The removed keynote item.
+    pub item: Keynote,
+    /// Rendered Markdown line (`- HH:MM ...`) before removal.
+    pub line: String,
+    /// Rendered content without leading `- ` (`HH:MM ...`) before removal.
+    pub content: String,
+    /// Whether this item had already been exported to the remote target.
+    pub was_exported: bool,
+}
+
+/// Result of editing a keynote item in a [`NoteRecord`] (`annot-plan` D-4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditedNoteItem {
+    /// The updated keynote item.
+    pub item: Keynote,
+    /// Rendered Markdown line (`- HH:MM ...`) before the edit.
+    pub old_line: String,
+    /// Rendered Markdown line (`- HH:MM ...`) after the edit.
+    pub new_line: String,
+    /// Rendered content without leading `- ` (`HH:MM ...`) before the edit.
+    pub old_content: String,
+    /// Rendered content without leading `- ` (`HH:MM ...`) after the edit.
+    pub new_content: String,
+    /// Whether this item had already been exported to the remote target.
+    pub was_exported: bool,
+}
+
 /// Complete persisted state written to `<data_dir>/notes/<id>.json` (N-X2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteRecord {
@@ -131,6 +163,107 @@ impl NoteRecord {
     /// Appends a new summary block.
     pub fn push_summary(&mut self, at: Timestamp, markdown: String) {
         self.blocks.push(NoteBlock::Summary { at, markdown });
+    }
+
+    /// Removes the first keynote matching `(at, text)` and adjusts the export cursor when
+    /// the cursor had already passed that item (`annot-plan` D-4).
+    ///
+    /// Returns `None` if no matching keynote exists.
+    pub fn remove_item(
+        &mut self,
+        at: Timestamp,
+        text: &str,
+        offset: UtcOffset,
+    ) -> Option<RemovedNoteItem> {
+        let (block_idx, item_idx) = self.find_keynote_position(at, text)?;
+        let was_exported = self.is_item_exported(block_idx, item_idx);
+
+        let (item, emptied) = match &mut self.blocks[block_idx] {
+            NoteBlock::Keynotes { items } => {
+                let removed = items.remove(item_idx);
+                (removed, items.is_empty())
+            }
+            NoteBlock::Summary { .. } => return None,
+        };
+
+        if emptied {
+            self.blocks.remove(block_idx);
+            if block_idx < self.export.exported_blocks {
+                self.export.exported_blocks -= 1;
+            } else if block_idx == self.export.exported_blocks {
+                self.export.exported_items_in_block = 0;
+                self.export.exported_summary_chars = 0;
+            }
+        } else if block_idx == self.export.exported_blocks
+            && item_idx < self.export.exported_items_in_block
+        {
+            self.export.exported_items_in_block -= 1;
+        }
+        self.normalize_export_cursor();
+
+        let content = format_keynote_content(&item, offset);
+        let line = format!("- {content}");
+        Some(RemovedNoteItem {
+            item,
+            line,
+            content,
+            was_exported,
+        })
+    }
+
+    /// Updates the first keynote matching `(at, old_text)` to `new_text` while keeping its
+    /// timestamp and [`KeynoteKind`] intact (`annot-plan` D-4).
+    ///
+    /// Returns `None` if no matching keynote exists.
+    pub fn edit_item(
+        &mut self,
+        at: Timestamp,
+        old_text: &str,
+        new_text: &str,
+        offset: UtcOffset,
+    ) -> Option<EditedNoteItem> {
+        let (block_idx, item_idx) = self.find_keynote_position(at, old_text)?;
+        let was_exported = self.is_item_exported(block_idx, item_idx);
+
+        let NoteBlock::Keynotes { items } = &mut self.blocks[block_idx] else {
+            return None;
+        };
+        let entry = &mut items[item_idx];
+        let old_content = format_keynote_content(entry, offset);
+        let old_line = format!("- {old_content}");
+        entry.text = new_text.to_string();
+        let new_content = format_keynote_content(entry, offset);
+        let new_line = format!("- {new_content}");
+        let item = entry.clone();
+
+        Some(EditedNoteItem {
+            item,
+            old_line,
+            new_line,
+            old_content,
+            new_content,
+            was_exported,
+        })
+    }
+
+    fn find_keynote_position(&self, at: Timestamp, text: &str) -> Option<(usize, usize)> {
+        for (block_idx, block) in self.blocks.iter().enumerate() {
+            if let NoteBlock::Keynotes { items } = block {
+                if let Some(item_idx) = items
+                    .iter()
+                    .position(|item| item.at == at && item.text == text)
+                {
+                    return Some((block_idx, item_idx));
+                }
+            }
+        }
+        None
+    }
+
+    fn is_item_exported(&self, block_idx: usize, item_idx: usize) -> bool {
+        block_idx < self.export.exported_blocks
+            || (block_idx == self.export.exported_blocks
+                && item_idx < self.export.exported_items_in_block)
     }
 
     /// Advances the export cursor past any completed leading `Keynotes` block when a later
@@ -263,12 +396,26 @@ pub fn format_local_hhmm(at: Timestamp, offset: UtcOffset) -> String {
     format!("{:02}:{:02}", dt.hour(), dt.minute())
 }
 
-/// Formats a single keynote line as `- HH:MM {text}` (N-X3).
+/// Formats a keynote's content without the leading Markdown bullet (`- `) (`annot-plan` A-4):
+/// - `Auto`: `HH:MM {text}`
+/// - `Pinned`: `HH:MM ★ {text}`
+/// - `Memo`: `HH:MM Memo: {text}`
 #[must_use]
-pub fn format_keynote_line(keynote: &Keynote, offset: UtcOffset) -> String {
+pub fn format_keynote_content(keynote: &Keynote, offset: UtcOffset) -> String {
     let hhmm = format_local_hhmm(keynote.at, offset);
     let clean = sanitize_single_line(&keynote.text);
-    format!("- {hhmm} {clean}")
+    match keynote.kind {
+        KeynoteKind::Auto => format!("{hhmm} {clean}"),
+        KeynoteKind::Pinned => format!("{hhmm} \u{2605} {clean}"),
+        KeynoteKind::Memo => format!("{hhmm} Memo: {clean}"),
+    }
+}
+
+/// Formats a single keynote line as `- HH:MM {text}` (`Auto`), `- HH:MM ★ {text}` (`Pinned`),
+/// or `- HH:MM Memo: {text}` (`Memo`) (N-X3, `annot-plan` A-4).
+#[must_use]
+pub fn format_keynote_line(keynote: &Keynote, offset: UtcOffset) -> String {
+    format!("- {}", format_keynote_content(keynote, offset))
 }
 
 fn sanitize_single_line(text: &str) -> String {

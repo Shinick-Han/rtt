@@ -29,7 +29,40 @@ pub const DEFAULT_OBSIDIAN_FOLDER: &str = "RTT";
 /// Maximum title-collision retries for Obsidian `notes create` (N-X7).
 const MAX_OBSIDIAN_COLLISION_ATTEMPTS: usize = 20;
 
+/// Maximum pagination requests for Notion `blocks list` during item mutation (`annot-plan` D-5).
+const MAX_NOTION_BLOCK_PAGES: usize = 50;
+
 static NOTION_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Local item mutation action reported in D-5 remote-sync failure notices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemMutationAction {
+    /// Local item was removed.
+    Removed,
+    /// Local item was edited.
+    Edited,
+}
+
+/// Formats the D-5 user notice when a local remove/edit succeeds but the remote copy cannot
+/// be updated (`Removed locally. Obsidian copy unchanged: <reason>`, etc.).
+#[must_use]
+pub fn format_item_mutation_notice(
+    action: ItemMutationAction,
+    target: &NotesExport,
+    err: &str,
+) -> String {
+    let verb = match action {
+        ItemMutationAction::Removed => "Removed",
+        ItemMutationAction::Edited => "Edited",
+    };
+    let dest = match target {
+        NotesExport::Obsidian { .. } => "Obsidian",
+        NotesExport::Notion { .. } => "Notion",
+        NotesExport::Off => "Remote",
+    };
+    let clean = sanitize_error_message(err);
+    format!("{verb} locally. {dest} copy unchanged: {clean}")
+}
 
 /// Formats the N-C6 user notice for a note's first export failure.
 #[must_use]
@@ -680,6 +713,376 @@ pub(crate) fn extract_notion_handle(val: &Value) -> Option<String> {
                 .filter(|s| !s.is_empty())
         })
         .map(ToOwned::to_owned)
+}
+
+/// Payload describing how to mirror an already-exported keynote mutation remotely (`annot-plan` D-5).
+#[derive(Debug, Clone)]
+pub(crate) enum RemoteMutationKind {
+    Remove {
+        old_line: String,
+        old_content: String,
+    },
+    Edit {
+        old_line: String,
+        new_line: String,
+        old_content: String,
+        new_content: String,
+    },
+}
+
+impl RemoteMutationKind {
+    pub(crate) fn action(&self) -> ItemMutationAction {
+        match self {
+            Self::Remove { .. } => ItemMutationAction::Removed,
+            Self::Edit { .. } => ItemMutationAction::Edited,
+        }
+    }
+
+    fn old_line(&self) -> &str {
+        match self {
+            Self::Remove { old_line, .. } | Self::Edit { old_line, .. } => old_line,
+        }
+    }
+
+    fn old_content(&self) -> &str {
+        match self {
+            Self::Remove { old_content, .. } | Self::Edit { old_content, .. } => old_content,
+        }
+    }
+}
+
+/// Remote destination and mutation details for [`sync_remote_item_mutation`].
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteItemMutation {
+    pub(crate) target: NotesExport,
+    pub(crate) remote_handle: Option<String>,
+    pub(crate) kind: RemoteMutationKind,
+}
+
+struct RemoteExecCtx<'a> {
+    bin: &'a Path,
+    runner: &'a dyn CliRunner,
+    deadline: Option<Instant>,
+    spawn_failed: &'a mut bool,
+}
+
+/// Mirrors a local remove or edit to an already-exported Obsidian or Notion note (`annot-plan` D-5).
+///
+/// Returns `Ok(())` when the target is `Off`, no remote document has been created yet, or the
+/// remote CLI update succeeds. Returns `Err(reason)` with a sanitized error message on failure.
+pub(crate) fn sync_remote_item_mutation(
+    mutation: &RemoteItemMutation,
+    runner: &dyn CliRunner,
+    path_var: &OsStr,
+    deadline: Option<Instant>,
+    mut cli_cache: Option<&mut CliCache>,
+) -> Result<(), String> {
+    let Some(handle) = mutation.remote_handle.as_deref().filter(|h| !h.is_empty()) else {
+        return Ok(());
+    };
+
+    match &mutation.target {
+        NotesExport::Off => Ok(()),
+        NotesExport::Obsidian { vault, .. } => {
+            let Some(bin) = resolve_cli(
+                CliKind::Obsidian,
+                path_var,
+                runner,
+                cli_cache.as_deref_mut(),
+            ) else {
+                return Err(PROBLEM_OBSIDIAN_NOT_FOUND.to_string());
+            };
+            let mut spawn_failed = false;
+            let mut ctx = RemoteExecCtx {
+                bin: &bin,
+                runner,
+                deadline,
+                spawn_failed: &mut spawn_failed,
+            };
+            let res = mutate_obsidian_item(vault, handle, &mutation.kind, &mut ctx);
+            if spawn_failed {
+                if let Some(cache) = cli_cache {
+                    cache.clear(CliKind::Obsidian);
+                }
+            }
+            res
+        }
+        NotesExport::Notion { .. } => {
+            let Some(bin) =
+                resolve_cli(CliKind::Notion, path_var, runner, cli_cache.as_deref_mut())
+            else {
+                return Err(PROBLEM_NOTION_NOT_FOUND.to_string());
+            };
+            let mut spawn_failed = false;
+            let mut ctx = RemoteExecCtx {
+                bin: &bin,
+                runner,
+                deadline,
+                spawn_failed: &mut spawn_failed,
+            };
+            let res = mutate_notion_item(handle, &mutation.kind, &mut ctx);
+            if spawn_failed {
+                if let Some(cache) = cli_cache {
+                    cache.clear(CliKind::Notion);
+                }
+            }
+            res
+        }
+    }
+}
+
+fn mutate_obsidian_item(
+    vault: &str,
+    rel_path: &str,
+    kind: &RemoteMutationKind,
+    ctx: &mut RemoteExecCtx<'_>,
+) -> Result<(), String> {
+    let Some(timeout) = effective_timeout(ctx.deadline) else {
+        return Err("timed out".to_string());
+    };
+    let (find, replace) = match kind {
+        RemoteMutationKind::Remove { old_line, .. } => (old_line.as_str(), ""),
+        RemoteMutationKind::Edit {
+            old_line, new_line, ..
+        } => (old_line.as_str(), new_line.as_str()),
+    };
+
+    let args = vec![
+        "notes".to_string(),
+        "replace".to_string(),
+        "--vault".to_string(),
+        vault.to_string(),
+        "--json".to_string(),
+        "--find".to_string(),
+        find.to_string(),
+        "--replace".to_string(),
+        replace.to_string(),
+        "--".to_string(),
+        rel_path.to_string(),
+    ];
+
+    let output = ctx.runner.run(ctx.bin, &args, timeout).map_err(|err| {
+        if matches!(err, CliError::Spawn(_)) {
+            *ctx.spawn_failed = true;
+        }
+        format_cli_run_error("obsidian notes replace", &err)
+    })?;
+    parse_json_cli_output("obsidian notes replace", &output)
+        .map(|_| ())
+        .map_err(|fail| fail.message)
+}
+
+fn mutate_notion_item(
+    page_id: &str,
+    kind: &RemoteMutationKind,
+    ctx: &mut RemoteExecCtx<'_>,
+) -> Result<(), String> {
+    let block_id =
+        find_unique_notion_list_block(page_id, kind.old_line(), kind.old_content(), ctx)?;
+
+    let Some(timeout) = effective_timeout(ctx.deadline) else {
+        return Err("timed out".to_string());
+    };
+
+    let (cmd_label, args) = match kind {
+        RemoteMutationKind::Remove { .. } => (
+            "notion blocks delete",
+            vec![
+                "blocks".to_string(),
+                "delete".to_string(),
+                "--json".to_string(),
+                "--".to_string(),
+                block_id,
+            ],
+        ),
+        RemoteMutationKind::Edit { new_content, .. } => (
+            "notion blocks edit",
+            vec![
+                "blocks".to_string(),
+                "edit".to_string(),
+                "--json".to_string(),
+                "--text".to_string(),
+                new_content.clone(),
+                "--".to_string(),
+                block_id,
+            ],
+        ),
+    };
+
+    let output = ctx.runner.run(ctx.bin, &args, timeout).map_err(|err| {
+        if matches!(err, CliError::Spawn(_)) {
+            *ctx.spawn_failed = true;
+        }
+        format_cli_run_error(cmd_label, &err)
+    })?;
+    parse_json_cli_output(cmd_label, &output)
+        .map(|_| ())
+        .map_err(|fail| fail.message)
+}
+
+fn find_unique_notion_list_block(
+    page_id: &str,
+    old_line: &str,
+    old_content: &str,
+    ctx: &mut RemoteExecCtx<'_>,
+) -> Result<String, String> {
+    let mut matches = Vec::new();
+    let mut cursor: Option<String> = None;
+
+    for _ in 0..MAX_NOTION_BLOCK_PAGES {
+        let Some(timeout) = effective_timeout(ctx.deadline) else {
+            return Err("timed out".to_string());
+        };
+        let mut args = vec![
+            "blocks".to_string(),
+            "list".to_string(),
+            "--json".to_string(),
+            "--limit".to_string(),
+            "100".to_string(),
+        ];
+        if let Some(ref cur) = cursor {
+            args.push("--cursor".to_string());
+            args.push(cur.clone());
+        }
+        args.push("--".to_string());
+        args.push(page_id.to_string());
+
+        let output = ctx.runner.run(ctx.bin, &args, timeout).map_err(|err| {
+            if matches!(err, CliError::Spawn(_)) {
+                *ctx.spawn_failed = true;
+            }
+            format_cli_run_error("notion blocks list", &err)
+        })?;
+        let val =
+            parse_json_cli_output("notion blocks list", &output).map_err(|fail| fail.message)?;
+
+        collect_matching_notion_blocks(&val, old_line, old_content, &mut matches)?;
+        if matches.len() > 1 {
+            return Err("multiple matching items found".to_string());
+        }
+
+        let has_more = val
+            .get("has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let next_cursor = val
+            .get("next_cursor")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if has_more {
+            if let Some(next) = next_cursor {
+                if cursor.as_deref() != Some(next.as_str()) {
+                    cursor = Some(next);
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+
+    match matches.len() {
+        0 => Err("matching item not found".to_string()),
+        1 => Ok(matches.remove(0)),
+        _ => Err("multiple matching items found".to_string()),
+    }
+}
+
+fn collect_matching_notion_blocks(
+    value: &Value,
+    old_line: &str,
+    old_content: &str,
+    matches: &mut Vec<String>,
+) -> Result<(), String> {
+    let arr = value
+        .get("blocks")
+        .and_then(Value::as_array)
+        .or_else(|| value.get("results").and_then(Value::as_array))
+        .or_else(|| value.as_array())
+        .ok_or_else(|| "invalid JSON response".to_string())?;
+
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj
+            .get("archived")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || obj
+                .get("in_trash")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Some(block_type) = obj.get("type").and_then(Value::as_str) {
+            if !is_notion_list_block_type(block_type) {
+                continue;
+            }
+        }
+        let Some(id) = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(text) = extract_notion_block_text(obj) else {
+            continue;
+        };
+        let normalized = text.trim();
+        if normalized == old_content || normalized == old_line {
+            matches.push(id.to_string());
+        }
+    }
+    Ok(())
+}
+
+fn is_notion_list_block_type(block_type: &str) -> bool {
+    matches!(
+        block_type,
+        "bulleted_list_item" | "numbered_list_item" | "list_item"
+    )
+}
+
+fn extract_notion_block_text(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    for key in ["text", "content", "plain_text"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            return Some(s.to_string());
+        }
+    }
+    if let Some(text) = obj.get("rich_text").and_then(extract_rich_text_array) {
+        return Some(text);
+    }
+    if let Some(block_type) = obj.get("type").and_then(Value::as_str) {
+        if let Some(inner) = obj.get(block_type).and_then(Value::as_object) {
+            if let Some(text) = inner.get("rich_text").and_then(extract_rich_text_array) {
+                return Some(text);
+            }
+            if let Some(s) = inner.get("text").and_then(Value::as_str) {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_rich_text_array(val: &Value) -> Option<String> {
+    let arr = val.as_array()?;
+    let mut out = String::new();
+    for span in arr {
+        if let Some(plain) = span.get("plain_text").and_then(Value::as_str) {
+            out.push_str(plain);
+        } else if let Some(content) = span
+            .get("text")
+            .and_then(|t| t.get("content"))
+            .and_then(Value::as_str)
+        {
+            out.push_str(content);
+        }
+    }
+    Some(out)
 }
 
 fn deadline_exceeded(deadline: Option<Instant>) -> bool {
