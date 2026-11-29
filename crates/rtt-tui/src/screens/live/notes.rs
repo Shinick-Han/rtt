@@ -9,7 +9,11 @@ use crate::chrome::{render_scrollbar, StyledSpanLine};
 use crate::hit::{HitTarget, ScrollTarget};
 use crate::key_config::RebindableAction;
 use crate::layout::{NotesSplit, Splitter};
-use crate::markdown::markdown_styled_lines;
+use crate::markdown::MarkdownLineKind;
+use crate::notes_layout::{
+    layout_keynotes, layout_summary_body, layout_summary_section, NotesLayoutCtx, NotesLine,
+    NotesLineRole,
+};
 use crate::screens::live::format_month_day_hm;
 use crate::screens::live::memo_input::NOTE_DELETE_CONFIRM_TEXT;
 use crate::selection::{
@@ -17,12 +21,11 @@ use crate::selection::{
     sync_summary_selectable_lines, PaneViewport, SelectablePane,
 };
 use crate::state::{
-    format_note_hm, format_review_state, LiveFocus, TuiState, NOTES_EMPTY_DISABLED_TEXT,
-    NOTES_EMPTY_ENABLED_TEXT, NOTES_EXPORT_LOCAL_TEXT, NOTES_EXPORT_PENDING_TEXT,
+    format_note_hm, LiveFocus, TuiState, NOTES_EXPORT_LOCAL_TEXT, NOTES_EXPORT_PENDING_TEXT,
     NOTES_UPDATING_TEXT, NOTES_WRITING_SUMMARY_TEXT,
 };
 use crate::theme::Theme;
-use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width, wrap_text};
+use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width};
 
 const PREV_NOTE_MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -516,40 +519,10 @@ pub(crate) fn build_summary_body_lines(
     width: usize,
     theme: Theme,
 ) -> Vec<StyledSpanLine> {
-    let muted = theme.muted();
-    let danger = theme.danger();
-    let mut lines: Vec<StyledSpanLine> = Vec::new();
-
-    match &notes.summary {
-        SummaryState::Idle => {}
-        SummaryState::Generating { text } => {
-            if !text.trim().is_empty() {
-                lines.extend(markdown_styled_lines(text, width, theme));
-            }
-        }
-        SummaryState::Done { markdown, .. } => {
-            if !markdown.trim().is_empty() {
-                lines.extend(markdown_styled_lines(markdown, width, theme));
-            }
-        }
-        SummaryState::Failed { message } => {
-            for wrapped in wrap_text(message, width) {
-                lines.push(vec![(wrapped, danger)]);
-            }
-        }
-    }
-
-    if let Some((review_text, is_error)) = format_review_state(&notes.review) {
-        if !lines.is_empty() {
-            lines.push(Vec::new());
-        }
-        let review_style = if is_error { danger } else { muted };
-        for wrapped in wrap_text(&review_text, width) {
-            lines.push(vec![(wrapped, review_style)]);
-        }
-    }
-
-    lines
+    layout_summary_body(notes, width)
+        .into_iter()
+        .map(|line| style_notes_line(line, width, theme, None))
+        .collect()
 }
 
 fn render_previous_note_header(
@@ -673,27 +646,6 @@ fn render_notes_header(
     (cur_y, rem_h)
 }
 
-fn notes_empty_copy(notes_enabled: bool, summary_key: &str) -> String {
-    if notes_enabled {
-        NOTES_EMPTY_ENABLED_TEXT.to_string()
-    } else if summary_key == RebindableAction::Summary.default_key() {
-        NOTES_EMPTY_DISABLED_TEXT.to_string()
-    } else {
-        format!("Live notes are off. Press {summary_key} for a summary.")
-    }
-}
-
-/// Returns the plain-text prefix rendered before a keynote/memo body (`annot-plan` A-5).
-/// Shared between `notes.rs` and `selection.rs` so drag selection aligns 1:1 with rendered cells.
-#[must_use]
-pub(crate) fn keynote_prefix_text(hm: &str, kind: KeynoteKind) -> String {
-    match kind {
-        KeynoteKind::Auto => format!("{hm}  "),
-        KeynoteKind::Pinned => format!("{hm} ★ "),
-        KeynoteKind::Memo => format!("{hm} Memo "),
-    }
-}
-
 fn render_keynotes_visible_rows(
     area: Rect,
     lines: &[(StyledSpanLine, Option<usize>)],
@@ -759,110 +711,126 @@ pub(crate) struct KeynotesBuildCtx<'a> {
     pub(crate) pending_delete: Option<usize>,
 }
 
+fn style_notes_line(
+    line: NotesLine,
+    width: usize,
+    theme: Theme,
+    pending_delete: Option<usize>,
+) -> StyledSpanLine {
+    let muted = theme.muted();
+    let body = theme.body();
+    let danger = theme.danger();
+
+    match line.role {
+        NotesLineRole::Blank => Vec::new(),
+        NotesLineRole::EmptyCopy | NotesLineRole::WritingSummary => vec![(line.text, muted)],
+        NotesLineRole::KeynoteFirst {
+            kind,
+            prefix_len,
+            has_body,
+        } => {
+            if pending_delete.is_some() && pending_delete == line.item {
+                return vec![(truncate_to_width(NOTE_DELETE_CONFIRM_TEXT, width), danger)];
+            }
+            let prefix = &line.text[..prefix_len];
+            let rest = &line.text[prefix_len..];
+            let mut spans = match kind {
+                KeynoteKind::Auto | KeynoteKind::Memo => vec![(prefix.to_string(), muted)],
+                KeynoteKind::Pinned => {
+                    let star_len = "★ ".len();
+                    let (hm_part, star_part) =
+                        prefix.split_at(prefix.len().saturating_sub(star_len));
+                    vec![(hm_part.to_string(), muted), (star_part.to_string(), body)]
+                }
+            };
+            if has_body {
+                spans.push((rest.to_string(), body));
+            }
+            spans
+        }
+        NotesLineRole::KeynoteCont => {
+            let chunk_style = if pending_delete.is_some() && pending_delete == line.item {
+                muted
+            } else {
+                body
+            };
+            if line.x_offset > 0 {
+                vec![(" ".repeat(line.x_offset), muted), (line.text, chunk_style)]
+            } else {
+                vec![(line.text, chunk_style)]
+            }
+        }
+        NotesLineRole::SummaryDivider => {
+            let label_w = display_width(&line.text);
+            let mut divider: StyledSpanLine = vec![(line.text, muted)];
+            if label_w.saturating_add(2) < width {
+                let rule_w = width.saturating_sub(label_w.saturating_add(1));
+                divider.push((" ".to_string(), muted));
+                divider.push(("─".repeat(rule_w), theme.rule()));
+            }
+            divider
+        }
+        NotesLineRole::Markdown(kind) => match kind {
+            MarkdownLineKind::Blank => Vec::new(),
+            MarkdownLineKind::Heading => {
+                let text = if line.x_offset > 0 {
+                    format!("{}{}", " ".repeat(line.x_offset), line.text)
+                } else {
+                    line.text
+                };
+                vec![(text, theme.primary_bold())]
+            }
+            MarkdownLineKind::Body => {
+                let text = if line.x_offset > 0 {
+                    format!("{}{}", " ".repeat(line.x_offset), line.text)
+                } else {
+                    line.text
+                };
+                vec![(text, body)]
+            }
+        },
+        NotesLineRole::SummaryFailed => vec![(line.text, danger)],
+        NotesLineRole::Review { is_error } => {
+            vec![(line.text, if is_error { danger } else { muted })]
+        }
+    }
+}
+
 pub(crate) fn build_notes_keynotes_lines(
     ctx: &KeynotesBuildCtx<'_>,
     item_ranges: &mut Vec<(usize, usize)>,
 ) -> Vec<(StyledSpanLine, Option<usize>)> {
-    let notes = ctx.notes;
-    let notes_enabled = ctx.notes_enabled;
-    let summary_key = ctx.summary_key;
-    let local_offset = ctx.local_offset;
-    let width = ctx.width;
-    let theme = ctx.theme;
-    let pending_delete = ctx.pending_delete;
-    let body = theme.body();
-    let muted = theme.muted();
-    let danger = theme.danger();
-    let mut lines: Vec<(StyledSpanLine, Option<usize>)> = Vec::new();
+    let layout = layout_keynotes(&NotesLayoutCtx {
+        notes: ctx.notes,
+        notes_enabled: ctx.notes_enabled,
+        summary_key: ctx.summary_key,
+        local_offset: ctx.local_offset,
+        width: ctx.width,
+    });
+    let mut lines: Vec<(StyledSpanLine, Option<usize>)> = Vec::with_capacity(layout.len());
+    let mut current_item: Option<(usize, usize)> = None;
 
-    if notes.id.is_none()
-        && notes.keynotes.is_empty()
-        && matches!(notes.summary, SummaryState::Idle)
-    {
-        let empty_copy = notes_empty_copy(notes_enabled, summary_key);
-        for wrapped in wrap_text(&empty_copy, width) {
-            lines.push((vec![(wrapped, muted)], None));
-        }
-        return lines;
-    }
-
-    // Keynotes (`annot-plan` A-5, D-2):
-    // - Auto:   "HH:MM  text"
-    // - Pinned: "HH:MM ★ text"
-    // - Memo:   "HH:MM Memo text" (with muted "Memo")
-    for (item_idx, kn) in notes.keynotes.iter().enumerate() {
-        let start_line = lines.len();
-        let hm = format_note_hm(kn.at, local_offset);
-        let prefix_plain = keynote_prefix_text(&hm, kn.kind);
-        let prefix_w = display_width(&prefix_plain);
-        let indent_w = if width > prefix_w + 4 { prefix_w } else { 0 };
-        let text_w = width.saturating_sub(indent_w).max(1);
-        let wrapped = wrap_text(&kn.text, text_w);
-        let is_deleting = pending_delete == Some(item_idx);
-
-        if is_deleting {
-            lines.push((
-                vec![(truncate_to_width(NOTE_DELETE_CONFIRM_TEXT, width), danger)],
-                Some(item_idx),
-            ));
-            for chunk in wrapped.into_iter().skip(1) {
-                if indent_w > 0 {
-                    lines.push((
-                        vec![(" ".repeat(indent_w), muted), (chunk, muted)],
-                        Some(item_idx),
-                    ));
-                } else {
-                    lines.push((vec![(chunk, muted)], Some(item_idx)));
-                }
+    for (line_idx, line) in layout.into_iter().enumerate() {
+        let item = line.item;
+        match (current_item, item) {
+            (Some((prev_idx, _)), Some(idx)) if prev_idx == idx => {}
+            (Some((_, start)), next) => {
+                item_ranges.push((start, line_idx));
+                current_item = next.map(|idx| (idx, line_idx));
             }
-        } else if wrapped.is_empty() {
-            lines.push((
-                keynote_prefix_spans(&hm, kn.kind, muted, body),
-                Some(item_idx),
-            ));
-        } else {
-            for (idx, chunk) in wrapped.into_iter().enumerate() {
-                if idx == 0 {
-                    let mut spans = keynote_prefix_spans(&hm, kn.kind, muted, body);
-                    spans.push((chunk, body));
-                    lines.push((spans, Some(item_idx)));
-                } else if indent_w > 0 {
-                    lines.push((
-                        vec![(" ".repeat(indent_w), muted), (chunk, body)],
-                        Some(item_idx),
-                    ));
-                } else {
-                    lines.push((vec![(chunk, body)], Some(item_idx)));
-                }
+            (None, Some(idx)) => {
+                current_item = Some((idx, line_idx));
             }
+            (None, None) => {}
         }
-        item_ranges.push((start_line, lines.len()));
+        let spans = style_notes_line(line, ctx.width, ctx.theme, ctx.pending_delete);
+        lines.push((spans, item));
     }
-
-    if notes.keynotes.is_empty()
-        && matches!(notes.summary, SummaryState::Idle)
-        && matches!(notes.review, rtt_core::ReviewState::Idle)
-    {
-        let empty_copy = notes_empty_copy(notes_enabled, summary_key);
-        for wrapped in wrap_text(&empty_copy, width) {
-            lines.push((vec![(wrapped, muted)], None));
-        }
+    if let Some((_, start)) = current_item {
+        item_ranges.push((start, lines.len()));
     }
 
     lines
-}
-
-fn keynote_prefix_spans(
-    hm: &str,
-    kind: KeynoteKind,
-    muted: ratatui::style::Style,
-    body: ratatui::style::Style,
-) -> StyledSpanLine {
-    match kind {
-        KeynoteKind::Auto => vec![(format!("{hm}  "), muted)],
-        KeynoteKind::Pinned => vec![(format!("{hm} "), muted), ("★ ".to_string(), body)],
-        KeynoteKind::Memo => vec![(format!("{hm} Memo "), muted)],
-    }
 }
 
 pub(crate) fn append_notes_summary_and_review(
@@ -872,70 +840,12 @@ pub(crate) fn append_notes_summary_and_review(
     width: usize,
     theme: Theme,
 ) {
-    let muted = theme.muted();
-    let rule = theme.rule();
-    let danger = theme.danger();
-
-    // Summary section (idle / generating / done / failed).
-    match &notes.summary {
-        SummaryState::Idle => {}
-        SummaryState::Generating { text } => {
-            if !lines.is_empty() {
-                lines.push((Vec::new(), None));
-            }
-            lines.push((vec![(NOTES_WRITING_SUMMARY_TEXT.to_string(), muted)], None));
-            if !text.trim().is_empty() {
-                lines.push((Vec::new(), None));
-                lines.extend(
-                    markdown_styled_lines(text, width, theme)
-                        .into_iter()
-                        .map(|s| (s, None)),
-                );
-            }
-        }
-        SummaryState::Done { at, markdown } => {
-            if !lines.is_empty() {
-                lines.push((Vec::new(), None));
-            }
-            let hm = format_note_hm(*at, local_offset);
-            let label = format!("Summary · {hm}");
-            let label_w = display_width(&label);
-            let mut divider: StyledSpanLine = vec![(label, muted)];
-            if label_w.saturating_add(2) < width {
-                let rule_w = width.saturating_sub(label_w.saturating_add(1));
-                divider.push((" ".to_string(), muted));
-                divider.push(("─".repeat(rule_w), rule));
-            }
-            lines.push((divider, None));
-            if !markdown.trim().is_empty() {
-                lines.push((Vec::new(), None));
-                lines.extend(
-                    markdown_styled_lines(markdown, width, theme)
-                        .into_iter()
-                        .map(|s| (s, None)),
-                );
-            }
-        }
-        SummaryState::Failed { message } => {
-            if !lines.is_empty() {
-                lines.push((Vec::new(), None));
-            }
-            for wrapped in wrap_text(message, width) {
-                lines.push((vec![(wrapped, danger)], None));
-            }
-        }
-    }
-
-    // Meeting brief review status line below the summary (review-plan R-17, RV-1..RV-7).
-    if let Some((review_text, is_error)) = format_review_state(&notes.review) {
-        if !lines.is_empty() {
-            lines.push((Vec::new(), None));
-        }
-        let review_style = if is_error { danger } else { muted };
-        for wrapped in wrap_text(&review_text, width) {
-            lines.push((vec![(wrapped, review_style)], None));
-        }
-    }
+    let layout = layout_summary_section(notes, local_offset, width, !lines.is_empty());
+    lines.extend(
+        layout
+            .into_iter()
+            .map(|line| (style_notes_line(line, width, theme, None), None)),
+    );
 }
 
 #[cfg(test)]
