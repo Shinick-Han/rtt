@@ -14,6 +14,27 @@ pub const DOUBLE_CLICK_MS: u64 = 400;
 /// Number of line/item steps triggered by a single mouse wheel tick (M-3).
 pub const WHEEL_STEP: usize = 3;
 
+/// Scrollable pane or list whose vertical scrollbar column can be dragged (`sbdrag-plan` C0-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollTarget {
+    /// Live translation history pane scrollbar.
+    Translation,
+    /// Live notes keynotes pane scrollbar.
+    Keynotes,
+    /// Live notes split summary pane scrollbar.
+    Summary,
+    /// Live Say translated list scrollbar.
+    SayList,
+    /// Sessions tab session list scrollbar.
+    Sessions,
+    /// Playback tab transcript scrollbar.
+    Player,
+    /// Settings popup overview body scrollbar.
+    SettingsPopup,
+    /// Settings dropdown or picker list scrollbar.
+    SettingsList,
+}
+
 /// What a screen cell does when clicked or scrolled (`liveui-plan` section 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitTarget {
@@ -66,6 +87,8 @@ pub enum HitTarget {
     SayPane,
     /// Translated entry index inside the Live Say list (click copies translation, wheel scrolls).
     SayEntry(usize),
+    /// Vertical scrollbar column for a scrollable pane or list (`sbdrag-plan` C0-1).
+    Scrollbar(ScrollTarget),
 }
 
 /// Frame-scoped registry of clickable/scrollable screen rectangles (`liveui-plan` M-4).
@@ -206,12 +229,26 @@ pub enum MouseInput {
     },
     /// Left-button release ending an active pane text selection drag.
     SelectEnd,
+    /// Left-button press on a vertical scrollbar column beginning a drag (`sbdrag-plan` C0-2).
+    ScrollbarDragStart {
+        /// Scrollable pane or list whose scrollbar is being dragged.
+        target: ScrollTarget,
+        /// Row coordinate where the scrollbar was pressed.
+        y: u16,
+    },
+    /// Pointer movement while dragging a vertical scrollbar (continues outside the column).
+    ScrollbarDragMove {
+        /// Current row coordinate.
+        y: u16,
+    },
+    /// Left-button release ending an active scrollbar drag.
+    ScrollbarDragEnd,
 }
 
 impl MouseInput {
     /// Returns the [`HitTarget`] associated with this mouse gesture, or `None` for
-    /// drag/selection continuation and completion gestures (`DragMove`, `DragEnd`,
-    /// `SelectMove`, `SelectEnd`).
+    /// drag/selection/scrollbar continuation and completion gestures (`DragMove`, `DragEnd`,
+    /// `SelectMove`, `SelectEnd`, `ScrollbarDragMove`, `ScrollbarDragEnd`).
     #[must_use]
     pub const fn target(self) -> Option<HitTarget> {
         match self {
@@ -221,9 +258,13 @@ impl MouseInput {
             | Self::SelectStart { target, .. }
             | Self::SelectWheel { target, .. } => Some(target),
             Self::DragStart { splitter, .. } => Some(HitTarget::Splitter(splitter)),
-            Self::DragMove { .. } | Self::DragEnd | Self::SelectMove { .. } | Self::SelectEnd => {
-                None
-            }
+            Self::ScrollbarDragStart { target, .. } => Some(HitTarget::Scrollbar(target)),
+            Self::DragMove { .. }
+            | Self::DragEnd
+            | Self::SelectMove { .. }
+            | Self::SelectEnd
+            | Self::ScrollbarDragMove { .. }
+            | Self::ScrollbarDragEnd => None,
         }
     }
 }
@@ -256,11 +297,12 @@ struct PendingSelect {
 }
 
 /// Turns raw crossterm [`MouseEvent`]s into [`MouseInput`] gestures (M-2, double-click timing,
-/// splitter drag tracking, pane drag-selection tracking).
+/// splitter drag tracking, scrollbar drag tracking, pane drag-selection tracking).
 #[derive(Debug, Default)]
 pub struct MouseTracker {
     last_click: Option<LastClick>,
     active_drag: Option<Splitter>,
+    active_scrollbar: Option<ScrollTarget>,
     pending_select: Option<PendingSelect>,
 }
 
@@ -271,10 +313,12 @@ impl MouseTracker {
         Self::default()
     }
 
-    /// Clears recorded double-click history and any in-progress splitter drag or text selection.
+    /// Clears recorded double-click history and any in-progress splitter drag, scrollbar drag,
+    /// or text selection.
     pub fn reset(&mut self) {
         self.last_click = None;
         self.active_drag = None;
+        self.active_scrollbar = None;
         self.pending_select = None;
     }
 
@@ -284,23 +328,33 @@ impl MouseTracker {
         self.active_drag
     }
 
+    /// Returns the scrollbar target currently being dragged, if any.
+    #[must_use]
+    pub const fn active_scrollbar(&self) -> Option<ScrollTarget> {
+        self.active_scrollbar
+    }
+
     /// Returns `true` while a pane text-selection drag is actively in progress.
     #[must_use]
     pub const fn active_select(&self) -> bool {
         matches!(self.pending_select, Some(sel) if sel.active)
     }
 
-    /// Classifies `ev` against `map` at timestamp `now` according to M-2, `say-plan` 3.5, and
-    /// `keep-plan` 3.5 rules:
+    /// Classifies `ev` against `map` at timestamp `now` according to M-2, `say-plan` 3.5,
+    /// `keep-plan` 3.5, `wheelsel-plan`, and `sbdrag-plan` C0-2 rules:
     /// - Ignores any event with `Shift`, `Ctrl`, or `Alt` modifiers held.
     /// - Ignores right/middle buttons, hover moves, horizontal scroll, and non-drag release/drag.
+    /// - Pressing left button on [`HitTarget::Scrollbar`] emits [`MouseInput::ScrollbarDragStart`]
+    ///   (never `Click`, `DoubleClick`, or selection), tracks drags as
+    ///   [`MouseInput::ScrollbarDragMove`] even outside the scrollbar column, drops scroll wheel
+    ///   events while dragging, and ends with [`MouseInput::ScrollbarDragEnd`] on release.
     /// - Pressing left button on [`HitTarget::Splitter`] emits [`MouseInput::DragStart`] and
     ///   tracks subsequent left-button drags (even outside the splitter rect) as
     ///   [`MouseInput::DragMove`] until left-button release emits [`MouseInput::DragEnd`].
-    /// - Pressing left button inside a selectable Live pane (`LivePane`, `NotesPane`, `SayPane`,
-    ///   `SayEntry`) still emits [`MouseInput::Click`] (or [`MouseInput::DoubleClick`]) immediately,
-    ///   and starts a text selection ([`MouseInput::SelectStart`]) only if dragged by at least one
-    ///   cell before release.
+    /// - Pressing left button inside a selectable Live pane (`LivePane`, `NotesPane`, `SummaryPane`,
+    ///   `SayPane`, `SayEntry`) still emits [`MouseInput::Click`] (or [`MouseInput::DoubleClick`])
+    ///   immediately, and starts a text selection ([`MouseInput::SelectStart`]) only if dragged by
+    ///   at least one cell before release.
     /// - Promotes a second left-click on the same target (including splitters when not dragged)
     ///   within [`DOUBLE_CLICK_MS`] and ±1 cell (in both x and y) to [`MouseInput::DoubleClick`].
     pub fn classify(&mut self, ev: MouseEvent, map: &HitMap, now: Instant) -> Option<MouseInput> {
@@ -312,94 +366,13 @@ impl MouseTracker {
         }
 
         match ev.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                self.active_drag = None;
-                self.pending_select = None;
-                let Some(target) = map.hit(ev.column, ev.row) else {
-                    self.last_click = None;
-                    return None;
-                };
-
-                if is_selectable_target(target) {
-                    self.pending_select = Some(PendingSelect {
-                        target,
-                        anchor_x: ev.column,
-                        anchor_y: ev.row,
-                        active: false,
-                    });
-                }
-
-                if let Some(prev) = self.last_click {
-                    let within_window = now
-                        .checked_duration_since(prev.at)
-                        .is_some_and(|d| d <= Duration::from_millis(DOUBLE_CLICK_MS));
-                    let same_target = prev.target == target;
-                    let near_cell = prev.x.abs_diff(ev.column) <= 1 && prev.y.abs_diff(ev.row) <= 1;
-                    if within_window && same_target && near_cell {
-                        self.last_click = None;
-                        return Some(MouseInput::DoubleClick {
-                            target,
-                            x: ev.column,
-                            y: ev.row,
-                        });
-                    }
-                }
-
-                self.last_click = Some(LastClick {
-                    target,
-                    x: ev.column,
-                    y: ev.row,
-                    at: now,
-                });
-                if let HitTarget::Splitter(splitter) = target {
-                    self.active_drag = Some(splitter);
-                    return Some(MouseInput::DragStart {
-                        splitter,
-                        x: ev.column,
-                        y: ev.row,
-                    });
-                }
-                Some(MouseInput::Click {
-                    target,
-                    x: ev.column,
-                    y: ev.row,
-                })
-            }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                if self.active_drag.is_some() {
-                    self.last_click = None;
-                    Some(MouseInput::DragMove {
-                        x: ev.column,
-                        y: ev.row,
-                    })
-                } else if let Some(ref mut sel) = self.pending_select {
-                    if !sel.active {
-                        if ev.column != sel.anchor_x || ev.row != sel.anchor_y {
-                            sel.active = true;
-                            self.last_click = None;
-                            Some(MouseInput::SelectStart {
-                                target: sel.target,
-                                anchor_x: sel.anchor_x,
-                                anchor_y: sel.anchor_y,
-                                x: ev.column,
-                                y: ev.row,
-                            })
-                        } else {
-                            None
-                        }
-                    } else {
-                        Some(MouseInput::SelectMove {
-                            x: ev.column,
-                            y: ev.row,
-                        })
-                    }
-                } else {
-                    None
-                }
-            }
+            MouseEventKind::Down(MouseButton::Left) => self.classify_left_down(ev, map, now),
+            MouseEventKind::Drag(MouseButton::Left) => self.classify_left_drag(ev),
             MouseEventKind::Up(MouseButton::Left) => {
                 if self.active_drag.take().is_some() {
                     Some(MouseInput::DragEnd)
+                } else if self.active_scrollbar.take().is_some() {
+                    Some(MouseInput::ScrollbarDragEnd)
                 } else if let Some(sel) = self.pending_select.take() {
                     if sel.active {
                         Some(MouseInput::SelectEnd)
@@ -410,38 +383,253 @@ impl MouseTracker {
                     None
                 }
             }
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                if self.active_drag.is_some() {
-                    return None;
-                }
-                let down = matches!(ev.kind, MouseEventKind::ScrollDown);
-                if let Some(ref mut sel) = self.pending_select {
-                    if sel.active {
-                        return Some(MouseInput::SelectWheel {
-                            target: sel.target,
-                            start: None,
-                            down,
-                            x: ev.column,
-                            y: ev.row,
-                        });
-                    }
-                    if map.hit(ev.column, ev.row) == Some(sel.target) {
-                        sel.active = true;
-                        self.last_click = None;
-                        return Some(MouseInput::SelectWheel {
-                            target: sel.target,
-                            start: Some((sel.anchor_x, sel.anchor_y)),
-                            down,
-                            x: ev.column,
-                            y: ev.row,
-                        });
-                    }
-                    self.pending_select = None;
-                }
-                map.hit(ev.column, ev.row)
-                    .map(|target| MouseInput::Wheel { target, down })
-            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.classify_wheel(ev, map),
             _ => None,
         }
+    }
+
+    fn classify_left_down(
+        &mut self,
+        ev: MouseEvent,
+        map: &HitMap,
+        now: Instant,
+    ) -> Option<MouseInput> {
+        self.active_drag = None;
+        self.active_scrollbar = None;
+        self.pending_select = None;
+        let Some(target) = map.hit(ev.column, ev.row) else {
+            self.last_click = None;
+            return None;
+        };
+
+        if let HitTarget::Scrollbar(scroll_target) = target {
+            self.last_click = None;
+            self.active_scrollbar = Some(scroll_target);
+            return Some(MouseInput::ScrollbarDragStart {
+                target: scroll_target,
+                y: ev.row,
+            });
+        }
+
+        if is_selectable_target(target) {
+            self.pending_select = Some(PendingSelect {
+                target,
+                anchor_x: ev.column,
+                anchor_y: ev.row,
+                active: false,
+            });
+        }
+
+        if let Some(prev) = self.last_click {
+            let within_window = now
+                .checked_duration_since(prev.at)
+                .is_some_and(|d| d <= Duration::from_millis(DOUBLE_CLICK_MS));
+            let same_target = prev.target == target;
+            let near_cell = prev.x.abs_diff(ev.column) <= 1 && prev.y.abs_diff(ev.row) <= 1;
+            if within_window && same_target && near_cell {
+                self.last_click = None;
+                return Some(MouseInput::DoubleClick {
+                    target,
+                    x: ev.column,
+                    y: ev.row,
+                });
+            }
+        }
+
+        self.last_click = Some(LastClick {
+            target,
+            x: ev.column,
+            y: ev.row,
+            at: now,
+        });
+        if let HitTarget::Splitter(splitter) = target {
+            self.active_drag = Some(splitter);
+            return Some(MouseInput::DragStart {
+                splitter,
+                x: ev.column,
+                y: ev.row,
+            });
+        }
+        Some(MouseInput::Click {
+            target,
+            x: ev.column,
+            y: ev.row,
+        })
+    }
+
+    fn classify_left_drag(&mut self, ev: MouseEvent) -> Option<MouseInput> {
+        if self.active_drag.is_some() {
+            self.last_click = None;
+            Some(MouseInput::DragMove {
+                x: ev.column,
+                y: ev.row,
+            })
+        } else if self.active_scrollbar.is_some() {
+            Some(MouseInput::ScrollbarDragMove { y: ev.row })
+        } else if let Some(ref mut sel) = self.pending_select {
+            if !sel.active {
+                if ev.column != sel.anchor_x || ev.row != sel.anchor_y {
+                    sel.active = true;
+                    self.last_click = None;
+                    Some(MouseInput::SelectStart {
+                        target: sel.target,
+                        anchor_x: sel.anchor_x,
+                        anchor_y: sel.anchor_y,
+                        x: ev.column,
+                        y: ev.row,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                Some(MouseInput::SelectMove {
+                    x: ev.column,
+                    y: ev.row,
+                })
+            }
+        } else {
+            None
+        }
+    }
+
+    fn classify_wheel(&mut self, ev: MouseEvent, map: &HitMap) -> Option<MouseInput> {
+        if self.active_drag.is_some() || self.active_scrollbar.is_some() {
+            return None;
+        }
+        let down = matches!(ev.kind, MouseEventKind::ScrollDown);
+        if let Some(ref mut sel) = self.pending_select {
+            if sel.active {
+                return Some(MouseInput::SelectWheel {
+                    target: sel.target,
+                    start: None,
+                    down,
+                    x: ev.column,
+                    y: ev.row,
+                });
+            }
+            if map.hit(ev.column, ev.row) == Some(sel.target) {
+                sel.active = true;
+                self.last_click = None;
+                return Some(MouseInput::SelectWheel {
+                    target: sel.target,
+                    start: Some((sel.anchor_x, sel.anchor_y)),
+                    down,
+                    x: ev.column,
+                    y: ev.row,
+                });
+            }
+            self.pending_select = None;
+        }
+        map.hit(ev.column, ev.row)
+            .map(|target| MouseInput::Wheel { target, down })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(kind: MouseEventKind, x: u16, y: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn scrollbar_drag_lifecycle_blocks_wheel_and_never_emits_click_or_double_click() {
+        let mut map = HitMap::new();
+        map.push(Rect::new(0, 1, 79, 20), HitTarget::LivePane);
+        map.push(
+            Rect::new(78, 1, 1, 20),
+            HitTarget::Scrollbar(ScrollTarget::Translation),
+        );
+
+        let mut tracker = MouseTracker::new();
+        let t0 = Instant::now();
+
+        // Press on scrollbar column -> ScrollbarDragStart (no Click, no selection).
+        assert_eq!(
+            tracker.classify(
+                ev(MouseEventKind::Down(MouseButton::Left), 78, 15),
+                &map,
+                t0
+            ),
+            Some(MouseInput::ScrollbarDragStart {
+                target: ScrollTarget::Translation,
+                y: 15,
+            })
+        );
+        assert_eq!(tracker.active_scrollbar(), Some(ScrollTarget::Translation));
+        assert!(!tracker.active_select());
+
+        // Drag outside scrollbar column still emits ScrollbarDragMove using y.
+        assert_eq!(
+            tracker.classify(
+                ev(MouseEventKind::Drag(MouseButton::Left), 10, 8),
+                &map,
+                t0 + Duration::from_millis(20),
+            ),
+            Some(MouseInput::ScrollbarDragMove { y: 8 })
+        );
+
+        // Wheel events during scrollbar drag are discarded.
+        assert_eq!(
+            tracker.classify(
+                ev(MouseEventKind::ScrollUp, 78, 8),
+                &map,
+                t0 + Duration::from_millis(30),
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.classify(
+                ev(MouseEventKind::ScrollDown, 10, 8),
+                &map,
+                t0 + Duration::from_millis(35),
+            ),
+            None
+        );
+
+        // Release ends scrollbar drag.
+        assert_eq!(
+            tracker.classify(
+                ev(MouseEventKind::Up(MouseButton::Left), 10, 8),
+                &map,
+                t0 + Duration::from_millis(50),
+            ),
+            Some(MouseInput::ScrollbarDragEnd)
+        );
+        assert_eq!(tracker.active_scrollbar(), None);
+
+        // Quick second press on the same scrollbar cell still emits ScrollbarDragStart, not DoubleClick.
+        assert_eq!(
+            tracker.classify(
+                ev(MouseEventKind::Down(MouseButton::Left), 78, 15),
+                &map,
+                t0 + Duration::from_millis(80),
+            ),
+            Some(MouseInput::ScrollbarDragStart {
+                target: ScrollTarget::Translation,
+                y: 15,
+            })
+        );
+        tracker.reset();
+        assert_eq!(tracker.active_scrollbar(), None);
+
+        // Wheel over scrollbar when not dragging emits Wheel for HitTarget::Scrollbar.
+        assert_eq!(
+            tracker.classify(
+                ev(MouseEventKind::ScrollUp, 78, 10),
+                &map,
+                t0 + Duration::from_millis(120),
+            ),
+            Some(MouseInput::Wheel {
+                target: HitTarget::Scrollbar(ScrollTarget::Translation),
+                down: false,
+            })
+        );
     }
 }

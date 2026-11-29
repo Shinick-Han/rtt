@@ -18,7 +18,7 @@ use rtt_uicommon::format::{format_cost_line, format_status_line};
 use throbber_widgets_tui::ThrobberState;
 use time::{OffsetDateTime, UtcOffset};
 
-use crate::hit::{HitMap, HitTarget, MouseInput, MouseTracker, WHEEL_STEP};
+use crate::hit::{HitMap, HitTarget, MouseInput, MouseTracker, ScrollTarget, WHEEL_STEP};
 use crate::key_config::{korean_jamo_for_ascii_letter, RuntimeKeymap};
 use crate::keymap::{self, Action, KeyContext};
 use crate::screens::live::LiveScreen;
@@ -653,6 +653,9 @@ impl TuiState {
                     | HitTarget::SettingsBackdrop
                     | HitTarget::SettingsDropdownFrame
                     | HitTarget::SettingsDropdownBackdrop
+                    | HitTarget::Scrollbar(
+                        ScrollTarget::SettingsPopup | ScrollTarget::SettingsList
+                    )
             );
         }
         if self.sessions.rename_input.is_some() {
@@ -695,6 +698,20 @@ impl TuiState {
                 | MouseInput::SelectEnd
         ) {
             return self.mouse_live(input, now);
+        }
+        if matches!(
+            input,
+            MouseInput::ScrollbarDragMove { .. } | MouseInput::ScrollbarDragEnd
+        ) {
+            return if self.settings_open {
+                self.mouse_settings(input, now)
+            } else {
+                match self.active_tab {
+                    ActiveTab::Live => self.mouse_live(input, now),
+                    ActiveTab::Sessions => self.mouse_sessions(input, now),
+                    ActiveTab::Player => self.mouse_player(input, now),
+                }
+            };
         }
         let Some(target) = input.target() else {
             return (false, TuiAction::None);
@@ -765,6 +782,17 @@ impl TuiState {
             | HitTarget::SettingsDropdownFrame
             | HitTarget::SettingsDropdownBackdrop => self.mouse_settings(input, now),
             HitTarget::Splitter(_) => self.mouse_live(input, now),
+            HitTarget::Scrollbar(
+                ScrollTarget::Translation
+                | ScrollTarget::Keynotes
+                | ScrollTarget::Summary
+                | ScrollTarget::SayList,
+            ) => self.mouse_live(input, now),
+            HitTarget::Scrollbar(ScrollTarget::Sessions) => self.mouse_sessions(input, now),
+            HitTarget::Scrollbar(ScrollTarget::Player) => self.mouse_player(input, now),
+            HitTarget::Scrollbar(ScrollTarget::SettingsPopup | ScrollTarget::SettingsList) => {
+                self.mouse_settings(input, now)
+            }
         };
         (changed || cleared_selection, action)
     }
