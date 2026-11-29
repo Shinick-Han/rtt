@@ -138,6 +138,7 @@ pub(crate) enum Action {
     ClearLive,
     OpenLangPanel,
     OpenSavePanel,
+    RangeSummary,
     Reply,
     Copy(usize),
     Close,

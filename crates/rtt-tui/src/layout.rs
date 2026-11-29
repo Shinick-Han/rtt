@@ -413,6 +413,8 @@ pub struct LiveLayout {
     pub notes_split: Option<NotesSplit>,
     /// Outer interior rectangle of the Say pane (below its border line), when visible.
     pub say: Option<Rect>,
+    /// Bottom 1-row timeline bar inside the Live interior, when visible (`timeline-plan` C0-4).
+    pub timeline: Option<Rect>,
     /// Active border splitters and their exact screen rectangles.
     pub splitters: Vec<(Rect, Splitter)>,
 }
@@ -445,6 +447,7 @@ pub fn live_layout(interior: Rect, prefs: &PaneSizes, flags: LiveLayoutFlags) ->
             notes: None,
             notes_split: None,
             say: None,
+            timeline: None,
             splitters: Vec::new(),
         };
     }
@@ -478,6 +481,7 @@ pub fn live_layout(interior: Rect, prefs: &PaneSizes, flags: LiveLayoutFlags) ->
         notes,
         notes_split: split,
         say,
+        timeline: None,
         splitters,
     }
 }

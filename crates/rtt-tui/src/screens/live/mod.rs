@@ -175,6 +175,7 @@ pub(crate) struct LiveScreen {
     pub(crate) live_focus: LiveFocus,
     pub(crate) say: SayState,
     pub(crate) selection: LiveSelectionState,
+    pub(crate) timeline_range: Option<(Timestamp, Timestamp)>,
 }
 
 impl Default for LiveScreen {
@@ -251,7 +252,14 @@ impl LiveScreen {
             live_focus: LiveFocus::Translation,
             say: SayState::new(),
             selection: LiveSelectionState::default(),
+            timeline_range: None,
         }
+    }
+
+    /// Returns the currently selected range on the bottom timeline bar, if any (`timeline-plan` C0-3).
+    #[must_use]
+    pub(crate) const fn timeline_range(&self) -> Option<(Timestamp, Timestamp)> {
+        self.timeline_range
     }
 }
 
@@ -995,6 +1003,9 @@ impl TuiState {
                     is_error,
                     is_raw: false,
                 });
+            }
+            UiUpdate::RangeSummary(view) => {
+                self.range_summary = Some(view);
             }
         }
     }

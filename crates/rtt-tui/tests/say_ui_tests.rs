@@ -596,8 +596,8 @@ fn w3_say_click_copy_wheel_scroll_and_clear_live_preserves_say_list() {
 
 #[test]
 fn w3_say_key_rebinding_conflicts_placeholder_and_cli_keys() {
-    assert_eq!(RebindableAction::COUNT, 12);
-    assert_eq!(RebindableAction::ALL.len(), 12);
+    assert_eq!(RebindableAction::COUNT, 13);
+    assert_eq!(RebindableAction::ALL.len(), 13);
     assert_eq!(RebindableAction::Say.name(), "say");
     assert_eq!(RebindableAction::Say.default_key(), "i");
     assert_eq!(

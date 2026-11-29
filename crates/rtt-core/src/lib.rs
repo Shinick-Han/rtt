@@ -36,8 +36,8 @@ pub use provider::{
     SecretText,
 };
 pub use ui::{
-    ComposeId, ComposeState, EntryState, LogEntry, ReplyState, SaveOutcome, SaveRange, Speaker,
-    StatsSnapshot, UiCommand, UiCommandSink, UiSink, UiUpdate,
+    ComposeId, ComposeState, EntryState, LogEntry, RangeSummaryState, RangeSummaryView, ReplyState,
+    SaveOutcome, SaveRange, Speaker, StatsSnapshot, UiCommand, UiCommandSink, UiSink, UiUpdate,
 };
 
 /// Monotonically incremented contract version for `rtt-core`.
@@ -406,6 +406,52 @@ mod tests {
             );
 
             let upd = UiUpdate::SaveResult(outcome);
+            let upd_json = serde_json::to_string(&upd).unwrap();
+            assert_eq!(serde_json::from_str::<UiUpdate>(&upd_json).unwrap(), upd);
+        }
+    }
+
+    #[test]
+    fn timeline_range_summary_contract_types_roundtrip() {
+        let from = Timestamp::from_millis(1_764_424_920_000);
+        let to = Timestamp::from_millis(1_764_426_900_000);
+
+        for cmd in [
+            UiCommand::RequestRangeSummary { from, to },
+            UiCommand::SaveRangeSummary,
+        ] {
+            let json = serde_json::to_string(&cmd).unwrap();
+            assert_eq!(serde_json::from_str::<UiCommand>(&json).unwrap(), cmd);
+        }
+
+        for state in [
+            RangeSummaryState::Loading,
+            RangeSummaryState::Writing("## Decisions\n- Ship timeline".to_string()),
+            RangeSummaryState::Done {
+                text: "## Decisions\n- Ship timeline".to_string(),
+                at: Timestamp::from_millis(1_764_426_960_000),
+            },
+            RangeSummaryState::Failed("No saved captions in this range.".to_string()),
+        ] {
+            let state_json = serde_json::to_string(&state).unwrap();
+            assert_eq!(
+                serde_json::from_str::<RangeSummaryState>(&state_json).unwrap(),
+                state
+            );
+
+            let view = RangeSummaryView {
+                from,
+                to,
+                title: "Range 14:02\u{2013}14:35".to_string(),
+                state,
+            };
+            let view_json = serde_json::to_string(&view).unwrap();
+            assert_eq!(
+                serde_json::from_str::<RangeSummaryView>(&view_json).unwrap(),
+                view
+            );
+
+            let upd = UiUpdate::RangeSummary(view);
             let upd_json = serde_json::to_string(&upd).unwrap();
             assert_eq!(serde_json::from_str::<UiUpdate>(&upd_json).unwrap(), upd);
         }

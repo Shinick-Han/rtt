@@ -33,6 +33,8 @@ pub enum ScrollTarget {
     SettingsPopup,
     /// Settings dropdown or picker list scrollbar.
     SettingsList,
+    /// Ad-hoc range summary popup body scrollbar (`timeline-plan` C0-3).
+    RangeSummary,
 }
 
 /// What a screen cell does when clicked or scrolled (`liveui-plan` section 4).
@@ -89,6 +91,8 @@ pub enum HitTarget {
     SayEntry(usize),
     /// Vertical scrollbar column for a scrollable pane or list (`sbdrag-plan` C0-1).
     Scrollbar(ScrollTarget),
+    /// Bottom Live timeline bar (`timeline-plan` C0-3).
+    Timeline,
 }
 
 /// Frame-scoped registry of clickable/scrollable screen rectangles (`liveui-plan` M-4).
