@@ -12,6 +12,10 @@ use unicode_width::UnicodeWidthChar;
 use crate::chrome::{render_scrollbar, StyledSpanLine};
 use crate::hit::HitTarget;
 use crate::key_config::RebindableAction;
+use crate::selection::{
+    apply_selection_highlight, build_say_selectable_lines, PaneViewport, SelectableLines,
+    SelectablePane,
+};
 use crate::state::{LiveFocus, TuiState, COPIED_LABEL, COPY_FEEDBACK_DURATION};
 use crate::theme::Theme;
 use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width, wrap_text};
@@ -52,6 +56,7 @@ struct SayLinesCacheKey {
 struct SayLinesCache {
     key: Option<SayLinesCacheKey>,
     lines: Vec<(StyledSpanLine, Option<usize>)>,
+    selectable: SelectableLines,
 }
 
 /// Pure UI state for the Live Say pane: text input buffer, cursor, horizontal scroll,
@@ -109,6 +114,53 @@ impl SayState {
         }
         self.input.insert(self.cursor_byte, ch);
         self.cursor_byte = self.cursor_byte.saturating_add(ch.len_utf8());
+        true
+    }
+
+    /// Pastes text into the Say input buffer at the cursor position (`keep-plan` 3.5).
+    ///
+    /// Replaces newlines (`\r\n`, `\n`, `\r`) with spaces, drops other control characters,
+    /// and caps the resulting buffer length at [`MAX_SAY_INPUT_CHARS`] (500 characters).
+    pub(crate) fn paste(&mut self, text: &str) -> bool {
+        let existing_chars = self.input.chars().count();
+        let remaining = MAX_SAY_INPUT_CHARS.saturating_sub(existing_chars);
+        if remaining == 0 {
+            return false;
+        }
+
+        let mut sanitized = String::with_capacity(text.len().min(remaining * 4));
+        let mut added = 0usize;
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if added >= remaining {
+                break;
+            }
+            match ch {
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        let _ = chars.next();
+                    }
+                    sanitized.push(' ');
+                    added += 1;
+                }
+                '\n' => {
+                    sanitized.push(' ');
+                    added += 1;
+                }
+                c if c.is_control() => {}
+                c => {
+                    sanitized.push(c);
+                    added += 1;
+                }
+            }
+        }
+
+        if sanitized.is_empty() {
+            return false;
+        }
+        let cursor = self.cursor_byte.min(self.input.len());
+        self.input.insert_str(cursor, &sanitized);
+        self.cursor_byte = cursor.saturating_add(sanitized.len());
         true
     }
 
@@ -297,6 +349,10 @@ impl SayState {
         next_top != prev_top || self.follow
     }
 
+    pub(crate) fn selectable_lines(&self) -> &SelectableLines {
+        &self.cache.selectable
+    }
+
     fn ensure_lines_cached(&mut self, width: usize, theme: Theme) {
         let key = SayLinesCacheKey {
             version: self.entries_version,
@@ -308,6 +364,7 @@ impl SayState {
             return;
         }
         self.cache.lines = build_say_entry_lines(&self.entries, self.copied_id, width, theme);
+        self.cache.selectable = build_say_selectable_lines(&self.entries, self.copied_id, width);
         self.cache.key = Some(key);
     }
 }
@@ -486,6 +543,7 @@ pub(crate) fn render_say_content(text: Rect, sb: Rect, state: &mut TuiState, buf
     state.live.say.cursor_pos = None;
     if text.width == 0 || text.height == 0 {
         state.live.say.sync_scroll_metrics(0, 0);
+        state.live.selection.say.viewport = PaneViewport::default();
         return;
     }
 
@@ -509,6 +567,14 @@ pub(crate) fn render_say_content(text: Rect, sb: Rect, state: &mut TuiState, buf
         } else {
             text.y
         };
+        let visible_lines = total_lines.saturating_sub(scroll_top).min(list_h);
+        let say_viewport = PaneViewport {
+            area: Rect::new(text.x, text.y, text.width, list_h as u16),
+            y_base,
+            scroll_top,
+            visible_lines,
+        };
+        state.live.selection.say.viewport = say_viewport;
         for (offset, (spans, entry_idx)) in state
             .live
             .say
@@ -528,6 +594,14 @@ pub(crate) fn render_say_content(text: Rect, sb: Rect, state: &mut TuiState, buf
                 );
             }
         }
+        apply_selection_highlight(
+            SelectablePane::Say,
+            say_viewport,
+            state.live.say.selectable_lines(),
+            state.live.selection.selection,
+            theme,
+            buf,
+        );
         if total_lines > list_h && sb.width > 0 {
             render_scrollbar(
                 Rect::new(sb.x, text.y, 1, list_h as u16),
@@ -540,6 +614,7 @@ pub(crate) fn render_say_content(text: Rect, sb: Rect, state: &mut TuiState, buf
         }
     } else {
         state.live.say.sync_scroll_metrics(0, 0);
+        state.live.selection.say.viewport = PaneViewport::default();
     }
 
     // 2. Bottom input row (`› ` + editable text, or muted placeholder when empty & unfocused).

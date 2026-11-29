@@ -17,6 +17,9 @@ use crate::hit::HitTarget;
 use crate::screens::live::lang_panel::build_lang_panel_lines;
 use crate::screens::live::reply::build_reply_lines;
 use crate::screens::live::save::{build_save_panel_lines, SavePanelState};
+use crate::selection::{
+    apply_selection_highlight, sync_translation_selectable_lines, PaneViewport, SelectablePane,
+};
 use crate::state::{LangPanelRow, TuiState};
 use crate::theme::Theme;
 use crate::wrap::{
@@ -36,6 +39,7 @@ pub(crate) fn render_live_content<R: CurrentSentenceRenderer>(
     let mut remaining_h = text_area.height;
     if remaining_h == 0 || text_area.width == 0 {
         state.sync_scroll_metrics(0, 0);
+        state.live.selection.translation.viewport = PaneViewport::default();
         return;
     }
 
@@ -64,6 +68,7 @@ pub(crate) fn render_live_content<R: CurrentSentenceRenderer>(
 
     if remaining_h == 0 {
         state.sync_scroll_metrics(0, 0);
+        state.live.selection.translation.viewport = PaneViewport::default();
         return;
     }
 
@@ -151,6 +156,7 @@ pub(crate) fn render_live_content<R: CurrentSentenceRenderer>(
         );
     } else {
         state.sync_scroll_metrics(0, 0);
+        state.live.selection.translation.viewport = PaneViewport::default();
     }
 }
 
@@ -511,6 +517,32 @@ fn render_dialogue_history<R: CurrentSentenceRenderer>(
     if !state.is_following() && total_lines > viewport_h {
         render_scrollbar(sb_area, total_lines, viewport_h, scroll_top, theme, buf);
     }
+
+    let vp = PaneViewport {
+        area: text_area,
+        y_base,
+        scroll_top,
+        visible_lines: visible_end.saturating_sub(scroll_top),
+    };
+    let top_banner = state.history_top_banner();
+    let local_offset = state.local_offset();
+    sync_translation_selectable_lines(
+        &mut state.live.selection,
+        &state.live.rows,
+        &state.live.row_meta,
+        state.live.rows_version,
+        top_banner,
+        local_offset,
+        vp,
+    );
+    apply_selection_highlight(
+        SelectablePane::Translation,
+        vp,
+        &state.live.selection.translation.lines,
+        state.live.selection.selection,
+        theme,
+        buf,
+    );
 }
 
 fn render_history<R: CurrentSentenceRenderer>(
@@ -525,6 +557,7 @@ fn render_history<R: CurrentSentenceRenderer>(
     let viewport_h = usize::from(text_area.height);
     if width == 0 || viewport_h == 0 {
         state.sync_scroll_metrics(0, viewport_h);
+        state.live.selection.translation.viewport = PaneViewport::default();
         return;
     }
 
@@ -532,6 +565,7 @@ fn render_history<R: CurrentSentenceRenderer>(
     if row_count == 0 {
         state.live.row_line_starts.clear();
         state.sync_scroll_metrics(0, viewport_h);
+        state.live.selection.translation.viewport = PaneViewport::default();
         return;
     }
 
@@ -638,4 +672,30 @@ fn render_history<R: CurrentSentenceRenderer>(
             .thumb_style(theme.rule());
         StatefulWidget::render(scrollbar, sb_area, buf, &mut sb_state);
     }
+
+    let vp = PaneViewport {
+        area: text_area,
+        y_base,
+        scroll_top,
+        visible_lines: visible_end.saturating_sub(scroll_top),
+    };
+    let top_banner = state.history_top_banner();
+    let local_offset = state.local_offset();
+    sync_translation_selectable_lines(
+        &mut state.live.selection,
+        &state.live.rows,
+        &state.live.row_meta,
+        state.live.rows_version,
+        top_banner,
+        local_offset,
+        vp,
+    );
+    apply_selection_highlight(
+        SelectablePane::Translation,
+        vp,
+        &state.live.selection.translation.lines,
+        state.live.selection.selection,
+        theme,
+        buf,
+    );
 }

@@ -943,7 +943,7 @@ fn t7_ctrl_c_quits_and_other_shortcuts_are_ignored_in_onboarding_and_settings() 
     assert_eq!(q4, OnboardingAction::Quit);
     assert_eq!(ob_model.outcome(), Some(&FirstRunOutcome::Quit));
 
-    // 5. Settings tab overview: F2/F3/F4/F9/F10/q ignored, Ctrl+C quits.
+    // 5. Settings tab overview: F2/F3/F4/F9/F10/q ignored; Ctrl+C is copy-only (does not quit, keep-plan 3.5).
     let mut st = TuiState::new(UtcOffset::UTC);
     st.set_active_tab(ActiveTab::Settings);
     for k in [
@@ -956,8 +956,14 @@ fn t7_ctrl_c_quits_and_other_shortcuts_are_ignored_in_onboarding_and_settings() 
     ] {
         assert_eq!(st.handle_key(k, t0), (false, TuiAction::None));
     }
+    assert_eq!(st.handle_key(ctrl('c'), t0), (false, TuiAction::None));
+    // Switching back to Live via Tab restores `q` -> Quit as before.
+    let mut st_live = TuiState::new(UtcOffset::UTC);
+    st_live.set_active_tab(ActiveTab::Settings);
+    let _ = st_live.handle_key(press(KeyCode::Tab), t0);
+    assert_eq!(st_live.active_tab(), ActiveTab::Live);
     assert_eq!(
-        st.handle_key(ctrl('c'), t0),
+        st_live.handle_key(press(KeyCode::Char('q')), t0),
         (false, TuiAction::Command(UiCommand::Quit))
     );
 

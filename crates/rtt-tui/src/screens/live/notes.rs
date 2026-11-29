@@ -8,6 +8,9 @@ use time::UtcOffset;
 use crate::chrome::{render_scrollbar, StyledSpanLine};
 use crate::key_config::RebindableAction;
 use crate::screens::live::format_month_day_hm;
+use crate::selection::{
+    apply_selection_highlight, sync_notes_selectable_lines, PaneViewport, SelectablePane,
+};
 use crate::state::{
     format_note_hm, format_review_state, LiveFocus, TuiState, NOTES_EMPTY_DISABLED_TEXT,
     NOTES_EMPTY_ENABLED_TEXT, NOTES_EXPORT_LOCAL_TEXT, NOTES_EXPORT_PENDING_TEXT,
@@ -70,6 +73,7 @@ pub(crate) fn render_notes_content(
     let theme = state.theme();
     if text_area.width == 0 || text_area.height == 0 {
         state.sync_notes_scroll_metrics(0, 0);
+        state.live.selection.notes.viewport = PaneViewport::default();
         return;
     }
 
@@ -105,6 +109,7 @@ pub(crate) fn render_notes_content(
     let list_h = usize::from(rem_h);
     if list_h == 0 {
         state.sync_notes_scroll_metrics(0, 0);
+        state.live.selection.notes.viewport = PaneViewport::default();
         return;
     }
 
@@ -128,6 +133,29 @@ pub(crate) fn render_notes_content(
             render_span_line_clipped(text_area.x, y, width, spans, buf);
         }
     }
+
+    let notes_vp = PaneViewport {
+        area: Rect::new(text_area.x, cur_y, text_area.width, rem_h),
+        y_base: cur_y,
+        scroll_top,
+        visible_lines: total_lines.saturating_sub(scroll_top).min(list_h),
+    };
+    sync_notes_selectable_lines(
+        &mut state.live.selection.notes,
+        &notes,
+        notes_enabled,
+        summary_key,
+        local_offset,
+        notes_vp,
+    );
+    apply_selection_highlight(
+        SelectablePane::Notes,
+        notes_vp,
+        &state.live.selection.notes.lines,
+        state.live.selection.selection,
+        theme,
+        buf,
+    );
 
     if total_lines > list_h {
         render_scrollbar(

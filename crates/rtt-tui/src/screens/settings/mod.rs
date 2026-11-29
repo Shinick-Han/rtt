@@ -571,7 +571,12 @@ impl TuiState {
         }
     }
 
-    /// Handles a bracketed paste (`Event::Paste`) event for the active screen (U-2, U-3).
+    /// Handles a bracketed paste (`Event::Paste`) event for the active screen (U-2, U-3,
+    /// `keep-plan` 3.5).
+    ///
+    /// On the Settings tab, forwards to the active API key input or model filter.
+    /// On the Live tab (when no modal overlay is active and the Say pane is visible), focuses Say,
+    /// clears any active text selection, and inserts the sanitized text into the Say input line.
     pub fn handle_paste(&mut self, text: &str) -> bool {
         if self.active_tab == ActiveTab::Settings {
             return match &mut self.settings.sub_view {
@@ -579,6 +584,17 @@ impl TuiState {
                 SettingsSubView::ModelPicker(picker) => picker.handle_paste(text),
                 _ => false,
             };
+        }
+        if self.active_tab == ActiveTab::Live
+            && self.live.lang_panel.is_none()
+            && self.live.save_panel.is_none()
+            && self.is_say_pane_visible()
+            && !text.is_empty()
+        {
+            let cleared = self.clear_selection();
+            let focused = self.set_live_focus(crate::state::LiveFocus::Say);
+            let pasted = self.live.say.paste(text);
+            return cleared || focused || pasted;
         }
         false
     }

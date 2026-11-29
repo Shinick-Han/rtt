@@ -551,7 +551,7 @@ fn find_fixed_conflict(action: RebindableAction, keys: &[KeyMatch]) -> Option<&'
         KeyMatch::new(KeyCode::Char('C'), ModMatch::CtrlNoAlt),
     ];
     if slices_overlap(keys, CTRL_C_KEYS) {
-        return Some("Quit");
+        return Some("Copy");
     }
 
     // Check fixed (non-rebindable) Global bindings first so Tab/Shift+Tab/q report consistently.

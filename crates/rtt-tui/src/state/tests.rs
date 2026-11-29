@@ -1990,4 +1990,74 @@ mod keymap_invariants {
             assert_eq!(st.say_input(), expected);
         }
     }
+
+    #[test]
+    fn i5_ctrl_c_quits_only_in_text_input_contexts_and_is_copy_only_elsewhere() {
+        let t0 = Instant::now();
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+        for ctx in ALL_CONTEXTS {
+            if ctx == KeyContext::Global {
+                continue;
+            }
+            if is_onboarding_context(ctx) {
+                let mut ob = onboarding_state_for_context(ctx);
+                let (_, action) = ob.handle_key(ctrl_c, t0);
+                assert_eq!(
+                    action,
+                    crate::onboarding::OnboardingAction::Quit,
+                    "onboarding context {ctx:?} must keep Ctrl+C -> Quit"
+                );
+                continue;
+            }
+
+            let mut st = state_for_context(ctx);
+            let (_, action) = st.handle_key(ctrl_c, t0);
+            if matches!(
+                ctx,
+                KeyContext::SettingsKeyInput | KeyContext::LiveSay | KeyContext::SessionsRename
+            ) {
+                assert_eq!(
+                    action,
+                    TuiAction::Command(UiCommand::Quit),
+                    "text-input context {ctx:?} must keep Ctrl+C -> Quit when nothing is selected"
+                );
+            } else {
+                assert_eq!(
+                    action,
+                    TuiAction::None,
+                    "non-text context {ctx:?} must treat Ctrl+C as copy-only (no quit)"
+                );
+            }
+        }
+
+        // In LiveSay, an active selection still takes priority over Quit on Ctrl+C.
+        let mut st = state_for_context(KeyContext::LiveSay);
+        st.apply_update(UiUpdate::EntryUpsert(rtt_core::LogEntry {
+            id: rtt_core::SentenceId(1),
+            at: rtt_core::Timestamp::from_millis(1_000),
+            source: "Hello world".to_string(),
+            translation: Some("안녕 세상".to_string()),
+            state: rtt_core::EntryState::Done,
+            speaker: None,
+            lang: None,
+        }));
+        let _ = crate::test_support::render_to_buffer(&mut st, 80, 24);
+        st.live.selection.selection = Some(crate::selection::Selection {
+            pane: crate::selection::SelectablePane::Translation,
+            anchor: (1, 0),
+            head: (1, 4),
+        });
+        let (changed, copy_action) = st.handle_key(ctrl_c, t0);
+        assert!(changed);
+        assert_eq!(copy_action, TuiAction::CopyToClipboard("Hello".to_string()));
+        assert!(st.selection().is_none());
+        assert!(st.is_selection_copied());
+
+        // Second Ctrl+C in LiveSay (now with no selection) quits as usual.
+        assert_eq!(
+            st.handle_key(ctrl_c, t0),
+            (false, TuiAction::Command(UiCommand::Quit))
+        );
+    }
 }

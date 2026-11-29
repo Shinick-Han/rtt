@@ -31,6 +31,7 @@ use crate::hit::{HitTarget, MouseInput};
 use crate::layout::{LiveLayoutFlags, PaneSizes, Splitter};
 use crate::screens::live::save::{format_save_outcome, SavePanelState};
 use crate::screens::live::say::{SayEntry, SayState};
+use crate::selection::{LiveSelectionState, SelectablePane};
 use crate::state::{
     AlertLine, LangPanelState, LiveFocus, TuiAction, TuiState, SPINNER_TICK_INTERVAL,
 };
@@ -113,6 +114,7 @@ pub(crate) struct LiveScreen {
     pub(crate) history_index: HistoryIndex,
     pub(crate) rows: Vec<FormattedRow>,
     pub(crate) row_meta: Vec<RowMeta>,
+    pub(crate) rows_version: u64,
     pub(crate) max_seen_id: Option<SentenceId>,
     pub(crate) live_floor: SentenceId,
     pub(crate) history_loading_older: bool,
@@ -162,6 +164,7 @@ pub(crate) struct LiveScreen {
     pub(crate) pending_layout_save: Option<PaneSizes>,
     pub(crate) live_focus: LiveFocus,
     pub(crate) say: SayState,
+    pub(crate) selection: LiveSelectionState,
 }
 
 impl Default for LiveScreen {
@@ -182,6 +185,7 @@ impl LiveScreen {
             history_index: HistoryIndex::new(),
             rows: Vec::new(),
             row_meta: Vec::new(),
+            rows_version: 0,
             max_seen_id: None,
             live_floor: SentenceId(0),
             history_loading_older: false,
@@ -226,6 +230,7 @@ impl LiveScreen {
             pending_layout_save: None,
             live_focus: LiveFocus::Translation,
             say: SayState::new(),
+            selection: LiveSelectionState::default(),
         }
     }
 }
@@ -303,6 +308,7 @@ impl TuiState {
         self.live.notes_pane = visible;
         if !visible {
             self.live.notes_pane_temp_shown = false;
+            self.live.selection.clear_if_pane(SelectablePane::Notes);
             if self.live.live_focus == LiveFocus::Notes {
                 self.live.live_focus = LiveFocus::Translation;
             }
@@ -360,6 +366,9 @@ impl TuiState {
     /// Resets [`LiveFocus::Notes`] to [`LiveFocus::Translation`] whenever the notes pane is hidden.
     pub(crate) fn set_notes_pane_rendered(&mut self, rendered: bool) {
         self.live.notes_pane_rendered = Some(rendered);
+        if !rendered {
+            self.live.selection.clear_if_pane(SelectablePane::Notes);
+        }
         if !rendered && self.live.live_focus == LiveFocus::Notes {
             self.live.live_focus = LiveFocus::Translation;
         }
@@ -377,6 +386,9 @@ impl TuiState {
     /// Resets [`LiveFocus::Say`] to [`LiveFocus::Translation`] when disabled.
     pub fn set_say_pane_enabled(&mut self, enabled: bool) {
         self.live.say_pane_enabled = enabled;
+        if !enabled {
+            self.live.selection.clear_if_pane(SelectablePane::Say);
+        }
         if !enabled && self.live.live_focus == LiveFocus::Say {
             self.live.live_focus = LiveFocus::Translation;
         }
@@ -393,6 +405,9 @@ impl TuiState {
     /// Resets [`LiveFocus::Say`] to [`LiveFocus::Translation`] whenever the Say pane is hidden.
     pub(crate) fn set_say_pane_rendered(&mut self, rendered: bool) {
         self.live.say_pane_rendered = Some(rendered);
+        if !rendered {
+            self.live.selection.clear_if_pane(SelectablePane::Say);
+        }
         if !rendered && self.live.live_focus == LiveFocus::Say {
             self.live.live_focus = LiveFocus::Translation;
         }
@@ -904,6 +919,10 @@ impl TuiState {
         }
         self.live.rows = rows;
         self.live.row_meta = row_meta;
+        self.live.rows_version = self.live.rows_version.wrapping_add(1);
+        self.live
+            .selection
+            .clear_if_pane(SelectablePane::Translation);
         if self.live.live_floor > SentenceId(0) {
             self.retain_rows_from_floor();
         }
@@ -939,6 +958,7 @@ impl TuiState {
                 if index < self.live.rows.len() {
                     self.live.rows[index] = row;
                     self.live.row_meta[index] = meta;
+                    self.live.rows_version = self.live.rows_version.wrapping_add(1);
                 }
             }
             UpsertAction::Appended { evicted } => {
@@ -946,6 +966,7 @@ impl TuiState {
                     let drop_n = evicted.min(self.live.rows.len());
                     self.live.rows.drain(0..drop_n);
                     self.live.row_meta.drain(0..drop_n);
+                    self.live.selection.on_translation_rows_evicted(drop_n);
                     self.live.history_reached_start = false;
                     if let Some((anchor_row, anchor_offset)) = self.live.pending_scroll_anchor {
                         self.live.pending_scroll_anchor =
@@ -957,6 +978,7 @@ impl TuiState {
                 }
                 self.live.rows.push(row);
                 self.live.row_meta.push(meta);
+                self.live.rows_version = self.live.rows_version.wrapping_add(1);
             }
         }
     }
@@ -989,8 +1011,10 @@ impl TuiState {
                 is_older: true,
             });
         }
+        self.live.selection.capture_translation_prepend_anchor(kept);
         self.live.rows.splice(0..0, new_rows);
         self.live.row_meta.splice(0..0, new_meta);
+        self.live.rows_version = self.live.rows_version.wrapping_add(1);
         self.live.row_line_starts.clear();
         if !was_empty {
             self.live.pending_scroll_anchor = Some((anchor.0.saturating_add(kept), anchor.1));
@@ -1048,6 +1072,7 @@ impl TuiState {
         if was_showing_prev && !self.is_showing_previous_note() {
             self.live.notes_follow = true;
             self.live.notes_scroll_top = 0;
+            self.live.selection.clear_if_pane(SelectablePane::Notes);
         }
     }
 
@@ -1208,6 +1233,9 @@ impl TuiState {
         self.live.lang_panel = None;
         self.live.save_panel = None;
         self.live.save_alert = None;
+        self.live
+            .selection
+            .clear_if_pane(SelectablePane::Translation);
 
         self.live.live_floor
     }
@@ -1224,6 +1252,7 @@ impl TuiState {
         }
         self.live.rows = next_rows;
         self.live.row_meta = next_meta;
+        self.live.rows_version = self.live.rows_version.wrapping_add(1);
     }
 
     /// Requests a reply suggestion (used by keyboard `r`/`R`/Korean IME alias and global hotkey).
