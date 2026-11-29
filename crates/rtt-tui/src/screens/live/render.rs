@@ -16,9 +16,12 @@ use crate::current_renderer::{CurrentSentenceInput, CurrentSentenceRenderer};
 use crate::hit::HitTarget;
 use crate::screens::live::lang_panel::build_lang_panel_lines;
 use crate::screens::live::reply::build_reply_lines;
+use crate::screens::live::save::{build_save_panel_lines, SavePanelState};
 use crate::state::{LangPanelRow, TuiState};
 use crate::theme::Theme;
-use crate::wrap::{dialogue_item_width, render_span_line_clipped, wrap_right_aligned, wrap_text};
+use crate::wrap::{
+    dialogue_item_width, render_span_line_clipped, truncate_to_width, wrap_right_aligned, wrap_text,
+};
 
 /// Renders the Live screen body (alert line, optional reply dock, and scrollable history)
 /// inside `text_area`, with optional scrollbar in `sb_area`.
@@ -64,8 +67,10 @@ pub(crate) fn render_live_content<R: CurrentSentenceRenderer>(
         return;
     }
 
-    // F10 language selection panel or structured reply dock above alert (U-L1, liveui 4.1).
-    if let Some(panel) = state.lang_panel().cloned() {
+    // Save panel, F10 language selection panel, or structured reply dock above alert (keep 3.4, U-L1, liveui 4.1).
+    if let Some(panel) = state.save_panel().cloned() {
+        remaining_h = render_save_panel(text_area, remaining_h, &panel, state, buf);
+    } else if let Some(panel) = state.lang_panel().cloned() {
         let installed = state.language_status().installed.clone();
         let (panel_lines, hint_segments) =
             build_lang_panel_lines(&panel, &installed, usize::from(text_area.width), theme);
@@ -147,6 +152,56 @@ pub(crate) fn render_live_content<R: CurrentSentenceRenderer>(
     } else {
         state.sync_scroll_metrics(0, 0);
     }
+}
+
+fn render_save_panel(
+    text_area: Rect,
+    remaining_h: u16,
+    panel: &SavePanelState,
+    state: &mut TuiState,
+    buf: &mut Buffer,
+) -> u16 {
+    let theme = state.theme();
+    let (panel_lines, hint_segments) =
+        build_save_panel_lines(panel, usize::from(text_area.width), theme);
+    let panel_h = (panel_lines.len() as u16).min(remaining_h);
+    if panel_h == 0 {
+        return remaining_h;
+    }
+    let panel_y = text_area
+        .y
+        .saturating_add(remaining_h.saturating_sub(panel_h));
+    render_span_lines(
+        Rect::new(text_area.x, panel_y, text_area.width, panel_h),
+        &panel_lines[..usize::from(panel_h)],
+        buf,
+    );
+    let hit_map = state.hit_map_mut();
+    for idx in 0..panel.options.len() {
+        let row_offset = (idx + 1) as u16;
+        if panel_h > row_offset {
+            hit_map.push(
+                Rect::new(
+                    text_area.x,
+                    panel_y.saturating_add(row_offset),
+                    text_area.width,
+                    1,
+                ),
+                HitTarget::PickerRow(idx),
+            );
+        }
+    }
+    if usize::from(panel_h) == panel_lines.len() {
+        let hint_y = panel_y.saturating_add(panel_h.saturating_sub(1));
+        register_hint_segment_hits(
+            text_area.x,
+            hint_y,
+            usize::from(text_area.width),
+            &hint_segments,
+            hit_map,
+        );
+    }
+    remaining_h.saturating_sub(panel_h)
 }
 
 fn build_past_entry_lines(row: &FormattedRow, width: usize, theme: Theme) -> Vec<(String, Style)> {
@@ -234,45 +289,93 @@ fn build_dialogue_row_lines(
     }
 }
 
-fn build_dialogue_before_and_after(
-    rows: &[FormattedRow],
+fn blank_positioned_line() -> PositionedLine {
+    PositionedLine {
+        text: String::new(),
+        x_offset: 0,
+        style: Style::default(),
+    }
+}
+
+fn build_dialogue_before_lines(
+    state: &TuiState,
     highlight_idx: Option<usize>,
     width: usize,
     item_w: usize,
-    theme: Theme,
-) -> (Vec<PositionedLine>, Vec<PositionedLine>) {
+    row_line_starts: &mut Vec<usize>,
+) -> Vec<PositionedLine> {
+    let theme = state.theme();
+    let rows = state.rows();
     let mut before_lines: Vec<PositionedLine> = Vec::new();
+    if let Some(banner) = state.history_top_banner() {
+        before_lines.push(PositionedLine {
+            text: truncate_to_width(banner, width),
+            x_offset: 0,
+            style: theme.muted(),
+        });
+        before_lines.push(blank_positioned_line());
+    }
     let before_end_idx = highlight_idx.unwrap_or(rows.len());
     for (idx, row) in rows[..before_end_idx].iter().enumerate() {
         if idx > 0 {
-            before_lines.push(PositionedLine {
-                text: String::new(),
-                x_offset: 0,
-                style: Style::default(),
-            });
+            before_lines.push(blank_positioned_line());
         }
+        if let Some(div) = state.date_divider_before_row(idx) {
+            before_lines.push(PositionedLine {
+                text: truncate_to_width(&div, width),
+                x_offset: 0,
+                style: theme.muted(),
+            });
+            before_lines.push(blank_positioned_line());
+        }
+        row_line_starts.push(before_lines.len());
         before_lines.extend(build_dialogue_row_lines(row, width, item_w, theme));
     }
-    if highlight_idx.is_some() && before_end_idx > 0 {
-        before_lines.push(PositionedLine {
-            text: String::new(),
-            x_offset: 0,
-            style: Style::default(),
-        });
+    if let Some(hi) = highlight_idx {
+        if before_end_idx > 0 {
+            before_lines.push(blank_positioned_line());
+        }
+        if let Some(div) = state.date_divider_before_row(hi) {
+            before_lines.push(PositionedLine {
+                text: truncate_to_width(&div, width),
+                x_offset: 0,
+                style: theme.muted(),
+            });
+            before_lines.push(blank_positioned_line());
+        }
+        row_line_starts.push(before_lines.len());
     }
+    before_lines
+}
 
+fn build_dialogue_after_lines(
+    state: &TuiState,
+    highlight_idx: Option<usize>,
+    cur_end_h: usize,
+    width: usize,
+    item_w: usize,
+    row_line_starts: &mut Vec<usize>,
+) -> Vec<PositionedLine> {
+    let theme = state.theme();
+    let rows = state.rows();
     let mut after_lines: Vec<PositionedLine> = Vec::new();
     if let Some(hi) = highlight_idx {
-        for row in &rows[hi + 1..] {
-            after_lines.push(PositionedLine {
-                text: String::new(),
-                x_offset: 0,
-                style: Style::default(),
-            });
+        for (offset, row) in rows[hi + 1..].iter().enumerate() {
+            let idx = hi + 1 + offset;
+            after_lines.push(blank_positioned_line());
+            if let Some(div) = state.date_divider_before_row(idx) {
+                after_lines.push(PositionedLine {
+                    text: truncate_to_width(&div, width),
+                    x_offset: 0,
+                    style: theme.muted(),
+                });
+                after_lines.push(blank_positioned_line());
+            }
+            row_line_starts.push(cur_end_h.saturating_add(after_lines.len()));
             after_lines.extend(build_dialogue_row_lines(row, width, item_w, theme));
         }
     }
-    (before_lines, after_lines)
+    after_lines
 }
 
 fn render_positioned_slice(
@@ -317,8 +420,10 @@ fn render_dialogue_history<R: CurrentSentenceRenderer>(
         .iter()
         .rposition(|r| r.speaker != Some(Speaker::Me));
 
-    let (before_lines, after_lines) =
-        build_dialogue_before_and_after(state.rows(), highlight_idx, width, item_w, theme);
+    let mut row_line_starts = std::mem::take(&mut state.live.row_line_starts);
+    row_line_starts.clear();
+    let before_lines =
+        build_dialogue_before_lines(state, highlight_idx, width, item_w, &mut row_line_starts);
 
     let current_h = if let Some(hi) = highlight_idx {
         let row = &state.rows()[hi];
@@ -335,6 +440,16 @@ fn render_dialogue_history<R: CurrentSentenceRenderer>(
 
     let before_h = before_lines.len();
     let cur_end_h = before_h.saturating_add(current_h);
+    let after_lines = build_dialogue_after_lines(
+        state,
+        highlight_idx,
+        cur_end_h,
+        width,
+        item_w,
+        &mut row_line_starts,
+    );
+    state.live.row_line_starts = row_line_starts;
+
     let total_lines = cur_end_h.saturating_add(after_lines.len());
     let scroll_top = state.sync_scroll_metrics(total_lines, viewport_h);
 
@@ -415,6 +530,7 @@ fn render_history<R: CurrentSentenceRenderer>(
 
     let row_count = state.rows().len();
     if row_count == 0 {
+        state.live.row_line_starts.clear();
         state.sync_scroll_metrics(0, viewport_h);
         return;
     }
@@ -427,13 +543,30 @@ fn render_history<R: CurrentSentenceRenderer>(
     }
 
     let theme = state.theme();
+    let mut row_line_starts = std::mem::take(&mut state.live.row_line_starts);
+    row_line_starts.clear();
 
     let mut past_lines: Vec<(String, Style)> = Vec::new();
-    for row in &state.rows()[..row_count - 1] {
-        let entry_lines = build_past_entry_lines(row, width, theme);
+    if let Some(banner) = state.history_top_banner() {
+        past_lines.push((truncate_to_width(banner, width), theme.muted()));
+        past_lines.push((String::new(), Style::default()));
+    }
+    for idx in 0..(row_count - 1) {
+        if let Some(div) = state.date_divider_before_row(idx) {
+            past_lines.push((truncate_to_width(&div, width), theme.muted()));
+            past_lines.push((String::new(), Style::default()));
+        }
+        row_line_starts.push(past_lines.len());
+        let entry_lines = build_past_entry_lines(&state.rows()[idx], width, theme);
         past_lines.extend(entry_lines);
         past_lines.push((String::new(), Style::default()));
     }
+    if let Some(div) = state.date_divider_before_row(row_count - 1) {
+        past_lines.push((truncate_to_width(&div, width), theme.muted()));
+        past_lines.push((String::new(), Style::default()));
+    }
+    row_line_starts.push(past_lines.len());
+    state.live.row_line_starts = row_line_starts;
 
     let current_h = {
         let last_row = &state.rows()[row_count - 1];

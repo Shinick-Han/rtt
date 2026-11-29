@@ -7,6 +7,7 @@ use time::UtcOffset;
 
 use crate::chrome::{render_scrollbar, StyledSpanLine};
 use crate::key_config::RebindableAction;
+use crate::screens::live::format_month_day_hm;
 use crate::state::{
     format_note_hm, format_review_state, LiveFocus, TuiState, NOTES_EMPTY_DISABLED_TEXT,
     NOTES_EMPTY_ENABLED_TEXT, NOTES_EXPORT_LOCAL_TEXT, NOTES_EXPORT_PENDING_TEXT,
@@ -15,8 +16,50 @@ use crate::state::{
 use crate::theme::Theme;
 use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width, wrap_text};
 
+const PREV_NOTE_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+fn parse_note_id_mdhm(id: &str) -> Option<String> {
+    let bytes = id.as_bytes();
+    if bytes.len() < 13 || bytes[8] != b'-' {
+        return None;
+    }
+    let month: usize = id.get(4..6)?.parse().ok()?;
+    let day: u8 = id.get(6..8)?.parse().ok()?;
+    let hour: u8 = id.get(9..11)?.parse().ok()?;
+    let min: u8 = id.get(11..13)?.parse().ok()?;
+    let m_name = PREV_NOTE_MONTHS.get(month.checked_sub(1)?)?;
+    if !(1..=31).contains(&day) || hour > 23 || min > 59 {
+        return None;
+    }
+    Some(format!("{m_name} {day} {hour:02}:{min:02}"))
+}
+
+fn format_previous_note_header(notes: &NotesView, local_offset: UtcOffset) -> String {
+    if let Some(id) = notes.id.as_ref() {
+        if let Some(mdhm) = parse_note_id_mdhm(&id.0) {
+            return format!("Previous note · {mdhm}");
+        }
+    }
+    let fallback_ts = notes
+        .keynotes
+        .first()
+        .map(|k| k.at)
+        .or(match notes.summary {
+            SummaryState::Done { at, .. } => Some(at),
+            _ => None,
+        });
+    if let Some(ts) = fallback_ts {
+        if let Some(mdhm) = format_month_day_hm(ts, local_offset) {
+            return format!("Previous note · {mdhm}");
+        }
+    }
+    "Previous note".to_string()
+}
+
 /// Renders the embedded Live notes pane (`notes-plan` N-U2/N-U3/N-C1/N-C2/N-C7/N-C8,
-/// `liveui-plan` L-5, L-7) inside `text_area`.
+/// `liveui-plan` L-5, L-7, `keep-plan` 3.3) inside `text_area`.
 pub(crate) fn render_notes_content(
     text_area: Rect,
     sb_area: Rect,
@@ -34,18 +77,30 @@ pub(crate) fn render_notes_content(
     let local_offset = state.local_offset();
     let notes_enabled = state.settings_status().notes_enabled;
     let notes_focused = state.live_focus() == LiveFocus::Notes;
-    let notes = state.notes_view().clone();
+    let showing_previous = state.is_showing_previous_note();
+    let notes = if showing_previous {
+        state
+            .previous_note()
+            .cloned()
+            .unwrap_or_else(|| state.notes_view().clone())
+    } else {
+        state.notes_view().clone()
+    };
     let export_state = state.notes_export().clone();
 
-    let (cur_y, rem_h) = render_notes_header(
-        text_area,
-        side_by_side,
-        &notes,
-        &export_state,
-        notes_focused,
-        theme,
-        buf,
-    );
+    let (cur_y, rem_h) = if showing_previous {
+        render_previous_note_header(text_area, &notes, local_offset, theme, buf)
+    } else {
+        render_notes_header(
+            text_area,
+            side_by_side,
+            &notes,
+            &export_state,
+            notes_focused,
+            theme,
+            buf,
+        )
+    };
 
     let list_h = usize::from(rem_h);
     if list_h == 0 {
@@ -84,6 +139,26 @@ pub(crate) fn render_notes_content(
             buf,
         );
     }
+}
+
+fn render_previous_note_header(
+    text_area: Rect,
+    notes: &NotesView,
+    local_offset: UtcOffset,
+    theme: Theme,
+    buf: &mut Buffer,
+) -> (u16, u16) {
+    let width = usize::from(text_area.width);
+    let header = truncate_to_width(&format_previous_note_header(notes, local_offset), width);
+    buf.set_stringn(text_area.x, text_area.y, &header, width, theme.muted());
+
+    let mut cur_y = text_area.y.saturating_add(1);
+    let mut rem_h = text_area.height.saturating_sub(1);
+    if rem_h >= 3 {
+        cur_y = cur_y.saturating_add(1);
+        rem_h = rem_h.saturating_sub(1);
+    }
+    (cur_y, rem_h)
 }
 
 fn render_notes_header(
@@ -199,7 +274,10 @@ fn build_notes_keynotes_lines(
     let muted = theme.muted();
     let mut lines: Vec<StyledSpanLine> = Vec::new();
 
-    if notes.id.is_none() {
+    if notes.id.is_none()
+        && notes.keynotes.is_empty()
+        && matches!(notes.summary, SummaryState::Idle)
+    {
         let empty_copy = notes_empty_copy(notes_enabled, summary_key);
         for wrapped in wrap_text(&empty_copy, width) {
             lines.push(vec![(wrapped, muted)]);

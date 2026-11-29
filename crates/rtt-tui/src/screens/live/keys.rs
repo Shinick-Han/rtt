@@ -19,6 +19,7 @@ use crate::state::{
 pub(crate) enum LiveBinding {
     Clear,
     LangPanel,
+    SavePanel,
     Reply,
     RetryReply,
     ReplyCopy1,
@@ -52,6 +53,10 @@ pub(crate) enum LiveBinding {
     LangPrevValue,
     LangNextValue,
     LangApply,
+    SaveClose,
+    SavePrevRow,
+    SaveNextRow,
+    SaveConfirm,
 }
 
 const B_ENTER_REPLY: BindingId = BindingId::Live(LiveBinding::Reply);
@@ -60,6 +65,7 @@ const B_REPLY_COPY: BindingId = BindingId::Live(LiveBinding::ReplyCopy1);
 const B_CLOSE_REPLY: BindingId = BindingId::Live(LiveBinding::CloseReply);
 const B_F10_LANG: BindingId = BindingId::Live(LiveBinding::LangPanel);
 const B_CTRL_L_CLEAR: BindingId = BindingId::Live(LiveBinding::Clear);
+const B_CTRL_S_SAVE: BindingId = BindingId::Live(LiveBinding::SavePanel);
 const B_N_NOTES: BindingId = BindingId::Live(LiveBinding::NotesPane);
 const B_I_SAY: BindingId = BindingId::Live(LiveBinding::Say);
 const B_SAY_SUBMIT: BindingId = BindingId::Live(LiveBinding::SaySubmit);
@@ -73,6 +79,10 @@ const B_LANG_PREV_VAL: BindingId = BindingId::Live(LiveBinding::LangPrevValue);
 const B_LANG_NEXT_VAL: BindingId = BindingId::Live(LiveBinding::LangNextValue);
 const B_LANG_APPLY: BindingId = BindingId::Live(LiveBinding::LangApply);
 const B_LANG_CLOSE: BindingId = BindingId::Live(LiveBinding::LangClose);
+const B_SAVE_PREV_ROW: BindingId = BindingId::Live(LiveBinding::SavePrevRow);
+const B_SAVE_NEXT_ROW: BindingId = BindingId::Live(LiveBinding::SaveNextRow);
+const B_SAVE_CONFIRM: BindingId = BindingId::Live(LiveBinding::SaveConfirm);
+const B_SAVE_CLOSE: BindingId = BindingId::Live(LiveBinding::SaveClose);
 
 const B_F2_RECORD: BindingId = BindingId::Global(GlobalBinding::Record);
 const B_F9_MIC: BindingId = BindingId::Global(GlobalBinding::CycleMic);
@@ -103,6 +113,21 @@ const BINDING_LANG_PANEL: Binding = Binding {
     hint_label: " Lang",
     clickable: true,
     action: Action::OpenLangPanel,
+};
+
+const BINDING_SAVE_PANEL: Binding = Binding {
+    id: B_CTRL_S_SAVE,
+    keys: &[
+        KeyMatch::new(KeyCode::Char('s'), ModMatch::CtrlNoAlt),
+        KeyMatch::new(KeyCode::Char('S'), ModMatch::CtrlNoAlt),
+        // hangul-ok-begin: Korean IME key alias for Ctrl+S (keep-plan 3.4)
+        KeyMatch::new(KeyCode::Char('ㄴ'), ModMatch::CtrlNoAlt),
+        // hangul-ok-end
+    ],
+    hint_key: "Ctrl+S",
+    hint_label: " Save",
+    clickable: true,
+    action: Action::OpenSavePanel,
 };
 
 const REPLY_TRIGGER_KEYS: &[KeyMatch] = &[
@@ -221,6 +246,7 @@ const BINDING_END: Binding = Binding {
 const LIVE_IDLE_BINDINGS: &[Binding] = &[
     BINDING_CLEAR,
     BINDING_LANG_PANEL,
+    BINDING_SAVE_PANEL,
     Binding {
         id: B_ENTER_REPLY,
         keys: REPLY_TRIGGER_KEYS,
@@ -245,6 +271,7 @@ const LIVE_IDLE_BINDINGS: &[Binding] = &[
 const LIVE_REPLY_OPEN_BINDINGS: &[Binding] = &[
     BINDING_CLEAR,
     BINDING_LANG_PANEL,
+    BINDING_SAVE_PANEL,
     Binding {
         id: B_RETRY_REPLY,
         keys: REPLY_TRIGGER_KEYS,
@@ -299,6 +326,7 @@ const LIVE_REPLY_OPEN_BINDINGS: &[Binding] = &[
 const LIVE_REPLY_GENERATING_BINDINGS: &[Binding] = &[
     BINDING_CLEAR,
     BINDING_LANG_PANEL,
+    BINDING_SAVE_PANEL,
     BINDING_NOTES_PANE,
     BINDING_SAY,
     BINDING_FOCUS_TRANSLATION,
@@ -461,6 +489,42 @@ const LANG_PANEL_BINDINGS: &[Binding] = &[
         hint_label: " Apply",
         clickable: true,
         action: Action::ApplyLangPanel,
+    },
+];
+
+/// Bindings active in [`KeyContext::LiveSave`] (`keep-plan` 3.4).
+const LIVE_SAVE_BINDINGS: &[Binding] = &[
+    Binding {
+        id: B_SAVE_CLOSE,
+        keys: &[KeyMatch::new(KeyCode::Esc, ModMatch::Any)],
+        hint_key: "Esc",
+        hint_label: " Close",
+        clickable: true,
+        action: Action::Close,
+    },
+    Binding {
+        id: B_SAVE_PREV_ROW,
+        keys: &[KeyMatch::new(KeyCode::Up, ModMatch::NoCtrlAlt)],
+        hint_key: "↑",
+        hint_label: "",
+        clickable: true,
+        action: Action::SavePanelMove(false),
+    },
+    Binding {
+        id: B_SAVE_NEXT_ROW,
+        keys: &[KeyMatch::new(KeyCode::Down, ModMatch::NoCtrlAlt)],
+        hint_key: "↓",
+        hint_label: "",
+        clickable: true,
+        action: Action::SavePanelMove(true),
+    },
+    Binding {
+        id: B_SAVE_CONFIRM,
+        keys: &[KeyMatch::new(KeyCode::Enter, ModMatch::NoCtrlAlt)],
+        hint_key: "Enter",
+        hint_label: " Save",
+        clickable: true,
+        action: Action::ConfirmSavePanel,
     },
 ];
 
@@ -752,6 +816,49 @@ const LANG_PANEL_FRAMELESS_HINTS: HintCandidates = &[
     ],
 ];
 
+const LIVE_SAVE_HINTS: HintCandidates = &[
+    &[
+        HintItem::KeyOnly(B_SAVE_PREV_ROW),
+        HintItem::KeyOnly(B_SAVE_NEXT_ROW),
+        HintItem::Text(" Move"),
+        HintItem::Sep,
+        HintItem::Full(B_SAVE_CONFIRM),
+        HintItem::Sep,
+        HintItem::Full(B_SAVE_CLOSE),
+    ],
+    &[
+        HintItem::KeyOnly(B_SAVE_PREV_ROW),
+        HintItem::KeyOnly(B_SAVE_NEXT_ROW),
+        HintItem::Sep,
+        HintItem::Full(B_SAVE_CONFIRM),
+        HintItem::Sep,
+        HintItem::Full(B_SAVE_CLOSE),
+    ],
+    &[
+        HintItem::Full(B_SAVE_CONFIRM),
+        HintItem::Sep,
+        HintItem::Full(B_SAVE_CLOSE),
+    ],
+    &[
+        HintItem::KeyOnly(B_SAVE_CONFIRM),
+        HintItem::Sep,
+        HintItem::KeyOnly(B_SAVE_CLOSE),
+    ],
+];
+
+const LIVE_SAVE_FRAMELESS_HINTS: HintCandidates = &[
+    &[
+        HintItem::Full(B_SAVE_CONFIRM),
+        HintItem::Sep,
+        HintItem::Full(B_SAVE_CLOSE),
+    ],
+    &[
+        HintItem::KeyOnly(B_SAVE_CONFIRM),
+        HintItem::Sep,
+        HintItem::KeyOnly(B_SAVE_CLOSE),
+    ],
+];
+
 /// Returns Live-screen bindings for `ctx`.
 #[must_use]
 pub(crate) fn bindings(ctx: KeyContext) -> &'static [Binding] {
@@ -761,6 +868,7 @@ pub(crate) fn bindings(ctx: KeyContext) -> &'static [Binding] {
         KeyContext::LiveReplyGenerating => LIVE_REPLY_GENERATING_BINDINGS,
         KeyContext::LiveSay => LIVE_SAY_BINDINGS,
         KeyContext::LangPanel => LANG_PANEL_BINDINGS,
+        KeyContext::LiveSave => LIVE_SAVE_BINDINGS,
         _ => &[],
     }
 }
@@ -777,6 +885,7 @@ pub(crate) fn hint_candidates(ctx: KeyContext, inner_w: usize) -> HintCandidates
         KeyContext::LiveReplyGenerating => LIVE_REPLY_GENERATING_HINTS,
         KeyContext::LiveSay => LIVE_SAY_HINTS,
         KeyContext::LangPanel => LANG_PANEL_HINTS,
+        KeyContext::LiveSave => LIVE_SAVE_HINTS,
         _ => &[],
     }
 }
@@ -785,6 +894,7 @@ pub(crate) fn hint_candidates(ctx: KeyContext, inner_w: usize) -> HintCandidates
 #[must_use]
 pub(crate) fn frameless_hint_candidates(ctx: KeyContext) -> HintCandidates {
     match ctx {
+        KeyContext::LiveSave => LIVE_SAVE_FRAMELESS_HINTS,
         KeyContext::LangPanel => LANG_PANEL_FRAMELESS_HINTS,
         KeyContext::LiveReplyGenerating => LIVE_REPLY_GENERATING_HINTS,
         KeyContext::LiveReplyOpen => LIVE_REPLY_OPEN_HINTS,
@@ -804,6 +914,7 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
             state.open_lang_panel();
             (true, TuiAction::None)
         }
+        Action::OpenSavePanel => (state.open_save_panel(), TuiAction::None),
         Action::Reply => {
             if let Some(cmd) = state.trigger_reply_request() {
                 (false, TuiAction::Command(cmd))
@@ -822,7 +933,7 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
             (false, TuiAction::None)
         }
         Action::Close => {
-            if state.live.lang_panel.take().is_some() {
+            if state.live.save_panel.take().is_some() || state.live.lang_panel.take().is_some() {
                 (true, TuiAction::None)
             } else if state.is_reply_open() {
                 state.live.reply_open = false;
@@ -839,7 +950,7 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
             if state.live_focus() == LiveFocus::Notes {
                 (state.notes_scroll_up(1), TuiAction::None)
             } else {
-                (state.scroll_up(1), TuiAction::None)
+                state.scroll_up_live(1)
             }
         }
         Action::ScrollUp(ScrollStep::Page) => {
@@ -848,7 +959,7 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
                 (state.notes_scroll_up(page), TuiAction::None)
             } else {
                 let page = state.live.last_viewport_height.saturating_sub(1).max(1);
-                (state.scroll_up(page), TuiAction::None)
+                state.scroll_up_live(page)
             }
         }
         Action::ScrollDown(ScrollStep::Line) => {
@@ -886,6 +997,7 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
                 let changed = !state.live.follow || state.live.scroll_top != max_scroll;
                 state.live.follow = true;
                 state.live.scroll_top = max_scroll;
+                state.live.pending_scroll_anchor = None;
                 (changed, TuiAction::None)
             }
         }
@@ -899,6 +1011,14 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
         }
         Action::LangPanelCycle(forward) => (state.cycle_lang_panel_value(forward), TuiAction::None),
         Action::ApplyLangPanel => state.apply_lang_panel(),
+        Action::SavePanelMove(forward) => {
+            if let Some(ref mut panel) = state.live.save_panel {
+                (panel.move_selection(forward), TuiAction::None)
+            } else {
+                (false, TuiAction::None)
+            }
+        }
+        Action::ConfirmSavePanel => state.confirm_save_panel(),
         Action::SaySubmit => {
             if let Some((id, text)) = state.live.say.submit() {
                 (true, TuiAction::Command(UiCommand::Compose { id, text }))
@@ -921,10 +1041,11 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
 
 impl TuiState {
     pub(crate) fn open_lang_panel(&mut self) {
-        // Opening the language panel closes the reply dock if it is open (U-L1, T-1).
+        // Opening the language panel closes the reply dock and save panel if open (U-L1, T-1).
         self.live.reply_open = false;
         self.live.copied_index = None;
         self.live.copied_until = None;
+        self.live.save_panel = None;
 
         let current_caption = match &self.language_status.caption {
             CaptionLocaleState::Set(loc) => Some(*loc),
