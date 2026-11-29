@@ -130,3 +130,22 @@ atlas 수치는 그대로 믿지 않았다. 아래 "검수 결과"의 모든 항
 닿지 않는 함수가 238 → 247로 는 것은 키맵 `perform`·바인딩 표를 거치는 호출을 atlas가 따라가지 못한 탓으로 보이며(7장과 같은 한계), 실제로 안 쓰는 함수가 늘었다는 뜻이 아니다.
 
 남은 것: 첫 실행 화면 키맵 전환, `runner.rs`·`onboarding.rs`의 큰 함수, 4장(엔진·세션 거대 함수).
+
+## 11. 남은 큰 함수 정리와 키 바꾸기 뒤 (2026-11-29, main `5572a8d`, 0.8.0)
+
+계획: `docs/split-plan.md`. M1(W1 첫 실행·실행 루프, W2 엔진·노트, W3 세션·저장소 병렬) → M2(W1 키 바꾸기). 병합마다 `check.ps1`, 기존 캡처·통합 테스트 파일 무변경, 소유 범위를 오케스트레이터가 확인.
+
+| 항목 | 전 (`f19ef74`) | 후 (`5572a8d`) | 확인 방법 |
+|---|---|---|---|
+| 제품 함수 150줄 초과 (워크스페이스) | 16개 (최대 `on_sentence_update` 339) | 4개, 모두 이번 범위 밖: `apply_anchors` 195, `LiveCaptionsSource::run` 178, `align_with_anchors` 162, `run_writer_loop` 153 | atlas 함수 본문 줄 수 |
+| `too_many_arguments` (제품 코드) | 15 | 3, 모두 공개 시그니처 유지용 전달 함수(`append_history_with_meta`, `render_settings_tab_content`, `render_model_picker`) | `rg` |
+| 첫 실행 화면 키 | 자체 `match` + 직접 적은 안내 줄 | 키맵(컨텍스트 5개), 불변식 I-1~I-3 22개 컨텍스트 전수 | `state/tests.rs` |
+| 키 바꾸기 | 없음 | `tui.json` `"keys"` 9개 동작, `rtt --keys` | headless 확인(아래) |
+| atlas 함수 수 / 닿지 않는 함수 | 1,870 / 247 | 1,996 / 250 | `repo-atlas build` |
+| 테스트 | 589 통과 | 623 통과, 0 실패, 17 무시 | `cargo test --workspace` |
+
+동작 변화 확인(M1): 나눈 함수 본문을 전후로 대조했다 — `handle_apply`의 되돌리기 순서와 오류 문구, `run_tui_loop_on_terminal`의 종료 순서(단축키 정지 → 세션 정리 → `Quit` → 터미널 복구)와 복구 지점 5곳, `on_sentence_update`의 화면 갱신 조건, 노트 CLI 인자·제목·파일 이름 형식(`… — Brief`, `… (2)`)이 같다. `exporter.rs`·`engine.rs`·`notes.rs`는 제품 코드 문자열 리터럴이 전후로 같다.
+
+키 바꾸기 headless 확인(`RTT_DATA_DIR` 임시 폴더, 사용자 `tui.json` 무변경): 사용자 지정(`summary=F12`, `clear=Ctrl+K`, `notes=m`) 반영, 겹침(`summary="Tab"` → Next tab, `summary="F7"` → Sessions의 File), 모르는 동작, 지원하지 않는 키, 문자열이 아닌 값, 사용자 지정끼리 겹침(둘 다 무시)이 모두 알림과 함께 기본 키로 남는다. 릴리스 빌드·`check-imports`(DLL 15개)·`npm-smoke` 5/5 통과.
+
+남은 것: `rtt-captions` 큰 함수 3개(실기 확인 계획 필요), `rtt-audio` `run_writer_loop`, 설정 탭에서 키 바꾸기.
