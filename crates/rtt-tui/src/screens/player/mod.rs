@@ -6,6 +6,7 @@ pub(crate) mod render;
 #[cfg(test)]
 mod tests;
 
+use ratatui::layout::Rect;
 use rtt_session_core::{PlayerStatus, TranscriptLine};
 
 use crate::state::{ActiveTab, TuiState};
@@ -19,6 +20,12 @@ pub(crate) struct PlayerScreen {
     pub(crate) follow: bool,
     pub(crate) selected: usize,
     pub(crate) scroll_top: usize,
+    pub(crate) total_lines: usize,
+    pub(crate) viewport_height: usize,
+    pub(crate) scrollbar_rect: Rect,
+    pub(crate) top_visible_item: usize,
+    pub(crate) scroll_pinned: bool,
+    pub(crate) scrollbar_dragging: bool,
 }
 
 impl Default for PlayerScreen {
@@ -37,6 +44,12 @@ impl PlayerScreen {
             follow: true,
             selected: 0,
             scroll_top: 0,
+            total_lines: 0,
+            viewport_height: 0,
+            scrollbar_rect: Rect::default(),
+            top_visible_item: 0,
+            scroll_pinned: false,
+            scrollbar_dragging: false,
         }
     }
 
@@ -47,6 +60,9 @@ impl PlayerScreen {
         if self.transcript.is_empty() {
             self.selected = 0;
             self.scroll_top = 0;
+            self.scroll_pinned = false;
+            self.scrollbar_dragging = false;
+            self.scrollbar_rect = Rect::default();
         } else if self.follow {
             if let PlayerStatus::Open {
                 current_line: Some(idx),
@@ -97,6 +113,12 @@ impl TuiState {
                 self.player.transcript.clear();
                 self.player.selected = 0;
                 self.player.scroll_top = 0;
+                self.player.total_lines = 0;
+                self.player.viewport_height = 0;
+                self.player.scrollbar_rect = Rect::default();
+                self.player.top_visible_item = 0;
+                self.player.scroll_pinned = false;
+                self.player.scrollbar_dragging = false;
                 self.player.follow = true;
                 if self.active_tab == ActiveTab::Player {
                     self.active_tab = ActiveTab::Sessions;
@@ -108,6 +130,9 @@ impl TuiState {
                     self.active_tab = ActiveTab::Player;
                     self.player.follow = true;
                     self.player.scroll_top = 0;
+                    self.player.scroll_pinned = false;
+                    self.player.scrollbar_dragging = false;
+                    self.player.scrollbar_rect = Rect::default();
                     self.sessions.explorer = None;
                     self.sessions.rename_input = None;
                     self.sessions.pending_trash = None;
@@ -161,6 +186,17 @@ impl TuiState {
         self.player.selected
     }
 
+    /// Returns the topmost visible wrapped transcript line offset in the Player screen.
+    #[must_use]
+    pub fn player_scroll_top(&self) -> usize {
+        self.player.scroll_top
+    }
+
+    pub(crate) fn set_player_scrollbar_metrics(&mut self, rect: Rect, top_visible_item: usize) {
+        self.player.scrollbar_rect = rect;
+        self.player.top_visible_item = top_visible_item;
+    }
+
     /// Updates Player transcript scroll geometry so the focused line range stays inside the viewport.
     pub(crate) fn sync_player_scroll(
         &mut self,
@@ -168,16 +204,20 @@ impl TuiState {
         viewport_height: usize,
         focus_range: Option<(usize, usize)>,
     ) -> usize {
+        self.player.total_lines = total_lines;
+        self.player.viewport_height = viewport_height;
         if viewport_height == 0 || total_lines == 0 {
             self.player.scroll_top = 0;
             return 0;
         }
         let max_scroll = total_lines.saturating_sub(viewport_height);
-        if let Some((start, end)) = focus_range {
-            if start < self.player.scroll_top {
-                self.player.scroll_top = start;
-            } else if end > self.player.scroll_top.saturating_add(viewport_height) {
-                self.player.scroll_top = end.saturating_sub(viewport_height);
+        if !self.player.scroll_pinned {
+            if let Some((start, end)) = focus_range {
+                if start < self.player.scroll_top {
+                    self.player.scroll_top = start;
+                } else if end > self.player.scroll_top.saturating_add(viewport_height) {
+                    self.player.scroll_top = end.saturating_sub(viewport_height);
+                }
             }
         }
         self.player.scroll_top = self.player.scroll_top.min(max_scroll);

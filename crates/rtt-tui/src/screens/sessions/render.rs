@@ -5,7 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 
 use crate::chrome::{render_scrollbar, StyledSpanLine};
-use crate::hit::HitTarget;
+use crate::hit::{HitTarget, ScrollTarget};
 use crate::key_config::RebindableAction;
 use crate::state::{format_duration_compact, format_session_datetime, TuiState};
 use crate::wrap::{middle_truncate_path, render_span_line_clipped, truncate_to_width};
@@ -18,6 +18,7 @@ pub(crate) fn render_sessions_content(
     buf: &mut Buffer,
 ) {
     let theme = state.theme();
+    state.set_sessions_scrollbar_rect(Rect::default());
     if text_area.width == 0 || text_area.height == 0 {
         return;
     }
@@ -208,5 +209,9 @@ fn render_session_rows(
 
     if total > list_h {
         render_scrollbar(sb_area, total, list_h, scroll_top, theme, buf);
+        state
+            .hit_map_mut()
+            .push(sb_area, HitTarget::Scrollbar(ScrollTarget::Sessions));
+        state.set_sessions_scrollbar_rect(sb_area);
     }
 }

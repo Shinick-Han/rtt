@@ -7,7 +7,7 @@ use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, Stateful
 use rtt_core::{Destination, NotesExport};
 
 use crate::chrome::SCROLLBAR_THUMB_SYMBOL;
-use crate::hit::{HitMap, HitTarget};
+use crate::hit::{HitMap, HitTarget, ScrollTarget};
 use crate::keymap::{self, Action, KeyContext};
 use crate::screens::settings::dropdown::DropdownItem;
 use crate::screens::settings::keys::SettingsAction;
@@ -90,8 +90,9 @@ impl DestinationPickerState {
     }
 
     /// Returns the current vertical scroll offset.
+    /// Returns the topmost visible row index in the destination picker list.
     #[must_use]
-    pub(crate) fn scroll_top(&self) -> usize {
+    pub fn scroll_top(&self) -> usize {
         self.scroll_top
     }
 
@@ -130,6 +131,29 @@ impl DestinationPickerState {
         self.items
             .get(self.selected)
             .map_or(NotesExport::Off, |d| d.export.clone())
+    }
+
+    /// Moves `scroll_top` to `target_top` from a scrollbar drag and keeps `selected` inside the
+    /// visible window (`sbdrag-plan` SB-2, SB-7).
+    pub(crate) fn scroll_to_top(&mut self, target_top: usize, viewport_height: usize) -> bool {
+        let total = self.items.len();
+        if viewport_height == 0 || total <= viewport_height {
+            return false;
+        }
+        let max_scroll = total.saturating_sub(viewport_height);
+        let next_top = target_top.min(max_scroll);
+        let prev_top = self.scroll_top;
+        let prev_sel = self.selected;
+        self.scroll_top = next_top;
+        if self.selected < next_top {
+            self.selected = next_top;
+        } else if self.selected >= next_top.saturating_add(viewport_height) {
+            self.selected = next_top
+                .saturating_add(viewport_height)
+                .saturating_sub(1)
+                .min(total - 1);
+        }
+        self.scroll_top != prev_top || self.selected != prev_sel
     }
 
     /// Synchronizes scroll offset so `self.selected` stays inside `viewport_height`.
@@ -318,6 +342,7 @@ pub fn render_destination_picker(
 
     if total > list_h {
         if let Some(sb) = sb_area {
+            let sb_rect = Rect::new(sb.x, list_y, 1, list_h_u16);
             let max_scroll = total.saturating_sub(list_h);
             let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
                 .viewport_content_length(list_h)
@@ -328,12 +353,8 @@ pub fn render_destination_picker(
                 .track_symbol(None)
                 .thumb_symbol(SCROLLBAR_THUMB_SYMBOL)
                 .thumb_style(theme.rule());
-            StatefulWidget::render(
-                scrollbar,
-                Rect::new(sb.x, list_y, 1, list_h_u16),
-                buf,
-                &mut sb_state,
-            );
+            StatefulWidget::render(scrollbar, sb_rect, buf, &mut sb_state);
+            hit_map.push(sb_rect, HitTarget::Scrollbar(ScrollTarget::SettingsList));
         }
     }
 
