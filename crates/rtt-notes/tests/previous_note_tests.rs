@@ -58,6 +58,7 @@ fn load_previous_note_picks_most_recent_valid_note_and_never_modifies_files() {
     older.push_keynotes(vec![Keynote {
         at: now.add_ms(-2 * 3_600_000 + 60_000),
         text: "Older key point".to_string(),
+        kind: rtt_core::KeynoteKind::Auto,
     }]);
     older.ended = true;
     save_note(dir.path(), &older, kst()).unwrap();
@@ -73,10 +74,12 @@ fn load_previous_note_picks_most_recent_valid_note_and_never_modifies_files() {
         Keynote {
             at: now.add_ms(-1_500_000),
             text: "Ship v0.10.0".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         },
         Keynote {
             at: now.add_ms(-1_200_000),
             text: "Add Markdown export".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         },
     ]);
     let summary_at = now.add_ms(-900_000);
@@ -170,6 +173,7 @@ fn load_previous_note_edge_cases_missing_empty_summary_only_and_7_day_boundary()
     boundary_note.push_keynotes(vec![Keynote {
         at: exact_7d_at,
         text: "Exactly seven days ago".to_string(),
+        kind: rtt_core::KeynoteKind::Auto,
     }]);
     save_note(age_dir.path(), &boundary_note, kst()).unwrap();
 

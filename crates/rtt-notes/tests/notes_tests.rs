@@ -300,10 +300,12 @@ fn nt5_local_markdown_json_and_remote_body_parity() {
             Keynote {
                 at: ts_utc(5, 2),
                 text: "Target release date moved to Dec 4".to_string(),
+                kind: rtt_core::KeynoteKind::Auto,
             },
             Keynote {
                 at: ts_utc(5, 2),
                 text: "API budget capped at 25 USD".to_string(),
+                kind: rtt_core::KeynoteKind::Auto,
             },
         ],
     });
@@ -313,6 +315,7 @@ fn nt5_local_markdown_json_and_remote_body_parity() {
         items: vec![Keynote {
             at: ts_utc(5, 5),
             text: "QA signoff owns checklist".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
     });
     // Summary with `##` headings and fenced code block containing `##`.
@@ -327,6 +330,7 @@ fn nt5_local_markdown_json_and_remote_body_parity() {
         items: vec![Keynote {
             at: ts_utc(5, 14),
             text: "Follow-up sync booked for Monday".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
     });
     svc.send(NoteEvent::Ended { id: id.clone() });
@@ -496,6 +500,7 @@ fn nt6_obsidian_collision_fallback_handle_and_8000_char_split() {
         items: vec![Keynote {
             at: ts_utc(9, 31),
             text: "First point".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
     });
 
@@ -653,6 +658,7 @@ fn nt6_notion_args_handle_fallbacks_and_temp_file_cleanup() {
             items: vec![Keynote {
                 at: ts_utc(11, 1),
                 text: "First Notion item".to_string(),
+                kind: rtt_core::KeynoteKind::Auto,
             }],
         });
         svc.send(NoteEvent::Summary {
@@ -805,6 +811,7 @@ fn nt6_retry_preserves_cursor_no_duplicates_single_nc6_and_mid_note_target_pinni
         items: vec![Keynote {
             at: ts_utc(10, 1),
             text: "Batch one".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
     });
     // Triggers failure #1 -> Pending + N-C6 notice
@@ -813,6 +820,7 @@ fn nt6_retry_preserves_cursor_no_duplicates_single_nc6_and_mid_note_target_pinni
         items: vec![Keynote {
             at: ts_utc(10, 2),
             text: "Batch two".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
     });
     // Triggers failure #2 -> Pending, NO second notice
@@ -889,6 +897,7 @@ fn nt6_startup_retry_replays_recent_pending_and_skips_notes_older_than_7_days() 
     recent.push_keynotes(vec![Keynote {
         at: ts_utc(15, 1),
         text: "Pending recent point".to_string(),
+        kind: rtt_core::KeynoteKind::Auto,
     }]);
     recent.export.failure_notified = true;
     rtt_notes::save_note(data.path(), &recent, UtcOffset::UTC).unwrap();
@@ -903,6 +912,7 @@ fn nt6_startup_retry_replays_recent_pending_and_skips_notes_older_than_7_days() 
     old.push_keynotes(vec![Keynote {
         at: ts_utc(8, 1),
         text: "Stale pending point".to_string(),
+        kind: rtt_core::KeynoteKind::Auto,
     }]);
     old.export.failure_notified = true;
     rtt_notes::save_note(data.path(), &old, UtcOffset::UTC).unwrap();
@@ -1088,6 +1098,7 @@ fn nt7_cli_cache_reuses_verified_path_and_reprobes_if_removed() {
         items: vec![Keynote {
             at: ts_utc(18, 1),
             text: "Point one".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
     });
     svc.send(NoteEvent::Keynotes {
@@ -1095,6 +1106,7 @@ fn nt7_cli_cache_reuses_verified_path_and_reprobes_if_removed() {
         items: vec![Keynote {
             at: ts_utc(18, 2),
             text: "Point two".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
     });
     assert!(svc.wait_idle(TEST_HANG_GUARD));
@@ -1108,6 +1120,7 @@ fn nt7_cli_cache_reuses_verified_path_and_reprobes_if_removed() {
         items: vec![Keynote {
             at: ts_utc(18, 3),
             text: "Point three".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
     });
     svc.send(NoteEvent::Ended { id: id.clone() });
@@ -1271,6 +1284,7 @@ fn nt6_shutdown_flushes_all_local_writes_before_export_deadline() {
         items: vec![Keynote {
             at: ts_utc(17, 1),
             text: "Saved locally even during fast shutdown".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
     });
     svc.send(NoteEvent::Ended { id: id.clone() });
@@ -1556,10 +1570,12 @@ fn ni2_real_obsidian_temp_vault_create_append_and_registry_invariant() {
             Keynote {
                 at: ts_utc(16, 1),
                 text: "Confirmed build pipeline baseline".to_string(),
+                kind: rtt_core::KeynoteKind::Auto,
             },
             Keynote {
                 at: ts_utc(16, 2),
                 text: "Agreed on Friday code freeze".to_string(),
+                kind: rtt_core::KeynoteKind::Auto,
             },
         ],
     });
@@ -1568,6 +1584,7 @@ fn ni2_real_obsidian_temp_vault_create_append_and_registry_invariant() {
         items: vec![Keynote {
             at: ts_utc(16, 4),
             text: "Docs update assigned to Alex".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
     });
     svc.send(NoteEvent::Summary {

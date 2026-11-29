@@ -282,6 +282,7 @@ fn previous_note_startup_present_absent_empty_expired_and_notes_disabled() {
         note.push_keynotes(vec![Keynote {
             at: ts_kst(2026, 11, 29, 14, 40, 0, 0),
             text: "Key point 1".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }]);
         note.push_summary(
             ts_kst(2026, 11, 29, 14, 45, 0, 0),
@@ -359,6 +360,7 @@ fn previous_note_startup_present_absent_empty_expired_and_notes_disabled() {
         note.push_keynotes(vec![Keynote {
             at: old_at,
             text: "Too old".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }]);
         save_note(dir.path(), &note, kst()).unwrap();
 
@@ -387,6 +389,7 @@ fn previous_note_startup_present_absent_empty_expired_and_notes_disabled() {
         note.push_keynotes(vec![Keynote {
             at: ts_kst(2026, 11, 29, 14, 40, 0, 0),
             text: "Hidden when notes off".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }]);
         save_note(dir.path(), &note, kst()).unwrap();
 

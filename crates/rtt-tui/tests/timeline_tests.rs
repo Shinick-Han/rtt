@@ -99,6 +99,7 @@ fn make_populated_state() -> TuiState {
         keynotes: vec![Keynote {
             at: dt_ts(29, 9, 15),
             text: "Key point one".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
         updating: false,
         summary: SummaryState::Idle,

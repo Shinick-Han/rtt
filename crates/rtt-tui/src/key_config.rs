@@ -44,14 +44,18 @@ pub enum RebindableAction {
     Settings,
     /// Summarize a selected time range or reopen the range summary popup (`Shift+F8`).
     RangeSummary,
+    /// Open the Live memo input line (`m`).
+    Memo,
+    /// Pin the selected Live caption lines as a key point (`k`).
+    Pin,
 }
 
 impl RebindableAction {
     /// Total number of configurable actions.
-    pub const COUNT: usize = 13;
+    pub const COUNT: usize = 15;
 
     /// All configurable actions in display order (`split-plan` 5.1, `say-plan` 3.4,
-    /// `keep-plan` 3.4, `setpop-plan` 3.1, `timeline-plan` 4 S-1).
+    /// `keep-plan` 3.4, `setpop-plan` 3.1, `timeline-plan` 4 S-1, `annot-plan` C0-3).
     pub const ALL: [Self; Self::COUNT] = [
         Self::Record,
         Self::Mode,
@@ -66,6 +70,8 @@ impl RebindableAction {
         Self::Save,
         Self::Settings,
         Self::RangeSummary,
+        Self::Memo,
+        Self::Pin,
     ];
 
     /// Canonical action name used in `tui.json`'s `"keys"` object.
@@ -85,6 +91,8 @@ impl RebindableAction {
             Self::Save => "save",
             Self::Settings => "settings",
             Self::RangeSummary => "range_summary",
+            Self::Memo => "memo",
+            Self::Pin => "pin",
         }
     }
 
@@ -105,6 +113,8 @@ impl RebindableAction {
             Self::Save => "Ctrl+S",
             Self::Settings => "F1",
             Self::RangeSummary => "Shift+F8",
+            Self::Memo => "m",
+            Self::Pin => "k",
         }
     }
 
@@ -125,6 +135,8 @@ impl RebindableAction {
             "save" => Some(Self::Save),
             "settings" => Some(Self::Settings),
             "range_summary" => Some(Self::RangeSummary),
+            "memo" => Some(Self::Memo),
+            "pin" => Some(Self::Pin),
             _ => None,
         }
     }
@@ -144,6 +156,8 @@ impl RebindableAction {
             Self::Save => 10,
             Self::Settings => 11,
             Self::RangeSummary => 12,
+            Self::Memo => 13,
+            Self::Pin => 14,
         }
     }
 
@@ -178,6 +192,8 @@ impl RebindableAction {
             | BindingId::RangeSummary(RangeSummaryBinding::ToggleOrRetry) => {
                 Some(Self::RangeSummary)
             }
+            BindingId::Live(LiveBinding::Memo) => Some(Self::Memo),
+            BindingId::Live(LiveBinding::Pin) => Some(Self::Pin),
             _ => None,
         }
     }
@@ -223,7 +239,9 @@ impl RebindableAction {
             | Self::Summary
             | Self::Mic
             | Self::Settings => GLOBAL_INHERITORS,
-            Self::Language | Self::Clear | Self::Notes | Self::Say => LIVE_ALL,
+            Self::Language | Self::Clear | Self::Notes | Self::Say | Self::Memo | Self::Pin => {
+                LIVE_ALL
+            }
             Self::Save => LIVE_SAVE,
             Self::RangeSummary => LIVE_RANGE_SUMMARY,
             Self::Reply => LIVE_REPLY,
@@ -272,6 +290,8 @@ impl RebindableAction {
                 KeyContext::LiveIdle,
                 BindingId::Live(LiveBinding::RangeSummary),
             ),
+            Self::Memo => (KeyContext::LiveIdle, BindingId::Live(LiveBinding::Memo)),
+            Self::Pin => (KeyContext::LiveIdle, BindingId::Live(LiveBinding::Pin)),
         };
         keymap::find_binding(ctx, id).map_or(&[], |b| b.keys)
     }
@@ -291,6 +311,8 @@ impl RebindableAction {
             Self::Save => "Save",
             Self::Settings => "Settings",
             Self::RangeSummary => "Summarize",
+            Self::Memo => "Memo",
+            Self::Pin => "Pin",
         }
     }
 }

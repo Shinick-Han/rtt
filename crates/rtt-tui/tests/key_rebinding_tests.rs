@@ -93,7 +93,7 @@ fn m2_key_spec_parsing_valid_invalid_and_tui_config_resilience() {
         ("language", "f1"),
         ("settings", "shift+f1"),
         ("clear", "ctrl+k"),
-        ("notes", "M"),
+        ("notes", "J"),
         ("reply", "7"),
     ]));
     assert!(
@@ -126,7 +126,7 @@ fn m2_key_spec_parsing_valid_invalid_and_tui_config_resilience() {
         valid.keymap.active_key_label(RebindableAction::Clear),
         "Ctrl+K"
     );
-    assert_eq!(valid.keymap.active_key_label(RebindableAction::Notes), "m");
+    assert_eq!(valid.keymap.active_key_label(RebindableAction::Notes), "j");
     assert_eq!(valid.keymap.active_key_label(RebindableAction::Reply), "7");
 
     // Explicit default "Enter" for reply is accepted with no notice.
@@ -171,7 +171,7 @@ fn m2_key_spec_parsing_valid_invalid_and_tui_config_resilience() {
             "keys": {
                 "summary": "F12",
                 "clear": 123,
-                "notes": "m"
+                "notes": "j"
             }
         }"#,
     );
@@ -182,7 +182,7 @@ fn m2_key_spec_parsing_valid_invalid_and_tui_config_resilience() {
     );
     assert_eq!(
         parsed.config.keys.get("notes").map(String::as_str),
-        Some("m")
+        Some("j")
     );
     assert!(!parsed.config.keys.contains_key("clear"));
     assert_eq!(
@@ -316,7 +316,7 @@ fn m2_korean_jamo_aliases_and_old_keys_disabled_after_rebind() {
     let res = RuntimeKeymap::from_overrides(&overrides(&[
         ("summary", "F12"),
         ("clear", "Ctrl+K"),
-        ("notes", "m"),
+        ("notes", "j"),
         ("reply", "g"),
     ]));
     assert!(res.notices.is_empty(), "notices: {:?}", res.notices);
@@ -380,11 +380,11 @@ fn m2_korean_jamo_aliases_and_old_keys_disabled_after_rebind() {
     ));
 
     let was_shown = state.notes_pane();
-    let (changed_m, _) = state.handle_key(key(KeyCode::Char('m')), t0);
-    assert!(changed_m);
+    let (changed_j, _) = state.handle_key(key(KeyCode::Char('j')), t0);
+    assert!(changed_j);
     assert_eq!(state.notes_pane(), !was_shown);
 
-    let (changed_jamo, _) = state.handle_key(key(KeyCode::Char('ㅡ')), t0);
+    let (changed_jamo, _) = state.handle_key(key(KeyCode::Char('ㅓ')), t0);
     assert!(changed_jamo);
     assert_eq!(state.notes_pane(), was_shown);
 
@@ -405,7 +405,7 @@ fn m2_rebound_hints_clicks_status_bar_and_empty_prompts_follow_single_binding() 
         ("language", "F1"),
         ("settings", "Shift+F1"),
         ("clear", "Ctrl+K"),
-        ("notes", "m"),
+        ("notes", "j"),
     ]));
     assert!(res.notices.is_empty(), "notices: {:?}", res.notices);
 
@@ -436,7 +436,7 @@ fn m2_rebound_hints_clicks_status_bar_and_empty_prompts_follow_single_binding() 
     assert!(border_wide.contains("F1 Lang"), "got: {border_wide}");
     assert!(border_wide.contains("Ctrl+K Clear"), "got: {border_wide}");
     assert!(border_wide.contains("F12 Summary"), "got: {border_wide}");
-    assert!(border_wide.contains("m Notes"), "got: {border_wide}");
+    assert!(border_wide.contains("j Notes"), "got: {border_wide}");
     assert!(!border_wide.contains("F8 Summary"), "got: {border_wide}");
     assert!(!border_wide.contains("Ctrl+L Clear"), "got: {border_wide}");
 
@@ -463,8 +463,8 @@ fn m2_rebound_hints_clicks_status_bar_and_empty_prompts_follow_single_binding() 
     assert!(
         key_hits
             .iter()
-            .any(|(_, t)| *t == HitTarget::Key(KeyCode::Char('m'))),
-        "expected 'm' hit target in bottom border: {key_hits:?}"
+            .any(|(_, t)| *t == HitTarget::Key(KeyCode::Char('j'))),
+        "expected 'j' hit target in bottom border: {key_hits:?}"
     );
 
     let (summary_rect, _) = key_hits
@@ -538,7 +538,7 @@ fn m2_custom_example_hint_bar_shrinks_cleanly_at_80x24_and_52x16() {
     let res = RuntimeKeymap::from_overrides(&overrides(&[
         ("summary", "F12"),
         ("clear", "Ctrl+K"),
-        ("notes", "m"),
+        ("notes", "j"),
     ]));
     assert!(res.notices.is_empty());
 
@@ -613,7 +613,7 @@ fn m2_cli_keys_flag_runs_headless_without_tty_and_reports_overrides_and_notices(
             "keys": {
                 "summary": "F12",
                 "clear": "Ctrl+K",
-                "notes": "m",
+                "notes": "j",
                 "foo": "F1",
                 "mode": "Tab",
                 "mic": "Ctrl+Alt+K",
@@ -645,7 +645,7 @@ fn m2_cli_keys_flag_runs_headless_without_tty_and_reports_overrides_and_notices(
         "got:\n{stdout_custom}"
     );
     assert!(
-        stdout_custom.contains("notes         m           n"),
+        stdout_custom.contains("notes         j           n"),
         "got:\n{stdout_custom}"
     );
     assert!(stdout_custom.contains("Notices:"), "got:\n{stdout_custom}");

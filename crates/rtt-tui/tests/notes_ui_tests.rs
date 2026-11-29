@@ -118,14 +118,17 @@ fn sample_keynotes() -> Vec<Keynote> {
             at: Timestamp::from_millis(base_ms),
             text: "Release window moved from Tuesday to Thursday afternoon after QA sign-off."
                 .to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         },
         Keynote {
             at: Timestamp::from_millis(base_ms + 180_000),
             text: "Budget cap for staging cluster stays at $450 per month.".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         },
         Keynote {
             at: Timestamp::from_millis(base_ms + 420_000),
             text: "Alex will publish the migration checklist before 17:00 UTC.".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         },
     ]
 }
@@ -297,6 +300,7 @@ fn nt9_notes_tab_scroll_follow_and_markdown_rendering() {
         keynotes.push(Keynote {
             at: Timestamp::from_millis(base_ms + i * 60_000),
             text: format!("Key point number {i:02} covering milestone verification details."),
+            kind: rtt_core::KeynoteKind::Auto,
         });
     }
     st.apply_update(UiUpdate::Notes(NotesView {
@@ -327,6 +331,7 @@ fn nt9_notes_tab_scroll_follow_and_markdown_rendering() {
     keynotes.push(Keynote {
         at: Timestamp::from_millis(base_ms + 21 * 60_000),
         text: "Key point number 21 added while reading earlier notes.".to_string(),
+        kind: rtt_core::KeynoteKind::Auto,
     });
     st.apply_update(UiUpdate::Notes(NotesView {
         id: Some(NoteId("20261127-143000".to_string())),

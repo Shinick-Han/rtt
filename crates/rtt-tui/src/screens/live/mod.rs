@@ -1015,6 +1015,7 @@ impl TuiState {
             UiUpdate::RangeSummary(view) => {
                 self.range_summary = Some(view);
             }
+            UiUpdate::Annotations(_) => {}
         }
     }
 

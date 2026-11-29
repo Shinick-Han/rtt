@@ -142,6 +142,7 @@ fn sample_brief_request() -> BriefRequest {
         keynotes: vec![Keynote {
             at: Timestamp::from_millis(1_000),
             text: "Release date moved to Monday".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
         lines: vec![
             NoteLine {
@@ -457,10 +458,12 @@ The team finalized the v0.7.0 release checklist for next Wednesday.
             Keynote {
                 at: Timestamp::from_millis(1_000),
                 text: "v0.7.0 release confirmed for Dec 2".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
             },
             Keynote {
                 at: Timestamp::from_millis(2_000),
                 text: "Mina owns changelog by Tuesday".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
             },
         ],
         lines: vec![

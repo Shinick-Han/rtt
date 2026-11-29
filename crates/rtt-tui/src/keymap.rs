@@ -148,6 +148,8 @@ pub(crate) enum Action {
     Copy(usize),
     Close,
     ToggleNotesPane,
+    Memo,
+    Pin,
     Focus(LiveFocus),
     ScrollUp(ScrollStep),
     ScrollDown(ScrollStep),

@@ -596,8 +596,8 @@ fn w3_say_click_copy_wheel_scroll_and_clear_live_preserves_say_list() {
 
 #[test]
 fn w3_say_key_rebinding_conflicts_placeholder_and_cli_keys() {
-    assert_eq!(RebindableAction::COUNT, 13);
-    assert_eq!(RebindableAction::ALL.len(), 13);
+    assert_eq!(RebindableAction::COUNT, 15);
+    assert_eq!(RebindableAction::ALL.len(), 15);
     assert_eq!(RebindableAction::Say.name(), "say");
     assert_eq!(RebindableAction::Say.default_key(), "i");
     assert_eq!(
@@ -612,8 +612,8 @@ fn w3_say_key_rebinding_conflicts_placeholder_and_cli_keys() {
         "default --keys:\n{default_report}"
     );
 
-    // Rebind `say` to `m`: `m`/`ㅡ` enter Say, old `i`/`ㅑ` do not, and placeholder shows `m`.
-    let rebound = RuntimeKeymap::from_overrides(&overrides(&[("say", "m")]));
+    // Rebind `say` to `j`: `j`/`ㅓ` enter Say, old `i`/`ㅑ` do not, and placeholder shows `j`.
+    let rebound = RuntimeKeymap::from_overrides(&overrides(&[("say", "j")]));
     assert!(rebound.notices.is_empty(), "notices: {:?}", rebound.notices);
     let t0 = Instant::now();
     let mut st = make_say_state();
@@ -622,7 +622,7 @@ fn w3_say_key_rebinding_conflicts_placeholder_and_cli_keys() {
     let buf_unfocused = render_to_buffer(&mut st, 80, 24);
     assert!(
         buffer_to_text(&buf_unfocused)
-            .contains("m  Type what you want to say in Korean, Enter to translate"),
+            .contains("j  Type what you want to say in Korean, Enter to translate"),
         "{}",
         buffer_to_text(&buf_unfocused)
     );
@@ -635,13 +635,13 @@ fn w3_say_key_rebinding_conflicts_placeholder_and_cli_keys() {
         (false, TuiAction::None)
     );
     assert_eq!(
-        st.handle_key(press(KeyCode::Char('m')), t0),
+        st.handle_key(press(KeyCode::Char('j')), t0),
         (true, TuiAction::None)
     );
     assert_eq!(st.live_focus(), LiveFocus::Say);
     let _ = st.handle_key(press(KeyCode::Esc), t0);
     assert_eq!(
-        st.handle_key(press(KeyCode::Char('ㅡ')), t0),
+        st.handle_key(press(KeyCode::Char('ㅓ')), t0),
         (true, TuiAction::None)
     );
     assert_eq!(st.live_focus(), LiveFocus::Say);

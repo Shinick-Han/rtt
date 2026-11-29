@@ -122,6 +122,7 @@ fn assembled_runtime_emits_previous_note_loads_older_history_and_saves_to_inject
     prior_note.push_keynotes(vec![Keynote {
         at: ts_kst(2026, 11, 29, 14, 35, 0),
         text: "Build pipeline reviewed".to_string(),
+        kind: rtt_core::KeynoteKind::Auto,
     }]);
     prior_note.ended = true;
     save_note(data_dir.path(), &prior_note, kst()).unwrap();

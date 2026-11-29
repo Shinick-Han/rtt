@@ -93,6 +93,10 @@ pub enum HitTarget {
     Scrollbar(ScrollTarget),
     /// Bottom Live timeline bar (`timeline-plan` C0-3).
     Timeline,
+    /// Clickable keynote/memo row index inside the Live notes pane (`annot-plan` C0-3).
+    NoteItem(usize),
+    /// Marker cell on the Live timeline bar (`annot-plan` C0-3).
+    TimelineMarker,
 }
 
 /// Frame-scoped registry of clickable/scrollable screen rectangles (`liveui-plan` M-4).
@@ -247,12 +251,19 @@ pub enum MouseInput {
     },
     /// Left-button release ending an active scrollbar drag.
     ScrollbarDragEnd,
+    /// Buttonless pointer movement at `(x, y)` (`annot-plan` C0-3).
+    Hover {
+        /// Column coordinate of the pointer.
+        x: u16,
+        /// Row coordinate of the pointer.
+        y: u16,
+    },
 }
 
 impl MouseInput {
     /// Returns the [`HitTarget`] associated with this mouse gesture, or `None` for
     /// drag/selection/scrollbar continuation and completion gestures (`DragMove`, `DragEnd`,
-    /// `SelectMove`, `SelectEnd`, `ScrollbarDragMove`, `ScrollbarDragEnd`).
+    /// `SelectMove`, `SelectEnd`, `ScrollbarDragMove`, `ScrollbarDragEnd`, `Hover`).
     #[must_use]
     pub const fn target(self) -> Option<HitTarget> {
         match self {
@@ -268,7 +279,8 @@ impl MouseInput {
             | Self::SelectMove { .. }
             | Self::SelectEnd
             | Self::ScrollbarDragMove { .. }
-            | Self::ScrollbarDragEnd => None,
+            | Self::ScrollbarDragEnd
+            | Self::Hover { .. } => None,
         }
     }
 }

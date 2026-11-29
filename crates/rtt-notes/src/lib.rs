@@ -618,6 +618,7 @@ impl WorkerContext {
                     self.sync_reviews();
                 }
             }
+            QueuedItem::Other(NoteEvent::ItemRemoved { .. } | NoteEvent::ItemEdited { .. }) => {}
             QueuedItem::Other(NoteEvent::Ended { id }) => {
                 let has_content = self
                     .notes

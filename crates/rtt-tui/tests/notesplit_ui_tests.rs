@@ -102,6 +102,7 @@ fn sample_keynotes(count: usize) -> Vec<Keynote> {
         .map(|i| Keynote {
             at: Timestamp::from_millis(base_ms + (i as i64) * 60_000),
             text: format!("Keypoint {i:02}: checkpoint detail agreed."),
+            kind: rtt_core::KeynoteKind::Auto,
         })
         .collect()
 }

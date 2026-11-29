@@ -166,6 +166,7 @@ fn seed_previous_note(dir: &Path, started_at: Timestamp) -> NoteRecord {
     rec.push_keynotes(vec![Keynote {
         at: started_at.add_ms(60_000),
         text: "Original key point".to_string(),
+        kind: rtt_core::KeynoteKind::Auto,
     }]);
     rec.push_summary(
         started_at.add_ms(120_000),

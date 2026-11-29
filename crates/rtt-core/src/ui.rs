@@ -5,8 +5,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ExportState, Lang, NoteId, NotesView, ReplyOutput, ReviewState, ReviewStatus, SentenceId,
-    SourceStatus, Timestamp,
+    Annotation, ExportState, Lang, NoteId, NotesView, ReplyOutput, ReviewState, ReviewStatus,
+    SentenceId, SourceStatus, Timestamp,
 };
 
 /// Identifier of a Say compose request, incrementing from 1 within a session.
@@ -253,6 +253,8 @@ pub enum UiUpdate {
     SaveResult(SaveOutcome),
     /// Ad-hoc range summary snapshot (`timeline-plan` R-6).
     RangeSummary(RangeSummaryView),
+    /// Persisted note annotations loaded for a requested timeline range (`annot-plan` H-1).
+    Annotations(Vec<Annotation>),
 }
 
 /// User-initiated command sent from the UI to the pipeline.
@@ -298,6 +300,47 @@ pub enum UiCommand {
     },
     /// Save the last completed range summary to Markdown (`timeline-plan` R-7).
     SaveRangeSummary,
+    /// Add a user-authored personal memo anchored at `at` (`annot-plan` A-1).
+    AddMemo {
+        /// Anchor UTC timestamp for the memo.
+        at: Timestamp,
+        /// Memo body text.
+        text: String,
+    },
+    /// Pin a user-selected key point anchored at `at` (`annot-plan` A-2).
+    PinKeynote {
+        /// Anchor UTC timestamp for the pinned key point.
+        at: Timestamp,
+        /// Selected key point text.
+        text: String,
+    },
+    /// Remove the first note item matching `(at, text)` from `note` (`annot-plan` D-4).
+    RemoveNoteItem {
+        /// Identifier of the target note (active or previous).
+        note: NoteId,
+        /// Timestamp of the item to remove.
+        at: Timestamp,
+        /// Exact text of the item to remove.
+        text: String,
+    },
+    /// Edit the first note item matching `(at, old_text)` in `note` (`annot-plan` D-4).
+    EditNoteItem {
+        /// Identifier of the target note (active or previous).
+        note: NoteId,
+        /// Timestamp of the item to edit.
+        at: Timestamp,
+        /// Existing text of the item to match.
+        old_text: String,
+        /// New text replacing `old_text`.
+        new_text: String,
+    },
+    /// Load persisted note annotations with timestamps in `[from, to]` inclusive (`annot-plan` H-1).
+    LoadAnnotations {
+        /// Inclusive lower UTC timestamp bound.
+        from: Timestamp,
+        /// Inclusive upper UTC timestamp bound.
+        to: Timestamp,
+    },
 }
 
 /// Non-blocking sink for pushing [`UiUpdate`] values to the UI thread.

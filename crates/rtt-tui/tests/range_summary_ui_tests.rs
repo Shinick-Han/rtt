@@ -460,7 +460,7 @@ fn s3_s4_s5_popup_scroll_drag_copy_save_retry_toggle_close_and_modal_isolation()
 #[test]
 fn rebinding_range_summary_updates_live_and_popup_hints_and_rejects_conflicts() {
     let t0 = Instant::now();
-    assert_eq!(RebindableAction::COUNT, 13);
+    assert_eq!(RebindableAction::COUNT, 15);
     assert_eq!(RebindableAction::RangeSummary.name(), "range_summary");
     assert_eq!(RebindableAction::RangeSummary.default_key(), "Shift+F8");
 

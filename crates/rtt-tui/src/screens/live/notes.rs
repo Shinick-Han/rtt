@@ -920,10 +920,12 @@ mod tests {
                 Keynote {
                     at: ts_utc(2026, Month::November, 28, 14, 38, 0),
                     text: "Agreed on v0.10.0 release checklist.".to_string(),
+                    kind: rtt_core::KeynoteKind::Auto,
                 },
                 Keynote {
                     at: ts_utc(2026, Month::November, 28, 14, 42, 0),
                     text: "Resume continues persisted notes on F8.".to_string(),
+                    kind: rtt_core::KeynoteKind::Auto,
                 },
             ],
             updating: false,
@@ -1060,6 +1062,7 @@ mod tests {
             keynotes: vec![Keynote {
                 at: ts_utc(2026, Month::November, 29, 10, 2, 0),
                 text: "Current run key point.".to_string(),
+                kind: rtt_core::KeynoteKind::Auto,
             }],
             updating: false,
             summary: SummaryState::Idle,
