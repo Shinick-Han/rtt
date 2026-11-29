@@ -1857,3 +1857,350 @@ mod review_tests {
             .any(|u| matches!(u, SettingsUpdate::ReviewDatabases { .. })));
     }
 }
+
+#[cfg(test)]
+mod apply_rollback_pinning_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+
+    use rtt_core::{LlmAvailability, ModelKind, SecretText};
+    use rtt_llm::{KeyStoreError, MemoryKeyStore};
+
+    static PIN_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let seq = PIN_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "rtt-settings-pin-{tag}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct CountingFailingKeyStore {
+        inner: MemoryKeyStore,
+        save_calls: AtomicUsize,
+    }
+
+    impl CountingFailingKeyStore {
+        fn new() -> Self {
+            Self {
+                inner: MemoryKeyStore::new(),
+                save_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl KeyStore for CountingFailingKeyStore {
+        fn load(&self) -> Result<Option<StoredKey>, KeyStoreError> {
+            self.inner.load()
+        }
+
+        fn save(&self, _key: &StoredKey) -> Result<(), KeyStoreError> {
+            self.save_calls.fetch_add(1, Ordering::SeqCst);
+            Err(KeyStoreError("injected keystore save failure".to_string()))
+        }
+
+        fn delete(&self) -> Result<(), KeyStoreError> {
+            self.inner.delete()
+        }
+    }
+
+    struct StubCatalogOps;
+
+    impl CatalogOps for StubCatalogOps {
+        fn list_models(
+            &self,
+            _provider: Provider,
+            _base: &str,
+            _key: &ApiKey,
+        ) -> Result<ModelCatalog, CatalogError> {
+            Ok(ModelCatalog {
+                chat: vec![
+                    ModelInfo {
+                        id: "m-translate".to_string(),
+                        kind: ModelKind::Chat,
+                        price: None,
+                        suggested: true,
+                    },
+                    ModelInfo {
+                        id: "m-notes".to_string(),
+                        kind: ModelKind::Chat,
+                        price: None,
+                        suggested: false,
+                    },
+                ],
+                speech: Vec::new(),
+                other_count: 0,
+            })
+        }
+
+        fn probe_model(
+            &self,
+            _provider: Provider,
+            _base: &str,
+            _key: &ApiKey,
+            _model: &str,
+            _purpose: ModelPurpose,
+            _target: Lang,
+        ) -> Result<Probe, CatalogError> {
+            Ok(Probe {
+                latency_ms: 5,
+                extra: BTreeMap::new(),
+            })
+        }
+    }
+
+    fn poll_until(
+        ctrl: &mut SettingsController,
+        timeout: Duration,
+        mut done: impl FnMut(&[SettingsUpdate]) -> bool,
+    ) -> Vec<SettingsUpdate> {
+        let deadline = Instant::now() + timeout;
+        let mut all = Vec::new();
+        while Instant::now() < deadline {
+            all.extend(ctrl.poll());
+            if done(&all) {
+                return all;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        all.extend(ctrl.poll());
+        all
+    }
+
+    #[test]
+    fn handle_apply_rollback_removes_newly_created_config_when_absent_and_keystore_fails() {
+        let dir = TempDir::new("absent-rollback");
+        let config_path = dir.0.join("config.json");
+        assert!(!config_path.exists());
+
+        let store = Arc::new(CountingFailingKeyStore::new());
+        let switch = LlmSwitch::new(None);
+        let shared_prices = SharedPriceTable::new(PriceTable::new());
+        let mut ctrl = SettingsController::with_catalog_ops(
+            dir.0.clone(),
+            Config::default(),
+            Arc::clone(&store) as Arc<dyn KeyStore>,
+            KeySource::Missing,
+            Arc::clone(&switch),
+            None,
+            Arc::new(StubCatalogOps),
+        )
+        .with_shared_prices(shared_prices.clone());
+
+        ctrl.send(SettingsCommand::SubmitKey {
+            key: SecretText::new("custom-secret-key-9999").unwrap(),
+            provider: Some(Provider::Custom),
+            base_url: Some("https://example.invalid/v1".to_string()),
+        });
+        let _ = poll_until(&mut ctrl, Duration::from_secs(2), |u| {
+            u.iter().any(|x| matches!(x, SettingsUpdate::Models { .. }))
+        });
+
+        ctrl.send(SettingsCommand::Choose {
+            purpose: ModelPurpose::Translate,
+            model: "m-translate".to_string(),
+        });
+        let _ = poll_until(&mut ctrl, Duration::from_secs(2), |u| {
+            u.iter().any(|x| {
+                matches!(
+                    x,
+                    SettingsUpdate::Probed {
+                        purpose: ModelPurpose::Translate,
+                        ..
+                    }
+                )
+            })
+        });
+        ctrl.send(SettingsCommand::Choose {
+            purpose: ModelPurpose::Notes,
+            model: "m-notes".to_string(),
+        });
+        let _ = poll_until(&mut ctrl, Duration::from_secs(2), |u| {
+            u.iter().any(|x| {
+                matches!(
+                    x,
+                    SettingsUpdate::Probed {
+                        purpose: ModelPurpose::Notes,
+                        ..
+                    }
+                )
+            })
+        });
+
+        ctrl.send(SettingsCommand::Apply);
+        let updates = ctrl.poll();
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            SettingsUpdate::Failed {
+                task: SettingsTask::Applying,
+                reason
+            } if reason.contains("injected keystore save failure")
+        )));
+        assert_eq!(store.save_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !config_path.exists(),
+            "newly created config.json must be removed on KeyStore failure rollback"
+        );
+        assert!(!switch.available());
+        assert_eq!(ctrl.config.provider, Provider::OpenAi);
+        assert!(ctrl.pending.is_some());
+        assert!(ctrl.models.probed_translate.is_some());
+        assert!(ctrl.models.probed_notes.is_some());
+        assert!(shared_prices.snapshot().get("m-translate").is_none());
+        assert!(shared_prices.snapshot().get("m-notes").is_none());
+    }
+
+    #[test]
+    fn handle_apply_fails_at_config_read_and_write_before_touching_keystore() {
+        // Case 1: config.json is a directory -> fails during Step 1 snapshot read.
+        let dir1 = TempDir::new("read-fail");
+        fs::create_dir_all(dir1.0.join("config.json")).expect("create blocking dir");
+        let store1 = Arc::new(CountingFailingKeyStore::new());
+        let switch1 = LlmSwitch::new(None);
+        let mut ctrl1 = SettingsController::with_catalog_ops(
+            dir1.0.clone(),
+            Config::default(),
+            Arc::clone(&store1) as Arc<dyn KeyStore>,
+            KeySource::Missing,
+            Arc::clone(&switch1),
+            None,
+            Arc::new(StubCatalogOps),
+        );
+        ctrl1.send(SettingsCommand::SubmitKey {
+            key: SecretText::new("gsk_test_key_1111").unwrap(),
+            provider: None,
+            base_url: None,
+        });
+        let _ = poll_until(&mut ctrl1, Duration::from_secs(2), |u| {
+            u.iter().any(|x| matches!(x, SettingsUpdate::Models { .. }))
+        });
+        ctrl1.send(SettingsCommand::Choose {
+            purpose: ModelPurpose::Translate,
+            model: "m-translate".to_string(),
+        });
+        let _ = poll_until(&mut ctrl1, Duration::from_secs(2), |u| {
+            u.iter().any(|x| matches!(x, SettingsUpdate::Probed { .. }))
+        });
+
+        ctrl1.send(SettingsCommand::Apply);
+        let u1 = ctrl1.poll();
+        assert!(u1.iter().any(|u| matches!(
+            u,
+            SettingsUpdate::Failed {
+                task: SettingsTask::Applying,
+                reason
+            } if reason.starts_with("Could not read config file:")
+        )));
+        assert_eq!(store1.save_calls.load(Ordering::SeqCst), 0);
+        assert!(!switch1.available());
+        assert!(ctrl1.pending.is_some());
+
+        // Case 2: config.json contains corrupt JSON -> fails during Step 2 update_config_keys.
+        let dir2 = TempDir::new("write-fail");
+        let corrupt = "{corrupt json";
+        fs::write(dir2.0.join("config.json"), corrupt).expect("write corrupt config");
+        let store2 = Arc::new(CountingFailingKeyStore::new());
+        let switch2 = LlmSwitch::new(None);
+        let mut ctrl2 = SettingsController::with_catalog_ops(
+            dir2.0.clone(),
+            Config::default(),
+            Arc::clone(&store2) as Arc<dyn KeyStore>,
+            KeySource::Missing,
+            Arc::clone(&switch2),
+            None,
+            Arc::new(StubCatalogOps),
+        );
+        ctrl2.send(SettingsCommand::SubmitKey {
+            key: SecretText::new("gsk_test_key_2222").unwrap(),
+            provider: None,
+            base_url: None,
+        });
+        let _ = poll_until(&mut ctrl2, Duration::from_secs(2), |u| {
+            u.iter().any(|x| matches!(x, SettingsUpdate::Models { .. }))
+        });
+        ctrl2.send(SettingsCommand::Choose {
+            purpose: ModelPurpose::Translate,
+            model: "m-translate".to_string(),
+        });
+        let _ = poll_until(&mut ctrl2, Duration::from_secs(2), |u| {
+            u.iter().any(|x| matches!(x, SettingsUpdate::Probed { .. }))
+        });
+
+        ctrl2.send(SettingsCommand::Apply);
+        let u2 = ctrl2.poll();
+        assert!(u2.iter().any(|u| matches!(
+            u,
+            SettingsUpdate::Failed {
+                task: SettingsTask::Applying,
+                reason
+            } if reason.starts_with("Could not save settings:")
+        )));
+        assert_eq!(store2.save_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fs::read_to_string(dir2.0.join("config.json")).unwrap(),
+            corrupt
+        );
+        assert!(!switch2.available());
+        assert!(ctrl2.pending.is_some());
+    }
+
+    #[test]
+    fn handle_apply_rejects_unprobed_reply_or_notes_even_when_translate_probed() {
+        let dir = TempDir::new("partial-unprobed");
+        let store = Arc::new(CountingFailingKeyStore::new());
+        let mut ctrl = SettingsController::with_catalog_ops(
+            dir.0.clone(),
+            Config::default(),
+            Arc::clone(&store) as Arc<dyn KeyStore>,
+            KeySource::Missing,
+            LlmSwitch::new(None),
+            None,
+            Arc::new(StubCatalogOps),
+        );
+
+        ctrl.models.chosen_translate = Some("m-translate".to_string());
+        ctrl.models.probed_translate = Some(("m-translate".to_string(), BTreeMap::new()));
+        ctrl.models.chosen_reply = Some("m-reply-unprobed".to_string());
+        ctrl.models.probed_reply = None;
+
+        ctrl.send(SettingsCommand::Apply);
+        let u1 = ctrl.poll();
+        assert!(u1.iter().any(|u| matches!(
+            u,
+            SettingsUpdate::Failed {
+                task: SettingsTask::Applying,
+                reason
+            } if reason == "Pass the model test first."
+        )));
+
+        ctrl.models.chosen_reply = None;
+        ctrl.models.chosen_notes = Some("m-notes-new".to_string());
+        ctrl.models.probed_notes = Some(("m-notes-old".to_string(), BTreeMap::new()));
+        ctrl.send(SettingsCommand::Apply);
+        let u2 = ctrl.poll();
+        assert!(u2.iter().any(|u| matches!(
+            u,
+            SettingsUpdate::Failed {
+                task: SettingsTask::Applying,
+                reason
+            } if reason == "Pass the model test first."
+        )));
+        assert_eq!(store.save_calls.load(Ordering::SeqCst), 0);
+        assert!(!dir.0.join("config.json").exists());
+    }
+}

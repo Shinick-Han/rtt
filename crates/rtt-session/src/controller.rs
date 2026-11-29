@@ -2337,3 +2337,405 @@ fn level_bucket(level: Level) -> (u8, u8) {
     };
     (quantize(level.peak), quantize(level.rms))
 }
+
+#[cfg(test)]
+mod start_recording_pinning_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::Mutex;
+
+    use rtt_session_core::PartInfo;
+    use rtt_testkit::ManualClock;
+
+    use crate::testing::{write_stub_audio_file, FakeEngineGate, FakePlayer, FakeRecorder};
+
+    static CTRL_PIN_SEQ: AtomicU64 = AtomicU64::new(0);
+    const BASE_TS_MS: i64 = 1_764_000_000_000;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let seq = CTRL_PIN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("rtt-ctrl-pin-{tag}-{}-{seq}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct PartialFileFailingRecorder;
+
+    impl Recorder for PartialFileFailingRecorder {
+        fn start(&mut self, out_path: &Path, _cfg: &RecorderConfig) -> Result<(), AudioError> {
+            fs::write(out_path, b"partial-audio-bytes").expect("write partial file");
+            Err(AudioError::new(
+                AudioErrorKind::Backend,
+                "failed after creating partial file",
+            ))
+        }
+
+        fn is_recording(&self) -> bool {
+            false
+        }
+
+        fn elapsed_ms(&self) -> u64 {
+            0
+        }
+
+        fn level(&self) -> Level {
+            Level::default()
+        }
+
+        fn stop(&mut self) -> Result<PartInfo, AudioError> {
+            Err(AudioError::new(AudioErrorKind::Backend, "not recording"))
+        }
+
+        fn take_failure(&mut self) -> Option<AudioError> {
+            None
+        }
+    }
+
+    struct FlacUnsupportedWavFailingRecorder {
+        seen_paths: Arc<Mutex<Vec<(PathBuf, AudioCodec)>>>,
+        saw_wav_in_manifest: Arc<AtomicBool>,
+    }
+
+    impl Recorder for FlacUnsupportedWavFailingRecorder {
+        fn start(&mut self, out_path: &Path, cfg: &RecorderConfig) -> Result<(), AudioError> {
+            self.seen_paths
+                .lock()
+                .unwrap()
+                .push((out_path.to_path_buf(), cfg.codec));
+            if cfg.codec == AudioCodec::Flac {
+                return Err(AudioError::new(
+                    AudioErrorKind::Unsupported,
+                    "flac unsupported",
+                ));
+            }
+            let manifest_path = out_path.parent().unwrap().join("session.json");
+            let raw = fs::read_to_string(manifest_path).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let file_name = out_path.file_name().unwrap().to_str().unwrap();
+            let part = &json["parts"].as_array().unwrap()[0];
+            if part["file"].as_str() == Some(file_name)
+                && part["codec"].as_str() == Some("wav")
+                && part["mic"]["codec"].as_str() == Some("wav")
+            {
+                self.saw_wav_in_manifest.store(true, Ordering::SeqCst);
+            }
+            Err(AudioError::new(
+                AudioErrorKind::NoDevice,
+                "wav retry failed",
+            ))
+        }
+
+        fn is_recording(&self) -> bool {
+            false
+        }
+
+        fn elapsed_ms(&self) -> u64 {
+            0
+        }
+
+        fn level(&self) -> Level {
+            Level::default()
+        }
+
+        fn stop(&mut self) -> Result<PartInfo, AudioError> {
+            Err(AudioError::new(AudioErrorKind::Backend, "not recording"))
+        }
+
+        fn take_failure(&mut self) -> Option<AudioError> {
+            None
+        }
+    }
+
+    struct CountingMicRecorder {
+        starts: Arc<AtomicUsize>,
+        seen_paths: Arc<Mutex<Vec<(PathBuf, AudioCodec)>>>,
+        fail_msg: Option<&'static str>,
+    }
+
+    impl Recorder for CountingMicRecorder {
+        fn start(&mut self, out_path: &Path, cfg: &RecorderConfig) -> Result<(), AudioError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            self.seen_paths
+                .lock()
+                .unwrap()
+                .push((out_path.to_path_buf(), cfg.codec));
+            if let Some(msg) = self.fail_msg {
+                return Err(AudioError::new(AudioErrorKind::NoDevice, msg));
+            }
+            Ok(())
+        }
+
+        fn is_recording(&self) -> bool {
+            false
+        }
+
+        fn elapsed_ms(&self) -> u64 {
+            0
+        }
+
+        fn level(&self) -> Level {
+            Level::default()
+        }
+
+        fn stop(&mut self) -> Result<PartInfo, AudioError> {
+            Err(AudioError::new(AudioErrorKind::Backend, "not recording"))
+        }
+
+        fn take_failure(&mut self) -> Option<AudioError> {
+            None
+        }
+    }
+
+    #[test]
+    fn start_recording_into_rejects_external_session_without_mutating_state() {
+        let dir = TempDir::new("external-reject");
+        let sessions_dir = dir.0.join("sessions");
+        let ext_wav = dir.0.join("external.wav");
+        write_stub_audio_file(&ext_wav, AudioCodec::Wav, 16_000, 1, 2_000).unwrap();
+
+        let store = SessionStore::new(&sessions_dir, UtcOffset::UTC);
+        let (ext_manifest, _) = store
+            .find_or_create_external_session(&ext_wav, Timestamp::from_millis(BASE_TS_MS))
+            .unwrap();
+
+        let mut cfg = SessionControllerConfig::new(&sessions_dir);
+        cfg.utc_offset = UtcOffset::UTC;
+        let mut ctrl = SessionController::new(
+            cfg,
+            Box::new(FakeRecorder::new()),
+            Box::new(FakePlayer::new()),
+            Arc::new(FakeEngineGate::new()),
+            Arc::new(ManualClock::from_millis(BASE_TS_MS)),
+        );
+
+        let mut updates = Vec::new();
+        let started = ctrl.start_recording_into(Some(ext_manifest.id.clone()), &mut updates);
+        assert!(!started);
+        assert!(ctrl.recording.is_none());
+        assert!(ctrl.active_session.is_none());
+        assert_eq!(
+            updates,
+            vec![SessionUpdate::Notice(
+                "Cannot continue recording in an external file session.".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn start_recording_into_keeps_pending_part_when_partial_file_created_before_error() {
+        let dir = TempDir::new("partial-file");
+        let sessions_dir = dir.0.join("sessions");
+        let mic_starts = Arc::new(AtomicUsize::new(0));
+
+        let mut cfg = SessionControllerConfig::new(&sessions_dir);
+        cfg.utc_offset = UtcOffset::UTC;
+        cfg.initial_mic = MicMode::Record;
+        let mut ctrl = SessionController::new(
+            cfg,
+            Box::new(PartialFileFailingRecorder),
+            Box::new(FakePlayer::new()),
+            Arc::new(FakeEngineGate::new()),
+            Arc::new(ManualClock::from_millis(BASE_TS_MS)),
+        )
+        .with_mic_recorder(Box::new(CountingMicRecorder {
+            starts: Arc::clone(&mic_starts),
+            seen_paths: Arc::new(Mutex::new(Vec::new())),
+            fail_msg: None,
+        }));
+
+        let updates = ctrl.handle(SessionCommand::ToggleRecording);
+        assert!(ctrl.recording.is_none());
+        assert_eq!(mic_starts.load(Ordering::SeqCst), 0);
+
+        let sid = ctrl.active_session().expect("session kept active").clone();
+        let manifest = ctrl.store().load_manifest(&sid).unwrap();
+        assert_eq!(
+            manifest.parts.len(),
+            1,
+            "pending part must be preserved when partial audio file exists on disk"
+        );
+        assert!(!manifest.parts[0].complete);
+
+        let list_idx = updates
+            .iter()
+            .position(|u| matches!(u, SessionUpdate::List(_)))
+            .expect("List update emitted");
+        let err_idx = updates
+            .iter()
+            .position(|u| matches!(u, SessionUpdate::Error(m) if m.starts_with("Could not start recording:")))
+            .expect("Error update emitted");
+        assert!(list_idx < err_idx);
+    }
+
+    #[test]
+    fn start_recording_into_flac_fallback_to_wav_retry_failure_rolls_back_manifest_and_skips_mic() {
+        let dir = TempDir::new("flac-wav-fail");
+        let sessions_dir = dir.0.join("sessions");
+        let seen_paths = Arc::new(Mutex::new(Vec::new()));
+        let saw_wav_in_manifest = Arc::new(AtomicBool::new(false));
+        let mic_starts = Arc::new(AtomicUsize::new(0));
+
+        let mut cfg = SessionControllerConfig::new(&sessions_dir);
+        cfg.utc_offset = UtcOffset::UTC;
+        cfg.initial_mic = MicMode::Record;
+        let mut ctrl = SessionController::new(
+            cfg,
+            Box::new(FlacUnsupportedWavFailingRecorder {
+                seen_paths: Arc::clone(&seen_paths),
+                saw_wav_in_manifest: Arc::clone(&saw_wav_in_manifest),
+            }),
+            Box::new(FakePlayer::new()),
+            Arc::new(FakeEngineGate::new()),
+            Arc::new(ManualClock::from_millis(BASE_TS_MS)),
+        )
+        .with_mic_recorder(Box::new(CountingMicRecorder {
+            starts: Arc::clone(&mic_starts),
+            seen_paths: Arc::new(Mutex::new(Vec::new())),
+            fail_msg: None,
+        }));
+
+        let updates = ctrl.handle(SessionCommand::ToggleRecording);
+        assert!(ctrl.recording.is_none());
+        assert_eq!(mic_starts.load(Ordering::SeqCst), 0);
+        assert!(
+            saw_wav_in_manifest.load(Ordering::SeqCst),
+            "manifest must be persisted with wav metadata before wav retry"
+        );
+        let calls = seen_paths.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].1, AudioCodec::Flac);
+        assert_eq!(calls[1].1, AudioCodec::Wav);
+
+        let sid = ctrl.active_session().expect("session kept active").clone();
+        let manifest = ctrl.store().load_manifest(&sid).unwrap();
+        assert!(
+            manifest.parts.is_empty(),
+            "failed wav retry with no created files must pop pending part"
+        );
+        assert!(!updates
+            .iter()
+            .any(|u| matches!(u, SessionUpdate::Recording(RecordingStatus::Active { .. }))));
+        assert!(!updates
+            .iter()
+            .any(|u| matches!(u, SessionUpdate::Notice(_))));
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            SessionUpdate::Error(m) if m.contains("wav retry failed")
+        )));
+    }
+
+    #[test]
+    fn start_recording_into_flac_fallback_with_mic_failure_emits_updates_in_exact_order() {
+        let dir = TempDir::new("flac-mic-fail");
+        let sessions_dir = dir.0.join("sessions");
+        let rec = FakeRecorder::new();
+        rec.set_unsupported_codec(AudioCodec::Flac);
+        let mic_starts = Arc::new(AtomicUsize::new(0));
+        let mic_seen = Arc::new(Mutex::new(Vec::new()));
+
+        let mut cfg = SessionControllerConfig::new(&sessions_dir);
+        cfg.utc_offset = UtcOffset::UTC;
+        cfg.initial_mic = MicMode::Record;
+        let mut ctrl = SessionController::new(
+            cfg,
+            Box::new(rec),
+            Box::new(FakePlayer::new()),
+            Arc::new(FakeEngineGate::new()),
+            Arc::new(ManualClock::from_millis(BASE_TS_MS)),
+        )
+        .with_mic_recorder(Box::new(CountingMicRecorder {
+            starts: Arc::clone(&mic_starts),
+            seen_paths: Arc::clone(&mic_seen),
+            fail_msg: Some("mic missing"),
+        }));
+
+        let updates = ctrl.handle(SessionCommand::ToggleRecording);
+        assert!(ctrl.recording.is_some());
+        assert_eq!(mic_starts.load(Ordering::SeqCst), 1);
+        let mic_calls = mic_seen.lock().unwrap();
+        assert_eq!(mic_calls[0].1, AudioCodec::Wav);
+        assert!(mic_calls[0]
+            .0
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .ends_with(".mic.wav"));
+
+        let sid = ctrl.active_session().unwrap().clone();
+        let manifest = ctrl.store().load_manifest(&sid).unwrap();
+        assert_eq!(manifest.parts.len(), 1);
+        assert_eq!(manifest.parts[0].codec, Some(AudioCodec::Wav));
+        assert!(manifest.parts[0].mic.is_none());
+
+        let rec_idx = updates
+            .iter()
+            .position(|u| {
+                matches!(
+                    u,
+                    SessionUpdate::Recording(RecordingStatus::Active {
+                        mic_level: None,
+                        ..
+                    })
+                )
+            })
+            .expect("Recording Active update");
+        let list_idx = updates
+            .iter()
+            .position(|u| matches!(u, SessionUpdate::List(_)))
+            .expect("List update");
+        let notice_idx = updates
+            .iter()
+            .position(|u| {
+                matches!(
+                    u,
+                    SessionUpdate::Notice(m)
+                        if m == "FLAC encoding is not supported; recording in WAV format."
+                )
+            })
+            .expect("FLAC fallback Notice");
+        let err_idx = updates
+            .iter()
+            .position(|u| matches!(u, SessionUpdate::Error(m) if m == "Could not record mic: mic missing"))
+            .expect("Mic start Error");
+        assert!(rec_idx < list_idx && list_idx < notice_idx && notice_idx < err_idx);
+    }
+
+    #[test]
+    fn start_recording_into_create_session_failure_emits_error_and_leaves_idle() {
+        let dir = TempDir::new("create-fail");
+        let blocking_file = dir.0.join("sessions-as-file");
+        fs::write(&blocking_file, b"not a directory").unwrap();
+
+        let mut cfg = SessionControllerConfig::new(&blocking_file);
+        cfg.utc_offset = UtcOffset::UTC;
+        let mut ctrl = SessionController::new(
+            cfg,
+            Box::new(FakeRecorder::new()),
+            Box::new(FakePlayer::new()),
+            Arc::new(FakeEngineGate::new()),
+            Arc::new(ManualClock::from_millis(BASE_TS_MS)),
+        );
+
+        let updates = ctrl.handle(SessionCommand::ToggleRecording);
+        assert!(ctrl.recording.is_none());
+        assert!(ctrl.active_session.is_none());
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            SessionUpdate::Error(m) if m.starts_with("Could not create session:")
+        )));
+    }
+}
