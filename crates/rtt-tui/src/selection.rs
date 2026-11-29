@@ -13,6 +13,7 @@ use time::UtcOffset;
 use unicode_width::UnicodeWidthChar;
 
 use crate::key_config::RebindableAction;
+use crate::markdown::{layout_markdown, MarkdownLineKind};
 use crate::screens::live::say::{SayEntry, SAY_TRANSLATING_TEXT};
 use crate::screens::live::{format_date_divider_ymd, local_ymd, RowMeta, HISTORY_EARLIER_DIVIDER};
 use crate::state::{
@@ -1250,79 +1251,24 @@ fn append_notes_summary_selectable(
     }
 }
 
-fn append_notes_markdown_selectable(out: &mut SelectableLines, markdown: &str, width: usize) {
-    let start_len = out.len();
-    for raw_line in markdown.lines() {
-        let trimmed = raw_line.trim_end().trim_start();
-        if trimmed.is_empty() {
-            if out.len() > start_len && !out.as_slice().last().is_some_and(|l| l.text.is_empty()) {
-                out.push_blank();
-            }
-            continue;
+pub(crate) fn append_notes_markdown_selectable(
+    out: &mut SelectableLines,
+    markdown: &str,
+    width: usize,
+) {
+    for line in layout_markdown(markdown, width) {
+        match line.kind {
+            MarkdownLineKind::Blank => out.push_blank(),
+            MarkdownLineKind::Heading | MarkdownLineKind::Body => out.push(SelectableLine {
+                text: line.text,
+                x_offset: line.x_offset,
+                continued: line.continued,
+                join_with_space: line.join_with_space,
+                timestamp: None,
+                row_index: None,
+                copyable: true,
+            }),
         }
-
-        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-        if (1..=6).contains(&hashes) {
-            let rest = &trimmed[hashes..];
-            if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
-                let heading_text = rest.trim();
-                if !heading_text.is_empty() {
-                    let wrapped = wrap_text(heading_text, width);
-                    out.push_wrapped(heading_text, wrapped, 0, None, None);
-                }
-                continue;
-            }
-        }
-
-        let bullet_prefix = trimmed
-            .strip_prefix("- ")
-            .map(|r| ("- ", r))
-            .or_else(|| trimmed.strip_prefix("* ").map(|r| ("* ", r)))
-            .or_else(|| trimmed.strip_prefix("• ").map(|r| ("• ", r)));
-
-        if let Some((marker, item_text)) = bullet_prefix {
-            let marker_w = display_width(marker);
-            let indent_w = if width > marker_w + 4 { marker_w } else { 0 };
-            let text_w = width.saturating_sub(indent_w).max(1);
-            let wrapped = wrap_text(item_text, text_w);
-            if wrapped.is_empty() {
-                out.push_single(marker.to_string(), 0, None, None);
-            } else {
-                let breaks = annotate_wrapped_lines(item_text, &wrapped);
-                for (idx, (chunk, (continued, join_with_space))) in
-                    wrapped.into_iter().zip(breaks).enumerate()
-                {
-                    if idx == 0 {
-                        out.push(SelectableLine {
-                            text: format!("{marker}{chunk}"),
-                            x_offset: 0,
-                            continued: false,
-                            join_with_space: false,
-                            timestamp: None,
-                            row_index: None,
-                            copyable: true,
-                        });
-                    } else {
-                        out.push(SelectableLine {
-                            text: chunk,
-                            x_offset: indent_w,
-                            continued,
-                            join_with_space,
-                            timestamp: None,
-                            row_index: None,
-                            copyable: true,
-                        });
-                    }
-                }
-            }
-        } else {
-            let wrapped = wrap_text(trimmed, width);
-            out.push_wrapped(trimmed, wrapped, 0, None, None);
-        }
-    }
-
-    while out.len() > start_len && out.as_slice().last().is_some_and(|l| l.text.is_empty()) {
-        out.lines.pop();
     }
 }
 
