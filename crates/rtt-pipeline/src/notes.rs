@@ -796,6 +796,17 @@ fn notes_view_has_content(view: &NotesView) -> bool {
         || !matches!(view.review, ReviewState::Idle)
 }
 
+fn ended_note_error_effect(err: LlmError, what: &str) -> NoteCallEffect {
+    match err {
+        LlmError::Cancelled => NoteCallEffect::None,
+        LlmError::MissingKey => NoteCallEffect::MissingKey,
+        err => {
+            log::warn!("{what} for ended note failed: {err}");
+            NoteCallEffect::Error
+        }
+    }
+}
+
 /// Encapsulated notes state machine driven by [`crate::PipelineEngine`] (N-E1).
 pub(crate) struct NotesManager {
     note_sink: Arc<dyn NoteSink>,
@@ -1503,7 +1514,7 @@ impl NotesManager {
         let effect = {
             let ending = &mut self.ending[pos];
             ending.in_flight_keynotes = None;
-            let eff = match outcome {
+            match outcome {
                 Ok(output) => {
                     let new_items: Vec<Keynote> = output
                         .items
@@ -1524,21 +1535,10 @@ impl NotesManager {
                     }
                     NoteCallEffect::Usage(output.usage)
                 }
-                Err(LlmError::Cancelled) => NoteCallEffect::None,
-                Err(LlmError::MissingKey) => NoteCallEffect::MissingKey,
-                Err(err) => {
-                    log::warn!("late keynotes update for ended note failed: {err}");
-                    NoteCallEffect::Error
-                }
-            };
-            if !ending.has_pending_jobs() {
-                ending.emit_ended_if_needed(self.note_sink.as_ref());
+                Err(err) => ended_note_error_effect(err, "late keynotes update"),
             }
-            eff
         };
-        if !self.ending[pos].has_pending_jobs() {
-            self.ending.remove(pos);
-        }
+        self.settle_ending(pos);
         effect
     }
 
@@ -1697,7 +1697,7 @@ impl NotesManager {
         let effect = {
             let ending = &mut self.ending[pos];
             ending.in_flight_summary = None;
-            let eff = match outcome {
+            match outcome {
                 Ok(output) => {
                     ending.emit_started_if_needed(self.note_sink.as_ref());
                     self.note_sink.send(NoteEvent::Summary {
@@ -1722,21 +1722,10 @@ impl NotesManager {
                     }
                     NoteCallEffect::Usage(output.usage)
                 }
-                Err(LlmError::Cancelled) => NoteCallEffect::None,
-                Err(LlmError::MissingKey) => NoteCallEffect::MissingKey,
-                Err(err) => {
-                    log::warn!("summary for ended note failed: {err}");
-                    NoteCallEffect::Error
-                }
-            };
-            if !ending.has_pending_jobs() {
-                ending.emit_ended_if_needed(self.note_sink.as_ref());
+                Err(err) => ended_note_error_effect(err, "summary"),
             }
-            eff
         };
-        if !self.ending[pos].has_pending_jobs() {
-            self.ending.remove(pos);
-        }
+        self.settle_ending(pos);
         effect
     }
 
@@ -1849,7 +1838,7 @@ impl NotesManager {
             let ending = &mut self.ending[pos];
             let superseded = ending.in_flight_brief.take().is_some_and(|j| j.superseded);
 
-            let eff = if superseded {
+            if superseded {
                 dispatch_pending_brief(
                     &ending.id,
                     &mut ending.in_flight_brief,
@@ -1871,24 +1860,19 @@ impl NotesManager {
                         }
                         NoteCallEffect::None
                     }
-                    Err(LlmError::Cancelled) => NoteCallEffect::None,
-                    Err(LlmError::MissingKey) => NoteCallEffect::MissingKey,
-                    Err(err) => {
-                        log::warn!("brief for ended note failed: {err}");
-                        NoteCallEffect::Error
-                    }
+                    Err(err) => ended_note_error_effect(err, "brief"),
                 }
-            };
-
-            if !ending.has_pending_jobs() {
-                ending.emit_ended_if_needed(self.note_sink.as_ref());
             }
-            eff
         };
+        self.settle_ending(pos);
+        effect
+    }
+
+    fn settle_ending(&mut self, pos: usize) {
         if !self.ending[pos].has_pending_jobs() {
+            self.ending[pos].emit_ended_if_needed(self.note_sink.as_ref());
             self.ending.remove(pos);
         }
-        effect
     }
 
     /// Flushes throttled summary deltas (100 ms) and line-count updates (1 s) on tick (N-E4).
