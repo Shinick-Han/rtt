@@ -4,12 +4,13 @@
 use std::path::{Path, PathBuf};
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::layout::Rect;
 use ratatui::widgets::WidgetRef;
 use ratatui_explorer::{File, FileExplorer, FileExplorerBuilder, Input, Theme as ExplorerTheme};
 
 use crate::hit::{HitMap, HitTarget};
+use crate::keymap::{self, Action, KeyContext, ScrollStep};
 use crate::theme::Theme;
 use crate::wrap::{display_width, middle_truncate_path, truncate_to_width};
 
@@ -248,10 +249,9 @@ impl AudioFileExplorer {
         }
     }
 
-    /// Handles a keyboard event while the explorer overlay is open.
-    ///
-    /// Returns `(changed, action)`.
-    pub fn handle_key(&mut self, key: KeyEvent) -> (bool, ExplorerAction) {
+    /// Returns `true` when `key.kind` is accepted by the explorer (repeat allowed for navigation).
+    #[must_use]
+    pub(crate) fn accepts_key_kind(key: KeyEvent) -> bool {
         let is_nav = matches!(
             key.code,
             KeyCode::Up
@@ -262,32 +262,39 @@ impl AudioFileExplorer {
                 | KeyCode::Backspace
         );
         if is_nav {
-            if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                return (false, ExplorerAction::None);
-            }
-        } else if key.kind != KeyEventKind::Press {
+            matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+        } else {
+            key.kind == KeyEventKind::Press
+        }
+    }
+
+    /// Handles a keyboard event while the explorer overlay is open.
+    ///
+    /// Returns `(changed, action)`.
+    pub fn handle_key(&mut self, key: KeyEvent) -> (bool, ExplorerAction) {
+        if !Self::accepts_key_kind(key) {
             return (false, ExplorerAction::None);
         }
-
-        let no_ctrl_alt = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        if !no_ctrl_alt {
+        let Some(binding) = keymap::lookup(KeyContext::Explorer, &key) else {
             return (false, ExplorerAction::None);
-        }
+        };
+        self.perform(binding.action)
+    }
 
+    /// Executes a resolved explorer [`Action`] (`screens-plan` 4.2 A-1).
+    pub(crate) fn perform(&mut self, action: Action) -> (bool, ExplorerAction) {
         if self.picking_drive {
-            return self.handle_drive_picker_key(key.code);
+            return self.perform_drive_picker_action(action);
         }
 
-        match key.code {
-            KeyCode::Esc => (true, ExplorerAction::Closed),
-            KeyCode::F(8) => {
+        match action {
+            Action::ExplorerClose => (true, ExplorerAction::Closed),
+            Action::ExplorerDrives => {
                 let drives = enumerate_drives();
                 self.open_drive_picker_with(drives);
                 (true, ExplorerAction::None)
             }
-            KeyCode::Left | KeyCode::Backspace => {
+            Action::ExplorerParent => {
                 if let Some(parent) = self.cwd.parent().map(Path::to_path_buf) {
                     (self.navigate_to(parent), ExplorerAction::None)
                 } else {
@@ -296,19 +303,23 @@ impl AudioFileExplorer {
                     (true, ExplorerAction::None)
                 }
             }
-            KeyCode::Up => (self.apply_explorer_input(Input::Up), ExplorerAction::None),
-            KeyCode::Down => (self.apply_explorer_input(Input::Down), ExplorerAction::None),
-            KeyCode::PageUp => (
+            Action::ScrollUp(ScrollStep::Line) => {
+                (self.apply_explorer_input(Input::Up), ExplorerAction::None)
+            }
+            Action::ScrollDown(ScrollStep::Line) => {
+                (self.apply_explorer_input(Input::Down), ExplorerAction::None)
+            }
+            Action::ScrollUp(ScrollStep::Page) => (
                 self.apply_explorer_input(Input::PageUp),
                 ExplorerAction::None,
             ),
-            KeyCode::PageDown => (
+            Action::ScrollDown(ScrollStep::Page) => (
                 self.apply_explorer_input(Input::PageDown),
                 ExplorerAction::None,
             ),
-            KeyCode::Home => (self.apply_explorer_input(Input::Home), ExplorerAction::None),
-            KeyCode::End => (self.apply_explorer_input(Input::End), ExplorerAction::None),
-            KeyCode::Enter | KeyCode::Right => {
+            Action::Home => (self.apply_explorer_input(Input::Home), ExplorerAction::None),
+            Action::End => (self.apply_explorer_input(Input::End), ExplorerAction::None),
+            Action::ExplorerOpen => {
                 let Some(entry) = self.current().cloned() else {
                     return (false, ExplorerAction::None);
                 };
@@ -322,13 +333,13 @@ impl AudioFileExplorer {
         }
     }
 
-    fn handle_drive_picker_key(&mut self, code: KeyCode) -> (bool, ExplorerAction) {
-        match code {
-            KeyCode::Esc | KeyCode::F(8) | KeyCode::Left | KeyCode::Backspace => {
+    fn perform_drive_picker_action(&mut self, action: Action) -> (bool, ExplorerAction) {
+        match action {
+            Action::ExplorerClose | Action::ExplorerDrives | Action::ExplorerParent => {
                 self.picking_drive = false;
                 (true, ExplorerAction::None)
             }
-            KeyCode::Up => {
+            Action::ScrollUp(ScrollStep::Line) => {
                 if self.drives.is_empty() {
                     return (false, ExplorerAction::None);
                 }
@@ -336,7 +347,7 @@ impl AudioFileExplorer {
                 self.drive_selected = self.drive_selected.saturating_sub(1);
                 (self.drive_selected != prev, ExplorerAction::None)
             }
-            KeyCode::Down => {
+            Action::ScrollDown(ScrollStep::Line) => {
                 if self.drives.is_empty() {
                     return (false, ExplorerAction::None);
                 }
@@ -344,12 +355,12 @@ impl AudioFileExplorer {
                 self.drive_selected = (self.drive_selected + 1).min(self.drives.len() - 1);
                 (self.drive_selected != prev, ExplorerAction::None)
             }
-            KeyCode::Home => {
+            Action::Home => {
                 let prev = self.drive_selected;
                 self.drive_selected = 0;
                 (self.drive_selected != prev, ExplorerAction::None)
             }
-            KeyCode::End => {
+            Action::End => {
                 if self.drives.is_empty() {
                     return (false, ExplorerAction::None);
                 }
@@ -357,7 +368,7 @@ impl AudioFileExplorer {
                 self.drive_selected = self.drives.len() - 1;
                 (self.drive_selected != prev, ExplorerAction::None)
             }
-            KeyCode::Enter | KeyCode::Right => {
+            Action::ExplorerOpen => {
                 if let Some(drive) = self.drives.get(self.drive_selected).cloned() {
                     self.picking_drive = false;
                     self.navigate_to(drive);
@@ -643,6 +654,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::KeyModifiers;
     use ratatui::style::Color;
     use ratatui::Terminal;
 
