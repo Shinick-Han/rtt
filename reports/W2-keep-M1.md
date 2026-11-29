@@ -76,7 +76,7 @@
   - 저장 폴더: `DataStore::with_saved_dir(dir)`, `PipelineDeps::with_saved_dir(dir)`, `PipelineEngine::with_saved_dir(dir)`, `AssembledRuntime::start_gated_with_saved_dir(..., dir)`, 환경변수 `RTT_SAVED_DIR`.
   - 오늘 날짜·시각 기준: `Clock` (`ManualClock`) + `UtcOffset` (`PipelineDeps.clock`, `PipelineDeps.utc_offset`, `DataStore::with_offset`, `load_previous_note(..., now, ...)`, `local_day_bounds(now, offset)`).
 
-### 2.3 새 테스트 목록 (M0 +1, M1 +12 = 총 13개)
+### 2.3 새 테스트 목록 (M0 +1, M1 +13 = 총 14개)
 
 | 크레이트 / 파일 | 테스트 이름 | 검증 항목 | 결과 |
 |---|---|---|---|
@@ -89,6 +89,7 @@
 | `rtt-notes` (`tests/previous_note_tests.rs`) | `load_previous_note_picks_most_recent_valid_note_and_never_modifies_files` | 가장 최근 유효 노트 선택, `reviews.json`·손상 JSON 건너뜀, `exclude_id` 폴백, 파일 무변경(바이트 동일) | 통과 |
 | `rtt-notes` (`tests/previous_note_tests.rs`) | `load_previous_note_edge_cases_missing_empty_summary_only_and_7_day_boundary` | 없음·빈 노트·요약만 있는 노트·7일 정확 경계(포함) 및 7일+1ms(제외) | 통과 |
 | `rtt-pipeline` (`tests/keep_engine_tests.rs`) | `load_older_history_runs_on_io_worker_clamps_to_500_and_respects_history_disabled` | IO 워커 비동기 디스패치(`ManualSpawner`), 500 상한 클램프, 다일자 페이징, `history_enabled=false` 즉시 빈 결과 + `reached_start=true` | 통과 |
+| `rtt-pipeline` (`tests/keep_engine_tests.rs`) | `load_older_history_k1_strictly_applies_at_lt_before_with_current_run_entries_on_same_day` | K-1(`history_load_limit=0`): 같은 날 이번 실행 줄 기록 후 `before=첫 줄 시각` 제외 / `before=지금` 포함(`at < before` 엄격 준수, 세션 간 `SentenceId(1)` 비충돌) | 통과 |
 | `rtt-pipeline` (`tests/keep_engine_tests.rs`) | `previous_note_startup_present_absent_empty_expired_and_notes_disabled` | `start()` PreviousNote 5종(있음·없음·내용 없음·7일 넘음·노트 끔) | 통과 |
 | `rtt-pipeline` (`tests/keep_engine_tests.rs`) | `save_live_covers_all_six_ranges_boundaries_empty_and_write_failure` | `SaveLive` 범위 6종(`LastMinutes(10/30/60)`, `SinceClear` 비우기 전/후, `Today`, `Between` 양끝 포함), `history_load_limit=0` 무관 읽기, `Empty`, 쓰기 실패 | 통과 |
 | `rtt-runtime` (`tests/keep_assembly_tests.rs`) | `resolve_saved_dir_override_handles_missing_blank_and_set` | `RTT_SAVED_DIR` 미설정·공백·경로 해석 | 통과 |
@@ -107,18 +108,19 @@
 - **빌드 출력 경로**: `C:\Users\user\source\RTT\.worktrees\w3\target`
 - **테스트 수 변화** (`cargo test --workspace` 출력의 `test result: ok.` 합산):
   - M0 (`e9a9430`): `670 passed, 0 failed, 17 ignored` (총 687)
-  - M1: **`682 passed, 0 failed, 17 ignored`** (총 699, M0 대비 **+12**, 기준 `61a7d3e` 대비 **+13**)
+  - M1: **`683 passed, 0 failed, 17 ignored`** (총 700, M0 대비 **+13**, 기준 `61a7d3e` 대비 **+14**)
 - **실행한 명령**:
   - `cargo fmt` → exit 0
   - `pwsh -NoProfile -File scripts/check.ps1`:
     - `cargo fmt --check` → 통과
     - `cargo clippy --workspace --all-targets -- -D warnings` → 통과 (경고 0)
-    - `cargo test --workspace` → 통과 (`682 passed, 0 failed, 17 ignored`)
+    - `cargo test --workspace` → 통과 (`683 passed, 0 failed, 17 ignored`)
     - `node scripts/sync-version.mjs --check` → 통과 (`0.9.0`)
     - `node scripts/check-hangul.mjs` → 통과 (`no Hangul in 156 files`)
     - `node scripts/check-deps.mjs` → 통과 (`rtt-tui` 의존성 경계 유지)
 - **규칙 준수 확인**:
   - `rtt-tui`는 M0 컴파일 고침 외 M1에서 수정 0건.
+  - `crates/rtt-runtime/src/assembly.rs:240`의 `deps.history_load_limit = 0`(L-1 / K-1) 및 기존 테스트 2건 무변경 유지.
   - 기존 history·노트 파일 형식 및 기존 읽기·쓰기 함수 무변경(읽기 함수 및 Markdown 저장 모듈만 추가).
   - 기존 테스트 파일 및 기존 캡처 파일 무변경(신규 테스트 파일 4개만 추가).
   - 사용자 `%LOCALAPPDATA%\RTT` 및 `Documents\RTT` 무접촉(OS 임시 폴더만 사용).
@@ -127,7 +129,6 @@
 
 ---
 
-## 5. 미검증 항목 및 확인 대기 사항
+## 5. 미검증 항목
 
-- **미검증**: W1(`rtt-tui` 옛 기록 스크롤·이전 노트 표시·저장 칸) 및 W3(칸별 선택 복사·`selection_time_range`)와의 병합 후 TUI 화면 통합 동작(M2 및 오케스트레이터 병합 검증 대상).
-- **확인 대기(질문 보고 발송 완료)**: `crates/rtt-runtime/src/assembly.rs:240`은 이전 L-1 결정으로 `deps.history_load_limit = 0`이며, 기존 테스트 2건(`crates/rtt-runtime/tests/assembly_tests.rs:230`, `crates/rtt-tui/tests/integration_tests.rs:1346`)이 이를 단언합니다. 5장 규칙(기존 테스트 단언 무변경·`rtt-tui` 무변경)에 따라 현재는 `0`을 그대로 유지했으며, 오케스트레이터 결정에 따라 유지 또는 `300` 조정 가능합니다.
+- **미검증**: W1(`rtt-tui` 옛 기록 스크롤·시작 시 `LoadOlderHistory { before: now, limit: 300 }`·이전 노트 표시·저장 칸) 및 W3(칸별 선택 복사·`selection_time_range`)와의 병합 후 TUI 화면 통합 동작(M2 및 오케스트레이터 병합 검증 대상).

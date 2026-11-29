@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use rtt_core::{
-    Config, FixedAvailability, FixedLanguages, Keynote, LanguageSettings, NoteId, NotesExport,
-    NotesSettings, NullNoteSink, NullNoteTaker, SaveOutcome, SaveRange, SentenceId,
-    SharedNotesSettings, Speaker, StopToken, SummaryState, Timestamp, UiCommand,
+    CaptionEvent, Config, FixedAvailability, FixedLanguages, Keynote, LanguageSettings, NoteId,
+    NotesExport, NotesSettings, NullNoteSink, NullNoteTaker, Phase, SaveOutcome, SaveRange,
+    SentenceId, SentenceUpdate, SharedNotesSettings, Speaker, StopToken, SummaryState, Timestamp,
+    UiCommand,
 };
 use rtt_notes::{save_note, NoteRecord};
 use rtt_pipeline::{
@@ -193,6 +194,76 @@ fn load_older_history_runs_on_io_worker_clamps_to_500_and_respects_history_disab
     });
     assert_eq!(spawner_off.pending_io_count(), 0);
     assert_eq!(ui_off.history_older_updates(), vec![(Vec::new(), true)]);
+}
+
+#[test]
+fn load_older_history_k1_strictly_applies_at_lt_before_with_current_run_entries_on_same_day() {
+    let dir = TempDir::new("k1_same_day");
+    let prior_store = DataStore::with_offset(dir.path(), "prior-run", kst());
+    let t_prior_1 = ts_kst(2026, 11, 29, 10, 0, 0, 0);
+    let t_prior_2 = ts_kst(2026, 11, 29, 14, 0, 0, 0);
+    prior_store
+        .append_history(SentenceId(1), t_prior_1, "Prior line 1", "이전1", "m")
+        .unwrap();
+    prior_store
+        .append_history(SentenceId(2), t_prior_2, "Prior line 2", "이전2", "m")
+        .unwrap();
+
+    // Start a fresh run on the same day with history_load_limit = 0 (L-1 / K-1) and emit a
+    // live sentence sharing SentenceId(1) in today's JSONL file.
+    let t_live = ts_kst(2026, 11, 29, 15, 0, 0, 0);
+    let clock = ManualClock::new(t_live);
+    let current_store = DataStore::with_offset(dir.path(), "current-run", kst());
+    let ui = Arc::new(RecordingUiSink::new());
+    let deps = build_deps(
+        Config {
+            partial_translation: false,
+            history_enabled: true,
+            ..Config::default()
+        },
+        Some(current_store),
+        clock.clone(),
+        Arc::clone(&ui),
+        false,
+        0,
+    );
+    let mut driver = PipelineDriver::new(deps, Arc::new(InlineSpawner));
+
+    driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
+        id: SentenceId(1),
+        text: "Current run line 1".to_string(),
+        phase: Phase::Closed,
+        at: t_live,
+    }));
+
+    // Case 1: TUI passes before = first live sentence timestamp -> excludes current run line,
+    // returns strictly prior entries.
+    driver.send_command(UiCommand::LoadOlderHistory {
+        before: t_live,
+        limit: 300,
+    });
+    let updates = ui.history_older_updates();
+    assert_eq!(updates.len(), 1);
+    let sources_at_live: Vec<&str> = updates[0].0.iter().map(|e| e.source.as_str()).collect();
+    assert_eq!(sources_at_live, vec!["Prior line 1", "Prior line 2"]);
+    assert!(updates[0].1);
+
+    // Case 2: before = now (after t_live) -> includes every entry with at < before, including
+    // the already-persisted current run line without colliding with prior SentenceId(1).
+    let t_later = ts_kst(2026, 11, 29, 15, 0, 5, 0);
+    clock.set(t_later);
+    driver.send_command(UiCommand::LoadOlderHistory {
+        before: t_later,
+        limit: 300,
+    });
+    let updates = ui.history_older_updates();
+    assert_eq!(updates.len(), 2);
+    let sources_at_later: Vec<&str> = updates[1].0.iter().map(|e| e.source.as_str()).collect();
+    assert_eq!(
+        sources_at_later,
+        vec!["Prior line 1", "Prior line 2", "Current run line 1"]
+    );
+    assert!(updates[1].1);
 }
 
 #[test]
