@@ -1206,7 +1206,12 @@ impl TuiState {
             | KeyContext::LiveReplyOpen
             | KeyContext::LiveReplyGenerating
             | KeyContext::Sessions
-            | KeyContext::Player => {}
+            | KeyContext::Player
+            | KeyContext::OnboardingCaptionsMissing
+            | KeyContext::OnboardingCaptionsConsent
+            | KeyContext::OnboardingCaptionsClosed
+            | KeyContext::OnboardingKey
+            | KeyContext::OnboardingModel => {}
         }
 
         // Global keys (U-6): Tab / Shift+Tab, F2, F3, F4, F8, F9, q/Q/Korean IME q-key alias.

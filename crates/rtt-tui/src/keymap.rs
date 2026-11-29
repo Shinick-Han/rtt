@@ -3,6 +3,7 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::hit::HitTarget;
+use crate::onboarding::{OnboardingBinding, OnboardingKeyAction};
 use crate::screens::live::keys::LiveBinding;
 use crate::screens::player::keys::PlayerBinding;
 use crate::screens::sessions::keys::SessionsBinding;
@@ -93,6 +94,7 @@ pub(crate) enum BindingId {
     Sessions(SessionsBinding),
     Player(PlayerBinding),
     Settings(SettingsBinding),
+    Onboarding(OnboardingBinding),
 }
 
 /// Global binding identifiers (`KeyContext::Global`).
@@ -167,6 +169,9 @@ pub(crate) enum Action {
 
     // Settings actions
     Settings(crate::screens::settings::keys::SettingsAction), // W3
+
+    // First-run onboarding actions
+    Onboarding(OnboardingKeyAction),
 }
 
 /// One key binding: triggers, hint text, clickability, and semantic action (`screens-plan` 4.1).
@@ -200,6 +205,8 @@ impl Binding {
 pub(crate) enum HintItem {
     /// Renders `hint_key` (highlighted) + `hint_label` (muted), both clickable if `binding.clickable`.
     Full(BindingId),
+    /// Renders `hint_key` (highlighted) + custom `label` (muted), both clickable if `binding.clickable`.
+    WithLabel(BindingId, &'static str),
     /// Renders only `hint_key` (highlighted), clickable if `binding.clickable`.
     KeyOnly(BindingId),
     /// Renders `" · "` (muted, non-clickable).
@@ -232,6 +239,16 @@ pub(crate) enum KeyContext {
     SettingsReviewDbPicker,
     /// Inline language edit sub-view inside the Settings tab.
     SettingsLangEdit,
+    /// First-run onboarding: Windows Live Captions unavailable.
+    OnboardingCaptionsMissing,
+    /// First-run onboarding: waiting for Live Captions consent / download.
+    OnboardingCaptionsConsent,
+    /// First-run onboarding: Live Captions consent window closed or failed to launch.
+    OnboardingCaptionsClosed,
+    /// First-run onboarding: API key entry.
+    OnboardingKey,
+    /// First-run onboarding: model picker.
+    OnboardingModel,
 }
 
 impl KeyContext {
@@ -348,6 +365,11 @@ pub(crate) fn bindings(ctx: KeyContext) -> &'static [Binding] {
         | KeyContext::SettingsReviewMenu
         | KeyContext::SettingsReviewDbPicker
         | KeyContext::SettingsLangEdit => crate::screens::settings::keys::bindings(ctx),
+        KeyContext::OnboardingCaptionsMissing
+        | KeyContext::OnboardingCaptionsConsent
+        | KeyContext::OnboardingCaptionsClosed
+        | KeyContext::OnboardingKey
+        | KeyContext::OnboardingModel => crate::onboarding::bindings(ctx),
     }
 }
 
@@ -374,6 +396,11 @@ pub(crate) fn hint_candidates(ctx: KeyContext, inner_w: usize) -> HintCandidates
         | KeyContext::SettingsLangEdit => {
             crate::screens::settings::keys::hint_candidates(ctx, inner_w)
         }
+        KeyContext::OnboardingCaptionsMissing
+        | KeyContext::OnboardingCaptionsConsent
+        | KeyContext::OnboardingCaptionsClosed
+        | KeyContext::OnboardingKey
+        | KeyContext::OnboardingModel => crate::onboarding::hint_candidates(ctx, inner_w),
     }
 }
 

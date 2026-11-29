@@ -150,6 +150,15 @@ struct ActiveMicTrack {
     last_emitted_level_bucket: (u8, u8),
 }
 
+struct AllocatedPartPaths {
+    part_index: u32,
+    codec: AudioCodec,
+    file_name: String,
+    part_path: PathBuf,
+    mic_file_name: String,
+    mic_path: PathBuf,
+}
+
 #[derive(Debug)]
 struct ActiveRecording {
     manifest: SessionManifest,
@@ -620,67 +629,16 @@ impl SessionController {
         updates: &mut Vec<SessionUpdate>,
     ) -> bool {
         let now = self.clock.now();
-        let mut manifest = match target_session {
-            Some(id) => match self.store.load_manifest(&id) {
-                Ok(m) if !m.is_external() => m,
-                Ok(_) => {
-                    updates.push(SessionUpdate::Notice(
-                        "Cannot continue recording in an external file session.".to_string(),
-                    ));
-                    return false;
-                }
-                Err(_) => match self.store.create_session(now, None) {
-                    Ok(m) => m,
-                    Err(err) => {
-                        updates.push(SessionUpdate::Error(format!(
-                            "Could not create session: {err}"
-                        )));
-                        return false;
-                    }
-                },
-            },
-            None => match self.store.create_session(now, None) {
-                Ok(m) => m,
-                Err(err) => {
-                    updates.push(SessionUpdate::Error(format!(
-                        "Could not create session: {err}"
-                    )));
-                    return false;
-                }
-            },
+        let Some((mut manifest, session_dir)) =
+            self.prepare_recording_manifest(target_session, now, updates)
+        else {
+            return false;
         };
 
-        // R1-13: keep session active even if recording start fails so 0-part sessions are reused.
-        self.active_session = Some(manifest.id.clone());
-
-        let session_dir = match self.store.validated_session_dir(&manifest.id) {
-            Ok(d) => d,
-            Err(err) => {
-                updates.push(SessionUpdate::Error(format!("Session path error: {err}")));
-                return false;
-            }
-        };
-
-        // MS-4: determine whether a separate microphone track should be recorded.
-        let want_mic_track = if self.mic_mode.records() {
-            if self.cfg.record_source == CaptureSource::Microphone {
-                if !self.mic_primary_notice_emitted {
-                    self.mic_primary_notice_emitted = true;
-                    updates.push(SessionUpdate::Notice(
-                        "Main recording already uses the mic, so no separate mic track is recorded."
-                            .to_string(),
-                    ));
-                }
-                false
-            } else {
-                true
-            }
-        } else {
-            false
-        };
+        let want_mic_track = self.should_record_separate_mic_track(updates);
 
         // R1-11 & MS-13: next part index = max(manifest max index, max part-NNN.* / part-NNN.mic.* on disk) + 1.
-        let mut part_index = match self.store.next_part_index_safe(&manifest) {
+        let initial_part_index = match self.store.next_part_index_safe(&manifest) {
             Ok(idx) => idx,
             Err(err) => {
                 updates.push(SessionUpdate::Error(format!(
@@ -691,170 +649,47 @@ impl SessionController {
         };
 
         let channels = if self.cfg.record_channels == 2 { 2 } else { 1 };
-        let mut codec = self.cfg.record_codec;
-        let mut file_name = part_filename(part_index, codec);
-        let mut part_path = session_dir.join(&file_name);
-        let mut mic_file_name = mic_part_filename(part_index, codec);
-        let mut mic_path = session_dir.join(&mic_file_name);
-        while part_path.exists() || (want_mic_track && mic_path.exists()) {
-            part_index = part_index.saturating_add(1);
-            file_name = part_filename(part_index, codec);
-            part_path = session_dir.join(&file_name);
-            mic_file_name = mic_part_filename(part_index, codec);
-            mic_path = session_dir.join(&mic_file_name);
-        }
+        let mut paths = Self::allocate_recording_part_paths(
+            &session_dir,
+            initial_part_index,
+            self.cfg.record_codec,
+            want_mic_track,
+        );
 
         // R1-11 & MS-4: persist complete: false for both tracks BEFORE calling recorder.start.
-        let initial_mic_record = want_mic_track.then(|| MicTrackRecord {
-            file: mic_file_name.clone(),
-            codec,
-            sample_rate: 0,
-            channels: 1,
-            duration_ms: 0,
-            offset_ms: 0,
-            complete: false,
-        });
-        manifest.parts.push(PartRecord {
-            index: part_index,
-            file: file_name.clone(),
-            origin: PartOrigin::Recorded,
-            codec: Some(codec),
-            sample_rate: 0,
+        if !self.persist_pending_part(
+            &mut manifest,
+            &paths,
             channels,
-            duration_ms: 0,
-            started_at: now,
-            complete: false,
-            mic: initial_mic_record,
-        });
-        manifest.updated_at = now;
-        if let Err(err) = self.store.save_manifest(&manifest) {
-            log::warn!(
-                "session {}: failed to save manifest before start: {err}",
-                manifest.id.0
-            );
-            updates.push(SessionUpdate::Error(format!(
-                "Could not save session: {err}"
-            )));
+            want_mic_track,
+            now,
+            updates,
+        ) {
             return false;
         }
 
-        let mut rec_cfg = RecorderConfig {
-            source: self.cfg.record_source,
+        let Some((sys_start_ts, used_flac_fallback)) = self.start_system_recorder_with_fallback(
+            &mut manifest,
+            &session_dir,
+            &mut paths,
             channels,
-            codec,
-        };
-
-        let mut used_flac_fallback = false;
-        let orig_path = part_path.clone();
-        let mut sys_start_ts = self.clock.now();
-        let start_res = match self.recorder.start(&part_path, &rec_cfg) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind == AudioErrorKind::Unsupported && codec == AudioCodec::Flac => {
-                used_flac_fallback = true;
-                codec = AudioCodec::Wav;
-                file_name = part_filename(part_index, codec);
-                part_path = session_dir.join(&file_name);
-                mic_file_name = mic_part_filename(part_index, codec);
-                mic_path = session_dir.join(&mic_file_name);
-                while part_path.exists() || (want_mic_track && mic_path.exists()) {
-                    part_index = part_index.saturating_add(1);
-                    file_name = part_filename(part_index, codec);
-                    part_path = session_dir.join(&file_name);
-                    mic_file_name = mic_part_filename(part_index, codec);
-                    mic_path = session_dir.join(&mic_file_name);
-                }
-                rec_cfg.codec = codec;
-                if let Some(last) = manifest.parts.last_mut() {
-                    last.index = part_index;
-                    last.file = file_name.clone();
-                    last.codec = Some(codec);
-                    if let Some(mic) = &mut last.mic {
-                        mic.file = mic_file_name.clone();
-                        mic.codec = codec;
-                    }
-                }
-                manifest.updated_at = self.clock.now();
-                let _ = self.store.save_manifest(&manifest);
-                sys_start_ts = self.clock.now();
-                self.recorder.start(&part_path, &rec_cfg)
-            }
-            Err(err) => Err(err),
-        };
-
-        if let Err(err) = start_res {
-            log::warn!(
-                "session {}: recorder.start failed ({:?})",
-                manifest.id.0,
-                err.kind
-            );
-            // R1-11: if start failed and no audio file was created, remove the pending part entry.
-            if !part_path.exists() && !orig_path.exists() {
-                manifest.parts.pop();
-                manifest.updated_at = self.clock.now();
-                let _ = self.store.save_manifest(&manifest);
-            }
-            let _ = self.refresh_summaries();
-            updates.push(SessionUpdate::List(self.summaries.clone()));
-            updates.push(SessionUpdate::Error(format!(
-                "Could not start recording: {err}"
-            )));
+            want_mic_track,
+            updates,
+        ) else {
             return false;
-        }
+        };
 
         // MS-3 & MS-4: start microphone track immediately after system track when enabled.
-        let mut active_mic: Option<ActiveMicTrack> = None;
-        let mut mic_start_error: Option<String> = None;
-        if want_mic_track {
-            let mic_start_ts = self.clock.now();
-            let offset_ms = mic_start_ts
-                .as_millis()
-                .saturating_sub(sys_start_ts.as_millis());
-            let mic_cfg = RecorderConfig {
-                source: CaptureSource::Microphone,
-                channels: 1,
-                codec,
-            };
-            let mic_res = match self.mic_recorder.as_mut() {
-                Some(mic_rec) => mic_rec.start(&mic_path, &mic_cfg),
-                None => Err(AudioError::new(
-                    AudioErrorKind::NoDevice,
-                    "no mic recorder available",
-                )),
-            };
-            match mic_res {
-                Ok(()) => {
-                    if let Some(last) = manifest.parts.last_mut() {
-                        if let Some(mic) = &mut last.mic {
-                            mic.offset_ms = offset_ms;
-                        }
-                    }
-                    manifest.updated_at = mic_start_ts;
-                    let _ = self.store.save_manifest(&manifest);
-                    let mic_lvl = self
-                        .mic_recorder
-                        .as_ref()
-                        .map_or_else(Level::default, |r| r.level());
-                    active_mic = Some(ActiveMicTrack {
-                        path: mic_path,
-                        last_elapsed_ms: 0,
-                        last_emitted_level_bucket: level_bucket(mic_lvl),
-                    });
-                }
-                Err(err) => {
-                    log::warn!(
-                        "session {}: mic recorder.start failed ({:?})",
-                        manifest.id.0,
-                        err.kind
-                    );
-                    if let Some(last) = manifest.parts.last_mut() {
-                        last.mic = None;
-                    }
-                    manifest.updated_at = self.clock.now();
-                    let _ = self.store.save_manifest(&manifest);
-                    mic_start_error = Some(format!("Could not record mic: {}", err.message));
-                }
-            }
-        }
+        let (active_mic, mic_start_error) = if want_mic_track {
+            self.start_mic_track_for_recording(
+                &mut manifest,
+                paths.mic_path,
+                paths.codec,
+                sys_start_ts,
+            )
+        } else {
+            (None, None)
+        };
 
         let level = self.recorder.level();
         let elapsed_ms = self.recorder.elapsed_ms();
@@ -865,8 +700,8 @@ impl SessionController {
         };
         let active = ActiveRecording {
             manifest: manifest.clone(),
-            part_index,
-            part_path,
+            part_index: paths.part_index,
+            part_path: paths.part_path,
             mic: active_mic,
             last_elapsed_ms: elapsed_ms,
             last_emitted_sec: elapsed_ms / 1_000,
@@ -890,6 +725,278 @@ impl SessionController {
             updates.push(SessionUpdate::Error(err_msg));
         }
         true
+    }
+
+    fn prepare_recording_manifest(
+        &mut self,
+        target_session: Option<SessionId>,
+        now: Timestamp,
+        updates: &mut Vec<SessionUpdate>,
+    ) -> Option<(SessionManifest, PathBuf)> {
+        let manifest = match target_session {
+            Some(id) => match self.store.load_manifest(&id) {
+                Ok(m) if !m.is_external() => m,
+                Ok(_) => {
+                    updates.push(SessionUpdate::Notice(
+                        "Cannot continue recording in an external file session.".to_string(),
+                    ));
+                    return None;
+                }
+                Err(_) => match self.store.create_session(now, None) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        updates.push(SessionUpdate::Error(format!(
+                            "Could not create session: {err}"
+                        )));
+                        return None;
+                    }
+                },
+            },
+            None => match self.store.create_session(now, None) {
+                Ok(m) => m,
+                Err(err) => {
+                    updates.push(SessionUpdate::Error(format!(
+                        "Could not create session: {err}"
+                    )));
+                    return None;
+                }
+            },
+        };
+
+        // R1-13: keep session active even if recording start fails so 0-part sessions are reused.
+        self.active_session = Some(manifest.id.clone());
+
+        let session_dir = match self.store.validated_session_dir(&manifest.id) {
+            Ok(d) => d,
+            Err(err) => {
+                updates.push(SessionUpdate::Error(format!("Session path error: {err}")));
+                return None;
+            }
+        };
+
+        Some((manifest, session_dir))
+    }
+
+    fn should_record_separate_mic_track(&mut self, updates: &mut Vec<SessionUpdate>) -> bool {
+        // MS-4: determine whether a separate microphone track should be recorded.
+        if !self.mic_mode.records() {
+            return false;
+        }
+        if self.cfg.record_source == CaptureSource::Microphone {
+            if !self.mic_primary_notice_emitted {
+                self.mic_primary_notice_emitted = true;
+                updates.push(SessionUpdate::Notice(
+                    "Main recording already uses the mic, so no separate mic track is recorded."
+                        .to_string(),
+                ));
+            }
+            false
+        } else {
+            true
+        }
+    }
+
+    fn allocate_recording_part_paths(
+        session_dir: &Path,
+        mut part_index: u32,
+        codec: AudioCodec,
+        want_mic_track: bool,
+    ) -> AllocatedPartPaths {
+        let mut file_name = part_filename(part_index, codec);
+        let mut part_path = session_dir.join(&file_name);
+        let mut mic_file_name = mic_part_filename(part_index, codec);
+        let mut mic_path = session_dir.join(&mic_file_name);
+        while part_path.exists() || (want_mic_track && mic_path.exists()) {
+            part_index = part_index.saturating_add(1);
+            file_name = part_filename(part_index, codec);
+            part_path = session_dir.join(&file_name);
+            mic_file_name = mic_part_filename(part_index, codec);
+            mic_path = session_dir.join(&mic_file_name);
+        }
+        AllocatedPartPaths {
+            part_index,
+            codec,
+            file_name,
+            part_path,
+            mic_file_name,
+            mic_path,
+        }
+    }
+
+    fn persist_pending_part(
+        &self,
+        manifest: &mut SessionManifest,
+        paths: &AllocatedPartPaths,
+        channels: u16,
+        want_mic_track: bool,
+        now: Timestamp,
+        updates: &mut Vec<SessionUpdate>,
+    ) -> bool {
+        let initial_mic_record = want_mic_track.then(|| MicTrackRecord {
+            file: paths.mic_file_name.clone(),
+            codec: paths.codec,
+            sample_rate: 0,
+            channels: 1,
+            duration_ms: 0,
+            offset_ms: 0,
+            complete: false,
+        });
+        manifest.parts.push(PartRecord {
+            index: paths.part_index,
+            file: paths.file_name.clone(),
+            origin: PartOrigin::Recorded,
+            codec: Some(paths.codec),
+            sample_rate: 0,
+            channels,
+            duration_ms: 0,
+            started_at: now,
+            complete: false,
+            mic: initial_mic_record,
+        });
+        manifest.updated_at = now;
+        if let Err(err) = self.store.save_manifest(manifest) {
+            log::warn!(
+                "session {}: failed to save manifest before start: {err}",
+                manifest.id.0
+            );
+            updates.push(SessionUpdate::Error(format!(
+                "Could not save session: {err}"
+            )));
+            return false;
+        }
+        true
+    }
+
+    fn start_system_recorder_with_fallback(
+        &mut self,
+        manifest: &mut SessionManifest,
+        session_dir: &Path,
+        paths: &mut AllocatedPartPaths,
+        channels: u16,
+        want_mic_track: bool,
+        updates: &mut Vec<SessionUpdate>,
+    ) -> Option<(Timestamp, bool)> {
+        let mut rec_cfg = RecorderConfig {
+            source: self.cfg.record_source,
+            channels,
+            codec: paths.codec,
+        };
+
+        let mut used_flac_fallback = false;
+        let orig_path = paths.part_path.clone();
+        let mut sys_start_ts = self.clock.now();
+        let start_res = match self.recorder.start(&paths.part_path, &rec_cfg) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if err.kind == AudioErrorKind::Unsupported && paths.codec == AudioCodec::Flac =>
+            {
+                used_flac_fallback = true;
+                *paths = Self::allocate_recording_part_paths(
+                    session_dir,
+                    paths.part_index,
+                    AudioCodec::Wav,
+                    want_mic_track,
+                );
+                rec_cfg.codec = paths.codec;
+                if let Some(last) = manifest.parts.last_mut() {
+                    last.index = paths.part_index;
+                    last.file = paths.file_name.clone();
+                    last.codec = Some(paths.codec);
+                    if let Some(mic) = &mut last.mic {
+                        mic.file = paths.mic_file_name.clone();
+                        mic.codec = paths.codec;
+                    }
+                }
+                manifest.updated_at = self.clock.now();
+                let _ = self.store.save_manifest(manifest);
+                sys_start_ts = self.clock.now();
+                self.recorder.start(&paths.part_path, &rec_cfg)
+            }
+            Err(err) => Err(err),
+        };
+
+        if let Err(err) = start_res {
+            log::warn!(
+                "session {}: recorder.start failed ({:?})",
+                manifest.id.0,
+                err.kind
+            );
+            // R1-11: if start failed and no audio file was created, remove the pending part entry.
+            if !paths.part_path.exists() && !orig_path.exists() {
+                manifest.parts.pop();
+                manifest.updated_at = self.clock.now();
+                let _ = self.store.save_manifest(manifest);
+            }
+            let _ = self.refresh_summaries();
+            updates.push(SessionUpdate::List(self.summaries.clone()));
+            updates.push(SessionUpdate::Error(format!(
+                "Could not start recording: {err}"
+            )));
+            return None;
+        }
+
+        Some((sys_start_ts, used_flac_fallback))
+    }
+
+    fn start_mic_track_for_recording(
+        &mut self,
+        manifest: &mut SessionManifest,
+        mic_path: PathBuf,
+        codec: AudioCodec,
+        sys_start_ts: Timestamp,
+    ) -> (Option<ActiveMicTrack>, Option<String>) {
+        let mic_start_ts = self.clock.now();
+        let offset_ms = mic_start_ts
+            .as_millis()
+            .saturating_sub(sys_start_ts.as_millis());
+        let mic_cfg = RecorderConfig {
+            source: CaptureSource::Microphone,
+            channels: 1,
+            codec,
+        };
+        let mic_res = match self.mic_recorder.as_mut() {
+            Some(mic_rec) => mic_rec.start(&mic_path, &mic_cfg),
+            None => Err(AudioError::new(
+                AudioErrorKind::NoDevice,
+                "no mic recorder available",
+            )),
+        };
+        match mic_res {
+            Ok(()) => {
+                if let Some(last) = manifest.parts.last_mut() {
+                    if let Some(mic) = &mut last.mic {
+                        mic.offset_ms = offset_ms;
+                    }
+                }
+                manifest.updated_at = mic_start_ts;
+                let _ = self.store.save_manifest(manifest);
+                let mic_lvl = self
+                    .mic_recorder
+                    .as_ref()
+                    .map_or_else(Level::default, |r| r.level());
+                (
+                    Some(ActiveMicTrack {
+                        path: mic_path,
+                        last_elapsed_ms: 0,
+                        last_emitted_level_bucket: level_bucket(mic_lvl),
+                    }),
+                    None,
+                )
+            }
+            Err(err) => {
+                log::warn!(
+                    "session {}: mic recorder.start failed ({:?})",
+                    manifest.id.0,
+                    err.kind
+                );
+                if let Some(last) = manifest.parts.last_mut() {
+                    last.mic = None;
+                }
+                manifest.updated_at = self.clock.now();
+                let _ = self.store.save_manifest(manifest);
+                (None, Some(format!("Could not record mic: {}", err.message)))
+            }
+        }
     }
 
     fn stop_active_mic_track(
@@ -1318,27 +1425,9 @@ impl SessionController {
         list_needs_emit: bool,
         updates: &mut Vec<SessionUpdate>,
     ) {
-        if manifest.parts.is_empty() {
-            self.close_previous_for_failed_open(updates);
-            updates.push(SessionUpdate::Error(
-                "This session has no audio parts to play.".to_string(),
-            ));
+        let Some(part_paths) = self.validate_manifest_part_paths(&manifest, updates) else {
             return;
-        }
-
-        let mut part_paths = Vec::with_capacity(manifest.parts.len());
-        for part in &manifest.parts {
-            match self.store.checked_part_path(&manifest.id, part) {
-                Some(path) if path.is_file() => part_paths.push(path),
-                _ => {
-                    self.close_previous_for_failed_open(updates);
-                    updates.push(SessionUpdate::Error(
-                        "Original audio file not found.".to_string(),
-                    ));
-                    return;
-                }
-            }
-        }
+        };
 
         let closed_previous = if self.player_state.is_some() {
             self.close_player_internal(updates, false);
@@ -1373,33 +1462,7 @@ impl SessionController {
             }
         };
 
-        let loaded = match self.store.load_transcript(&manifest.id) {
-            Ok(res) => res,
-            Err(err) => {
-                log::warn!(
-                    "session {}: failed to load transcript: {err}",
-                    manifest.id.0
-                );
-                self.maybe_push_corrupt_notice(
-                    Some(
-                        "Could not read transcript file; opening with an empty transcript."
-                            .to_string(),
-                    ),
-                    updates,
-                );
-                crate::storage::TranscriptLoadResult::default()
-            }
-        };
-        if loaded.skipped_lines > 0 {
-            self.maybe_push_corrupt_notice(
-                Some(format!(
-                    "Skipped {} corrupted transcript lines.",
-                    loaded.skipped_lines
-                )),
-                updates,
-            );
-        }
-
+        let loaded = self.load_transcript_for_player(&manifest.id, updates);
         let observed_part_durations: Vec<u64> =
             manifest.parts.iter().map(|p| p.duration_ms).collect();
         let had_transcript_on_open = !loaded.lines.is_empty();
@@ -1450,6 +1513,66 @@ impl SessionController {
         }
         updates.push(SessionUpdate::Transcript(loaded.lines));
         updates.push(SessionUpdate::Player(status));
+    }
+
+    fn validate_manifest_part_paths(
+        &mut self,
+        manifest: &SessionManifest,
+        updates: &mut Vec<SessionUpdate>,
+    ) -> Option<Vec<PathBuf>> {
+        if manifest.parts.is_empty() {
+            self.close_previous_for_failed_open(updates);
+            updates.push(SessionUpdate::Error(
+                "This session has no audio parts to play.".to_string(),
+            ));
+            return None;
+        }
+
+        let mut part_paths = Vec::with_capacity(manifest.parts.len());
+        for part in &manifest.parts {
+            match self.store.checked_part_path(&manifest.id, part) {
+                Some(path) if path.is_file() => part_paths.push(path),
+                _ => {
+                    self.close_previous_for_failed_open(updates);
+                    updates.push(SessionUpdate::Error(
+                        "Original audio file not found.".to_string(),
+                    ));
+                    return None;
+                }
+            }
+        }
+        Some(part_paths)
+    }
+
+    fn load_transcript_for_player(
+        &mut self,
+        session_id: &SessionId,
+        updates: &mut Vec<SessionUpdate>,
+    ) -> crate::storage::TranscriptLoadResult {
+        let loaded = match self.store.load_transcript(session_id) {
+            Ok(res) => res,
+            Err(err) => {
+                log::warn!("session {}: failed to load transcript: {err}", session_id.0);
+                self.maybe_push_corrupt_notice(
+                    Some(
+                        "Could not read transcript file; opening with an empty transcript."
+                            .to_string(),
+                    ),
+                    updates,
+                );
+                crate::storage::TranscriptLoadResult::default()
+            }
+        };
+        if loaded.skipped_lines > 0 {
+            self.maybe_push_corrupt_notice(
+                Some(format!(
+                    "Skipped {} corrupted transcript lines.",
+                    loaded.skipped_lines
+                )),
+                updates,
+            );
+        }
+        loaded
     }
 
     fn close_player_internal(&mut self, updates: &mut Vec<SessionUpdate>, emit_closed: bool) {
@@ -1694,6 +1817,474 @@ impl SessionController {
             log::warn!("failed to persist last_open_dir in tui.json: {err}");
         }
     }
+
+    fn handle_toggle_recording(&mut self, updates: &mut Vec<SessionUpdate>) {
+        if self.recording.is_some() {
+            self.stop_recording(updates);
+        } else if self.player_state.is_some() {
+            updates.push(SessionUpdate::Notice(
+                "Cannot record during playback".to_string(),
+            ));
+        } else {
+            let target = self.active_session.clone();
+            self.start_recording_into(target, updates);
+        }
+    }
+
+    fn handle_new_session(&mut self, updates: &mut Vec<SessionUpdate>) {
+        if self.recording.is_some() {
+            self.stop_recording(updates);
+            self.active_session = None;
+            let prev_len = updates.len();
+            if self.start_recording_into(None, updates) {
+                let mut filtered = Vec::with_capacity(updates.len());
+                for (idx, u) in std::mem::take(updates).into_iter().enumerate() {
+                    if idx < prev_len
+                        && matches!(
+                            u,
+                            SessionUpdate::Recording(RecordingStatus::Idle)
+                                | SessionUpdate::List(_)
+                        )
+                    {
+                        continue;
+                    }
+                    filtered.push(u);
+                }
+                *updates = filtered;
+            }
+        } else {
+            self.active_session = None;
+            updates.push(SessionUpdate::Notice(
+                "Next recording will start a new session.".to_string(),
+            ));
+        }
+    }
+
+    fn handle_continue_session(&mut self, id: SessionId, updates: &mut Vec<SessionUpdate>) {
+        if self.player_state.is_some() {
+            updates.push(SessionUpdate::Notice(
+                "Cannot record during playback".to_string(),
+            ));
+            return;
+        }
+        match self.store.load_manifest(&id) {
+            Ok(m) if m.is_external() => {
+                updates.push(SessionUpdate::Notice(
+                    "Cannot continue recording in an external file session.".to_string(),
+                ));
+                return;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                updates.push(SessionUpdate::Error(format!("Session not found: {err}")));
+                return;
+            }
+        }
+        if self.recording.is_some() {
+            self.stop_recording(updates);
+        }
+        self.start_recording_into(Some(id), updates);
+    }
+
+    fn handle_refresh_list(&mut self, updates: &mut Vec<SessionUpdate>) {
+        let notice = self.refresh_summaries();
+        updates.push(SessionUpdate::List(self.summaries.clone()));
+        self.maybe_push_corrupt_notice(notice, updates);
+    }
+
+    fn handle_rename(&mut self, id: SessionId, name: String, updates: &mut Vec<SessionUpdate>) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            updates.push(SessionUpdate::Notice(
+                "Session name cannot be empty.".to_string(),
+            ));
+            return;
+        }
+        match self.store.load_manifest(&id) {
+            Ok(mut manifest) => {
+                manifest.name = trimmed.to_string();
+                manifest.updated_at = self.clock.now();
+                if let Err(err) = self.store.save_manifest(&manifest) {
+                    updates.push(SessionUpdate::Error(format!(
+                        "Could not rename session: {err}"
+                    )));
+                    return;
+                }
+                if let Some(rec) = &mut self.recording {
+                    if rec.manifest.id == id {
+                        rec.manifest.name = trimmed.to_string();
+                        let mic_level = if rec.mic.is_some() {
+                            self.mic_recorder.as_ref().map(|r| r.level())
+                        } else {
+                            None
+                        };
+                        updates.push(SessionUpdate::Recording(rec.status(
+                            self.recorder.elapsed_ms(),
+                            self.recorder.level(),
+                            mic_level,
+                        )));
+                    }
+                }
+                if let Some(p) = &mut self.player_state {
+                    if p.manifest.id == id {
+                        p.manifest.name = trimmed.to_string();
+                        updates.push(SessionUpdate::Player(p.status()));
+                    }
+                }
+                let _ = self.refresh_summaries();
+                updates.push(SessionUpdate::List(self.summaries.clone()));
+            }
+            Err(err) => {
+                updates.push(SessionUpdate::Error(format!(
+                    "Could not rename session: {err}"
+                )));
+            }
+        }
+    }
+
+    fn handle_trash(&mut self, id: SessionId, updates: &mut Vec<SessionUpdate>) {
+        let is_recording_target = self.recording.as_ref().is_some_and(|r| r.manifest.id == id);
+        let is_open_in_player = self
+            .player_state
+            .as_ref()
+            .is_some_and(|p| p.manifest.id == id);
+        if is_recording_target || is_open_in_player {
+            updates.push(SessionUpdate::Notice(
+                "Cannot move a session to trash while recording or playing.".to_string(),
+            ));
+            return;
+        }
+        match self.store.trash_session(&id, self.clock.now()) {
+            Ok(_) => {
+                if self.active_session.as_ref() == Some(&id) {
+                    self.active_session = None;
+                }
+                let _ = self.refresh_summaries();
+                updates.push(SessionUpdate::List(self.summaries.clone()));
+            }
+            Err(err) => {
+                updates.push(SessionUpdate::Error(format!(
+                    "Could not move session to trash: {err}"
+                )));
+            }
+        }
+    }
+
+    fn handle_open_session(&mut self, id: SessionId, updates: &mut Vec<SessionUpdate>) {
+        if self.recording.is_some() {
+            updates.push(SessionUpdate::Notice(
+                "Cannot play while recording".to_string(),
+            ));
+            return;
+        }
+        match self.store.load_manifest(&id) {
+            Ok(manifest) => self.open_manifest_in_player(manifest, false, updates),
+            Err(err) => {
+                self.close_previous_for_failed_open(updates);
+                updates.push(SessionUpdate::Error(format!(
+                    "Could not open session: {err}"
+                )));
+            }
+        }
+    }
+
+    fn handle_open_file(&mut self, path: PathBuf, updates: &mut Vec<SessionUpdate>) {
+        if self.recording.is_some() {
+            updates.push(SessionUpdate::Notice(
+                "Cannot play while recording".to_string(),
+            ));
+            return;
+        }
+        let normalized = normalize_external_path(&path);
+        if !normalized.is_file() {
+            self.close_previous_for_failed_open(updates);
+            updates.push(SessionUpdate::Error(
+                "Original audio file not found.".to_string(),
+            ));
+            return;
+        }
+        match self
+            .store
+            .find_or_create_external_session(&normalized, self.clock.now())
+        {
+            Ok((manifest, created)) => {
+                self.persist_last_open_dir(&normalized);
+                self.open_manifest_in_player(manifest, created, updates);
+            }
+            Err(err) => {
+                self.close_previous_for_failed_open(updates);
+                updates.push(SessionUpdate::Error(format!(
+                    "Could not open external file: {err}"
+                )));
+            }
+        }
+    }
+
+    fn handle_play_pause(&mut self, updates: &mut Vec<SessionUpdate>) {
+        let Some((was_finished, need_reload_first)) = self
+            .player_state
+            .as_ref()
+            .map(|s| (s.finished, s.current_part_idx != 0))
+        else {
+            return;
+        };
+
+        let mut manifest_updated = false;
+        if was_finished {
+            if need_reload_first {
+                match self.switch_player_to_part(0, updates) {
+                    Ok(updated) => manifest_updated = updated,
+                    Err(err) => {
+                        updates.push(SessionUpdate::Error(format!(
+                            "Could not start playback: {err}"
+                        )));
+                        return;
+                    }
+                }
+            }
+            let _ = self.player.seek_to(0);
+            self.player.play();
+            if let Some(state) = &mut self.player_state {
+                state.position_ms = 0;
+                state.finished = false;
+                state.playing = self.player.is_playing();
+            }
+        } else if self.player.is_playing() {
+            self.player.pause();
+            if let Some(state) = &mut self.player_state {
+                state.playing = self.player.is_playing();
+            }
+        } else {
+            self.player.play();
+            if let Some(state) = &mut self.player_state {
+                state.playing = self.player.is_playing();
+            }
+        }
+
+        if let Some(state) = &mut self.player_state {
+            state.current_line = state.compute_current_line(state.position_ms);
+            state.last_emitted_playing = state.playing;
+            state.last_emitted_finished = state.finished;
+            state.last_emitted_line = state.current_line;
+            state.last_emit_at = self.clock.now();
+            let status = state.status();
+            if manifest_updated {
+                let _ = self.refresh_summaries();
+                updates.push(SessionUpdate::List(self.summaries.clone()));
+            }
+            updates.push(SessionUpdate::Player(status));
+        }
+    }
+
+    fn handle_seek_by(&mut self, delta_ms: i64, updates: &mut Vec<SessionUpdate>) {
+        let Some(current) = self.player_state.as_ref().map(|p| p.position_ms) else {
+            return;
+        };
+        let target = if delta_ms >= 0 {
+            current.saturating_add(delta_ms.unsigned_abs())
+        } else {
+            current.saturating_sub(delta_ms.unsigned_abs())
+        };
+        self.seek_to_cumulative(target, updates);
+    }
+
+    fn tick_poll_failures(&mut self, updates: &mut Vec<SessionUpdate>) {
+        if let Some(err) = self.recorder.take_failure() {
+            self.finalize_recording_after_failure(err, updates);
+        }
+
+        // MS-5: if only the microphone recorder died, finalize the mic track and keep system recording.
+        if let Some(mic_err) = self.mic_recorder.as_mut().and_then(|r| r.take_failure()) {
+            let mic_elapsed = self.mic_recorder.as_ref().map_or(0, |r| r.elapsed_ms());
+            if let Some(rec) = &mut self.recording {
+                if let Some(mic_track) = rec.mic.take() {
+                    Self::finalize_mic_record_from_probe(
+                        &mut rec.manifest,
+                        rec.part_index,
+                        &mic_track,
+                        mic_elapsed,
+                    );
+                    rec.manifest.updated_at = self.clock.now();
+                    let _ = self.store.save_manifest(&rec.manifest);
+                    let elapsed_ms = self.recorder.elapsed_ms();
+                    let level = self.recorder.level();
+                    updates.push(SessionUpdate::Recording(
+                        rec.status(elapsed_ms, level, None),
+                    ));
+                }
+            }
+            updates.push(SessionUpdate::Error(format!(
+                "Mic recording stopped: {}",
+                mic_err.message
+            )));
+        }
+
+        if let Some(err) = self.player.take_failure() {
+            if self.player_state.is_some() {
+                self.close_player_internal(updates, true);
+            }
+            updates.push(SessionUpdate::Error(format!("Playback error: {err}")));
+        }
+    }
+
+    fn tick_recording_progress(&mut self, now: Timestamp, updates: &mut Vec<SessionUpdate>) {
+        let Some(rec) = &mut self.recording else {
+            return;
+        };
+        let elapsed_ms = self.recorder.elapsed_ms();
+        let level = self.recorder.level();
+        rec.last_elapsed_ms = elapsed_ms;
+
+        let mic_level = if let Some(mic_track) = &mut rec.mic {
+            if let Some(mic_rec) = &self.mic_recorder {
+                mic_track.last_elapsed_ms = mic_rec.elapsed_ms();
+                Some(mic_rec.level())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let sec = elapsed_ms / 1_000;
+        let bucket = level_bucket(level);
+        let mic_bucket_changed = match (&rec.mic, mic_level) {
+            (Some(mt), Some(ml)) => level_bucket(ml) != mt.last_emitted_level_bucket,
+            _ => false,
+        };
+        let changed = sec != rec.last_emitted_sec
+            || bucket != rec.last_emitted_level_bucket
+            || mic_bucket_changed;
+        let elapsed_wall = now.as_millis().saturating_sub(rec.last_emit_at.as_millis());
+        let throttled = elapsed_wall > 0 && elapsed_wall < TICK_MIN_INTERVAL_MS;
+
+        if changed && !throttled {
+            rec.last_emitted_sec = sec;
+            rec.last_emitted_level_bucket = bucket;
+            if let (Some(mt), Some(ml)) = (&mut rec.mic, mic_level) {
+                mt.last_emitted_level_bucket = level_bucket(ml);
+            }
+            rec.last_emit_at = now;
+            updates.push(SessionUpdate::Recording(
+                rec.status(elapsed_ms, level, mic_level),
+            ));
+        }
+    }
+
+    fn tick_player_progress(&mut self, now: Timestamp, updates: &mut Vec<SessionUpdate>) -> bool {
+        let (mut list_needs_refresh, advance_to_next_part) = self.tick_check_part_finish(now);
+
+        let mut force_emit = false;
+        if let Some(next_idx) = advance_to_next_part {
+            match self.switch_player_to_part(next_idx, updates) {
+                Ok(updated) => {
+                    if updated {
+                        list_needs_refresh = true;
+                    }
+                    self.player.play();
+                    if let Some(state) = &mut self.player_state {
+                        state.finished = false;
+                    }
+                    force_emit = true;
+                }
+                Err(err) => {
+                    if let Some(state) = &mut self.player_state {
+                        state.playing = false;
+                        state.finished = true;
+                    }
+                    updates.push(SessionUpdate::Error(format!(
+                        "Could not open next part: {err}"
+                    )));
+                    force_emit = true;
+                }
+            }
+        }
+
+        self.tick_emit_player_status(now, force_emit, updates);
+        list_needs_refresh
+    }
+
+    fn tick_check_part_finish(&mut self, now: Timestamp) -> (bool, Option<usize>) {
+        let mut list_needs_refresh = false;
+        let mut advance_to_next_part: Option<usize> = None;
+        if let Some(state) = &mut self.player_state {
+            let local_pos = self.player.position_ms();
+            state.current_part_max_pos_ms = state.current_part_max_pos_ms.max(local_pos);
+
+            if self.player.is_finished() && !state.finished {
+                let idx = state.current_part_idx;
+                let end_pos = local_pos.max(state.current_part_max_pos_ms);
+                if let Some(slot) = state.observed_part_durations.get_mut(idx) {
+                    *slot = (*slot).max(end_pos);
+                }
+
+                // R1-7: if this part's duration was still unknown (0), record its end position.
+                if let Some(part) = state.manifest.parts.get_mut(idx) {
+                    if part.duration_ms == 0 && end_pos > 0 {
+                        part.duration_ms = end_pos;
+                        state.manifest.updated_at = now;
+                        let _ = self.store.save_manifest(&state.manifest);
+                        state.recompute_total_duration();
+                        list_needs_refresh = true;
+                    }
+                }
+
+                if idx + 1 < state.part_paths.len() {
+                    advance_to_next_part = Some(idx + 1);
+                } else {
+                    state.finished = true;
+                    state.playing = false;
+                    state.position_ms = state
+                        .total_duration_ms
+                        .unwrap_or_else(|| state.part_base_ms(idx).saturating_add(end_pos));
+                }
+            }
+        }
+        (list_needs_refresh, advance_to_next_part)
+    }
+
+    fn tick_emit_player_status(
+        &mut self,
+        now: Timestamp,
+        mut force_emit: bool,
+        updates: &mut Vec<SessionUpdate>,
+    ) {
+        let Some(state) = &mut self.player_state else {
+            return;
+        };
+        if state.finished && !state.last_emitted_finished {
+            force_emit = true;
+        }
+        if !state.finished {
+            let cur_local = self.player.position_ms();
+            state.current_part_max_pos_ms = state.current_part_max_pos_ms.max(cur_local);
+            state.position_ms = state
+                .part_base_ms(state.current_part_idx)
+                .saturating_add(cur_local);
+            state.playing = self.player.is_playing();
+        }
+        state.current_line = state.compute_current_line(state.position_ms);
+
+        let sec = state.position_ms / 1_000;
+        let state_changed = force_emit
+            || state.playing != state.last_emitted_playing
+            || state.finished != state.last_emitted_finished
+            || state.current_line != state.last_emitted_line;
+        let sec_changed = sec != state.last_emitted_sec;
+        let elapsed_wall = now
+            .as_millis()
+            .saturating_sub(state.last_emit_at.as_millis());
+        let throttled = elapsed_wall > 0 && elapsed_wall < TICK_MIN_INTERVAL_MS;
+
+        if state_changed || (sec_changed && !throttled) {
+            state.last_emitted_sec = sec;
+            state.last_emitted_playing = state.playing;
+            state.last_emitted_finished = state.finished;
+            state.last_emitted_line = state.current_line;
+            state.last_emit_at = now;
+            updates.push(SessionUpdate::Player(state.status()));
+        }
+    }
 }
 
 impl SessionBackend for SessionController {
@@ -1706,288 +2297,19 @@ impl SessionBackend for SessionController {
             SessionCommand::CycleMic => return self.set_mic(self.mic_mode.next()),
             SessionCommand::SetCaptionLocale(locale) => return self.set_caption_locale(locale),
             SessionCommand::SetTarget(lang) => return self.set_target_language(lang),
-            SessionCommand::ToggleRecording => {
-                if self.recording.is_some() {
-                    self.stop_recording(&mut updates);
-                } else if self.player_state.is_some() {
-                    updates.push(SessionUpdate::Notice(
-                        "Cannot record during playback".to_string(),
-                    ));
-                } else {
-                    let target = self.active_session.clone();
-                    self.start_recording_into(target, &mut updates);
-                }
-            }
-            SessionCommand::NewSession => {
-                if self.recording.is_some() {
-                    self.stop_recording(&mut updates);
-                    self.active_session = None;
-                    let prev_len = updates.len();
-                    if self.start_recording_into(None, &mut updates) {
-                        let mut filtered = Vec::with_capacity(updates.len());
-                        for (idx, u) in updates.into_iter().enumerate() {
-                            if idx < prev_len
-                                && matches!(
-                                    u,
-                                    SessionUpdate::Recording(RecordingStatus::Idle)
-                                        | SessionUpdate::List(_)
-                                )
-                            {
-                                continue;
-                            }
-                            filtered.push(u);
-                        }
-                        updates = filtered;
-                    }
-                } else {
-                    self.active_session = None;
-                    updates.push(SessionUpdate::Notice(
-                        "Next recording will start a new session.".to_string(),
-                    ));
-                }
-            }
-            SessionCommand::ContinueSession(id) => {
-                if self.player_state.is_some() {
-                    updates.push(SessionUpdate::Notice(
-                        "Cannot record during playback".to_string(),
-                    ));
-                    self.poll_mic_captions_state(false, &mut updates);
-                    return updates;
-                }
-                match self.store.load_manifest(&id) {
-                    Ok(m) if m.is_external() => {
-                        updates.push(SessionUpdate::Notice(
-                            "Cannot continue recording in an external file session.".to_string(),
-                        ));
-                        self.poll_mic_captions_state(false, &mut updates);
-                        return updates;
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        updates.push(SessionUpdate::Error(format!("Session not found: {err}")));
-                        self.poll_mic_captions_state(false, &mut updates);
-                        return updates;
-                    }
-                }
-                if self.recording.is_some() {
-                    self.stop_recording(&mut updates);
-                }
-                self.start_recording_into(Some(id), &mut updates);
-            }
-            SessionCommand::RefreshList => {
-                let notice = self.refresh_summaries();
-                updates.push(SessionUpdate::List(self.summaries.clone()));
-                self.maybe_push_corrupt_notice(notice, &mut updates);
-            }
-            SessionCommand::Rename { id, name } => {
-                let trimmed = name.trim();
-                if trimmed.is_empty() {
-                    updates.push(SessionUpdate::Notice(
-                        "Session name cannot be empty.".to_string(),
-                    ));
-                    self.poll_mic_captions_state(false, &mut updates);
-                    return updates;
-                }
-                match self.store.load_manifest(&id) {
-                    Ok(mut manifest) => {
-                        manifest.name = trimmed.to_string();
-                        manifest.updated_at = self.clock.now();
-                        if let Err(err) = self.store.save_manifest(&manifest) {
-                            updates.push(SessionUpdate::Error(format!(
-                                "Could not rename session: {err}"
-                            )));
-                            self.poll_mic_captions_state(false, &mut updates);
-                            return updates;
-                        }
-                        if let Some(rec) = &mut self.recording {
-                            if rec.manifest.id == id {
-                                rec.manifest.name = trimmed.to_string();
-                                let mic_level = if rec.mic.is_some() {
-                                    self.mic_recorder.as_ref().map(|r| r.level())
-                                } else {
-                                    None
-                                };
-                                updates.push(SessionUpdate::Recording(rec.status(
-                                    self.recorder.elapsed_ms(),
-                                    self.recorder.level(),
-                                    mic_level,
-                                )));
-                            }
-                        }
-                        if let Some(p) = &mut self.player_state {
-                            if p.manifest.id == id {
-                                p.manifest.name = trimmed.to_string();
-                                updates.push(SessionUpdate::Player(p.status()));
-                            }
-                        }
-                        let _ = self.refresh_summaries();
-                        updates.push(SessionUpdate::List(self.summaries.clone()));
-                    }
-                    Err(err) => {
-                        updates.push(SessionUpdate::Error(format!(
-                            "Could not rename session: {err}"
-                        )));
-                    }
-                }
-            }
-            SessionCommand::Trash(id) => {
-                let is_recording_target =
-                    self.recording.as_ref().is_some_and(|r| r.manifest.id == id);
-                let is_open_in_player = self
-                    .player_state
-                    .as_ref()
-                    .is_some_and(|p| p.manifest.id == id);
-                if is_recording_target || is_open_in_player {
-                    updates.push(SessionUpdate::Notice(
-                        "Cannot move a session to trash while recording or playing.".to_string(),
-                    ));
-                    self.poll_mic_captions_state(false, &mut updates);
-                    return updates;
-                }
-                match self.store.trash_session(&id, self.clock.now()) {
-                    Ok(_) => {
-                        if self.active_session.as_ref() == Some(&id) {
-                            self.active_session = None;
-                        }
-                        let _ = self.refresh_summaries();
-                        updates.push(SessionUpdate::List(self.summaries.clone()));
-                    }
-                    Err(err) => {
-                        updates.push(SessionUpdate::Error(format!(
-                            "Could not move session to trash: {err}"
-                        )));
-                    }
-                }
-            }
-            SessionCommand::OpenSession(id) => {
-                if self.recording.is_some() {
-                    updates.push(SessionUpdate::Notice(
-                        "Cannot play while recording".to_string(),
-                    ));
-                    self.poll_mic_captions_state(false, &mut updates);
-                    return updates;
-                }
-                match self.store.load_manifest(&id) {
-                    Ok(manifest) => self.open_manifest_in_player(manifest, false, &mut updates),
-                    Err(err) => {
-                        self.close_previous_for_failed_open(&mut updates);
-                        updates.push(SessionUpdate::Error(format!(
-                            "Could not open session: {err}"
-                        )));
-                    }
-                }
-            }
-            SessionCommand::OpenFile(path) => {
-                if self.recording.is_some() {
-                    updates.push(SessionUpdate::Notice(
-                        "Cannot play while recording".to_string(),
-                    ));
-                    self.poll_mic_captions_state(false, &mut updates);
-                    return updates;
-                }
-                let normalized = normalize_external_path(&path);
-                if !normalized.is_file() {
-                    self.close_previous_for_failed_open(&mut updates);
-                    updates.push(SessionUpdate::Error(
-                        "Original audio file not found.".to_string(),
-                    ));
-                    self.poll_mic_captions_state(false, &mut updates);
-                    return updates;
-                }
-                match self
-                    .store
-                    .find_or_create_external_session(&normalized, self.clock.now())
-                {
-                    Ok((manifest, created)) => {
-                        self.persist_last_open_dir(&normalized);
-                        self.open_manifest_in_player(manifest, created, &mut updates);
-                    }
-                    Err(err) => {
-                        self.close_previous_for_failed_open(&mut updates);
-                        updates.push(SessionUpdate::Error(format!(
-                            "Could not open external file: {err}"
-                        )));
-                    }
-                }
-            }
-            SessionCommand::ClosePlayer => {
-                self.close_player_internal(&mut updates, true);
-            }
-            SessionCommand::PlayPause => {
-                let Some((was_finished, need_reload_first)) = self
-                    .player_state
-                    .as_ref()
-                    .map(|s| (s.finished, s.current_part_idx != 0))
-                else {
-                    self.poll_mic_captions_state(false, &mut updates);
-                    return updates;
-                };
-
-                let mut manifest_updated = false;
-                if was_finished {
-                    if need_reload_first {
-                        match self.switch_player_to_part(0, &mut updates) {
-                            Ok(updated) => manifest_updated = updated,
-                            Err(err) => {
-                                updates.push(SessionUpdate::Error(format!(
-                                    "Could not start playback: {err}"
-                                )));
-                                self.poll_mic_captions_state(false, &mut updates);
-                                return updates;
-                            }
-                        }
-                    }
-                    let _ = self.player.seek_to(0);
-                    self.player.play();
-                    if let Some(state) = &mut self.player_state {
-                        state.position_ms = 0;
-                        state.finished = false;
-                        state.playing = self.player.is_playing();
-                    }
-                } else if self.player.is_playing() {
-                    self.player.pause();
-                    if let Some(state) = &mut self.player_state {
-                        state.playing = self.player.is_playing();
-                    }
-                } else {
-                    self.player.play();
-                    if let Some(state) = &mut self.player_state {
-                        state.playing = self.player.is_playing();
-                    }
-                }
-
-                if let Some(state) = &mut self.player_state {
-                    state.current_line = state.compute_current_line(state.position_ms);
-                    state.last_emitted_playing = state.playing;
-                    state.last_emitted_finished = state.finished;
-                    state.last_emitted_line = state.current_line;
-                    state.last_emit_at = self.clock.now();
-                    let status = state.status();
-                    if manifest_updated {
-                        let _ = self.refresh_summaries();
-                        updates.push(SessionUpdate::List(self.summaries.clone()));
-                    }
-                    updates.push(SessionUpdate::Player(status));
-                }
-            }
-            SessionCommand::SeekBy(delta_ms) => {
-                let Some(current) = self.player_state.as_ref().map(|p| p.position_ms) else {
-                    self.poll_mic_captions_state(false, &mut updates);
-                    return updates;
-                };
-                let target = if delta_ms >= 0 {
-                    current.saturating_add(delta_ms.unsigned_abs())
-                } else {
-                    current.saturating_sub(delta_ms.unsigned_abs())
-                };
-                self.seek_to_cumulative(target, &mut updates);
-            }
-            SessionCommand::SeekTo(target_ms) => {
-                self.seek_to_cumulative(target_ms, &mut updates);
-            }
-            SessionCommand::SeekToLine(idx) => {
-                self.seek_to_line_index(idx, &mut updates);
-            }
+            SessionCommand::ToggleRecording => self.handle_toggle_recording(&mut updates),
+            SessionCommand::NewSession => self.handle_new_session(&mut updates),
+            SessionCommand::ContinueSession(id) => self.handle_continue_session(id, &mut updates),
+            SessionCommand::RefreshList => self.handle_refresh_list(&mut updates),
+            SessionCommand::Rename { id, name } => self.handle_rename(id, name, &mut updates),
+            SessionCommand::Trash(id) => self.handle_trash(id, &mut updates),
+            SessionCommand::OpenSession(id) => self.handle_open_session(id, &mut updates),
+            SessionCommand::OpenFile(path) => self.handle_open_file(path, &mut updates),
+            SessionCommand::ClosePlayer => self.close_player_internal(&mut updates, true),
+            SessionCommand::PlayPause => self.handle_play_pause(&mut updates),
+            SessionCommand::SeekBy(delta_ms) => self.handle_seek_by(delta_ms, &mut updates),
+            SessionCommand::SeekTo(target_ms) => self.seek_to_cumulative(target_ms, &mut updates),
+            SessionCommand::SeekToLine(idx) => self.seek_to_line_index(idx, &mut updates),
         }
         self.poll_mic_captions_state(false, &mut updates);
         updates
@@ -2049,183 +2371,11 @@ impl SessionBackend for SessionController {
 
     fn tick(&mut self) -> Vec<SessionUpdate> {
         let mut updates = Vec::new();
-
-        if let Some(err) = self.recorder.take_failure() {
-            self.finalize_recording_after_failure(err, &mut updates);
-        }
-
-        // MS-5: if only the microphone recorder died, finalize the mic track and keep system recording.
-        if let Some(mic_err) = self.mic_recorder.as_mut().and_then(|r| r.take_failure()) {
-            let mic_elapsed = self.mic_recorder.as_ref().map_or(0, |r| r.elapsed_ms());
-            if let Some(rec) = &mut self.recording {
-                if let Some(mic_track) = rec.mic.take() {
-                    Self::finalize_mic_record_from_probe(
-                        &mut rec.manifest,
-                        rec.part_index,
-                        &mic_track,
-                        mic_elapsed,
-                    );
-                    rec.manifest.updated_at = self.clock.now();
-                    let _ = self.store.save_manifest(&rec.manifest);
-                    let elapsed_ms = self.recorder.elapsed_ms();
-                    let level = self.recorder.level();
-                    updates.push(SessionUpdate::Recording(
-                        rec.status(elapsed_ms, level, None),
-                    ));
-                }
-            }
-            updates.push(SessionUpdate::Error(format!(
-                "Mic recording stopped: {}",
-                mic_err.message
-            )));
-        }
-
-        if let Some(err) = self.player.take_failure() {
-            if self.player_state.is_some() {
-                self.close_player_internal(&mut updates, true);
-            }
-            updates.push(SessionUpdate::Error(format!("Playback error: {err}")));
-        }
+        self.tick_poll_failures(&mut updates);
 
         let now = self.clock.now();
-
-        if let Some(rec) = &mut self.recording {
-            let elapsed_ms = self.recorder.elapsed_ms();
-            let level = self.recorder.level();
-            rec.last_elapsed_ms = elapsed_ms;
-
-            let mic_level = if let Some(mic_track) = &mut rec.mic {
-                if let Some(mic_rec) = &self.mic_recorder {
-                    mic_track.last_elapsed_ms = mic_rec.elapsed_ms();
-                    Some(mic_rec.level())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let sec = elapsed_ms / 1_000;
-            let bucket = level_bucket(level);
-            let mic_bucket_changed = match (&rec.mic, mic_level) {
-                (Some(mt), Some(ml)) => level_bucket(ml) != mt.last_emitted_level_bucket,
-                _ => false,
-            };
-            let changed = sec != rec.last_emitted_sec
-                || bucket != rec.last_emitted_level_bucket
-                || mic_bucket_changed;
-            let elapsed_wall = now.as_millis().saturating_sub(rec.last_emit_at.as_millis());
-            let throttled = elapsed_wall > 0 && elapsed_wall < TICK_MIN_INTERVAL_MS;
-
-            if changed && !throttled {
-                rec.last_emitted_sec = sec;
-                rec.last_emitted_level_bucket = bucket;
-                if let (Some(mt), Some(ml)) = (&mut rec.mic, mic_level) {
-                    mt.last_emitted_level_bucket = level_bucket(ml);
-                }
-                rec.last_emit_at = now;
-                updates.push(SessionUpdate::Recording(
-                    rec.status(elapsed_ms, level, mic_level),
-                ));
-            }
-        }
-
-        let mut list_needs_refresh = false;
-        let mut advance_to_next_part: Option<usize> = None;
-        if let Some(state) = &mut self.player_state {
-            let local_pos = self.player.position_ms();
-            state.current_part_max_pos_ms = state.current_part_max_pos_ms.max(local_pos);
-
-            if self.player.is_finished() && !state.finished {
-                let idx = state.current_part_idx;
-                let end_pos = local_pos.max(state.current_part_max_pos_ms);
-                if let Some(slot) = state.observed_part_durations.get_mut(idx) {
-                    *slot = (*slot).max(end_pos);
-                }
-
-                // R1-7: if this part's duration was still unknown (0), record its end position.
-                if let Some(part) = state.manifest.parts.get_mut(idx) {
-                    if part.duration_ms == 0 && end_pos > 0 {
-                        part.duration_ms = end_pos;
-                        state.manifest.updated_at = now;
-                        let _ = self.store.save_manifest(&state.manifest);
-                        state.recompute_total_duration();
-                        list_needs_refresh = true;
-                    }
-                }
-
-                if idx + 1 < state.part_paths.len() {
-                    advance_to_next_part = Some(idx + 1);
-                } else {
-                    state.finished = true;
-                    state.playing = false;
-                    state.position_ms = state
-                        .total_duration_ms
-                        .unwrap_or_else(|| state.part_base_ms(idx).saturating_add(end_pos));
-                }
-            }
-        }
-
-        let mut force_emit = false;
-        if let Some(next_idx) = advance_to_next_part {
-            match self.switch_player_to_part(next_idx, &mut updates) {
-                Ok(updated) => {
-                    if updated {
-                        list_needs_refresh = true;
-                    }
-                    self.player.play();
-                    if let Some(state) = &mut self.player_state {
-                        state.finished = false;
-                    }
-                    force_emit = true;
-                }
-                Err(err) => {
-                    if let Some(state) = &mut self.player_state {
-                        state.playing = false;
-                        state.finished = true;
-                    }
-                    updates.push(SessionUpdate::Error(format!(
-                        "Could not open next part: {err}"
-                    )));
-                    force_emit = true;
-                }
-            }
-        }
-
-        if let Some(state) = &mut self.player_state {
-            if state.finished && !state.last_emitted_finished {
-                force_emit = true;
-            }
-            if !state.finished {
-                let cur_local = self.player.position_ms();
-                state.current_part_max_pos_ms = state.current_part_max_pos_ms.max(cur_local);
-                state.position_ms = state
-                    .part_base_ms(state.current_part_idx)
-                    .saturating_add(cur_local);
-                state.playing = self.player.is_playing();
-            }
-            state.current_line = state.compute_current_line(state.position_ms);
-
-            let sec = state.position_ms / 1_000;
-            let state_changed = force_emit
-                || state.playing != state.last_emitted_playing
-                || state.finished != state.last_emitted_finished
-                || state.current_line != state.last_emitted_line;
-            let sec_changed = sec != state.last_emitted_sec;
-            let elapsed_wall = now
-                .as_millis()
-                .saturating_sub(state.last_emit_at.as_millis());
-            let throttled = elapsed_wall > 0 && elapsed_wall < TICK_MIN_INTERVAL_MS;
-
-            if state_changed || (sec_changed && !throttled) {
-                state.last_emitted_sec = sec;
-                state.last_emitted_playing = state.playing;
-                state.last_emitted_finished = state.finished;
-                state.last_emitted_line = state.current_line;
-                state.last_emit_at = now;
-                updates.push(SessionUpdate::Player(state.status()));
-            }
-        }
+        self.tick_recording_progress(now, &mut updates);
+        let list_needs_refresh = self.tick_player_progress(now, &mut updates);
 
         if list_needs_refresh {
             let _ = self.refresh_summaries();
@@ -2336,4 +2486,406 @@ fn level_bucket(level: Level) -> (u8, u8) {
         }
     };
     (quantize(level.peak), quantize(level.rms))
+}
+
+#[cfg(test)]
+mod start_recording_pinning_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::Mutex;
+
+    use rtt_session_core::PartInfo;
+    use rtt_testkit::ManualClock;
+
+    use crate::testing::{write_stub_audio_file, FakeEngineGate, FakePlayer, FakeRecorder};
+
+    static CTRL_PIN_SEQ: AtomicU64 = AtomicU64::new(0);
+    const BASE_TS_MS: i64 = 1_764_000_000_000;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let seq = CTRL_PIN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("rtt-ctrl-pin-{tag}-{}-{seq}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct PartialFileFailingRecorder;
+
+    impl Recorder for PartialFileFailingRecorder {
+        fn start(&mut self, out_path: &Path, _cfg: &RecorderConfig) -> Result<(), AudioError> {
+            fs::write(out_path, b"partial-audio-bytes").expect("write partial file");
+            Err(AudioError::new(
+                AudioErrorKind::Backend,
+                "failed after creating partial file",
+            ))
+        }
+
+        fn is_recording(&self) -> bool {
+            false
+        }
+
+        fn elapsed_ms(&self) -> u64 {
+            0
+        }
+
+        fn level(&self) -> Level {
+            Level::default()
+        }
+
+        fn stop(&mut self) -> Result<PartInfo, AudioError> {
+            Err(AudioError::new(AudioErrorKind::Backend, "not recording"))
+        }
+
+        fn take_failure(&mut self) -> Option<AudioError> {
+            None
+        }
+    }
+
+    struct FlacUnsupportedWavFailingRecorder {
+        seen_paths: Arc<Mutex<Vec<(PathBuf, AudioCodec)>>>,
+        saw_wav_in_manifest: Arc<AtomicBool>,
+    }
+
+    impl Recorder for FlacUnsupportedWavFailingRecorder {
+        fn start(&mut self, out_path: &Path, cfg: &RecorderConfig) -> Result<(), AudioError> {
+            self.seen_paths
+                .lock()
+                .unwrap()
+                .push((out_path.to_path_buf(), cfg.codec));
+            if cfg.codec == AudioCodec::Flac {
+                return Err(AudioError::new(
+                    AudioErrorKind::Unsupported,
+                    "flac unsupported",
+                ));
+            }
+            let manifest_path = out_path.parent().unwrap().join("session.json");
+            let raw = fs::read_to_string(manifest_path).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let file_name = out_path.file_name().unwrap().to_str().unwrap();
+            let part = &json["parts"].as_array().unwrap()[0];
+            if part["file"].as_str() == Some(file_name)
+                && part["codec"].as_str() == Some("wav")
+                && part["mic"]["codec"].as_str() == Some("wav")
+            {
+                self.saw_wav_in_manifest.store(true, Ordering::SeqCst);
+            }
+            Err(AudioError::new(
+                AudioErrorKind::NoDevice,
+                "wav retry failed",
+            ))
+        }
+
+        fn is_recording(&self) -> bool {
+            false
+        }
+
+        fn elapsed_ms(&self) -> u64 {
+            0
+        }
+
+        fn level(&self) -> Level {
+            Level::default()
+        }
+
+        fn stop(&mut self) -> Result<PartInfo, AudioError> {
+            Err(AudioError::new(AudioErrorKind::Backend, "not recording"))
+        }
+
+        fn take_failure(&mut self) -> Option<AudioError> {
+            None
+        }
+    }
+
+    struct CountingMicRecorder {
+        starts: Arc<AtomicUsize>,
+        seen_paths: Arc<Mutex<Vec<(PathBuf, AudioCodec)>>>,
+        fail_msg: Option<&'static str>,
+    }
+
+    impl Recorder for CountingMicRecorder {
+        fn start(&mut self, out_path: &Path, cfg: &RecorderConfig) -> Result<(), AudioError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            self.seen_paths
+                .lock()
+                .unwrap()
+                .push((out_path.to_path_buf(), cfg.codec));
+            if let Some(msg) = self.fail_msg {
+                return Err(AudioError::new(AudioErrorKind::NoDevice, msg));
+            }
+            Ok(())
+        }
+
+        fn is_recording(&self) -> bool {
+            false
+        }
+
+        fn elapsed_ms(&self) -> u64 {
+            0
+        }
+
+        fn level(&self) -> Level {
+            Level::default()
+        }
+
+        fn stop(&mut self) -> Result<PartInfo, AudioError> {
+            Err(AudioError::new(AudioErrorKind::Backend, "not recording"))
+        }
+
+        fn take_failure(&mut self) -> Option<AudioError> {
+            None
+        }
+    }
+
+    #[test]
+    fn start_recording_into_rejects_external_session_without_mutating_state() {
+        let dir = TempDir::new("external-reject");
+        let sessions_dir = dir.0.join("sessions");
+        let ext_wav = dir.0.join("external.wav");
+        write_stub_audio_file(&ext_wav, AudioCodec::Wav, 16_000, 1, 2_000).unwrap();
+
+        let store = SessionStore::new(&sessions_dir, UtcOffset::UTC);
+        let (ext_manifest, _) = store
+            .find_or_create_external_session(&ext_wav, Timestamp::from_millis(BASE_TS_MS))
+            .unwrap();
+
+        let mut cfg = SessionControllerConfig::new(&sessions_dir);
+        cfg.utc_offset = UtcOffset::UTC;
+        let mut ctrl = SessionController::new(
+            cfg,
+            Box::new(FakeRecorder::new()),
+            Box::new(FakePlayer::new()),
+            Arc::new(FakeEngineGate::new()),
+            Arc::new(ManualClock::from_millis(BASE_TS_MS)),
+        );
+
+        let mut updates = Vec::new();
+        let started = ctrl.start_recording_into(Some(ext_manifest.id.clone()), &mut updates);
+        assert!(!started);
+        assert!(ctrl.recording.is_none());
+        assert!(ctrl.active_session.is_none());
+        assert_eq!(
+            updates,
+            vec![SessionUpdate::Notice(
+                "Cannot continue recording in an external file session.".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn start_recording_into_keeps_pending_part_when_partial_file_created_before_error() {
+        let dir = TempDir::new("partial-file");
+        let sessions_dir = dir.0.join("sessions");
+        let mic_starts = Arc::new(AtomicUsize::new(0));
+
+        let mut cfg = SessionControllerConfig::new(&sessions_dir);
+        cfg.utc_offset = UtcOffset::UTC;
+        cfg.initial_mic = MicMode::Record;
+        let mut ctrl = SessionController::new(
+            cfg,
+            Box::new(PartialFileFailingRecorder),
+            Box::new(FakePlayer::new()),
+            Arc::new(FakeEngineGate::new()),
+            Arc::new(ManualClock::from_millis(BASE_TS_MS)),
+        )
+        .with_mic_recorder(Box::new(CountingMicRecorder {
+            starts: Arc::clone(&mic_starts),
+            seen_paths: Arc::new(Mutex::new(Vec::new())),
+            fail_msg: None,
+        }));
+
+        let updates = ctrl.handle(SessionCommand::ToggleRecording);
+        assert!(ctrl.recording.is_none());
+        assert_eq!(mic_starts.load(Ordering::SeqCst), 0);
+
+        let sid = ctrl.active_session().expect("session kept active").clone();
+        let manifest = ctrl.store().load_manifest(&sid).unwrap();
+        assert_eq!(
+            manifest.parts.len(),
+            1,
+            "pending part must be preserved when partial audio file exists on disk"
+        );
+        assert!(!manifest.parts[0].complete);
+
+        let list_idx = updates
+            .iter()
+            .position(|u| matches!(u, SessionUpdate::List(_)))
+            .expect("List update emitted");
+        let err_idx = updates
+            .iter()
+            .position(|u| matches!(u, SessionUpdate::Error(m) if m.starts_with("Could not start recording:")))
+            .expect("Error update emitted");
+        assert!(list_idx < err_idx);
+    }
+
+    #[test]
+    fn start_recording_into_flac_fallback_to_wav_retry_failure_rolls_back_manifest_and_skips_mic() {
+        let dir = TempDir::new("flac-wav-fail");
+        let sessions_dir = dir.0.join("sessions");
+        let seen_paths = Arc::new(Mutex::new(Vec::new()));
+        let saw_wav_in_manifest = Arc::new(AtomicBool::new(false));
+        let mic_starts = Arc::new(AtomicUsize::new(0));
+
+        let mut cfg = SessionControllerConfig::new(&sessions_dir);
+        cfg.utc_offset = UtcOffset::UTC;
+        cfg.initial_mic = MicMode::Record;
+        let mut ctrl = SessionController::new(
+            cfg,
+            Box::new(FlacUnsupportedWavFailingRecorder {
+                seen_paths: Arc::clone(&seen_paths),
+                saw_wav_in_manifest: Arc::clone(&saw_wav_in_manifest),
+            }),
+            Box::new(FakePlayer::new()),
+            Arc::new(FakeEngineGate::new()),
+            Arc::new(ManualClock::from_millis(BASE_TS_MS)),
+        )
+        .with_mic_recorder(Box::new(CountingMicRecorder {
+            starts: Arc::clone(&mic_starts),
+            seen_paths: Arc::new(Mutex::new(Vec::new())),
+            fail_msg: None,
+        }));
+
+        let updates = ctrl.handle(SessionCommand::ToggleRecording);
+        assert!(ctrl.recording.is_none());
+        assert_eq!(mic_starts.load(Ordering::SeqCst), 0);
+        assert!(
+            saw_wav_in_manifest.load(Ordering::SeqCst),
+            "manifest must be persisted with wav metadata before wav retry"
+        );
+        let calls = seen_paths.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].1, AudioCodec::Flac);
+        assert_eq!(calls[1].1, AudioCodec::Wav);
+
+        let sid = ctrl.active_session().expect("session kept active").clone();
+        let manifest = ctrl.store().load_manifest(&sid).unwrap();
+        assert!(
+            manifest.parts.is_empty(),
+            "failed wav retry with no created files must pop pending part"
+        );
+        assert!(!updates
+            .iter()
+            .any(|u| matches!(u, SessionUpdate::Recording(RecordingStatus::Active { .. }))));
+        assert!(!updates
+            .iter()
+            .any(|u| matches!(u, SessionUpdate::Notice(_))));
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            SessionUpdate::Error(m) if m.contains("wav retry failed")
+        )));
+    }
+
+    #[test]
+    fn start_recording_into_flac_fallback_with_mic_failure_emits_updates_in_exact_order() {
+        let dir = TempDir::new("flac-mic-fail");
+        let sessions_dir = dir.0.join("sessions");
+        let rec = FakeRecorder::new();
+        rec.set_unsupported_codec(AudioCodec::Flac);
+        let mic_starts = Arc::new(AtomicUsize::new(0));
+        let mic_seen = Arc::new(Mutex::new(Vec::new()));
+
+        let mut cfg = SessionControllerConfig::new(&sessions_dir);
+        cfg.utc_offset = UtcOffset::UTC;
+        cfg.initial_mic = MicMode::Record;
+        let mut ctrl = SessionController::new(
+            cfg,
+            Box::new(rec),
+            Box::new(FakePlayer::new()),
+            Arc::new(FakeEngineGate::new()),
+            Arc::new(ManualClock::from_millis(BASE_TS_MS)),
+        )
+        .with_mic_recorder(Box::new(CountingMicRecorder {
+            starts: Arc::clone(&mic_starts),
+            seen_paths: Arc::clone(&mic_seen),
+            fail_msg: Some("mic missing"),
+        }));
+
+        let updates = ctrl.handle(SessionCommand::ToggleRecording);
+        assert!(ctrl.recording.is_some());
+        assert_eq!(mic_starts.load(Ordering::SeqCst), 1);
+        let mic_calls = mic_seen.lock().unwrap();
+        assert_eq!(mic_calls[0].1, AudioCodec::Wav);
+        assert!(mic_calls[0]
+            .0
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .ends_with(".mic.wav"));
+
+        let sid = ctrl.active_session().unwrap().clone();
+        let manifest = ctrl.store().load_manifest(&sid).unwrap();
+        assert_eq!(manifest.parts.len(), 1);
+        assert_eq!(manifest.parts[0].codec, Some(AudioCodec::Wav));
+        assert!(manifest.parts[0].mic.is_none());
+
+        let rec_idx = updates
+            .iter()
+            .position(|u| {
+                matches!(
+                    u,
+                    SessionUpdate::Recording(RecordingStatus::Active {
+                        mic_level: None,
+                        ..
+                    })
+                )
+            })
+            .expect("Recording Active update");
+        let list_idx = updates
+            .iter()
+            .position(|u| matches!(u, SessionUpdate::List(_)))
+            .expect("List update");
+        let notice_idx = updates
+            .iter()
+            .position(|u| {
+                matches!(
+                    u,
+                    SessionUpdate::Notice(m)
+                        if m == "FLAC encoding is not supported; recording in WAV format."
+                )
+            })
+            .expect("FLAC fallback Notice");
+        let err_idx = updates
+            .iter()
+            .position(|u| matches!(u, SessionUpdate::Error(m) if m == "Could not record mic: mic missing"))
+            .expect("Mic start Error");
+        assert!(rec_idx < list_idx && list_idx < notice_idx && notice_idx < err_idx);
+    }
+
+    #[test]
+    fn start_recording_into_create_session_failure_emits_error_and_leaves_idle() {
+        let dir = TempDir::new("create-fail");
+        let blocking_file = dir.0.join("sessions-as-file");
+        fs::write(&blocking_file, b"not a directory").unwrap();
+
+        let mut cfg = SessionControllerConfig::new(&blocking_file);
+        cfg.utc_offset = UtcOffset::UTC;
+        let mut ctrl = SessionController::new(
+            cfg,
+            Box::new(FakeRecorder::new()),
+            Box::new(FakePlayer::new()),
+            Arc::new(FakeEngineGate::new()),
+            Arc::new(ManualClock::from_millis(BASE_TS_MS)),
+        );
+
+        let updates = ctrl.handle(SessionCommand::ToggleRecording);
+        assert!(ctrl.recording.is_none());
+        assert!(ctrl.active_session.is_none());
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            SessionUpdate::Error(m) if m.starts_with("Could not create session:")
+        )));
+    }
 }

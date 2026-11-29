@@ -116,6 +116,17 @@ pub fn parse_rfc3339_timestamp(raw: &str) -> Option<Timestamp> {
     i64::try_from(millis).ok().map(Timestamp::from_millis)
 }
 
+/// Internal parameter bundle for appending a single history record (P-1/P-4).
+pub(crate) struct HistoryEntryInput {
+    pub(crate) id: SentenceId,
+    pub(crate) at: Timestamp,
+    pub(crate) source: String,
+    pub(crate) translation: String,
+    pub(crate) model: String,
+    pub(crate) speaker: Option<Speaker>,
+    pub(crate) lang: Option<Lang>,
+}
+
 /// Handle bound to a single RTT data directory, session identifier, and local UTC offset.
 #[derive(Debug, Clone)]
 pub struct DataStore {
@@ -194,7 +205,15 @@ impl DataStore {
         translation: impl Into<String>,
         model: impl Into<String>,
     ) -> Result<(), StoreError> {
-        self.append_history_with_speaker(id, at, source, translation, model, None)
+        self.append_history_entry(HistoryEntryInput {
+            id,
+            at,
+            source: source.into(),
+            translation: translation.into(),
+            model: model.into(),
+            speaker: None,
+            lang: None,
+        })
     }
 
     /// Appends one closed sentence record to `history/YYYY-MM-DD.jsonl` with optional speaker (SP-8).
@@ -207,11 +226,20 @@ impl DataStore {
         model: impl Into<String>,
         speaker: Option<Speaker>,
     ) -> Result<(), StoreError> {
-        self.append_history_with_meta(id, at, source, translation, model, speaker, None)
+        self.append_history_entry(HistoryEntryInput {
+            id,
+            at,
+            source: source.into(),
+            translation: translation.into(),
+            model: model.into(),
+            speaker,
+            lang: None,
+        })
     }
 
     /// Appends one closed sentence record to `history/YYYY-MM-DD.jsonl` with optional speaker
     /// and heard language (SP-8, E-L6).
+    // Thin public adapter preserving the P-1 signature (internal callers use `append_history_entry`).
     #[allow(clippy::too_many_arguments)]
     pub fn append_history_with_meta(
         &self,
@@ -223,17 +251,29 @@ impl DataStore {
         speaker: Option<Speaker>,
         lang: Option<Lang>,
     ) -> Result<(), StoreError> {
-        let record = HistoryRecord {
-            id: id.0,
-            session: Some(self.session_id.clone()),
-            at: format_rfc3339_millis(at, self.utc_offset),
+        self.append_history_entry(HistoryEntryInput {
+            id,
+            at,
             source: source.into(),
             translation: translation.into(),
             model: model.into(),
             speaker,
             lang,
+        })
+    }
+
+    pub(crate) fn append_history_entry(&self, entry: HistoryEntryInput) -> Result<(), StoreError> {
+        let record = HistoryRecord {
+            id: entry.id.0,
+            session: Some(self.session_id.clone()),
+            at: format_rfc3339_millis(entry.at, self.utc_offset),
+            source: entry.source,
+            translation: entry.translation,
+            model: entry.model,
+            speaker: entry.speaker,
+            lang: entry.lang,
         };
-        append_history(&self.data_dir, &record, at, self.utc_offset)
+        append_history(&self.data_dir, &record, entry.at, self.utc_offset)
     }
 
     /// Loads up to `limit` most recent deduplicated history entries, ordered oldest first.
