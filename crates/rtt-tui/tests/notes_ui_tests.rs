@@ -10,11 +10,11 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Modifier;
 use ratatui::Terminal;
-use rtt_captions::first_run::LiveCaptionsAvailability;
 use rtt_core::{
     CaptionLocale, Destination, ExportState, Keynote, Lang, ModelPurpose, NoteId, NotesExport,
     NotesView, SummaryState, Timestamp, UiCommand, UiUpdate,
 };
+use rtt_runtime::app::LiveCaptionsAvailability;
 use rtt_session_core::{
     CaptionLocaleState, LanguageStatus, SessionBackend, SessionCommand, SessionId, SettingsBackend,
     SettingsCommand,

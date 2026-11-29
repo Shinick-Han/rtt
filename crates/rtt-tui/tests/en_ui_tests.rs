@@ -10,12 +10,12 @@ use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
-use rtt_captions::first_run::{ConsentProgress, LiveCaptionsAvailability};
 use rtt_core::{
     CaptionLocale, EntryState, Lang, LogEntry, ModelInfo, ModelKind, ModelPurpose, Price, Provider,
     ReplyOutput, ReplyPair, ReplySet, ReplyState, SentenceId, StatsSnapshot, Timestamp, UiUpdate,
     Usage,
 };
+use rtt_runtime::app::{ConsentProgress, LiveCaptionsAvailability};
 use rtt_session_core::{
     CaptionLocaleState, LanguageStatus, MicCaptionsState, MicMode, SessionBackend, SessionCommand,
     SessionId, SessionUpdate, SettingsBackend, SettingsCommand, SettingsUpdate,

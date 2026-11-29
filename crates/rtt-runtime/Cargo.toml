@@ -7,10 +7,13 @@ publish.workspace = true
 
 [dependencies]
 log = { workspace = true, features = ["std"] }
+rtt-audio.workspace = true
+rtt-captions.workspace = true
 rtt-core.workspace = true
 rtt-llm.workspace = true
 rtt-notes.workspace = true
 rtt-pipeline.workspace = true
+rtt-session.workspace = true
 rtt-session-core.workspace = true
 rtt-store.workspace = true
 time = { workspace = true, features = ["formatting"] }
@@ -23,4 +26,5 @@ windows = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+rtt-session = { path = "../rtt-session", features = ["testing"] }
 rtt-testkit.workspace = true

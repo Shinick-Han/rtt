@@ -3,6 +3,7 @@
 //! Headless RTT runtime assembly, single-instance guard, rotating file logging,
 //! thread panic supervision, and startup wiring for `rtt`.
 
+pub mod app;
 pub mod assembly;
 pub mod credential;
 pub mod gate;

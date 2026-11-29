@@ -8,11 +8,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use rtt_captions::first_run::{ConsentProgress, LiveCaptionsAvailability};
 use rtt_core::{
     CaptionLocale, Config, Destination, EntryState, KeyOrigin, Lang, ModelInfo, ModelKind,
     ModelPurpose, NotesExport, Price, Provider, ReviewDatabase, Speaker, Timestamp, UiUpdate,
 };
+use rtt_runtime::app::{ConsentProgress, LiveCaptionsAvailability};
 use rtt_session_core::{
     AudioPos, CaptionLocaleState, KeyHint, LanguageStatus, Level, MicCaptionsState, MicMode,
     PlayerStatus, RecordingStatus, SessionBackend, SessionCommand, SessionId, SessionSummary,
