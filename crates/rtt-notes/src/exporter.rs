@@ -1328,3 +1328,6 @@ mod tests {
         assert!(cache.get(CliKind::Notion, &path_var).is_none());
     }
 }
+
+#[cfg(test)]
+mod pin_tests;
