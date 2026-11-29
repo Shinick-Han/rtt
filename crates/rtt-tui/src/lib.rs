@@ -65,6 +65,9 @@ pub use runner::{
     PreparedTuiSession, SessionTickScheduler, TuiError, TuiLaunchConfig, TuiOptions,
     TuiSessionDeps, TuiSessionOverrides, TuiSink, SESSION_TICK_INTERVAL,
 };
+pub use screens::live::say::{
+    resolve_say_languages, SayEntry, MAX_SAY_ENTRIES, MAX_SAY_INPUT_CHARS, SAY_TRANSLATING_TEXT,
+};
 pub use screens::settings::{
     format_model_price, format_probe_seconds, format_review_setting_value,
     render_destination_picker, render_key_input_rows, render_model_picker, render_review_db_picker,

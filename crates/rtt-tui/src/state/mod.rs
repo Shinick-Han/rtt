@@ -274,7 +274,7 @@ pub struct AlertLine {
     pub is_raw: bool,
 }
 
-/// Focused pane inside the Live tab (`liveui-plan` L-7).
+/// Focused pane inside the Live tab (`liveui-plan` L-7, `say-plan` 3.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LiveFocus {
     /// Translation and caption history pane.
@@ -282,6 +282,8 @@ pub enum LiveFocus {
     Translation,
     /// Embedded live notes and summary pane.
     Notes,
+    /// Embedded Say translation input and list pane.
+    Say,
 }
 
 /// Focused row in the F10 language selection panel (`lang-plan` U-L1).
@@ -632,7 +634,9 @@ impl TuiState {
             HitTarget::LivePane
             | HitTarget::NotesPane
             | HitTarget::ReplyOption(_)
-            | HitTarget::LangPanelRow(_) => self.mouse_live(input, now),
+            | HitTarget::LangPanelRow(_)
+            | HitTarget::SayPane
+            | HitTarget::SayEntry(_) => self.mouse_live(input, now),
             HitTarget::SessionRow(_) | HitTarget::ExplorerRow(_) => self.mouse_sessions(input, now),
             HitTarget::PlayerLine(_) | HitTarget::PlayerProgress { .. } => {
                 self.mouse_player(input, now)
@@ -712,6 +716,7 @@ impl TuiState {
         let mut earliest: Option<Instant> = None;
         for candidate in [
             self.live.copied_until,
+            self.live.say.copied_until,
             self.next_spinner_tick,
             self.sessions.pending_trash.as_ref().map(|p| p.expires_at),
             self.settings.pending_key_remove,
@@ -1030,6 +1035,9 @@ impl TuiState {
                 changed = true;
             }
         }
+        if self.live.say.expire_copied(now) {
+            changed = true;
+        }
         if let Some(ref pending) = self.sessions.pending_trash {
             if now >= pending.expires_at {
                 self.sessions.pending_trash = None;
@@ -1083,7 +1091,9 @@ impl TuiState {
                 | SettingsSubView::ReviewDbPicker(_) => KeyContext::SettingsReviewDbPicker,
             },
             ActiveTab::Live => {
-                if self.live.reply_generating {
+                if self.live_focus() == LiveFocus::Say {
+                    KeyContext::LiveSay
+                } else if self.live.reply_generating {
                     KeyContext::LiveReplyGenerating
                 } else if self.live.reply_open {
                     KeyContext::LiveReplyOpen
@@ -1171,6 +1181,7 @@ impl TuiState {
     ///
     /// Returns `(changed, action)` where `changed` indicates whether the screen needs redrawing.
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> (bool, TuiAction) {
+        let primary = self.active_key_context();
         let is_repeat_ok = matches!(
             key.code,
             KeyCode::Up
@@ -1180,7 +1191,9 @@ impl TuiState {
                 | KeyCode::PageUp
                 | KeyCode::PageDown
                 | KeyCode::Backspace
-        );
+                | KeyCode::Delete
+        ) || (primary == KeyContext::LiveSay
+            && matches!(key.code, KeyCode::Char(_)));
 
         // On Windows, crossterm delivers KeyEventKind::Release as well as Press.
         if is_repeat_ok {
@@ -1198,8 +1211,29 @@ impl TuiState {
             return (false, TuiAction::Command(UiCommand::Quit));
         }
 
-        let primary = self.active_key_context();
         match primary {
+            // Live Say pane: all plain character keys type into the input buffer outside keymap
+            // bindings (never firing Global/Live letter shortcuts such as q, n, 1-3, or IME aliases),
+            // while Global non-char shortcuts (F2..F9, Tab) and LiveSay editing keys work normally.
+            KeyContext::LiveSay => {
+                if let KeyCode::Char(ch) = key.code {
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    {
+                        return self.handle_say_char(ch);
+                    }
+                }
+                if let Some(binding) = self.keymap.lookup(KeyContext::Global, &key) {
+                    let action = binding.action;
+                    return self.perform_global(action);
+                }
+                if let Some(binding) = self.keymap.lookup(KeyContext::LiveSay, &key) {
+                    let action = binding.action;
+                    return crate::screens::live::keys::perform(self, action, now);
+                }
+                return (false, TuiAction::None);
+            }
             // Inline rename input captures all keys until Enter / Esc (U-6).
             KeyContext::SessionsRename => return self.handle_rename_key(key),
             // File explorer overlay captures all keys until file selected or Esc (U-9).

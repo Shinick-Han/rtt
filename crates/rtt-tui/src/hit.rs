@@ -50,6 +50,10 @@ pub enum HitTarget {
     PickerRow(usize),
     /// Draggable pane border splitter in the Live tab (`say-plan` 3.5).
     Splitter(Splitter),
+    /// Live Say pane area (input line, empty list, or divider; focus on click, scroll on wheel).
+    SayPane,
+    /// Translated entry index inside the Live Say list (click copies translation, wheel scrolls).
+    SayEntry(usize),
 }
 
 /// Frame-scoped registry of clickable/scrollable screen rectangles (`liveui-plan` M-4).

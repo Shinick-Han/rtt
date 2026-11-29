@@ -1419,12 +1419,13 @@ mod keymap_invariants {
     use rtt_runtime::app::{ConsentProgress, LiveCaptionsAvailability};
     use rtt_session_core::SettingsUpdate;
 
-    const ALL_CONTEXTS: [KeyContext; 22] = [
+    const ALL_CONTEXTS: [KeyContext; 23] = [
         KeyContext::Global,
         KeyContext::LiveIdle,
         KeyContext::LiveRecordOnly,
         KeyContext::LiveReplyOpen,
         KeyContext::LiveReplyGenerating,
+        KeyContext::LiveSay,
         KeyContext::LangPanel,
         KeyContext::Sessions,
         KeyContext::SessionsRename,
@@ -1461,6 +1462,7 @@ mod keymap_invariants {
             | KeyContext::LiveRecordOnly
             | KeyContext::LiveReplyOpen
             | KeyContext::LiveReplyGenerating
+            | KeyContext::LiveSay
             | KeyContext::LangPanel
             | KeyContext::Sessions
             | KeyContext::SessionsRename
@@ -1579,6 +1581,10 @@ mod keymap_invariants {
                 st.apply_update(UiUpdate::Reply(ReplyState::Generating {
                     text: String::new(),
                 }));
+            }
+            KeyContext::LiveSay => {
+                st.set_say_pane_enabled(true);
+                assert!(st.set_live_focus(LiveFocus::Say));
             }
             KeyContext::LangPanel => {
                 st.live.lang_panel = Some(LangPanelState {
@@ -1907,5 +1913,72 @@ mod keymap_invariants {
     fn i3_clickable_hints_resolve_to_same_binding_in_active_state() {
         assert_i3_for_keymap("default", &crate::key_config::RuntimeKeymap::new_default());
         assert_i3_for_keymap("custom", &sample_custom_keymap());
+    }
+
+    #[test]
+    fn i4_live_say_never_triggers_live_or_global_plain_character_bindings() {
+        // 1. Structural invariant: LIVE_SAY_BINDINGS must never contain any plain-char KeyMatch.
+        for b in keymap::bindings(KeyContext::LiveSay) {
+            for km in b.keys {
+                if let KeyCode::Char(_) = km.code {
+                    assert_eq!(
+                        km.mods,
+                        ModMatch::CtrlNoAlt,
+                        "LiveSay binding {:?} must not bind plain character {km:?}",
+                        b.id
+                    );
+                }
+            }
+        }
+
+        // 2. Behavioral invariant: every plain-char trigger from Global and Live* contexts
+        //    (under both default and custom keymaps) types into Say instead of running its action.
+        for km in [
+            crate::key_config::RuntimeKeymap::new_default(),
+            sample_custom_keymap(),
+        ] {
+            let mut st = TuiState::new(UtcOffset::UTC);
+            st.set_keymap(km.clone());
+            st.set_say_pane_enabled(true);
+            st.apply_update(UiUpdate::Reply(ReplyState::Done(sample_reply_output())));
+            assert!(st.set_live_focus(LiveFocus::Say));
+            assert_eq!(st.active_key_context(), KeyContext::LiveSay);
+
+            let t0 = Instant::now();
+            let mut expected = String::new();
+            for ctx in [
+                KeyContext::Global,
+                KeyContext::LiveIdle,
+                KeyContext::LiveReplyOpen,
+                KeyContext::LiveReplyGenerating,
+            ] {
+                for b in km.bindings(ctx) {
+                    for k in b.keys {
+                        if let KeyCode::Char(ch) = k.code {
+                            if !matches!(k.mods, ModMatch::CtrlNoAlt) {
+                                let (changed, action) = st.handle_key(
+                                    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                                    t0,
+                                );
+                                assert!(
+                                    changed,
+                                    "char {ch:?} from {ctx:?}/{:?} must edit Say",
+                                    b.id
+                                );
+                                assert_eq!(
+                                    action,
+                                    TuiAction::None,
+                                    "char {ch:?} from {ctx:?}/{:?} must NOT fire action in LiveSay",
+                                    b.id
+                                );
+                                assert_eq!(st.live_focus(), LiveFocus::Say);
+                                expected.push(ch);
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(st.say_input(), expected);
+        }
     }
 }
