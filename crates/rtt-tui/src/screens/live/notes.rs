@@ -511,7 +511,11 @@ fn render_summary_header(
     (cur_y, rem_h)
 }
 
-fn build_summary_body_lines(notes: &NotesView, width: usize, theme: Theme) -> Vec<StyledSpanLine> {
+pub(crate) fn build_summary_body_lines(
+    notes: &NotesView,
+    width: usize,
+    theme: Theme,
+) -> Vec<StyledSpanLine> {
     let muted = theme.muted();
     let danger = theme.danger();
     let mut lines: Vec<StyledSpanLine> = Vec::new();
@@ -745,17 +749,17 @@ fn render_keynotes_visible_rows(
     }
 }
 
-struct KeynotesBuildCtx<'a> {
-    notes: &'a NotesView,
-    notes_enabled: bool,
-    summary_key: &'a str,
-    local_offset: UtcOffset,
-    width: usize,
-    theme: Theme,
-    pending_delete: Option<usize>,
+pub(crate) struct KeynotesBuildCtx<'a> {
+    pub(crate) notes: &'a NotesView,
+    pub(crate) notes_enabled: bool,
+    pub(crate) summary_key: &'a str,
+    pub(crate) local_offset: UtcOffset,
+    pub(crate) width: usize,
+    pub(crate) theme: Theme,
+    pub(crate) pending_delete: Option<usize>,
 }
 
-fn build_notes_keynotes_lines(
+pub(crate) fn build_notes_keynotes_lines(
     ctx: &KeynotesBuildCtx<'_>,
     item_ranges: &mut Vec<(usize, usize)>,
 ) -> Vec<(StyledSpanLine, Option<usize>)> {
@@ -861,7 +865,7 @@ fn keynote_prefix_spans(
     }
 }
 
-fn append_notes_summary_and_review(
+pub(crate) fn append_notes_summary_and_review(
     lines: &mut Vec<(StyledSpanLine, Option<usize>)>,
     notes: &NotesView,
     local_offset: UtcOffset,
