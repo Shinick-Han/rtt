@@ -234,30 +234,16 @@ fn build_dialogue_row_lines(
     }
 }
 
-fn render_dialogue_history<R: CurrentSentenceRenderer>(
-    text_area: Rect,
-    sb_area: Rect,
-    state: &mut TuiState,
-    current_renderer: &R,
-    buf: &mut Buffer,
-) {
-    let width = usize::from(text_area.width);
-    let viewport_h = usize::from(text_area.height);
-    let row_count = state.rows().len();
-    let theme = state.theme();
-    let item_w = dialogue_item_width(width);
-    let item_w_u16 = item_w as u16;
-
-    // MU-4: Highlight (`primary_bold`) goes ONLY to the last Them/Unknown/None entry.
-    // Chronological order is strictly preserved: trailing Me entries stay below it.
-    let highlight_idx = state
-        .rows()
-        .iter()
-        .rposition(|r| r.speaker != Some(Speaker::Me));
-
+fn build_dialogue_before_and_after(
+    rows: &[FormattedRow],
+    highlight_idx: Option<usize>,
+    width: usize,
+    item_w: usize,
+    theme: Theme,
+) -> (Vec<PositionedLine>, Vec<PositionedLine>) {
     let mut before_lines: Vec<PositionedLine> = Vec::new();
-    let before_end_idx = highlight_idx.unwrap_or(row_count);
-    for (idx, row) in state.rows()[..before_end_idx].iter().enumerate() {
+    let before_end_idx = highlight_idx.unwrap_or(rows.len());
+    for (idx, row) in rows[..before_end_idx].iter().enumerate() {
         if idx > 0 {
             before_lines.push(PositionedLine {
                 text: String::new(),
@@ -275,6 +261,65 @@ fn render_dialogue_history<R: CurrentSentenceRenderer>(
         });
     }
 
+    let mut after_lines: Vec<PositionedLine> = Vec::new();
+    if let Some(hi) = highlight_idx {
+        for row in &rows[hi + 1..] {
+            after_lines.push(PositionedLine {
+                text: String::new(),
+                x_offset: 0,
+                style: Style::default(),
+            });
+            after_lines.extend(build_dialogue_row_lines(row, width, item_w, theme));
+        }
+    }
+    (before_lines, after_lines)
+}
+
+fn render_positioned_slice(
+    text_area: Rect,
+    y_start: u16,
+    lines: &[PositionedLine],
+    buf: &mut Buffer,
+) {
+    let width = usize::from(text_area.width);
+    for (offset, line) in lines.iter().enumerate() {
+        if !line.text.is_empty() && line.x_offset < width {
+            let y = y_start.saturating_add(offset as u16);
+            let avail_w = width.saturating_sub(line.x_offset);
+            buf.set_stringn(
+                text_area.x.saturating_add(line.x_offset as u16),
+                y,
+                &line.text,
+                avail_w,
+                line.style,
+            );
+        }
+    }
+}
+
+fn render_dialogue_history<R: CurrentSentenceRenderer>(
+    text_area: Rect,
+    sb_area: Rect,
+    state: &mut TuiState,
+    current_renderer: &R,
+    buf: &mut Buffer,
+) {
+    let width = usize::from(text_area.width);
+    let viewport_h = usize::from(text_area.height);
+    let theme = state.theme();
+    let item_w = dialogue_item_width(width);
+    let item_w_u16 = item_w as u16;
+
+    // MU-4: Highlight (`primary_bold`) goes ONLY to the last Them/Unknown/None entry.
+    // Chronological order is strictly preserved: trailing Me entries stay below it.
+    let highlight_idx = state
+        .rows()
+        .iter()
+        .rposition(|r| r.speaker != Some(Speaker::Me));
+
+    let (before_lines, after_lines) =
+        build_dialogue_before_and_after(state.rows(), highlight_idx, width, item_w, theme);
+
     let current_h = if let Some(hi) = highlight_idx {
         let row = &state.rows()[hi];
         current_renderer.measure_height(CurrentSentenceInput {
@@ -287,18 +332,6 @@ fn render_dialogue_history<R: CurrentSentenceRenderer>(
     } else {
         0
     };
-
-    let mut after_lines: Vec<PositionedLine> = Vec::new();
-    if let Some(hi) = highlight_idx {
-        for row in &state.rows()[hi + 1..] {
-            after_lines.push(PositionedLine {
-                text: String::new(),
-                x_offset: 0,
-                style: Style::default(),
-            });
-            after_lines.extend(build_dialogue_row_lines(row, width, item_w, theme));
-        }
-    }
 
     let before_h = before_lines.len();
     let cur_end_h = before_h.saturating_add(current_h);
@@ -317,19 +350,7 @@ fn render_dialogue_history<R: CurrentSentenceRenderer>(
     // 1. Render lines before highlighted entry.
     if scroll_top < before_h {
         let seg_end = visible_end.min(before_h);
-        for (offset, line) in before_lines[scroll_top..seg_end].iter().enumerate() {
-            if !line.text.is_empty() && line.x_offset < width {
-                let y = y_base.saturating_add(offset as u16);
-                let avail_w = width.saturating_sub(line.x_offset);
-                buf.set_stringn(
-                    text_area.x.saturating_add(line.x_offset as u16),
-                    y,
-                    &line.text,
-                    avail_w,
-                    line.style,
-                );
-            }
-        }
+        render_positioned_slice(text_area, y_base, &before_lines[scroll_top..seg_end], buf);
     }
 
     // 2. Render highlighted Them/Unknown/None entry at its chronological position via current_renderer.
@@ -364,21 +385,12 @@ fn render_dialogue_history<R: CurrentSentenceRenderer>(
         let after_start = seg_start.saturating_sub(cur_end_h);
         let after_end = visible_end.saturating_sub(cur_end_h);
         let y_start_offset = seg_start.saturating_sub(scroll_top);
-        for (offset, line) in after_lines[after_start..after_end].iter().enumerate() {
-            if !line.text.is_empty() && line.x_offset < width {
-                let y = y_base
-                    .saturating_add(y_start_offset as u16)
-                    .saturating_add(offset as u16);
-                let avail_w = width.saturating_sub(line.x_offset);
-                buf.set_stringn(
-                    text_area.x.saturating_add(line.x_offset as u16),
-                    y,
-                    &line.text,
-                    avail_w,
-                    line.style,
-                );
-            }
-        }
+        render_positioned_slice(
+            text_area,
+            y_base.saturating_add(y_start_offset as u16),
+            &after_lines[after_start..after_end],
+            buf,
+        );
     }
 
     if !state.is_following() && total_lines > viewport_h {
