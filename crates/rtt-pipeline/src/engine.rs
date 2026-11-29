@@ -1,6 +1,7 @@
 //! Single-threaded pipeline state machine implementing T4.2-T4.6, P1-P11, and R1-R5.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -8,12 +9,13 @@ use rtt_core::{
     BriefOutput, BriefRequest, CancelToken, CaptionEvent, Clock, ComposeId, ComposeRequest,
     ComposeState, Config, ContextPair, EntryState, FixedAvailability, FixedLanguages,
     KeynoteOutput, KeynoteRequest, Lang, LanguageSettings, LanguageView, LlmAvailability, LlmError,
-    LogEntry, NoteId, NoteSink, Phase, ReplyOutput, ReplyRequest, ReplyState, SentenceId,
-    SentenceUpdate, SharedNotesSettings, SharedPriceTable, Speaker, SummaryOutput, SummaryRequest,
-    Timestamp, TranslateOutput, TranslateRequest, UiCommand, UiSink, UiUpdate,
+    LogEntry, NoteId, NoteSink, Phase, ReplyOutput, ReplyRequest, ReplyState, SaveOutcome,
+    SaveRange, SentenceId, SentenceUpdate, SharedNotesSettings, SharedPriceTable, Speaker,
+    SummaryOutput, SummaryRequest, Timestamp, TranslateOutput, TranslateRequest, UiCommand, UiSink,
+    UiUpdate,
 };
 use rtt_session_core::{CaptureSource, MicCaptionsState};
-use rtt_store::{local_date_string, DataStore, UtcOffset};
+use rtt_store::{local_date_string, local_day_bounds, DataStore, UtcOffset};
 
 use crate::notes::{
     BriefDispatchCtx, BriefResultInput, KeynotesResultInput, NoteCallEffect, NotesDispatchCtx,
@@ -24,6 +26,10 @@ use crate::CostMeter;
 
 /// Default number of recent history entries pushed to the UI at startup (T4.6).
 pub const DEFAULT_HISTORY_LOAD_LIMIT: usize = 300;
+
+/// Maximum number of older history entries returned per `UiCommand::LoadOlderHistory` request
+/// (`keep-plan` 3.2).
+pub const MAX_OLDER_HISTORY_LIMIT: usize = 500;
 
 /// Default maximum number of completed sentences retained in `PipelineEngine` memory.
 ///
@@ -226,6 +232,15 @@ pub enum PipelineInput {
         /// Outcome of `Translator::compose`.
         outcome: Result<TranslateOutput, LlmError>,
     },
+    /// Completed older history page loaded off the pipeline thread (`keep-plan` 3.2).
+    OlderHistoryLoaded {
+        /// Loaded older entries ordered oldest first.
+        entries: Vec<LogEntry>,
+        /// True when no older matching entries remain on disk.
+        reached_start: bool,
+    },
+    /// Completed live Markdown save operation finished off the pipeline thread (`keep-plan` 3.2).
+    SaveLiveFinished(SaveOutcome),
     /// Periodic timer tick driving retries, stats snapshots, usage persistence, and budget rechecks.
     Tick,
     /// External one-line notice forwarded to the UI (e.g., hotkey failure or worker panic).
@@ -310,6 +325,26 @@ pub enum PipelineAction {
         request: ComposeRequest,
         /// Cancellation token checked by `Translator::compose`.
         cancel: CancelToken,
+    },
+    /// Launch an off-thread older history read (`keep-plan` 3.2).
+    LoadOlderHistory {
+        /// Data store handle targeting the history directory.
+        store: DataStore,
+        /// Exclusive upper timestamp bound.
+        before: Timestamp,
+        /// Clamped entry limit (`<= MAX_OLDER_HISTORY_LIMIT`).
+        limit: usize,
+    },
+    /// Launch an off-thread live transcript Markdown export (`keep-plan` 3.2).
+    SaveLive {
+        /// Data store handle targeting the history directory and UTC offset.
+        store: DataStore,
+        /// Resolved destination directory for the Markdown file.
+        saved_dir: PathBuf,
+        /// Inclusive lower timestamp bound.
+        from: Timestamp,
+        /// Inclusive upper timestamp bound.
+        to: Timestamp,
     },
     /// Stop the pipeline loop cleanly (triggered by `UiCommand::Quit`).
     Shutdown,
@@ -533,6 +568,10 @@ pub struct PipelineEngine {
     history_write_error_notified: bool,
     usage_write_error_notified: bool,
 
+    saved_dir: Option<PathBuf>,
+    started_at: Option<Timestamp>,
+    last_clear_at: Option<Timestamp>,
+
     notes: NotesManager,
 }
 
@@ -597,6 +636,9 @@ impl PipelineEngine {
             last_usage_save_at: now,
             history_write_error_notified: false,
             usage_write_error_notified: false,
+            saved_dir: None,
+            started_at: None,
+            last_clear_at: None,
             notes,
         }
     }
@@ -605,6 +647,13 @@ impl PipelineEngine {
     #[must_use]
     pub fn with_history_load_limit(mut self, limit: usize) -> Self {
         self.history_load_limit = limit;
+        self
+    }
+
+    /// Overrides the destination directory used when exporting live Markdown (`SaveLive`).
+    #[must_use]
+    pub fn with_saved_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.saved_dir = Some(dir.into());
         self
     }
 
@@ -693,6 +742,7 @@ impl PipelineEngine {
         }
         self.started = true;
         let now = self.clock.now();
+        self.started_at = Some(now);
 
         for notice in std::mem::take(&mut self.startup_notices) {
             self.ui.send(UiUpdate::Notice(notice));
@@ -734,6 +784,19 @@ impl PipelineEngine {
             }
         } else {
             self.ui.send(UiUpdate::HistoryLoaded(Vec::new()));
+        }
+
+        if self.notes.is_enabled() {
+            if let Some(ref store) = self.store {
+                if let Some(prev) = rtt_notes::load_previous_note(
+                    store.data_dir(),
+                    now,
+                    rtt_notes::PREVIOUS_NOTE_MAX_AGE_MS,
+                    self.notes.current_id(),
+                ) {
+                    self.ui.send(UiUpdate::PreviousNote(prev));
+                }
+            }
         }
 
         if !self.sync_llm_availability() {
@@ -806,6 +869,16 @@ impl PipelineEngine {
                 attempt,
                 outcome,
             } => self.on_compose_result(job_id, compose_id, attempt, outcome, &mut actions),
+            PipelineInput::OlderHistoryLoaded {
+                entries,
+                reached_start,
+            } => self.ui.send(UiUpdate::HistoryOlder {
+                entries,
+                reached_start,
+            }),
+            PipelineInput::SaveLiveFinished(outcome) => {
+                self.ui.send(UiUpdate::SaveResult(outcome));
+            }
             PipelineInput::Tick => self.on_tick(&mut actions),
             PipelineInput::Notice(msg) => self.ui.send(UiUpdate::Notice(msg)),
         }
@@ -1295,7 +1368,73 @@ impl PipelineEngine {
             }
             UiCommand::ClearLive { keep_from } => self.on_clear_live(keep_from, actions),
             UiCommand::Compose { id, text } => self.on_compose(id, text, actions),
-            UiCommand::LoadOlderHistory { .. } | UiCommand::SaveLive { .. } => {}
+            UiCommand::LoadOlderHistory { before, limit } => {
+                self.on_load_older_history(before, limit, actions);
+            }
+            UiCommand::SaveLive { range } => self.on_save_live(range, actions),
+        }
+    }
+
+    fn on_load_older_history(
+        &mut self,
+        before: Timestamp,
+        limit: u32,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        if !self.config.history_enabled {
+            self.ui.send(UiUpdate::HistoryOlder {
+                entries: Vec::new(),
+                reached_start: true,
+            });
+            return;
+        }
+        let Some(ref store) = self.store else {
+            self.ui.send(UiUpdate::HistoryOlder {
+                entries: Vec::new(),
+                reached_start: true,
+            });
+            return;
+        };
+
+        let clamped_limit = (limit as usize).min(MAX_OLDER_HISTORY_LIMIT);
+        actions.push(PipelineAction::LoadOlderHistory {
+            store: store.clone(),
+            before,
+            limit: clamped_limit,
+        });
+    }
+
+    fn on_save_live(&mut self, range: SaveRange, actions: &mut Vec<PipelineAction>) {
+        let Some(ref store) = self.store else {
+            self.ui.send(UiUpdate::SaveResult(SaveOutcome::Empty));
+            return;
+        };
+
+        let now = self.clock.now();
+        let (from, to) = self.resolve_save_range(range, now);
+        let saved_dir = self.saved_dir.clone().unwrap_or_else(|| store.saved_dir());
+
+        actions.push(PipelineAction::SaveLive {
+            store: store.clone(),
+            saved_dir,
+            from,
+            to,
+        });
+    }
+
+    fn resolve_save_range(&self, range: SaveRange, now: Timestamp) -> (Timestamp, Timestamp) {
+        match range {
+            SaveRange::LastMinutes(minutes) => {
+                let delta_ms = i64::from(minutes).saturating_mul(60_000);
+                let from = Timestamp::from_millis(now.as_millis().saturating_sub(delta_ms));
+                (from, now)
+            }
+            SaveRange::SinceClear => {
+                let from = self.last_clear_at.or(self.started_at).unwrap_or(now);
+                (from, now)
+            }
+            SaveRange::Today => local_day_bounds(now, self.utc_offset),
+            SaveRange::Between { from, to } => (from, to),
         }
     }
 
@@ -1563,6 +1702,7 @@ impl PipelineEngine {
         // N-E5: End the current note (triggering automatic summary when eligible) and
         // immediately emit an empty NotesView for the new segment.
         let now = self.clock.now();
+        self.last_clear_at = Some(now);
         let llm_available = self.sync_llm_availability();
         let target = self.languages.current().target;
         let next_job_id = &mut self.next_job_id;

@@ -1,6 +1,6 @@
 //! Note data model, Markdown rendering, and chunk splitting (`notes-plan` N-X2, N-X3, N-C13).
 
-use rtt_core::{Keynote, NoteId, NotesExport, Timestamp};
+use rtt_core::{Keynote, NoteId, NotesExport, NotesView, ReviewState, SummaryState, Timestamp};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, UtcOffset};
 
@@ -169,6 +169,71 @@ impl NoteRecord {
             }
             NoteBlock::Summary { .. } => true,
         }
+    }
+}
+
+/// Returns `true` when `record` has at least one key point or a non-empty summary (`keep-plan` 3.2).
+#[must_use]
+pub fn note_record_has_content(record: &NoteRecord) -> bool {
+    record.blocks.iter().any(|block| match block {
+        NoteBlock::Keynotes { items } => !items.is_empty(),
+        NoteBlock::Summary { markdown, .. } => !markdown.trim().is_empty(),
+    })
+}
+
+/// Returns the most recent timestamp recorded inside `record` (maximum of `started_at`,
+/// keynote timestamps, and summary timestamps).
+#[must_use]
+pub fn note_record_last_activity_at(record: &NoteRecord) -> Timestamp {
+    let mut last = record.started_at;
+    for block in &record.blocks {
+        match block {
+            NoteBlock::Keynotes { items } => {
+                for item in items {
+                    if item.at > last {
+                        last = item.at;
+                    }
+                }
+            }
+            NoteBlock::Summary { at, .. } => {
+                if *at > last {
+                    last = *at;
+                }
+            }
+        }
+    }
+    last
+}
+
+/// Converts a persisted [`NoteRecord`] into a read-only [`NotesView`] for display
+/// (`keep-plan` 3.2 `PreviousNote`).
+#[must_use]
+pub fn note_record_to_view(record: &NoteRecord) -> NotesView {
+    let mut keynotes = Vec::new();
+    let mut summary = SummaryState::Idle;
+
+    for block in &record.blocks {
+        match block {
+            NoteBlock::Keynotes { items } => keynotes.extend(items.iter().cloned()),
+            NoteBlock::Summary { at, markdown } => {
+                if !markdown.trim().is_empty() {
+                    summary = SummaryState::Done {
+                        at: *at,
+                        markdown: markdown.clone(),
+                    };
+                }
+            }
+        }
+    }
+
+    NotesView {
+        id: Some(record.id.clone()),
+        title: record.title.clone(),
+        lines: 0,
+        keynotes,
+        updating: false,
+        summary,
+        review: ReviewState::Idle,
     }
 }
 

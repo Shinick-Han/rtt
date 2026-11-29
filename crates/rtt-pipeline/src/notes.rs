@@ -568,6 +568,14 @@ impl NotesManager {
         self.settings = settings;
     }
 
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.settings.snapshot().enabled
+    }
+
+    pub(crate) fn current_id(&self) -> Option<&NoteId> {
+        self.current.as_ref().map(|note| &note.id)
+    }
+
     /// Records a closed caption sentence for the active note (N-E2).
     pub(crate) fn record_closed_sentence(
         &mut self,

@@ -7,20 +7,26 @@
 
 pub mod config;
 pub mod history;
+pub mod saved;
 pub mod usage;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use rtt_core::{Lang, SentenceId, Speaker, Timestamp};
+use rtt_core::{Lang, LogEntry, SaveOutcome, SentenceId, Speaker, Timestamp};
 use thiserror::Error;
 use time::format_description::well_known::Rfc3339;
-use time::{Date, OffsetDateTime};
+use time::{Date, OffsetDateTime, Time};
 
 pub use config::{load_config, parse_config_str, update_config_keys, ConfigLoadResult};
 pub use history::{
-    append_history, load_recent_history, prune_history, HistoryLoadResult, HistoryRecord,
-    HISTORY_ID_BASE,
+    append_history, load_history_in_range, load_older_history, load_recent_history, prune_history,
+    HistoryLoadResult, HistoryRecord, OlderHistoryLoadResult, HISTORY_ID_BASE,
+    HISTORY_OLDER_ID_BASE,
+};
+pub use saved::{
+    default_saved_dir, live_save_file_stem, render_live_markdown, resolve_default_saved_dir,
+    save_live_entries, write_live_markdown, SavedLiveFile,
 };
 pub use time::UtcOffset;
 pub use usage::{load_usage, round_usd_6, save_day_cost, save_usage_map, UsageLoadResult};
@@ -68,6 +74,20 @@ pub fn timestamp_to_offset_datetime(at: Timestamp, offset: UtcOffset) -> OffsetD
 pub fn local_date_string(at: Timestamp, offset: UtcOffset) -> String {
     let dt = timestamp_to_offset_datetime(at, offset);
     format_date(dt.date())
+}
+
+/// Returns inclusive `(start_of_day, end_of_day)` UTC [`Timestamp`] bounds covering the
+/// entire local calendar date of `now` in `offset` (`00:00:00.000` through `23:59:59.999`).
+#[must_use]
+pub fn local_day_bounds(now: Timestamp, offset: UtcOffset) -> (Timestamp, Timestamp) {
+    let dt = timestamp_to_offset_datetime(now, offset);
+    let midnight = dt.replace_time(Time::MIDNIGHT);
+    let from_ms = i64::try_from(midnight.unix_timestamp_nanos() / 1_000_000).unwrap_or(0);
+    let to_ms = from_ms.saturating_add(86_400_000 - 1);
+    (
+        Timestamp::from_millis(from_ms),
+        Timestamp::from_millis(to_ms),
+    )
 }
 
 /// Formats a [`time::Date`] as `YYYY-MM-DD`.
@@ -133,6 +153,7 @@ pub struct DataStore {
     data_dir: PathBuf,
     utc_offset: UtcOffset,
     session_id: String,
+    saved_dir: Option<PathBuf>,
 }
 
 impl DataStore {
@@ -153,7 +174,24 @@ impl DataStore {
             data_dir: data_dir.into(),
             utc_offset,
             session_id: session_id.into(),
+            saved_dir: None,
         }
+    }
+
+    /// Overrides the destination directory used by live Markdown export (`SaveLive`).
+    #[must_use]
+    pub fn with_saved_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.saved_dir = Some(dir.into());
+        self
+    }
+
+    /// Returns the configured destination directory for saved live Markdown files,
+    /// falling back to `<Documents>\RTT\Saved` (or `<data_dir>\Saved`).
+    #[must_use]
+    pub fn saved_dir(&self) -> PathBuf {
+        self.saved_dir
+            .clone()
+            .unwrap_or_else(|| resolve_default_saved_dir(&self.data_dir))
     }
 
     /// Returns the configured data directory path.
@@ -280,6 +318,47 @@ impl DataStore {
     #[must_use]
     pub fn load_recent_history(&self, limit: usize) -> HistoryLoadResult {
         load_recent_history(&self.data_dir, limit)
+    }
+
+    /// Loads up to `limit` newest deduplicated history entries with `at < before`, ordered oldest first.
+    #[must_use]
+    pub fn load_older_history(&self, before: Timestamp, limit: usize) -> OlderHistoryLoadResult {
+        load_older_history(&self.data_dir, before, limit)
+    }
+
+    /// Loads all deduplicated history entries in `[from, to]` inclusive, ordered oldest first.
+    pub fn load_history_in_range(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<Vec<LogEntry>, StoreError> {
+        load_history_in_range(&self.data_dir, from, to)
+    }
+
+    /// Loads history entries in `[from, to]` inclusive and writes them to `saved_dir` as Markdown.
+    #[must_use]
+    pub fn save_live_range_to(
+        &self,
+        saved_dir: &Path,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> SaveOutcome {
+        let entries = match self.load_history_in_range(from, to) {
+            Ok(entries) => entries,
+            Err(err) => {
+                return SaveOutcome::Failed {
+                    message: err.to_string(),
+                };
+            }
+        };
+        save_live_entries(saved_dir, &entries, self.utc_offset)
+    }
+
+    /// Loads history entries in `[from, to]` inclusive and writes them to [`Self::saved_dir`] as Markdown.
+    #[must_use]
+    pub fn save_live_range(&self, from: Timestamp, to: Timestamp) -> SaveOutcome {
+        let dir = self.saved_dir();
+        self.save_live_range_to(&dir, from, to)
     }
 
     /// Deletes daily history files older than `retention_days` relative to `now`.

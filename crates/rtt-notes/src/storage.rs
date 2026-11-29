@@ -6,16 +6,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use rtt_core::NoteId;
+use rtt_core::{NoteId, NotesView, Timestamp};
 use thiserror::Error;
 use time::UtcOffset;
 
-use crate::format::{render_local_markdown, NoteRecord};
+use crate::format::{
+    note_record_has_content, note_record_last_activity_at, note_record_to_view,
+    render_local_markdown, NoteRecord,
+};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum file age eligible for startup export retry (N-X4: 7 days).
 pub const STARTUP_RETRY_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Maximum age in milliseconds for displaying a previous note at startup (`keep-plan` 3.2: 7 days).
+pub const PREVIOUS_NOTE_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 
 /// Errors returned by local note storage operations.
 #[derive(Debug, Error)]
@@ -190,4 +196,75 @@ pub fn scan_recent_note_json_files(
 
     paths.sort();
     paths
+}
+
+/// Finds the most recent persisted note in `<data_dir>/notes/*.json` that:
+/// - is not `exclude_id`,
+/// - has at least one key point or non-empty summary, and
+/// - had its last recorded activity within `max_age_ms` of `now`.
+///
+/// Read-only: never modifies or creates any file on disk (`keep-plan` 3.2).
+#[must_use]
+pub fn load_previous_note(
+    data_dir: &Path,
+    now: Timestamp,
+    max_age_ms: i64,
+    exclude_id: Option<&NoteId>,
+) -> Option<NotesView> {
+    if max_age_ms < 0 {
+        return None;
+    }
+    let max_age_u64 = max_age_ms as u64;
+    let dir = notes_dir(data_dir);
+    let entries = fs::read_dir(&dir).ok()?;
+
+    let mut best: Option<(Timestamp, Timestamp, NoteRecord)> = None;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_json = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        let is_reviews_index = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(crate::review::REVIEWS_FILE_NAME));
+        if !is_json || is_reviews_index || !path.is_file() {
+            continue;
+        }
+
+        let record = match load_note_from_path(&path) {
+            Ok(r) => r,
+            Err(err) => {
+                log::warn!("skipping unreadable note file {}: {err}", path.display());
+                continue;
+            }
+        };
+
+        if exclude_id.is_some_and(|id| id == &record.id) {
+            continue;
+        }
+        if !note_record_has_content(&record) {
+            continue;
+        }
+
+        let last_at = note_record_last_activity_at(&record);
+        if now.saturating_elapsed_ms(last_at) > max_age_u64 {
+            continue;
+        }
+
+        let is_newer = match &best {
+            None => true,
+            Some((best_last, best_started, best_rec)) => {
+                (last_at, record.started_at, record.id.0.as_str())
+                    > (*best_last, *best_started, best_rec.id.0.as_str())
+            }
+        };
+        if is_newer {
+            best = Some((last_at, record.started_at, record));
+        }
+    }
+
+    best.map(|(_, _, record)| note_record_to_view(&record))
 }

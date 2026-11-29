@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use rtt_core::{ComposeId, ComposeState, LogEntry, UiSink, UiUpdate};
+use rtt_core::{ComposeId, ComposeState, LogEntry, NotesView, SaveOutcome, UiSink, UiUpdate};
 
 /// [`UiSink`] implementation that records every [`UiUpdate`] in arrival order.
 ///
@@ -76,6 +76,45 @@ impl RecordingUiSink {
             .into_iter()
             .filter_map(|u| match u {
                 UiUpdate::Compose { id, state } => Some((id, state)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns all `(entries, reached_start)` updates recorded via [`UiUpdate::HistoryOlder`].
+    #[must_use]
+    pub fn history_older_updates(&self) -> Vec<(Vec<LogEntry>, bool)> {
+        self.updates()
+            .into_iter()
+            .filter_map(|u| match u {
+                UiUpdate::HistoryOlder {
+                    entries,
+                    reached_start,
+                } => Some((entries, reached_start)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns all [`NotesView`] snapshots recorded via [`UiUpdate::PreviousNote`].
+    #[must_use]
+    pub fn previous_notes(&self) -> Vec<NotesView> {
+        self.updates()
+            .into_iter()
+            .filter_map(|u| match u {
+                UiUpdate::PreviousNote(view) => Some(view),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns all [`SaveOutcome`] updates recorded via [`UiUpdate::SaveResult`].
+    #[must_use]
+    pub fn save_results(&self) -> Vec<SaveOutcome> {
+        self.updates()
+            .into_iter()
+            .filter_map(|u| match u {
+                UiUpdate::SaveResult(outcome) => Some(outcome),
                 _ => None,
             })
             .collect()
