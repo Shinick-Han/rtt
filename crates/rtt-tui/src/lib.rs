@@ -26,6 +26,7 @@ pub mod terminal;
 #[doc(hidden)]
 pub mod test_support;
 pub mod theme;
+pub mod timeline;
 pub mod wrap;
 
 pub use chrome::{
@@ -116,6 +117,9 @@ pub use terminal::{
 pub use theme::{
     detect_terminal_theme, is_no_color_env_set, parse_theme_from_args, resolve_theme,
     resolve_theme_with, Theme, ThemeChoice, ThemeResolution, AUTO_DETECT_TIMEOUT,
+};
+pub use timeline::{
+    format_timeline_range, format_timeline_start, TimelineScale, TimelineSegment, GAP_THRESHOLD_MS,
 };
 pub use wrap::{
     dialogue_item_width, display_width, middle_truncate_path, right_align_offset,

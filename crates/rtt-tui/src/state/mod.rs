@@ -659,7 +659,7 @@ impl TuiState {
     }
 
     /// Evaluates whether the active modal (if any) permits a mouse interaction on `target` (M-8).
-    fn modal_allows_target(&self, target: HitTarget) -> bool {
+    pub(crate) fn modal_allows_target(&self, target: HitTarget) -> bool {
         if matches!(target, HitTarget::Key(_) | HitTarget::KeyWith(_, _)) {
             return true;
         }
@@ -700,6 +700,9 @@ impl TuiState {
     pub fn handle_mouse(&mut self, ev: MouseEvent, now: Instant) -> (bool, TuiAction) {
         if !self.mouse_enabled {
             return (false, TuiAction::None);
+        }
+        if let Some(res) = self.try_handle_timeline_mouse(ev) {
+            return res;
         }
         let Some(input) = self.mouse_tracker.classify(ev, &self.hit_map, now) else {
             if self.range_summary_ui.open {
@@ -824,7 +827,7 @@ impl TuiState {
                 self.mouse_settings(input, now)
             }
             HitTarget::Scrollbar(ScrollTarget::RangeSummary) => self.mouse_range_summary(input),
-            HitTarget::Timeline => (false, TuiAction::None),
+            HitTarget::Timeline => self.mouse_live(input, now),
         };
         (changed || cleared_selection, action)
     }
@@ -1632,6 +1635,14 @@ impl TuiState {
             && self.live.selection.selection.is_some()
         {
             self.clear_selection();
+            return Some((true, TuiAction::None));
+        }
+
+        // Esc clears a selected range on the bottom Live timeline bar (`timeline-plan` T-6).
+        if key.code == KeyCode::Esc
+            && matches!(primary, KeyContext::LiveIdle | KeyContext::LiveRecordOnly)
+            && self.clear_timeline_range()
+        {
             return Some((true, TuiAction::None));
         }
 

@@ -10,6 +10,7 @@ pub(crate) mod save;
 pub(crate) mod say;
 #[cfg(test)]
 mod tests;
+pub(crate) mod timeline_bar;
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -31,6 +32,7 @@ use crate::hit::{HitTarget, MouseInput, ScrollTarget};
 use crate::layout::{LiveLayoutFlags, PaneSizes, Splitter};
 use crate::screens::live::save::{format_save_outcome, SavePanelState};
 use crate::screens::live::say::{SayEntry, SayState};
+use crate::screens::live::timeline_bar::{TimelineBarLayout, TimelineCache, TimelineDragState};
 use crate::selection::{LiveSelectionState, PaneViewport, SelectablePane};
 use crate::state::{
     AlertLine, LangPanelState, LiveFocus, TuiAction, TuiState, SPINNER_TICK_INTERVAL,
@@ -176,6 +178,9 @@ pub(crate) struct LiveScreen {
     pub(crate) say: SayState,
     pub(crate) selection: LiveSelectionState,
     pub(crate) timeline_range: Option<(Timestamp, Timestamp)>,
+    pub(crate) timeline_cache: TimelineCache,
+    pub(crate) timeline_bar_layout: Option<TimelineBarLayout>,
+    pub(crate) timeline_drag: Option<TimelineDragState>,
 }
 
 impl Default for LiveScreen {
@@ -253,6 +258,9 @@ impl LiveScreen {
             say: SayState::new(),
             selection: LiveSelectionState::default(),
             timeline_range: None,
+            timeline_cache: TimelineCache::default(),
+            timeline_bar_layout: None,
+            timeline_drag: None,
         }
     }
 
@@ -1044,6 +1052,8 @@ impl TuiState {
         self.live
             .selection
             .clear_if_pane(SelectablePane::Translation);
+        self.live.timeline_range = None;
+        self.live.timeline_drag = None;
         if self.live.live_floor > SentenceId(0) {
             self.retain_rows_from_floor();
         }
@@ -1303,6 +1313,15 @@ impl TuiState {
         self.live.sb_keynotes = None;
         self.live.sb_summary = None;
         self.live.sb_say = None;
+        self.live.timeline_bar_layout = None;
+    }
+
+    /// Clears any selected time range on the bottom Live timeline bar (`timeline-plan` T-6).
+    /// Returns `true` if a range was cleared.
+    pub fn clear_timeline_range(&mut self) -> bool {
+        let had_range = self.live.timeline_range.take().is_some();
+        let had_drag = self.live.timeline_drag.take().is_some();
+        had_range || had_drag
     }
 
     /// Updates scroll geometry metrics computed by the renderer for the Live screen and returns
@@ -1430,6 +1449,8 @@ impl TuiState {
         self.live
             .selection
             .clear_if_pane(SelectablePane::Translation);
+        self.live.timeline_range = None;
+        self.live.timeline_drag = None;
 
         self.live.live_floor
     }

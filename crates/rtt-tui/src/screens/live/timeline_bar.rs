@@ -1,0 +1,407 @@
+//! Bottom Live timeline bar caching and rendering (`timeline-plan` section 3, T-1..T-6).
+
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::KeyCode;
+use ratatui::layout::Rect;
+use rtt_core::Timestamp;
+use time::UtcOffset;
+
+use crate::hit::HitTarget;
+use crate::key_config::RebindableAction;
+use crate::keymap::{BindingId, KeyContext};
+use crate::screens::live::keys::LiveBinding;
+use crate::screens::live::RowMeta;
+use crate::state::TuiState;
+use crate::timeline::{format_timeline_range, format_timeline_start, TimelineScale};
+use crate::wrap::display_width;
+
+const MIN_TRACK_FOR_FULL_HINT: usize = 8;
+const MIN_TRACK_FOR_COMPACT_HINT: usize = 4;
+
+/// Active left-button press/drag state on the bottom timeline bar (T-5, T-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TimelineDragState {
+    /// Column where the left button was pressed.
+    pub(crate) anchor_x: u16,
+    /// Most recent pointer column during the drag.
+    pub(crate) current_x: u16,
+    /// `true` once the pointer moved horizontally away from `anchor_x`.
+    pub(crate) moved: bool,
+}
+
+/// Geometry of the most recently rendered timeline bar used for click/drag hit mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TimelineBarLayout {
+    pub(crate) bar: Rect,
+    pub(crate) track_x: u16,
+    pub(crate) track_w: u16,
+    pub(crate) now_x: u16,
+}
+
+impl TimelineBarLayout {
+    /// Converts a screen column `x` into a clamped zero-based track cell index (`0..track_w`).
+    #[must_use]
+    pub(crate) fn screen_x_to_col(self, x: u16) -> usize {
+        if self.track_w == 0 {
+            return 0;
+        }
+        usize::from(x.saturating_sub(self.track_x)).min(usize::from(self.track_w - 1))
+    }
+}
+
+/// Frame-reused cache for [`TimelineScale`] and its left-end start label so steady-state frames
+/// perform zero heap allocations (`timeline-plan` section 5).
+#[derive(Debug, Default)]
+pub(crate) struct TimelineCache {
+    rows_version: u64,
+    track_w: usize,
+    offset_secs: i32,
+    valid: bool,
+    timestamps: Vec<Timestamp>,
+    scale: Option<TimelineScale>,
+    start_label: String,
+    start_label_w: usize,
+    hint_key: Option<(Timestamp, Timestamp, Timestamp, i32)>,
+    hint_range_text: String,
+}
+
+impl TimelineCache {
+    pub(crate) fn ensure_start_label(
+        &mut self,
+        rows_version: u64,
+        row_meta: &[RowMeta],
+        offset: UtcOffset,
+    ) -> (&str, usize) {
+        let offset_secs = offset.whole_seconds();
+        if !self.valid || self.rows_version != rows_version || self.offset_secs != offset_secs {
+            if let (Some(first), Some(last)) = (row_meta.first(), row_meta.last()) {
+                self.start_label = format_timeline_start(first.at, last.at, offset);
+                self.start_label_w = display_width(&self.start_label);
+            } else {
+                self.start_label.clear();
+                self.start_label_w = 0;
+            }
+            self.rows_version = rows_version;
+            self.offset_secs = offset_secs;
+            self.valid = false;
+        }
+        (&self.start_label, self.start_label_w)
+    }
+
+    pub(crate) fn ensure_scale(
+        &mut self,
+        rows_version: u64,
+        track_w: usize,
+        row_meta: &[RowMeta],
+        offset: UtcOffset,
+    ) -> Option<&TimelineScale> {
+        let offset_secs = offset.whole_seconds();
+        if !self.valid
+            || self.rows_version != rows_version
+            || self.track_w != track_w
+            || self.offset_secs != offset_secs
+        {
+            self.timestamps.clear();
+            self.timestamps.extend(row_meta.iter().map(|m| m.at));
+            self.scale = TimelineScale::build(&self.timestamps, track_w);
+            if let (Some(first), Some(last)) = (row_meta.first(), row_meta.last()) {
+                self.start_label = format_timeline_start(first.at, last.at, offset);
+                self.start_label_w = display_width(&self.start_label);
+            } else {
+                self.start_label.clear();
+                self.start_label_w = 0;
+            }
+            self.rows_version = rows_version;
+            self.track_w = track_w;
+            self.offset_secs = offset_secs;
+            self.valid = true;
+        }
+        self.scale.as_ref()
+    }
+
+    pub(crate) fn range_label(
+        &mut self,
+        from: Timestamp,
+        to: Timestamp,
+        latest: Timestamp,
+        offset: UtcOffset,
+    ) -> &str {
+        let key = (from, to, latest, offset.whole_seconds());
+        if self.hint_key != Some(key) {
+            self.hint_range_text = format_timeline_range(from, to, latest, offset);
+            self.hint_key = Some(key);
+        }
+        &self.hint_range_text
+    }
+
+    pub(crate) fn scale(&self) -> Option<&TimelineScale> {
+        self.scale.as_ref()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RightHintMode {
+    None,
+    Compact,
+    Full,
+}
+
+/// Renders the 1-row bottom Live timeline bar into `buf` and registers [`HitTarget::Timeline`]
+/// (`timeline-plan` T-1..T-6).
+pub(crate) fn render_timeline_bar(bar: Rect, state: &mut TuiState, buf: &mut Buffer) {
+    if bar.width == 0 || bar.height == 0 {
+        state.live.timeline_bar_layout = None;
+        return;
+    }
+
+    state.hit_map_mut().push(bar, HitTarget::Timeline);
+
+    let theme = state.theme();
+    let muted = theme.muted();
+    let inner_x = bar.x.saturating_add(1);
+    let inner_w = usize::from(bar.width.saturating_sub(2));
+    if inner_w == 0 || state.live.row_meta.is_empty() {
+        state.live.timeline_bar_layout = None;
+        for dx in 0..inner_w {
+            buf.set_stringn(inner_x.saturating_add(dx as u16), bar.y, "─", 1, muted);
+        }
+        return;
+    }
+
+    let rows_version = state.live.rows_version;
+    let offset = state.local_offset();
+    let last_ts = state.live.row_meta[state.live.row_meta.len() - 1].at;
+    let (_, start_w) =
+        state
+            .live
+            .timeline_cache
+            .ensure_start_label(rows_version, &state.live.row_meta, offset);
+
+    let key_label = state
+        .keymap()
+        .active_key_label(RebindableAction::RangeSummary);
+    let key_w = display_width(key_label);
+    let dragging_active = state.live.timeline_drag.is_some_and(|d| d.moved);
+    let finalized_range = if dragging_active {
+        None
+    } else {
+        state.live.timeline_range
+    };
+
+    // Determine right-hand hint mode (`Full`, `Compact`, or `None`) and track width.
+    let left_prefix_w = start_w.saturating_add(1); // "<label> "
+    let now_w = 3usize; // "now"
+    let plain_right_w = 1 + now_w; // " now"
+
+    let (hint_mode, right_w) = if let Some((from, to)) = finalized_range {
+        let range_text_w = display_width(
+            state
+                .live
+                .timeline_cache
+                .range_label(from, to, last_ts, offset),
+        );
+        // " <key> Summarize <range> · Esc  now"
+        let full_w = 1
+            + key_w
+            + display_width(" Summarize ")
+            + range_text_w
+            + display_width(" · Esc  ")
+            + now_w;
+        // " <key> Summarize  now"
+        let compact_w = 1 + key_w + display_width(" Summarize  ") + now_w;
+        if inner_w >= left_prefix_w + MIN_TRACK_FOR_FULL_HINT + full_w {
+            (RightHintMode::Full, full_w)
+        } else if inner_w >= left_prefix_w + MIN_TRACK_FOR_COMPACT_HINT + compact_w {
+            (RightHintMode::Compact, compact_w)
+        } else {
+            (RightHintMode::None, plain_right_w)
+        }
+    } else {
+        (RightHintMode::None, plain_right_w)
+    };
+
+    if inner_w <= left_prefix_w + right_w {
+        state.live.timeline_bar_layout = None;
+        for dx in 0..inner_w {
+            buf.set_stringn(inner_x.saturating_add(dx as u16), bar.y, "─", 1, muted);
+        }
+        return;
+    }
+
+    let track_w = inner_w - left_prefix_w - right_w;
+    let track_x = inner_x.saturating_add(left_prefix_w as u16);
+    let right_x = track_x.saturating_add(track_w as u16);
+    let now_x = inner_x.saturating_add((inner_w - now_w) as u16);
+
+    let bar_layout = TimelineBarLayout {
+        bar,
+        track_x,
+        track_w: track_w as u16,
+        now_x,
+    };
+    state.live.timeline_bar_layout = Some(bar_layout);
+
+    // Build/reuse cached scale for this exact track width.
+    let vis_times = visible_translation_time_range(state);
+    let drag_state = state.live.timeline_drag;
+    let scale = match state.live.timeline_cache.ensure_scale(
+        rows_version,
+        track_w,
+        &state.live.row_meta,
+        offset,
+    ) {
+        Some(s) => s,
+        None => return,
+    };
+
+    let vis_cols = vis_times.map(|(v0, v1)| (scale.time_to_cell(v0), scale.time_to_cell(v1)));
+    let sel_cols = if let Some(drag) = drag_state.filter(|d| d.moved) {
+        let a = bar_layout.screen_x_to_col(drag.anchor_x);
+        let b = bar_layout.screen_x_to_col(drag.current_x);
+        Some((a.min(b), a.max(b)))
+    } else if let Some((r0, r1)) = finalized_range {
+        let a = scale.time_to_cell(r0);
+        let b = scale.time_to_cell(r1);
+        Some((a.min(b), a.max(b)))
+    } else {
+        None
+    };
+
+    // 1. Left start label (`09:12` or `Nov 28`).
+    let start_label = state.live.timeline_cache.start_label.as_str();
+    buf.set_stringn(inner_x, bar.y, start_label, start_w, muted);
+
+    // 2. Track cells (`─`, `━`, `┊`) + optional selection highlight.
+    let rule = theme.rule();
+    let selected_style = theme.selected();
+    if let Some(scale) = state.live.timeline_cache.scale() {
+        for col in 0..track_w {
+            let x = track_x.saturating_add(col as u16);
+            let (glyph, base_style) = if scale.is_gap_col(col) {
+                ("┊", muted)
+            } else if vis_cols.is_some_and(|(v0, v1)| col >= v0 && col <= v1) {
+                ("━", rule)
+            } else {
+                ("─", muted)
+            };
+            buf.set_stringn(x, bar.y, glyph, 1, base_style);
+            if sel_cols.is_some_and(|(s0, s1)| col >= s0 && col <= s1) {
+                if let Some(cell) = buf.cell_mut((x, bar.y)) {
+                    cell.set_style(selected_style);
+                }
+            }
+        }
+    }
+
+    // 3. Right inline hint (if a range is finalized) + `now`.
+    render_timeline_right_side(bar_layout, right_x, hint_mode, key_label, state, buf);
+}
+
+fn render_timeline_right_side(
+    layout: TimelineBarLayout,
+    right_x: u16,
+    hint_mode: RightHintMode,
+    key_label: &str,
+    state: &mut TuiState,
+    buf: &mut Buffer,
+) {
+    let y = layout.bar.y;
+    let now_x = layout.now_x;
+    let key_w = display_width(key_label);
+    let theme = state.theme();
+    let body = theme.body();
+    let muted = theme.muted();
+
+    match hint_mode {
+        RightHintMode::None => {
+            buf.set_stringn(now_x, y, "now", 3, muted);
+        }
+        RightHintMode::Compact => {
+            let mut x = right_x.saturating_add(1);
+            let sum_start = x;
+            buf.set_stringn(x, y, key_label, key_w, body);
+            x = x.saturating_add(key_w as u16);
+            let lbl = " Summarize";
+            let lbl_w = display_width(lbl);
+            buf.set_stringn(x, y, lbl, lbl_w, muted);
+            x = x.saturating_add(lbl_w as u16);
+            if let Some(hit) = state.keymap().click_target(
+                KeyContext::LiveIdle,
+                BindingId::Live(LiveBinding::RangeSummary),
+            ) {
+                state
+                    .hit_map_mut()
+                    .push(Rect::new(sum_start, y, x.saturating_sub(sum_start), 1), hit);
+            }
+            buf.set_stringn(now_x, y, "now", 3, muted);
+        }
+        RightHintMode::Full => {
+            let mut x = right_x.saturating_add(1);
+            let sum_start = x;
+            buf.set_stringn(x, y, key_label, key_w, body);
+            x = x.saturating_add(key_w as u16);
+            let lbl = " Summarize ";
+            let lbl_w = display_width(lbl);
+            buf.set_stringn(x, y, lbl, lbl_w, muted);
+            x = x.saturating_add(lbl_w as u16);
+            let range_text = state.live.timeline_cache.hint_range_text.as_str();
+            let range_w = display_width(range_text);
+            buf.set_stringn(x, y, range_text, range_w, muted);
+            x = x.saturating_add(range_w as u16);
+            if let Some(hit) = state.keymap().click_target(
+                KeyContext::LiveIdle,
+                BindingId::Live(LiveBinding::RangeSummary),
+            ) {
+                state
+                    .hit_map_mut()
+                    .push(Rect::new(sum_start, y, x.saturating_sub(sum_start), 1), hit);
+            }
+            let sep = " · ";
+            let sep_w = display_width(sep);
+            buf.set_stringn(x, y, sep, sep_w, muted);
+            x = x.saturating_add(sep_w as u16);
+            buf.set_stringn(x, y, "Esc", 3, body);
+            state
+                .hit_map_mut()
+                .push(Rect::new(x, y, 3, 1), HitTarget::Key(KeyCode::Esc));
+            buf.set_stringn(now_x, y, "now", 3, muted);
+        }
+    }
+}
+
+fn visible_translation_time_range(state: &TuiState) -> Option<(Timestamp, Timestamp)> {
+    let meta = &state.live.row_meta;
+    let starts = &state.live.row_line_starts;
+    if meta.is_empty() || starts.is_empty() {
+        return None;
+    }
+    let total = state.live.last_total_lines;
+    let vp_h = state.live.last_viewport_height;
+    if total == 0 || vp_h == 0 {
+        return None;
+    }
+    let max_scroll = total.saturating_sub(vp_h);
+    let scroll_top = if state.live.follow {
+        max_scroll
+    } else {
+        state.live.scroll_top.min(max_scroll)
+    };
+    let visible_end = scroll_top.saturating_add(vp_h).min(total);
+    if visible_end <= scroll_top {
+        return None;
+    }
+
+    let usable_len = starts.len().min(meta.len());
+    let first_idx = starts[..usable_len]
+        .partition_point(|&s| s <= scroll_top)
+        .saturating_sub(1)
+        .min(usable_len - 1);
+    let last_idx = starts[..usable_len]
+        .partition_point(|&s| s < visible_end)
+        .saturating_sub(1)
+        .min(usable_len - 1);
+
+    let a = meta[first_idx].at;
+    let b = meta[last_idx].at;
+    Some(if a <= b { (a, b) } else { (b, a) })
+}

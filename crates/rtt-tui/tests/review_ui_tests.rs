@@ -63,7 +63,7 @@ fn render_tui_text(state: &mut TuiState, width: u16, height: u16) -> String {
 fn inner_collapsed_text(screen: &str) -> String {
     screen
         .lines()
-        .map(|l| l.trim_matches(|c: char| c == '│' || c.is_whitespace()))
+        .map(|l| l.trim_matches(|c: char| c == '│' || c == '─' || c.is_whitespace()))
         .collect::<Vec<_>>()
         .join(" ")
         .split_whitespace()

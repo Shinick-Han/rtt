@@ -16,7 +16,6 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│                                                                              │
 │─ Notes ──────────────────────────────────────────────────────────────────────│
 │ RTT 2026-11-27 14:30 · 18 lines      │ Summary · 14:42 ───────────────────── │
 │             Saved to Obsidian · Work │                                       │
@@ -29,6 +28,7 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │                                                                              │
 │                                                                              │
 │ i  Type what you want to say in Korean, Enter to translate                   │
+│ ──────────────────────────────────────────────────────────────────────────── │
 ╰── Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear ─╯
                            Translate English→Korean · 2 in review · Today $0.00
 ```
@@ -45,11 +45,11 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │                                                  │
 │                                                  │
 │                                                  │
-│                                                  │
 │─ Say · Korean → English ─────────────────────────│
 │                                                  │
 │                                                  │
 │ i  Type what you want to say in Korean, Enter to │
+│ ──────────────────────────────────────────────── │
 ╰ Enter Reply · F2 Record · F9 Mic · Tab Next tab ─╯
               Translate · 2 in review · Today $0.00
 ```
@@ -60,7 +60,6 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 
 ```text
 ╭ Live · Sessions ────────────────────────────────────────────────── Settings ─╮
-│                                                                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │
@@ -81,6 +80,7 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │                                                                              │
 │                                                                              │
 │ i  Type what you want to say in Korean, Enter to translate                   │
+│ ──────────────────────────────────────────────────────────────────────────── │
 ╰── Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear ─╯
                                          Translate English→Korean · Today $0.00
 ```
@@ -97,11 +97,11 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │                                                  │
 │                                                  │
 │                                                  │
-│                                                  │
 │─ Say · Korean → English ─────────────────────────│
 │                                                  │
 │                                                  │
 │ i  Type what you want to say in Korean, Enter to │
+│ ──────────────────────────────────────────────── │
 ╰ Enter Reply · F2 Record · F9 Mic · Tab Next tab ─╯
              Translate English→Korean · Today $0.00
 ```
@@ -120,19 +120,19 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │ │   Translation model   gpt-5.4-mini                                       │ │
 │ │   Reply model         gpt-5.4-mini                                       │ │
 │ │                                                                          │ │
-│ │ Language                                                                 │ │
-│─│   Caption language    English (US)                                       │─│
+│─│ Language                                                                 │─│
+│ │   Caption language    English (US)                                       │ │
 │ │   Translate to        Korean                                             │ │
 │ │                                                                          │ │
 │ │ Notes                                                                    │ │
 │ │   Live notes          On                                                 │ │
-│ │   Notes model         Same as translation                                │ │
-│─│   Export to           Obsidian · Work                                    │─│
+│─│   Notes model         Same as translation                                │─│
+│ │   Export to           Obsidian · Work                                    │ │
 │ │   Review              On · RTT/Review                                    │ │
 │ │                                                                          │ │
 │ │ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe                          │ │
 │ ╰──────────────────── ↑↓ Move · Enter Change · Del Delete key · Esc Close ─╯ │
-│ i  Type what you want to say in Korean, Enter to translate                   │
+│ ──────────────────────────────────────────────────────────────────────────── │
 ╰── Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear ─╯
                                          Translate English→Korean · Today $0.00
 ```
@@ -149,8 +149,8 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │ │                                              │ │
 │ │ Notes                                       ││ │
 │ │   Live notes          On                    ││ │
-│ │   Notes model         Same as translation   ││ │
-│─│   Export to           Obsidian · Work       ││─│
+│─│   Notes model         Same as translation   ││─│
+│ │   Export to           Obsidian · Work       ││ │
 │ │   Review              On · RTT/Review       ││ │
 │ │ rtt <version> · C:\Users\demo…ls\rtt\rtt.exe │ │
 │ ╰───────── ↑↓ Move · Enter Change · Esc Close ─╯ │
@@ -172,19 +172,19 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │ │   Translation model   gpt-5.4-mini                                       │ │
 │ │   Reply model         gpt-5.4-mini                                       │ │
 │ │                                                                          │ │
-│ │ Language                                                                 │ │
-│─│   Caption language    English (US)                                       │─│
+│─│ Language                                                                 │─│
+│ │   Caption language    English (US)                                       │ │
 │ │   Translate to        Korean                                             │ │
 │ │                                                                          │ │
 │ │ Notes                 ╭──────────────╮                                   │ │
 │ │   Live notes          │ Check now    │                                   │ │
-│ │   Notes model         │ Off          │ion                                │ │
-│─│   Export to           ╰──────────────╯                                   │─│
+│─│   Notes model         │ Off          │ion                                │─│
+│ │   Export to           ╰──────────────╯                                   │ │
 │ │   Review              On · RTT/Review                                    │ │
 │ │                                                                          │ │
 │ │ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe                          │ │
 │ ╰─────────────────────────────────────── ↑↓ Select   Enter OK   Esc Close ─╯ │
-│ i  Type what you want to say in Korean, Enter to translate                   │
+│ ──────────────────────────────────────────────────────────────────────────── │
 ╰── Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear ─╯
                                          Translate English→Korean · Today $0.00
 ```
@@ -201,8 +201,8 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │ │                                              │ │
 │ │ Notes                 ╭──────────────╮      ││ │
 │ │   Live notes          │ Check now    │      ││ │
-│ │   Notes model         │ Off          │ion   ││ │
-│─│   Export to           ╰──────────────╯      ││─│
+│─│   Notes model         │ Off          │ion   ││─│
+│ │   Export to           ╰──────────────╯      ││ │
 │ │   Review              On · RTT/Review       ││ │
 │ │ rtt <version> · C:\Users\demo…ls\rtt\rtt.exe │ │
 │ ╰─────────── ↑↓ Select   Enter OK   Esc Close ─╯ │
@@ -224,19 +224,19 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │ │   Translation model   gpt-5.4-mini                                       │ │
 │ │   Reply model         gpt-5.4-mini                                       │ │
 │ │                                                                          │ │
-│ │ Language                                                                 │ │
-│─│   Cap╭──────────────────────────────────────────────────────────────────╮│─│
+│─│ Language                                                                 │─│
+│ │   Cap╭──────────────────────────────────────────────────────────────────╮│ │
 │ │   Tra│ Meeting Archive                                                  ││ │
 │ │      │ Brief Reviews                                                    ││ │
 │ │ Notes│ Scratch Notes                                                    ││ │
 │ │   Liv│ Team Decisions                                                   ││ │
-│ │   Not│ Needs a Status property with Pending, Approved, Rejected, Merged ││ │
-│─│   Exp╰──────────────────────────────────────────────────────────────────╯│─│
+│─│   Not│ Needs a Status property with Pending, Approved, Rejected, Merged ││─│
+│ │   Exp╰──────────────────────────────────────────────────────────────────╯│ │
 │ │   Review              Off                                                │ │
 │ │                                                                          │ │
 │ │ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe                          │ │
 │ ╰─────────────────────────────────────── ↑↓ Select   Enter OK   Esc Close ─╯ │
-│ i  Type what you want to say in Korean, Enter to translate                   │
+│ ──────────────────────────────────────────────────────────────────────────── │
 ╰── Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear ─╯
                                          Translate English→Korean · Today $0.00
 ```
@@ -253,8 +253,8 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │ ││ Scratch Notes                              ││ │
 │ ││ Team Decisions                             ││ │
 │ ││ Needs a Status property with Pending,      ││ │
-│ ││ Approved, Rejected, Merged                 ││ │
-│─│╰────────────────────────────────────────────╯│─│
+│─││ Approved, Rejected, Merged                 ││─│
+│ │╰────────────────────────────────────────────╯│ │
 │ │   Review              Off                   ││ │
 │ │ rtt <version> · C:\Users\demo…ls\rtt\rtt.exe │ │
 │ ╰─────────── ↑↓ Select   Enter OK   Esc Close ─╯ │

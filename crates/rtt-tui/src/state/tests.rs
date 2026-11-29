@@ -1057,28 +1057,28 @@ fn r4_3_reserves_blank_row_above_alert_in_framed_and_narrow_layouts_only_when_pr
         mk_entry(2, "Last line.", Some("마지막 줄."), EntryState::Done),
     ];
 
-    // 1. Framed layout (80x14, content_h=11, Say takes y=8..=11): Translation is y=1..=7,
-    //    so alert sits at y=7, blank spacer at y=6, last line at y=5.
+    // 1. Framed layout (80x14, content_h=11, timeline at y=11, Say takes y=7..=10):
+    //    Translation is y=1..=6, so alert sits at y=6, blank spacer at y=5, last line at y=4.
     let mut framed = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
     framed.apply_update(UiUpdate::HistoryLoaded(entries.clone()));
     framed.apply_update(UiUpdate::Notice("Alert text".to_string()));
     let buf_framed = render_to_buffer(&mut framed, 80, 14);
-    assert!(find_substr_x(&buf_framed, 7, "Alert text").is_some());
-    // Interior of row 6 (`x = 1..79`) must be completely blank (between vertical borders │).
+    assert!(find_substr_x(&buf_framed, 6, "Alert text").is_some());
+    // Interior of row 5 (`x = 1..79`) must be completely blank (between vertical borders │).
     for x in 1..79u16 {
         assert_eq!(
-            buf_framed[(x, 6)].symbol(),
+            buf_framed[(x, 5)].symbol(),
             " ",
-            "expected blank spacer above alert at framed y=6, x={x}:\n{}",
+            "expected blank spacer above alert at framed y=5, x={x}:\n{}",
             buffer_to_text(&buf_framed)
         );
     }
-    assert!(find_substr_x(&buf_framed, 5, "Last line.").is_some());
+    assert!(find_substr_x(&buf_framed, 4, "Last line.").is_some());
 
-    // Without alert in framed layout: last line sits directly on bottom Translation row y=7.
+    // Without alert in framed layout: last line sits directly on bottom Translation row y=6.
     framed.apply_update(UiUpdate::Notice(String::new()));
     let buf_no_alert = render_to_buffer(&mut framed, 80, 14);
-    assert!(find_substr_x(&buf_no_alert, 7, "Last line.").is_some());
+    assert!(find_substr_x(&buf_no_alert, 6, "Last line.").is_some());
 
     // 2. Narrow frameless layout (38x9): footer at y=8, R3b spacer at y=7, alert at y=6,
     //    R4-3 blank spacer at y=5, last line at y=4.
