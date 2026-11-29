@@ -944,6 +944,21 @@ fn dispatch_action(
             }));
             false
         }
+        PipelineAction::LoadNoteLines {
+            store,
+            note_id,
+            from,
+            to,
+        } => {
+            let tx = tx.clone();
+            spawner.spawn_io(Box::new(move || {
+                let result = store
+                    .load_history_in_range(from, to)
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(PipelineInput::NoteLinesLoaded { note_id, result });
+            }));
+            false
+        }
         PipelineAction::SaveLive {
             store,
             saved_dir,
@@ -1048,6 +1063,7 @@ fn dispatch_notes_action(
         | PipelineAction::StartReply { .. }
         | PipelineAction::StartCompose { .. }
         | PipelineAction::LoadOlderHistory { .. }
+        | PipelineAction::LoadNoteLines { .. }
         | PipelineAction::SaveLive { .. }
         | PipelineAction::Shutdown => {}
     }
