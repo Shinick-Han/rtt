@@ -138,7 +138,7 @@ Use `↑` / `↓` or click to choose a range, press `Enter` (or click the select
 
 ## Selecting and copying
 
-Drag with the left mouse button inside the `Live` translation pane, notes pane (including a previous note), or `Say` list pane to select text within that pane. Selection starts after moving at least one cell (a plain click keeps normal focus or copy behavior), stays clamped to the pane boundaries, and scrolls automatically when dragging past the top or bottom edge.
+Drag with the left mouse button inside the `Live` translation pane, notes pane (including a previous note), or `Say` list pane to select text within that pane. Selection starts after moving at least one cell (a plain click keeps normal focus or copy behavior), stays clamped to the pane boundaries, and scrolls automatically when dragging past the top or bottom edge. You can also roll the mouse wheel while holding the left button to scroll the selected pane and extend the selection across off-screen lines.
 
 Press `Ctrl+C` to copy the selected text (rejoining wrapped continuation lines cleanly), clear the selection, and show `Copied` in the status bar. On main tabs (`Live`, `Sessions`, `Playback`) and non-text overlays (including the `Settings` popup overview and dropdowns), `Ctrl+C` is copy-only and does not exit the app — use `q` to quit. In text-input screens where `q` types a letter (first-run setup, API key or base URL entry, `Say` input, and session rename), `Ctrl+C` still exits when nothing is selected. Press `Esc` to clear an active selection before closing overlays.
 
