@@ -20,6 +20,7 @@ use crate::chrome::status_bar::{render_status_bar, StatusBarState};
 use crate::chrome::tabs::render_top_border_tabs;
 use crate::current_renderer::CurrentSentenceRenderer;
 use crate::hit::{HitMap, HitTarget};
+use crate::layout::{live_layout, Splitter};
 use crate::screens::live::notes::render_notes_content;
 use crate::screens::live::render::render_live_content;
 use crate::screens::live::say::{render_say_content, say_border_label};
@@ -253,288 +254,134 @@ impl FramedInterior {
     }
 }
 
+fn pane_text_rect(pane: Rect) -> Rect {
+    Rect::new(
+        pane.x.saturating_add(1),
+        pane.y,
+        pane.width.saturating_sub(2),
+        pane.height,
+    )
+}
+
+fn pane_sb_rect(pane: Rect) -> Rect {
+    Rect::new(
+        pane.x.saturating_add(pane.width.saturating_sub(1)),
+        pane.y,
+        1,
+        pane.height,
+    )
+}
+
 fn render_framed_live<R: CurrentSentenceRenderer>(
     interior: FramedInterior,
     state: &mut TuiState,
     current_renderer: &R,
     buf: &mut Buffer,
 ) {
-    // Temporary M1 placement (`say-plan` 3.4 & 4): fixed 6 rows (1 divider + 5 interior) at the
-    // bottom of Live when Translation keeps at least 6 rows. Replaced by `live_layout` in M2.
-    const TEMP_SAY_INNER_H: u16 = 5;
-    const TEMP_SAY_TOTAL_H: u16 = TEMP_SAY_INNER_H + 1;
-    const MIN_LIVE_H_WITH_SAY: u16 = 6;
+    let interior_rect = Rect::new(
+        interior.left_x.saturating_add(1),
+        interior.content_y,
+        interior.inner_w,
+        interior.content_h,
+    );
+    state.set_last_live_interior(interior_rect);
 
-    let show_say = state.say_pane_enabled()
-        && interior.content_h >= TEMP_SAY_TOTAL_H.saturating_add(MIN_LIVE_H_WITH_SAY);
-    let upper = if show_say {
-        FramedInterior {
-            content_h: interior.content_h.saturating_sub(TEMP_SAY_TOTAL_H),
-            ..interior
-        }
-    } else {
-        interior
-    };
+    let layout = live_layout(
+        interior_rect,
+        &state.pane_sizes(),
+        state.live_layout_flags(),
+    );
+    let is_wide = layout.splitter_rect(Splitter::NotesWidth).is_some();
 
-    // LIVEUI M1 (L-2..L-7): side-by-side when frame inner width >= 100, stacked below 100.
-    let wants_notes = state.should_show_notes_pane();
-    if upper.inner_w >= 100 {
-        if wants_notes {
-            render_framed_live_side_by_side(upper, state, current_renderer, buf);
-        } else {
-            render_framed_live_only(upper, state, current_renderer, buf);
-        }
-    } else {
-        render_framed_live_stacked(upper, wants_notes, state, current_renderer, buf);
+    state.set_notes_pane_rendered(layout.notes.is_some());
+    state.set_say_pane_rendered(layout.say.is_some());
+
+    // 1. Translation pane.
+    state
+        .hit_map_mut()
+        .push(layout.translation, HitTarget::LivePane);
+    render_live_content(
+        pane_text_rect(layout.translation),
+        pane_sb_rect(layout.translation),
+        state,
+        current_renderer,
+        buf,
+    );
+
+    // 2. Notes pane (if visible).
+    if let Some(notes_rect) = layout.notes {
+        state.hit_map_mut().push(notes_rect, HitTarget::NotesPane);
+        render_notes_content(
+            pane_text_rect(notes_rect),
+            pane_sb_rect(notes_rect),
+            is_wide,
+            state,
+            buf,
+        );
     }
 
-    if !show_say {
-        state.set_say_pane_rendered(false);
+    // 3. Say pane (if visible).
+    if let Some(say_rect) = layout.say {
+        state.hit_map_mut().push(say_rect, HitTarget::SayPane);
+        render_say_content(pane_text_rect(say_rect), pane_sb_rect(say_rect), state, buf);
+    }
+
+    // 4. Draggable pane splitters (registered last so border clicks never focus adjacent panes).
+    for &(rect, splitter) in &layout.splitters {
+        render_live_splitter(rect, splitter, state, buf);
+        state
+            .hit_map_mut()
+            .push(rect, HitTarget::Splitter(splitter));
+    }
+}
+
+fn render_live_splitter(rect: Rect, splitter: Splitter, state: &TuiState, buf: &mut Buffer) {
+    if rect.width == 0 || rect.height == 0 {
         return;
     }
-
-    let sep_y = interior.content_y.saturating_add(upper.content_h);
-    let sep_w = usize::from(interior.inner_w);
     let theme = state.theme();
     let rule = theme.rule();
-    state.set_say_pane_rendered(true);
-    let say_focused = state.live_focus() == LiveFocus::Say;
-    if sep_w > 0 {
-        buf.set_stringn(
-            interior.left_x.saturating_add(1),
-            sep_y,
-            "─".repeat(sep_w),
-            sep_w,
-            rule,
-        );
-        let full_label = say_border_label(state.language_status());
-        let label = if sep_w >= display_width(&full_label).saturating_add(2) {
-            full_label
-        } else {
-            " Say ".to_string()
-        };
-        let label_w = display_width(&label);
-        if sep_w >= label_w.saturating_add(2) {
-            let label_style = if say_focused {
-                theme.primary_bold()
+
+    match splitter {
+        Splitter::NotesWidth => {
+            for y in rect.y..rect.y.saturating_add(rect.height) {
+                buf.set_stringn(rect.x, y, "│", 1, rule);
+            }
+        }
+        Splitter::NotesHeight => {
+            let sep_w = usize::from(rect.width);
+            buf.set_stringn(rect.x, rect.y, "─".repeat(sep_w), sep_w, rule);
+            let label = " Notes ";
+            let label_w = display_width(label);
+            if sep_w >= label_w.saturating_add(2) {
+                let style = if state.live_focus() == LiveFocus::Notes {
+                    theme.primary_bold()
+                } else {
+                    theme.muted()
+                };
+                buf.set_stringn(rect.x.saturating_add(1), rect.y, label, label_w, style);
+            }
+        }
+        Splitter::SayHeight => {
+            let sep_w = usize::from(rect.width);
+            buf.set_stringn(rect.x, rect.y, "─".repeat(sep_w), sep_w, rule);
+            let full_label = say_border_label(state.language_status());
+            let label = if sep_w >= display_width(&full_label).saturating_add(2) {
+                full_label
             } else {
-                theme.muted()
+                " Say ".to_string()
             };
-            buf.set_stringn(
-                interior.left_x.saturating_add(2),
-                sep_y,
-                &label,
-                label_w,
-                label_style,
-            );
+            let label_w = display_width(&label);
+            if sep_w >= label_w.saturating_add(2) {
+                let style = if state.live_focus() == LiveFocus::Say {
+                    theme.primary_bold()
+                } else {
+                    theme.muted()
+                };
+                buf.set_stringn(rect.x.saturating_add(1), rect.y, &label, label_w, style);
+            }
         }
     }
-    state.hit_map_mut().push(
-        Rect::new(
-            interior.left_x.saturating_add(1),
-            sep_y,
-            interior.inner_w,
-            TEMP_SAY_TOTAL_H,
-        ),
-        HitTarget::SayPane,
-    );
-    let say_y = sep_y.saturating_add(1);
-    render_say_content(
-        Rect::new(
-            interior.content_x,
-            say_y,
-            interior.content_w,
-            TEMP_SAY_INNER_H,
-        ),
-        Rect::new(interior.sb_x, say_y, 1, TEMP_SAY_INNER_H),
-        state,
-        buf,
-    );
-}
-
-fn render_framed_live_only<R: CurrentSentenceRenderer>(
-    interior: FramedInterior,
-    state: &mut TuiState,
-    current_renderer: &R,
-    buf: &mut Buffer,
-) {
-    state.set_notes_pane_rendered(false);
-    state.hit_map_mut().push(
-        Rect::new(
-            interior.left_x.saturating_add(1),
-            interior.content_y,
-            interior.inner_w,
-            interior.content_h,
-        ),
-        HitTarget::LivePane,
-    );
-    render_live_content(
-        interior.text_rect(),
-        interior.sb_rect(),
-        state,
-        current_renderer,
-        buf,
-    );
-}
-
-fn render_framed_live_side_by_side<R: CurrentSentenceRenderer>(
-    interior: FramedInterior,
-    state: &mut TuiState,
-    current_renderer: &R,
-    buf: &mut Buffer,
-) {
-    let rule = state.theme().rule();
-    let notes_box_w = ((usize::from(interior.inner_w) * 40) / 100).max(36) as u16;
-    let left_box_w = interior
-        .inner_w
-        .saturating_sub(notes_box_w.saturating_add(1));
-    let sep_x = interior.left_x.saturating_add(1).saturating_add(left_box_w);
-    let left_text_x = interior.left_x.saturating_add(2);
-    let left_text_w = left_box_w.saturating_sub(2);
-    let left_sb_x = sep_x.saturating_sub(1);
-    let notes_box_x = sep_x.saturating_add(1);
-    let notes_text_x = sep_x.saturating_add(2);
-    let notes_text_w = notes_box_w.saturating_sub(2);
-
-    state.set_notes_pane_rendered(true);
-    state.hit_map_mut().push(
-        Rect::new(
-            interior.left_x.saturating_add(1),
-            interior.content_y,
-            left_box_w,
-            interior.content_h,
-        ),
-        HitTarget::LivePane,
-    );
-    state.hit_map_mut().push(
-        Rect::new(
-            notes_box_x,
-            interior.content_y,
-            notes_box_w,
-            interior.content_h,
-        ),
-        HitTarget::NotesPane,
-    );
-
-    render_live_content(
-        Rect::new(
-            left_text_x,
-            interior.content_y,
-            left_text_w,
-            interior.content_h,
-        ),
-        Rect::new(left_sb_x, interior.content_y, 1, interior.content_h),
-        state,
-        current_renderer,
-        buf,
-    );
-
-    for y in interior.content_y..interior.content_y.saturating_add(interior.content_h) {
-        buf.set_stringn(sep_x, y, "│", 1, rule);
-    }
-
-    render_notes_content(
-        Rect::new(
-            notes_text_x,
-            interior.content_y,
-            notes_text_w,
-            interior.content_h,
-        ),
-        Rect::new(interior.sb_x, interior.content_y, 1, interior.content_h),
-        true,
-        state,
-        buf,
-    );
-}
-
-fn render_framed_live_stacked<R: CurrentSentenceRenderer>(
-    interior: FramedInterior,
-    wants_notes: bool,
-    state: &mut TuiState,
-    current_renderer: &R,
-    buf: &mut Buffer,
-) {
-    let notes_h = ((usize::from(interior.content_h) * 35) / 100).clamp(5, 12) as u16;
-    let stacked_needed = notes_h.saturating_add(1);
-    let live_h_with_notes = interior.content_h.saturating_sub(stacked_needed);
-    let show_notes = wants_notes
-        && live_h_with_notes >= 6
-        && !state.is_lang_panel_open()
-        && !state.is_reply_open();
-    if !show_notes {
-        render_framed_live_only(interior, state, current_renderer, buf);
-        return;
-    }
-
-    let theme = state.theme();
-    let rule = theme.rule();
-    state.set_notes_pane_rendered(true);
-    let notes_focused = state.live_focus() == LiveFocus::Notes;
-    state.hit_map_mut().push(
-        Rect::new(
-            interior.left_x.saturating_add(1),
-            interior.content_y,
-            interior.inner_w,
-            live_h_with_notes,
-        ),
-        HitTarget::LivePane,
-    );
-    render_live_content(
-        Rect::new(
-            interior.content_x,
-            interior.content_y,
-            interior.content_w,
-            live_h_with_notes,
-        ),
-        Rect::new(interior.sb_x, interior.content_y, 1, live_h_with_notes),
-        state,
-        current_renderer,
-        buf,
-    );
-    let sep_y = interior.content_y.saturating_add(live_h_with_notes);
-    let sep_w = usize::from(interior.inner_w);
-    if sep_w > 0 {
-        buf.set_stringn(
-            interior.left_x.saturating_add(1),
-            sep_y,
-            "─".repeat(sep_w),
-            sep_w,
-            rule,
-        );
-        let label = " Notes ";
-        let label_w = display_width(label);
-        if sep_w >= label_w.saturating_add(2) {
-            let label_style = if notes_focused {
-                theme.primary_bold()
-            } else {
-                theme.muted()
-            };
-            buf.set_stringn(
-                interior.left_x.saturating_add(2),
-                sep_y,
-                label,
-                label_w,
-                label_style,
-            );
-        }
-    }
-    state.hit_map_mut().push(
-        Rect::new(
-            interior.left_x.saturating_add(1),
-            sep_y,
-            interior.inner_w,
-            notes_h.saturating_add(1),
-        ),
-        HitTarget::NotesPane,
-    );
-    let notes_y = sep_y.saturating_add(1);
-    render_notes_content(
-        Rect::new(interior.content_x, notes_y, interior.content_w, notes_h),
-        Rect::new(interior.sb_x, notes_y, 1, notes_h),
-        false,
-        state,
-        buf,
-    );
 }
 
 /// Frameless narrow-window fallback (R3b layout) used when `width < 40` or `height < 10` (U-4, L-10).

@@ -366,11 +366,11 @@ fn nt9_notes_tab_scroll_follow_and_markdown_rendering() {
         },
         ..NotesView::default()
     }));
-    // Render once at 80x36 (12-row notes pane) to sync scroll metrics, then scroll up 4 rows so
-    // Summary header, bold Overview heading, and Decisions bullet all appear in view together.
-    let _ = render_tui_buffer(&mut st, 80, 36);
+    // Render once at 80x50 (12-row notes pane above Say) to sync scroll metrics, then scroll up
+    // 4 rows so Summary header, bold Overview heading, and Decisions bullet appear together.
+    let _ = render_tui_buffer(&mut st, 80, 50);
     st.notes_scroll_up(4);
-    let buf_done = render_tui_buffer(&mut st, 80, 36);
+    let buf_done = render_tui_buffer(&mut st, 80, 50);
     let txt_done = buffer_to_text(&buf_done);
     assert!(txt_done.contains("Summary · 14:47"), "{txt_done}");
     assert!(txt_done.contains("Overview"), "{txt_done}");
@@ -622,7 +622,12 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
         st.set_active_tab(ActiveTab::Live);
         let screen = render_tui_text(&mut st, w, h);
         let collapsed = inner_collapsed_text(&screen);
-        assert!(collapsed.contains(NOTES_EMPTY_ENABLED_TEXT), "{screen}");
+        if h >= 20 {
+            assert!(collapsed.contains(NOTES_EMPTY_ENABLED_TEXT), "{screen}");
+        } else {
+            assert!(!screen.contains(" Notes "), "{screen}");
+            assert!(screen.contains(" Say "), "{screen}");
+        }
         push_capture(&mut report, "Notes — Empty (Live notes On)", w, h, &screen);
     }
 
@@ -639,7 +644,12 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
         let _ = st.handle_key(press(KeyCode::Char('n')), Instant::now());
         let screen = render_tui_text(&mut st, w, h);
         let collapsed = inner_collapsed_text(&screen);
-        assert!(collapsed.contains(NOTES_EMPTY_DISABLED_TEXT), "{screen}");
+        if h >= 20 {
+            assert!(collapsed.contains(NOTES_EMPTY_DISABLED_TEXT), "{screen}");
+        } else {
+            assert!(!screen.contains(" Notes "), "{screen}");
+            assert!(screen.contains(" Say "), "{screen}");
+        }
         push_capture(&mut report, "Notes — Empty (Live notes Off)", w, h, &screen);
     }
 
@@ -659,15 +669,20 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
         }));
         st.apply_update(UiUpdate::NotesExport(ExportState::Local));
         let screen = render_tui_text(&mut st, w, h);
-        assert!(
-            screen.contains("RTT 2026-11-27 14:30 · 24 lines"),
-            "{screen}"
-        );
-        assert!(screen.contains(NOTES_EXPORT_LOCAL_TEXT), "{screen}");
-        assert!(screen.contains(NOTES_UPDATING_TEXT), "{screen}");
-        assert!(screen.contains("14:39  "), "{screen}");
-        if w >= 80 {
-            assert!(screen.contains("14:35  "), "{screen}");
+        if h >= 20 {
+            assert!(
+                screen.contains("RTT 2026-11-27 14:30 · 24 lines"),
+                "{screen}"
+            );
+            assert!(screen.contains(NOTES_EXPORT_LOCAL_TEXT), "{screen}");
+            assert!(screen.contains(NOTES_UPDATING_TEXT), "{screen}");
+            assert!(screen.contains("14:39  "), "{screen}");
+            if w >= 80 {
+                assert!(screen.contains("14:35  "), "{screen}");
+            }
+        } else {
+            assert!(!screen.contains(" Notes "), "{screen}");
+            assert!(screen.contains(" Say "), "{screen}");
         }
         push_capture(&mut report, "Notes — Keynotes", w, h, &screen);
     }
@@ -689,9 +704,10 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
             ..NotesView::default()
         }));
         let screen = render_tui_text(&mut st, w, h);
-        if w >= 80 {
-            assert!(screen.contains(NOTES_WRITING_SUMMARY_TEXT), "{screen}");
+        if h >= 20 && w >= 80 {
             assert!(screen.contains("Overview"), "{screen}");
+            let taller = render_tui_text(&mut st, w, 32);
+            assert!(taller.contains(NOTES_WRITING_SUMMARY_TEXT), "{taller}");
         }
         assert!(!screen.contains("## Overview"), "{screen}");
         push_capture(&mut report, "Notes — Writing summary", w, h, &screen);
@@ -718,9 +734,14 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
             target: "Obsidian · Vault".to_string(),
         }));
         let screen = render_tui_text(&mut st, w, h);
-        assert!(screen.contains("Saved to Obsidian · Vault"), "{screen}");
-        if w >= 80 {
-            assert!(screen.contains("Action items"), "{screen}");
+        if h >= 20 {
+            assert!(screen.contains("Saved to Obsidian · Vault"), "{screen}");
+            if w >= 80 {
+                assert!(screen.contains("Action items"), "{screen}");
+            }
+        } else {
+            assert!(!screen.contains(" Notes "), "{screen}");
+            assert!(screen.contains(" Say "), "{screen}");
         }
         push_capture(
             &mut report,
@@ -753,7 +774,12 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
             message: "vault locked".to_string(),
         }));
         let screen = render_tui_text(&mut st, w, h);
-        assert!(screen.contains(NOTES_EXPORT_PENDING_TEXT), "{screen}");
+        if h >= 20 {
+            assert!(screen.contains(NOTES_EXPORT_PENDING_TEXT), "{screen}");
+        } else {
+            assert!(!screen.contains(" Notes "), "{screen}");
+            assert!(screen.contains(" Say "), "{screen}");
+        }
         push_capture(&mut report, "Notes — Export pending", w, h, &screen);
     }
 

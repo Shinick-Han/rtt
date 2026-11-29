@@ -777,7 +777,7 @@ fn renders_dark_and_light_theme_roles_without_dim_or_background() {
             reason: "missing".to_string(),
         }));
 
-        let buf = render_to_buffer(&mut st, 80, 20);
+        let buf = render_to_buffer(&mut st, 80, 26);
         assert_no_dim_and_no_bg(&buf);
 
         let find_row = |needle: &str| -> (u16, u16) {
@@ -831,21 +831,23 @@ fn renders_dark_and_light_theme_roles_without_dim_or_background() {
         let (x_err, y_err) = find_row("Live Captions unavailable");
         assert_eq!(buf[(x_err, y_err)].fg, danger_fg);
 
-        // Bottom border hints (y=18): keys = body, desc = muted
-        let x_enter = find_substr_x(&buf, 18, "Enter").expect("Enter key");
-        assert_eq!(buf[(x_enter, 18)].fg, body_fg);
-        let x_desc = find_substr_x(&buf, 18, "Close").expect("desc");
-        assert_eq!(buf[(x_desc, 18)].fg, muted_fg);
+        // Bottom border hints (y = height - 2): keys = body, desc = muted
+        let bottom_y = buf.area.height - 2;
+        let x_enter = find_substr_x(&buf, bottom_y, "Enter").expect("Enter key");
+        assert_eq!(buf[(x_enter, bottom_y)].fg, body_fg);
+        let x_desc = find_substr_x(&buf, bottom_y, "Close").expect("desc");
+        assert_eq!(buf[(x_desc, bottom_y)].fg, muted_fg);
 
-        // Outer status bar (y=19): ● = recording (= danger), mode = body, cost & name = muted
-        let x_dot = find_substr_x(&buf, 19, "●").expect("recording dot");
-        assert_eq!(buf[(x_dot, 19)].fg, danger_fg);
-        let x_name = find_substr_x(&buf, 19, "Meeting-1125").expect("session name");
-        assert_eq!(buf[(x_name, 19)].fg, muted_fg);
-        let x_mode = find_substr_x(&buf, 19, "Translate").expect("mode");
-        assert_eq!(buf[(x_mode, 19)].fg, body_fg);
-        let x_cost = find_substr_x(&buf, 19, "Today $0.03").expect("cost");
-        assert_eq!(buf[(x_cost, 19)].fg, muted_fg);
+        // Outer status bar (y = height - 1): ● = recording (= danger), mode = body, cost & name = muted
+        let status_y = buf.area.height - 1;
+        let x_dot = find_substr_x(&buf, status_y, "●").expect("recording dot");
+        assert_eq!(buf[(x_dot, status_y)].fg, danger_fg);
+        let x_name = find_substr_x(&buf, status_y, "Meeting-1125").expect("session name");
+        assert_eq!(buf[(x_name, status_y)].fg, muted_fg);
+        let x_mode = find_substr_x(&buf, status_y, "Translate").expect("mode");
+        assert_eq!(buf[(x_mode, status_y)].fg, body_fg);
+        let x_cost = find_substr_x(&buf, status_y, "Today $0.03").expect("cost");
+        assert_eq!(buf[(x_cost, status_y)].fg, muted_fg);
 
         // Scrollbar thumb = rule at x = 78 inside frame
         let many: Vec<LogEntry> = (1..=15)
@@ -1069,27 +1071,28 @@ fn r4_3_reserves_blank_row_above_alert_in_framed_and_narrow_layouts_only_when_pr
         mk_entry(2, "Last line.", Some("마지막 줄."), EntryState::Done),
     ];
 
-    // 1. Framed layout (80x14): alert sits at y=11, blank spacer at y=10, last line at y=9.
+    // 1. Framed layout (80x14, content_h=11, Say takes y=8..=11): Translation is y=1..=7,
+    //    so alert sits at y=7, blank spacer at y=6, last line at y=5.
     let mut framed = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
     framed.apply_update(UiUpdate::HistoryLoaded(entries.clone()));
     framed.apply_update(UiUpdate::Notice("Alert text".to_string()));
     let buf_framed = render_to_buffer(&mut framed, 80, 14);
-    assert!(find_substr_x(&buf_framed, 11, "Alert text").is_some());
-    // Interior of row 10 (`x = 1..79`) must be completely blank (between vertical borders │).
+    assert!(find_substr_x(&buf_framed, 7, "Alert text").is_some());
+    // Interior of row 6 (`x = 1..79`) must be completely blank (between vertical borders │).
     for x in 1..79u16 {
         assert_eq!(
-            buf_framed[(x, 10)].symbol(),
+            buf_framed[(x, 6)].symbol(),
             " ",
-            "expected blank spacer above alert at framed y=10, x={x}:\n{}",
+            "expected blank spacer above alert at framed y=6, x={x}:\n{}",
             buffer_to_text(&buf_framed)
         );
     }
-    assert!(find_substr_x(&buf_framed, 9, "Last line.").is_some());
+    assert!(find_substr_x(&buf_framed, 5, "Last line.").is_some());
 
-    // Without alert in framed layout: last line sits directly on bottom interior row y=11.
+    // Without alert in framed layout: last line sits directly on bottom Translation row y=7.
     framed.apply_update(UiUpdate::Notice(String::new()));
     let buf_no_alert = render_to_buffer(&mut framed, 80, 14);
-    assert!(find_substr_x(&buf_no_alert, 11, "Last line.").is_some());
+    assert!(find_substr_x(&buf_no_alert, 7, "Last line.").is_some());
 
     // 2. Narrow frameless layout (38x9): footer at y=8, R3b spacer at y=7, alert at y=6,
     //    R4-3 blank spacer at y=5, last line at y=4.

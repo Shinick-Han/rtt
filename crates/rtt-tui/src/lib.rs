@@ -59,11 +59,12 @@ pub use onboarding::{
     SystemFirstRunCaptions, CONSENT_POLL_INTERVAL, MISSING_LIVE_CAPTIONS_NOTICE,
 };
 pub use runner::{
-    persist_notes_pane_config, prepare_tui_session, prepare_tui_session_with_deps,
-    prepare_tui_session_with_overrides, run_tui_app, run_tui_loop, run_tui_loop_with_backend,
-    run_tui_loop_with_backends, ActivityMeterFactory, NoopSessionBackend, NoopSettingsBackend,
-    PreparedTuiSession, SessionTickScheduler, TuiError, TuiLaunchConfig, TuiOptions,
-    TuiSessionDeps, TuiSessionOverrides, TuiSink, SESSION_TICK_INTERVAL,
+    persist_layout_config, persist_notes_pane_config, prepare_tui_session,
+    prepare_tui_session_with_deps, prepare_tui_session_with_overrides, run_tui_app, run_tui_loop,
+    run_tui_loop_with_backend, run_tui_loop_with_backends, ActivityMeterFactory,
+    NoopSessionBackend, NoopSettingsBackend, PreparedTuiSession, SessionTickScheduler, TuiError,
+    TuiLaunchConfig, TuiOptions, TuiSessionDeps, TuiSessionOverrides, TuiSink,
+    SESSION_TICK_INTERVAL,
 };
 pub use screens::live::say::{
     resolve_say_languages, SayEntry, MAX_SAY_ENTRIES, MAX_SAY_INPUT_CHARS, SAY_TRANSLATING_TEXT,

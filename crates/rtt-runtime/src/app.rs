@@ -24,8 +24,9 @@ pub use rtt_captions::first_run::{ConsentProgress, LiveCaptionsAvailability};
 pub use rtt_captions::installed_caption_locales;
 pub use rtt_llm::{KeySource, KeyStore};
 pub use rtt_session::{
-    load_tui_config, parse_tui_config_str, save_tui_config, SessionController,
-    SessionControllerConfig, SettingsController, TuiConfig, TuiConfigLoadResult,
+    load_tui_config, parse_tui_config_str, save_tui_config, update_tui_layout_config,
+    SessionController, SessionControllerConfig, SettingsController, TuiConfig, TuiConfigLoadResult,
+    TuiLayoutConfig,
 };
 
 /// CLI startup overrides passed to [`prepare_session_with_overrides`] (U-10, MU-6, U-L5).

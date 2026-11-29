@@ -175,7 +175,35 @@ rtt --keys
 
 ## Mouse
 
-Mouse input is enabled by default (left click, double-click, and scroll wheel). You can click top tabs, bottom key hints, `Live` status-bar controls (mode, mic, and language), `Live` translation/notes panes to focus, reply suggestions (`1`–`3`) to copy, `F10` language panel rows and values, the `Playback` progress bar to seek, and rows in `Sessions`, the file explorer, `Playback` transcripts, `Settings`, language editors, model/export pickers, and first-run setup (double-click opens, seeks, or selects; clicking an already-selected `Settings` row also opens it; the wheel scrolls the pane or moves the list selection under the pointer). Mouse capture pauses automatically on API key entry screens so right-click paste works natively; elsewhere, hold `Shift` and drag to select text in Windows Terminal, or set `"mouse": false` in `%LOCALAPPDATA%\RTT\tui.json` to disable mouse capture.
+Mouse input is enabled by default (left click, double-click, and scroll wheel). You can click top tabs, bottom key hints, `Live` status-bar controls (mode, mic, and language), `Live` translation/notes/Say panes to focus, reply suggestions (`1`–`3`) or `Say` translations to copy, `F10` language panel rows and values, the `Playback` progress bar to seek, and rows in `Sessions`, the file explorer, `Playback` transcripts, `Settings`, language editors, model/export pickers, and first-run setup (double-click opens, seeks, or selects; clicking an already-selected `Settings` row also opens it; the wheel scrolls the pane or moves the list selection under the pointer). Mouse capture pauses automatically on API key entry screens so right-click paste works natively; elsewhere, hold `Shift` and drag to select text in Windows Terminal, or set `"mouse": false` in `%LOCALAPPDATA%\RTT\tui.json` to disable mouse capture.
+
+## Pane sizes
+
+In the `Live` tab, drag the border between panes (`│` between translation and notes on wide terminals with 100+ inner columns, or the horizontal `─ Notes ─` and `─ Say ─` dividers) with the left mouse button to resize them. The layout updates live while dragging and saves once when you release the button; double-click a border to reset that divider back to its default size. Clicking a border does not change pane focus, and holding `Shift`, `Ctrl`, or `Alt` ignores dragging so terminal text selection still works.
+
+Minimum pane sizes are always enforced (translation 30 columns × 6 rows, notes 24 columns × 4 rows, `Say` 3 inner rows). When the terminal window shrinks, percentages are re-applied and clamped without changing your saved values, hiding the notes pane first and then `Say` if translation would fall below 6 rows. Users with `"mouse": false` cannot drag borders, but any saved `layout` percentages still apply.
+
+Saved sizes live under `"layout"` in `%LOCALAPPDATA%\RTT\tui.json` as integer percentages (`10`–`90`):
+
+| Key | Description | Default |
+|---|---|---|
+| `notes_width` | Notes pane width in wide side-by-side layout | `40` |
+| `notes_height` | Notes pane height in narrow stacked layout | `35` |
+| `say_height` | `Say` pane height at the bottom of `Live` | `25` |
+
+Example in `%LOCALAPPDATA%\RTT\tui.json`:
+
+```json
+{
+  "layout": {
+    "notes_width": 40,
+    "notes_height": 35,
+    "say_height": 25
+  }
+}
+```
+
+Entries that are not integers in `10`–`90` are ignored individually with a startup notice while keeping valid sibling entries and defaults.
 
 ## Data locations
 
