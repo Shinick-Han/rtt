@@ -127,3 +127,16 @@
 
 - **미검증**: 실제 터미널 창 실행·엔진(`rtt-pipeline` W1)·노트 저장/내보내기(`rtt-notes` W3)·타임라인 마커/호버(`rtt-tui` W2)와의 종단 통합은 W1~W4 병합 후 오케스트레이터 통합 단계에서 검증.
 - **다음 단계**: 오케스트레이터 병합 및 후속 지시 대기.
+
+---
+
+## 6. 추가 과제 — langsync (LS-1~LS-3)
+
+- **원인 해결**:
+  - **LS-1** (`crates/rtt-tui/src/state/mod.rs`): `open_settings()`에서 `self.live.lang_panel = None;`을 추가해 Settings 팝업을 열 때 열린 F10 언어 칸을 적용 없이 닫음.
+  - **LS-2** (`crates/rtt-tui/src/screens/live/keys.rs`, `screens/live/mod.rs`): `resolve_lang_panel_caption` 추출 및 `sync_lang_panel_with_languages()` 추가, `apply_languages_update()`에서 호출. 열린 F10 칸의 `original_caption`/`original_target`을 새 값으로 갱신하고, 사용자가 고르지 않은 값(`selected == 이전 original`)은 `selected`도 함께 갱신하되 사용자가 직접 고른 값은 유지.
+  - **LS-3** (`crates/rtt-tui/tests/langsync_tests.rs`, 신규 3건, 기존 테스트·캡처 diff 0):
+    1. `ls1_open_settings_closes_f10_panel_so_settings_target_change_is_not_reverted`: F10 열기 → Settings 열기(`open_settings`) → `Languages` target 변경 → Settings 닫기 → F10 닫힘 유지, 재열기 후 Enter 시 옛 값 `SetTarget` 미발생 확인.
+    2. `ls2_languages_update_while_f10_open_updates_untouched_values_and_enter_is_noop`: F10 열린 상태에서 `Languages` 갱신 시 화면 표시가 새 값으로 바뀌고 Enter가 명령을 보내지 않음을 확인.
+    3. `ls2_user_picked_values_in_f10_panel_survive_languages_update_and_apply_on_enter`: 사용자가 F10 칸에서 고른 target/caption은 `Languages` 갱신 뒤에도 유지되어 Enter로 해당 명령만 송출됨을 확인.
+- **검증**: `pwsh -File scripts/check.ps1` 전체 통과(`langsync_tests` 3/3 포함, 기존 테스트·캡처 변경 0건).
