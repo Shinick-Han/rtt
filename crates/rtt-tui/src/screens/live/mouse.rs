@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::hit::{HitTarget, MouseInput, WHEEL_STEP};
+use crate::chrome::scrollbar_scroll_top;
+use crate::hit::{HitTarget, MouseInput, ScrollTarget, WHEEL_STEP};
 use crate::layout::drag_splitter_pct;
 use crate::screens::live::ActiveSplitterDrag;
 use crate::selection::{SelectablePane, Selection};
@@ -14,6 +15,9 @@ impl TuiState {
     pub(crate) fn mouse_live(&mut self, input: MouseInput, now: Instant) -> (bool, TuiAction) {
         if is_splitter_mouse_input(input) {
             return self.mouse_live_splitter(input);
+        }
+        if is_scrollbar_mouse_input(input) {
+            return self.mouse_live_scrollbar(input);
         }
         if is_selection_mouse_input(input) {
             return self.mouse_live_selection(input);
@@ -132,7 +136,9 @@ impl TuiState {
         now: Instant,
     ) -> (bool, TuiAction) {
         match target {
-            HitTarget::SayPane | HitTarget::SayEntry(_) => {
+            HitTarget::SayPane
+            | HitTarget::SayEntry(_)
+            | HitTarget::Scrollbar(ScrollTarget::SayList) => {
                 let changed = if down {
                     self.say_scroll_down(WHEEL_STEP)
                 } else {
@@ -140,15 +146,14 @@ impl TuiState {
                 };
                 (changed, TuiAction::None)
             }
-            HitTarget::LivePane => {
-                let changed = if down {
-                    self.scroll_down(WHEEL_STEP)
+            HitTarget::LivePane | HitTarget::Scrollbar(ScrollTarget::Translation) => {
+                if down {
+                    (self.scroll_down(WHEEL_STEP), TuiAction::None)
                 } else {
-                    self.scroll_up(WHEEL_STEP)
-                };
-                (changed, TuiAction::None)
+                    self.scroll_up_live(WHEEL_STEP)
+                }
             }
-            HitTarget::NotesPane => {
+            HitTarget::NotesPane | HitTarget::Scrollbar(ScrollTarget::Keynotes) => {
                 let changed = if down {
                     self.notes_scroll_down(WHEEL_STEP)
                 } else {
@@ -156,7 +161,7 @@ impl TuiState {
                 };
                 (changed, TuiAction::None)
             }
-            HitTarget::SummaryPane => {
+            HitTarget::SummaryPane | HitTarget::Scrollbar(ScrollTarget::Summary) => {
                 let changed = if down {
                     self.summary_scroll_down(WHEEL_STEP)
                 } else {
@@ -167,6 +172,147 @@ impl TuiState {
             HitTarget::LangPanelRow(_) => {
                 let code = if down { KeyCode::Down } else { KeyCode::Up };
                 self.handle_key(KeyEvent::new(code, KeyModifiers::NONE), now)
+            }
+            _ => (false, TuiAction::None),
+        }
+    }
+
+    fn mouse_live_scrollbar(&mut self, input: MouseInput) -> (bool, TuiAction) {
+        match input {
+            MouseInput::ScrollbarDragStart { target, y } => {
+                if self.active_tab != ActiveTab::Live {
+                    return (false, TuiAction::None);
+                }
+                if matches!(
+                    target,
+                    ScrollTarget::Translation
+                        | ScrollTarget::Keynotes
+                        | ScrollTarget::Summary
+                        | ScrollTarget::SayList
+                ) {
+                    self.live.active_scrollbar_drag = Some(target);
+                    self.apply_live_scrollbar_drag(target, y)
+                } else {
+                    (false, TuiAction::None)
+                }
+            }
+            MouseInput::ScrollbarDragMove { y } => {
+                if self.active_tab != ActiveTab::Live {
+                    self.live.active_scrollbar_drag = None;
+                    return (false, TuiAction::None);
+                }
+                let Some(target) = self.live.active_scrollbar_drag else {
+                    return (false, TuiAction::None);
+                };
+                self.apply_live_scrollbar_drag(target, y)
+            }
+            MouseInput::ScrollbarDragEnd => {
+                self.live.active_scrollbar_drag = None;
+                (false, TuiAction::None)
+            }
+            _ => (false, TuiAction::None),
+        }
+    }
+
+    fn apply_live_scrollbar_drag(&mut self, target: ScrollTarget, y: u16) -> (bool, TuiAction) {
+        match target {
+            ScrollTarget::Translation => {
+                let Some(sb) = self.live.sb_translation else {
+                    return (false, TuiAction::None);
+                };
+                let total = self.live.last_total_lines;
+                let vp_h = self.live.last_viewport_height;
+                let target_top = scrollbar_scroll_top(sb, total, vp_h, y);
+                let max_scroll = total.saturating_sub(vp_h);
+                let cur_top = if self.live.follow {
+                    max_scroll
+                } else {
+                    self.live.scroll_top.min(max_scroll)
+                };
+                if target_top < cur_top {
+                    let (scrolled, _) = self.scroll_up_live(cur_top - target_top);
+                    if target_top == 0 {
+                        let (req_changed, req_action) = self.scroll_up_live(1);
+                        return (scrolled || req_changed, req_action);
+                    }
+                    (scrolled, TuiAction::None)
+                } else if target_top > cur_top {
+                    (self.scroll_down(target_top - cur_top), TuiAction::None)
+                } else if target_top == 0 && max_scroll > 0 {
+                    self.scroll_up_live(1)
+                } else if target_top == max_scroll && !self.live.follow {
+                    (self.scroll_down(0), TuiAction::None)
+                } else {
+                    (false, TuiAction::None)
+                }
+            }
+            ScrollTarget::Keynotes => {
+                let Some(sb) = self.live.sb_keynotes else {
+                    return (false, TuiAction::None);
+                };
+                let total = self.live.notes_total_lines;
+                let vp_h = self.live.notes_viewport_height;
+                let target_top = scrollbar_scroll_top(sb, total, vp_h, y);
+                let max_scroll = total.saturating_sub(vp_h);
+                let cur_top = if self.live.notes_follow {
+                    max_scroll
+                } else {
+                    self.live.notes_scroll_top.min(max_scroll)
+                };
+                if target_top < cur_top {
+                    (self.notes_scroll_up(cur_top - target_top), TuiAction::None)
+                } else if target_top > cur_top {
+                    (
+                        self.notes_scroll_down(target_top - cur_top),
+                        TuiAction::None,
+                    )
+                } else {
+                    (false, TuiAction::None)
+                }
+            }
+            ScrollTarget::Summary => {
+                let Some(sb) = self.live.sb_summary else {
+                    return (false, TuiAction::None);
+                };
+                let total = self.live.summary_total_lines;
+                let vp_h = self.live.summary_viewport_height;
+                let target_top = scrollbar_scroll_top(sb, total, vp_h, y);
+                let max_scroll = total.saturating_sub(vp_h);
+                let cur_top = self.live.summary_scroll_top.min(max_scroll);
+                if target_top < cur_top {
+                    (
+                        self.summary_scroll_up(cur_top - target_top),
+                        TuiAction::None,
+                    )
+                } else if target_top > cur_top {
+                    (
+                        self.summary_scroll_down(target_top - cur_top),
+                        TuiAction::None,
+                    )
+                } else {
+                    (false, TuiAction::None)
+                }
+            }
+            ScrollTarget::SayList => {
+                let Some(sb) = self.live.sb_say else {
+                    return (false, TuiAction::None);
+                };
+                let total = self.live.say.total_lines;
+                let vp_h = self.live.say.viewport_height;
+                let target_top = scrollbar_scroll_top(sb, total, vp_h, y);
+                let max_scroll = total.saturating_sub(vp_h);
+                let cur_top = if self.live.say.follow {
+                    max_scroll
+                } else {
+                    self.live.say.scroll_top.min(max_scroll)
+                };
+                if target_top < cur_top {
+                    (self.say_scroll_up(cur_top - target_top), TuiAction::None)
+                } else if target_top > cur_top {
+                    (self.say_scroll_down(target_top - cur_top), TuiAction::None)
+                } else {
+                    (false, TuiAction::None)
+                }
             }
             _ => (false, TuiAction::None),
         }
@@ -458,6 +604,15 @@ impl TuiState {
             _ => None,
         }
     }
+}
+
+const fn is_scrollbar_mouse_input(input: MouseInput) -> bool {
+    matches!(
+        input,
+        MouseInput::ScrollbarDragStart { .. }
+            | MouseInput::ScrollbarDragMove { .. }
+            | MouseInput::ScrollbarDragEnd
+    )
 }
 
 const fn is_selection_mouse_input(input: MouseInput) -> bool {

@@ -27,7 +27,7 @@ use rtt_uicommon::history::{HistoryIndex, UpsertAction, MAX_HISTORY_ENTRIES};
 use throbber_widgets_tui::ThrobberState;
 use time::{OffsetDateTime, UtcOffset};
 
-use crate::hit::{HitTarget, MouseInput};
+use crate::hit::{HitTarget, MouseInput, ScrollTarget};
 use crate::layout::{LiveLayoutFlags, PaneSizes, Splitter};
 use crate::screens::live::save::{format_save_outcome, SavePanelState};
 use crate::screens::live::say::{SayEntry, SayState};
@@ -166,6 +166,11 @@ pub(crate) struct LiveScreen {
     pub(crate) pane_sizes: PaneSizes,
     pub(crate) last_live_interior: Option<Rect>,
     pub(crate) active_drag: Option<ActiveSplitterDrag>,
+    pub(crate) active_scrollbar_drag: Option<ScrollTarget>,
+    pub(crate) sb_translation: Option<Rect>,
+    pub(crate) sb_keynotes: Option<Rect>,
+    pub(crate) sb_summary: Option<Rect>,
+    pub(crate) sb_say: Option<Rect>,
     pub(crate) pending_layout_save: Option<PaneSizes>,
     pub(crate) live_focus: LiveFocus,
     pub(crate) say: SayState,
@@ -237,6 +242,11 @@ impl LiveScreen {
             pane_sizes: PaneSizes::default(),
             last_live_interior: None,
             active_drag: None,
+            active_scrollbar_drag: None,
+            sb_translation: None,
+            sb_keynotes: None,
+            sb_summary: None,
+            sb_say: None,
             pending_layout_save: None,
             live_focus: LiveFocus::Translation,
             say: SayState::new(),
@@ -1273,6 +1283,15 @@ impl TuiState {
                 self.live.reply_plain_is_raw = false;
             }
         }
+    }
+
+    /// Clears cached Live scrollbar rectangles at the start of each frame before panes register
+    /// active scrollbars (`sbdrag-plan` SB-1).
+    pub(crate) fn clear_live_scrollbar_rects(&mut self) {
+        self.live.sb_translation = None;
+        self.live.sb_keynotes = None;
+        self.live.sb_summary = None;
+        self.live.sb_say = None;
     }
 
     /// Updates scroll geometry metrics computed by the renderer for the Live screen and returns
