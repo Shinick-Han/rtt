@@ -94,6 +94,13 @@ fn format_budget_exceeded_message(hourly: f64, limit: f64) -> String {
     )
 }
 
+fn job_id_allocator(next_job_id: &mut u64) -> impl FnMut() -> u64 + '_ {
+    move || {
+        *next_job_id = next_job_id.saturating_add(1);
+        *next_job_id
+    }
+}
+
 /// Kind of translation request scheduled by [`PipelineEngine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranslateKind {
@@ -1105,8 +1112,19 @@ impl PipelineEngine {
     }
 
     fn alloc_job_id(&mut self) -> u64 {
-        self.next_job_id = self.next_job_id.saturating_add(1);
-        self.next_job_id
+        job_id_allocator(&mut self.next_job_id)()
+    }
+
+    fn drop_queued_closed(&mut self, id: SentenceId) {
+        self.closed_queue.retain(|&queued_id| queued_id != id);
+        if self
+            .pending_closed_retry
+            .as_ref()
+            .is_some_and(|r| r.sentence_id == id)
+        {
+            self.pending_closed_retry = None;
+        }
+        self.update_backlog_guard();
     }
 
     fn on_caption_event(&mut self, event: CaptionEvent, actions: &mut Vec<PipelineAction>) {
@@ -1314,15 +1332,7 @@ impl PipelineEngine {
                 p.cancel.cancel();
             }
         }
-        self.closed_queue.retain(|&queued_id| queued_id != id);
-        if self
-            .pending_closed_retry
-            .as_ref()
-            .is_some_and(|r| r.sentence_id == id)
-        {
-            self.pending_closed_retry = None;
-        }
-        self.update_backlog_guard();
+        self.drop_queued_closed(id);
 
         let mut source_for_history = None;
         if let Some(state) = self.sentences.get_mut(&id) {
@@ -1381,15 +1391,7 @@ impl PipelineEngine {
     ) {
         let has_speaker_attribution = self.speaker_attribution.is_some();
         // If a previously closed sentence reverted to Open (S4), remove from closed queue/retry.
-        self.closed_queue.retain(|&queued_id| queued_id != id);
-        if self
-            .pending_closed_retry
-            .as_ref()
-            .is_some_and(|r| r.sentence_id == id)
-        {
-            self.pending_closed_retry = None;
-        }
-        self.update_backlog_guard();
+        self.drop_queued_closed(id);
 
         if let Some(state) = self.sentences.get(&id) {
             if upsert.should_emit_upsert(has_speaker_attribution, state) {
@@ -1431,15 +1433,7 @@ impl PipelineEngine {
 
         if already_up_to_date {
             // Same text re-closed (ignoring surrounding whitespace): keep Done and do not re-translate.
-            self.closed_queue.retain(|&queued_id| queued_id != id);
-            if self
-                .pending_closed_retry
-                .as_ref()
-                .is_some_and(|r| r.sentence_id == id)
-            {
-                self.pending_closed_retry = None;
-            }
-            self.update_backlog_guard();
+            self.drop_queued_closed(id);
             if let Some(state) = self.sentences.get_mut(&id) {
                 state.entry_state = EntryState::Done;
                 if upsert.should_emit_upsert(has_speaker_attribution, state) {
@@ -1973,16 +1967,11 @@ impl PipelineEngine {
         self.last_clear_at = Some(now);
         let llm_available = self.sync_llm_availability();
         let target = self.languages.current().target;
-        let next_job_id = &mut self.next_job_id;
-        let mut alloc = || {
-            *next_job_id = next_job_id.saturating_add(1);
-            *next_job_id
-        };
         self.notes.on_clear_live(NotesDispatchCtx {
             now,
             llm_available,
             target,
-            alloc_job_id: &mut alloc,
+            alloc_job_id: &mut job_id_allocator(&mut self.next_job_id),
             ui: self.ui.as_ref(),
             actions,
         });
@@ -2002,18 +1991,13 @@ impl PipelineEngine {
         } else {
             None
         };
-        let next_job_id = &mut self.next_job_id;
-        let mut alloc = || {
-            *next_job_id = next_job_id.saturating_add(1);
-            *next_job_id
-        };
         self.notes.on_request_summary_with_resume(
             resume_source,
             NotesDispatchCtx {
                 now,
                 llm_available,
                 target,
-                alloc_job_id: &mut alloc,
+                alloc_job_id: &mut job_id_allocator(&mut self.next_job_id),
                 ui: self.ui.as_ref(),
                 actions,
             },
@@ -2032,11 +2016,6 @@ impl PipelineEngine {
             self.notify_missing_key_once();
         }
         let target = self.languages.current().target;
-        let next_job_id = &mut self.next_job_id;
-        let mut alloc = || {
-            *next_job_id = next_job_id.saturating_add(1);
-            *next_job_id
-        };
         self.notes.on_note_lines_loaded(
             note_id,
             result,
@@ -2044,7 +2023,7 @@ impl PipelineEngine {
                 now,
                 llm_available,
                 target,
-                alloc_job_id: &mut alloc,
+                alloc_job_id: &mut job_id_allocator(&mut self.next_job_id),
                 ui: self.ui.as_ref(),
                 actions,
             },
@@ -2056,18 +2035,13 @@ impl PipelineEngine {
         let translation_enabled = self.is_translation_enabled();
         let llm_available = self.sync_llm_availability();
         let target = self.languages.current().target;
-        let next_job_id = &mut self.next_job_id;
-        let mut alloc = || {
-            *next_job_id = next_job_id.saturating_add(1);
-            *next_job_id
-        };
         self.notes.maybe_dispatch_keynotes(
             translation_enabled,
             NotesDispatchCtx {
                 now,
                 llm_available,
                 target,
-                alloc_job_id: &mut alloc,
+                alloc_job_id: &mut job_id_allocator(&mut self.next_job_id),
                 ui: self.ui.as_ref(),
                 actions,
             },
@@ -2115,11 +2089,6 @@ impl PipelineEngine {
         let now = self.clock.now();
         let llm_available = self.sync_llm_availability();
         let target = self.languages.current().target;
-        let next_job_id = &mut self.next_job_id;
-        let mut alloc = || {
-            *next_job_id = next_job_id.saturating_add(1);
-            *next_job_id
-        };
         let effect = self.notes.on_summary_result(
             SummaryResultInput {
                 job_id,
@@ -2132,7 +2101,7 @@ impl PipelineEngine {
                 now,
                 llm_available,
                 target,
-                alloc_job_id: &mut alloc,
+                alloc_job_id: &mut job_id_allocator(&mut self.next_job_id),
                 ui: self.ui.as_ref(),
                 actions,
             },
@@ -2148,11 +2117,6 @@ impl PipelineEngine {
         actions: &mut Vec<PipelineAction>,
     ) {
         let now = self.clock.now();
-        let next_job_id = &mut self.next_job_id;
-        let mut alloc = || {
-            *next_job_id = next_job_id.saturating_add(1);
-            *next_job_id
-        };
         let effect = self.notes.on_brief_result(
             BriefResultInput {
                 job_id,
@@ -2161,7 +2125,7 @@ impl PipelineEngine {
             },
             BriefDispatchCtx {
                 now,
-                alloc_job_id: &mut alloc,
+                alloc_job_id: &mut job_id_allocator(&mut self.next_job_id),
                 ui: self.ui.as_ref(),
                 actions,
             },
@@ -3141,22 +3105,7 @@ impl PipelineEngine {
         }
 
         for id in to_finalize {
-            if let Some((seq, source, entry)) = self.sentences.get_mut(&id).and_then(|s| {
-                if s.phase == Phase::Closed
-                    && !Self::is_closed_translation_up_to_date(s)
-                    && !s.completed_without_translation
-                {
-                    s.translation = None;
-                    s.entry_state = EntryState::Done;
-                    s.completed_without_translation = true;
-                    Some((s.latest_seq, s.latest_text.clone(), s.to_log_entry()))
-                } else {
-                    None
-                }
-            }) {
-                self.ui.send(UiUpdate::EntryUpsert(entry));
-                self.persist_closed_sentence(id, seq, &source, "", "");
-            }
+            self.complete_closed_without_translation(id);
         }
 
         self.update_backlog_guard();
