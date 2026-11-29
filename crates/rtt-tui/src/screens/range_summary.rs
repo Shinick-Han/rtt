@@ -22,11 +22,12 @@ use crate::keymap::{
     Action, Binding, BindingId, HintCandidates, HintItem, KeyContext, KeyMatch, ModMatch,
     ScrollStep,
 };
+use crate::markdown::markdown_styled_lines;
 use crate::screens::settings::dropdown::{clear_box_area, draw_rounded_box};
 use crate::screens::settings::render::render_spinner_line;
 use crate::state::{TuiAction, TuiState, COPY_FEEDBACK_DURATION};
 use crate::theme::Theme;
-use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width, wrap_text};
+use crate::wrap::{render_span_line_clipped, truncate_to_width, wrap_text};
 
 /// Maximum width of the centered range summary popup (matches Settings popup).
 const POPUP_MAX_WIDTH: u16 = 78;
@@ -266,7 +267,7 @@ impl RangeSummaryLineCache {
                 .map(|line| vec![(line, danger)])
                 .collect()
         } else {
-            build_markdown_lines(text, width, theme)
+            markdown_styled_lines(text, width, theme)
         };
         &self.lines
     }
@@ -380,72 +381,6 @@ const fn month_abbrev(month: Month) -> &'static str {
         Month::November => "Nov",
         Month::December => "Dec",
     }
-}
-
-/// Renders Markdown summary lines using the same heading/bullet rules as the Live Notes summary pane.
-pub(crate) fn build_markdown_lines(
-    markdown: &str,
-    width: usize,
-    theme: Theme,
-) -> Vec<StyledSpanLine> {
-    let primary_bold = theme.primary_bold();
-    let body = theme.body();
-    let mut out: Vec<StyledSpanLine> = Vec::new();
-
-    for raw_line in markdown.lines() {
-        let trimmed = raw_line.trim_end().trim_start();
-        if trimmed.is_empty() {
-            if !out.is_empty() && !out.last().is_some_and(Vec::is_empty) {
-                out.push(Vec::new());
-            }
-            continue;
-        }
-        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-        if (1..=6).contains(&hashes) {
-            let rest = &trimmed[hashes..];
-            if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
-                let heading_text = rest.trim();
-                if !heading_text.is_empty() {
-                    for wrapped in wrap_text(heading_text, width) {
-                        out.push(vec![(wrapped, primary_bold)]);
-                    }
-                }
-                continue;
-            }
-        }
-        let bullet_prefix = trimmed
-            .strip_prefix("- ")
-            .map(|r| ("- ", r))
-            .or_else(|| trimmed.strip_prefix("* ").map(|r| ("* ", r)))
-            .or_else(|| trimmed.strip_prefix("• ").map(|r| ("• ", r)));
-        if let Some((marker, item_text)) = bullet_prefix {
-            let marker_w = display_width(marker);
-            let indent_w = if width > marker_w + 4 { marker_w } else { 0 };
-            let text_w = width.saturating_sub(indent_w).max(1);
-            let wrapped = wrap_text(item_text, text_w);
-            if wrapped.is_empty() {
-                out.push(vec![(marker.to_string(), body)]);
-            } else {
-                for (idx, chunk) in wrapped.into_iter().enumerate() {
-                    if idx == 0 {
-                        out.push(vec![(format!("{marker}{chunk}"), body)]);
-                    } else if indent_w > 0 {
-                        out.push(vec![(format!("{}{chunk}", " ".repeat(indent_w)), body)]);
-                    } else {
-                        out.push(vec![(chunk, body)]);
-                    }
-                }
-            }
-        } else {
-            for wrapped in wrap_text(trimmed, width) {
-                out.push(vec![(wrapped, body)]);
-            }
-        }
-    }
-    while out.last().is_some_and(Vec::is_empty) {
-        out.pop();
-    }
-    out
 }
 
 /// Renders the centered range summary popup over the current frame (`timeline-plan` S-3).

@@ -9,6 +9,7 @@ use crate::chrome::{render_scrollbar, StyledSpanLine};
 use crate::hit::{HitTarget, ScrollTarget};
 use crate::key_config::RebindableAction;
 use crate::layout::{NotesSplit, Splitter};
+use crate::markdown::markdown_styled_lines;
 use crate::screens::live::format_month_day_hm;
 use crate::screens::live::memo_input::NOTE_DELETE_CONFIRM_TEXT;
 use crate::selection::{
@@ -519,12 +520,12 @@ fn build_summary_body_lines(notes: &NotesView, width: usize, theme: Theme) -> Ve
         SummaryState::Idle => {}
         SummaryState::Generating { text } => {
             if !text.trim().is_empty() {
-                lines.extend(build_notes_markdown_lines(text, width, theme));
+                lines.extend(markdown_styled_lines(text, width, theme));
             }
         }
         SummaryState::Done { markdown, .. } => {
             if !markdown.trim().is_empty() {
-                lines.extend(build_notes_markdown_lines(markdown, width, theme));
+                lines.extend(markdown_styled_lines(markdown, width, theme));
             }
         }
         SummaryState::Failed { message } => {
@@ -882,7 +883,7 @@ fn append_notes_summary_and_review(
             if !text.trim().is_empty() {
                 lines.push((Vec::new(), None));
                 lines.extend(
-                    build_notes_markdown_lines(text, width, theme)
+                    markdown_styled_lines(text, width, theme)
                         .into_iter()
                         .map(|s| (s, None)),
                 );
@@ -905,7 +906,7 @@ fn append_notes_summary_and_review(
             if !markdown.trim().is_empty() {
                 lines.push((Vec::new(), None));
                 lines.extend(
-                    build_notes_markdown_lines(markdown, width, theme)
+                    markdown_styled_lines(markdown, width, theme)
                         .into_iter()
                         .map(|s| (s, None)),
                 );
@@ -931,80 +932,6 @@ fn append_notes_summary_and_review(
             lines.push((vec![(wrapped, review_style)], None));
         }
     }
-}
-
-/// Renders Markdown summary lines for the Notes tab (`notes-plan` N-U2):
-/// `#` headings are bold with leading `#` markers hidden; bullet/list lines keep their markers.
-pub(crate) fn build_notes_markdown_lines(
-    markdown: &str,
-    width: usize,
-    theme: Theme,
-) -> Vec<StyledSpanLine> {
-    let primary_bold = theme.primary_bold();
-    let body = theme.body();
-    let mut out: Vec<StyledSpanLine> = Vec::new();
-
-    for raw_line in markdown.lines() {
-        let trimmed_end = raw_line.trim_end();
-        let trimmed = trimmed_end.trim_start();
-        if trimmed.is_empty() {
-            if !out.is_empty() && !out.last().is_some_and(Vec::is_empty) {
-                out.push(Vec::new());
-            }
-            continue;
-        }
-
-        // Markdown heading: 1..=6 leading `#` followed by space (or end of line).
-        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-        if (1..=6).contains(&hashes) {
-            let rest = &trimmed[hashes..];
-            if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
-                let heading_text = rest.trim();
-                if !heading_text.is_empty() {
-                    for wrapped in wrap_text(heading_text, width) {
-                        out.push(vec![(wrapped, primary_bold)]);
-                    }
-                }
-                continue;
-            }
-        }
-
-        // Preserve bullet prefix (`- `, `* `, `• `) with a clean hanging indent on wrapped lines.
-        let bullet_prefix = trimmed
-            .strip_prefix("- ")
-            .map(|r| ("- ", r))
-            .or_else(|| trimmed.strip_prefix("* ").map(|r| ("* ", r)))
-            .or_else(|| trimmed.strip_prefix("• ").map(|r| ("• ", r)));
-
-        if let Some((marker, item_text)) = bullet_prefix {
-            let marker_w = display_width(marker);
-            let indent_w = if width > marker_w + 4 { marker_w } else { 0 };
-            let text_w = width.saturating_sub(indent_w).max(1);
-            let wrapped = wrap_text(item_text, text_w);
-            if wrapped.is_empty() {
-                out.push(vec![(marker.to_string(), body)]);
-            } else {
-                for (idx, chunk) in wrapped.into_iter().enumerate() {
-                    if idx == 0 {
-                        out.push(vec![(format!("{marker}{chunk}"), body)]);
-                    } else if indent_w > 0 {
-                        out.push(vec![(format!("{}{chunk}", " ".repeat(indent_w)), body)]);
-                    } else {
-                        out.push(vec![(chunk, body)]);
-                    }
-                }
-            }
-        } else {
-            for wrapped in wrap_text(trimmed, width) {
-                out.push(vec![(wrapped, body)]);
-            }
-        }
-    }
-
-    while out.last().is_some_and(Vec::is_empty) {
-        out.pop();
-    }
-    out
 }
 
 #[cfg(test)]

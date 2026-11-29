@@ -2484,7 +2484,7 @@ fn golden_screen_matches_expected() {
         CASES.iter().zip(EXPECTED_SCREEN.iter()).enumerate()
     {
         let actual_a = dump_screen(
-            &crate::screens::live::notes::build_notes_markdown_lines(markdown, width, theme),
+            &crate::markdown::markdown_styled_lines(markdown, width, theme),
             theme,
         );
         assert_eq!(
@@ -2493,7 +2493,7 @@ fn golden_screen_matches_expected() {
         );
 
         let actual_b = dump_screen(
-            &crate::screens::range_summary::build_markdown_lines(markdown, width, theme),
+            &crate::markdown::markdown_styled_lines(markdown, width, theme),
             theme,
         );
         assert_eq!(
@@ -2523,8 +2523,7 @@ fn golden_selectable_matches_expected() {
 fn invariant_i1_screen_and_selectable_lockstep() {
     let theme = Theme::Dark;
     for (idx, &(markdown, width)) in CASES.iter().enumerate() {
-        let screen =
-            crate::screens::live::notes::build_notes_markdown_lines(markdown, width, theme);
+        let screen = crate::markdown::markdown_styled_lines(markdown, width, theme);
         let mut sel = SelectableLines::new();
         crate::selection::append_notes_markdown_selectable(&mut sel, markdown, width);
 
