@@ -34,13 +34,15 @@ pub struct CliArgs {
     pub play_file: Option<PathBuf>,
     /// Whether `--merge-reviews` was requested (`review-plan` 4.3, R-16).
     pub merge_reviews: bool,
+    /// Whether `--keys` was requested (`split-plan` 5.3).
+    pub keys: bool,
     /// Whether `--version` was requested (`onboard-plan` B-2, U-6).
     pub version: bool,
     /// Whether `-h` or `--help` was requested (`en-plan` 11.3 H-1).
     pub help: bool,
 }
 
-const USAGE: &str = "Usage: rtt [--help] [--version] [--merge-reviews] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [play <file>]";
+const USAGE: &str = "Usage: rtt [--help] [--version] [--keys] [--merge-reviews] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [play <file>]";
 
 /// Returns the formatted `--help` text for `rtt` (`en-plan` 11.3 H-3, H-4).
 #[must_use]
@@ -65,6 +67,7 @@ pub fn help_text() -> String {
          \x20\x20--to <code>      Translate to, this run only (see below)\n\
          \x20\x20--theme <name>   Colors: auto, dark, light, plain\n\
          \x20\x20--merge-reviews  Merge approved meeting briefs and exit\n\
+         \x20\x20--keys           Print active key bindings and exit\n\
          \x20\x20--version        Print the version\n\
          \x20\x20-h, --help       Print this help\n\
          \n\
@@ -129,6 +132,8 @@ where
         let s = arg.as_ref();
         if s == "--version" {
             out.version = true;
+        } else if s == "--keys" {
+            out.keys = true;
         } else if s == "--merge-reviews" {
             out.merge_reviews = true;
         } else if s == "--theme" {
@@ -270,6 +275,7 @@ mod tests {
                 from: None,
                 play_file: Some(PathBuf::from("C:\\audio\\회의 녹음.flac")),
                 merge_reviews: false,
+                keys: false,
                 version: false,
                 help: false,
             })
@@ -286,12 +292,14 @@ mod tests {
                 from: None,
                 play_file: Some(PathBuf::from("sample.wav")),
                 merge_reviews: false,
+                keys: false,
                 version: false,
                 help: false,
             })
         );
 
         assert_eq!(parse_cli_args(["--version"]).map(|c| c.version), Ok(true));
+        assert_eq!(parse_cli_args(["--keys"]).map(|c| c.keys), Ok(true));
         assert_eq!(
             parse_cli_args(["--merge-reviews"]).map(|c| c.merge_reviews),
             Ok(true)

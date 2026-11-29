@@ -37,6 +37,7 @@ pub use rtt_runtime::app::{
 
 use crate::chrome::render_tui;
 use crate::current_renderer::BoldCurrentRenderer;
+use crate::key_config::RuntimeKeymap;
 use crate::onboarding::{
     render_onboarding, ConsentSession, FirstRunCaptions, FirstRunOutcome, OnboardingAction,
     OnboardingState, SystemFirstRunCaptions,
@@ -356,6 +357,7 @@ pub fn run_tui_loop_with_backends(
             mouse_enabled: true,
             notes_pane: true,
             tui_config_dir: None,
+            keymap: RuntimeKeymap::new_default(),
         },
     )
 }
@@ -655,6 +657,7 @@ struct TuiLoopParams {
     mouse_enabled: bool,
     notes_pane: bool,
     tui_config_dir: Option<PathBuf>,
+    keymap: RuntimeKeymap,
 }
 
 struct TuiLoopRunner {
@@ -684,11 +687,13 @@ impl TuiLoopRunner {
             mouse_enabled,
             notes_pane,
             tui_config_dir,
+            keymap,
         } = params;
 
         let mut state = TuiState::with_theme(current_local_offset(), options.theme);
         state.set_mouse_enabled(mouse_enabled);
         state.set_notes_pane(notes_pane);
+        state.set_keymap(keymap);
         state.set_settings_status(settings_backend.status());
         if let Ok(exe_path) = std::env::current_exe() {
             state.set_exe_path_display(exe_path.to_string_lossy().into_owned());
@@ -1105,6 +1110,8 @@ pub fn run_tui_app(
         system_session_deps(Arc::clone(&clock)),
     );
     assembly_cfg.startup_notices.extend(prepared.config_notices);
+    let keymap_loaded = RuntimeKeymap::from_overrides(&load_tui_config(data_dir).config.keys);
+    assembly_cfg.startup_notices.extend(keymap_loaded.notices);
 
     let source_factory = build_caption_source_factory(
         assembly_cfg.config.clone(),
@@ -1162,6 +1169,7 @@ pub fn run_tui_app(
             mouse_enabled: prepared.mouse_enabled,
             notes_pane: prepared.notes_pane,
             tui_config_dir: Some(data_dir.to_path_buf()),
+            keymap: keymap_loaded.keymap,
         },
     );
 

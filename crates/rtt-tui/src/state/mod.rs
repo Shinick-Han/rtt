@@ -17,6 +17,7 @@ use throbber_widgets_tui::ThrobberState;
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::hit::{HitMap, HitTarget, MouseInput, MouseTracker};
+use crate::key_config::RuntimeKeymap;
 use crate::keymap::{self, Action, KeyContext};
 use crate::screens::live::LiveScreen;
 use crate::screens::player::PlayerScreen;
@@ -359,6 +360,7 @@ pub struct TuiState {
     pub(crate) mouse_enabled: bool,
     pub(crate) hit_map: HitMap,
     pub(crate) mouse_tracker: MouseTracker,
+    pub(crate) keymap: RuntimeKeymap,
 
     pub(crate) live: LiveScreen,
     pub(crate) sessions: SessionsScreen,
@@ -423,6 +425,7 @@ impl TuiState {
             mouse_enabled: true,
             hit_map: HitMap::new(),
             mouse_tracker: MouseTracker::new(),
+            keymap: RuntimeKeymap::new_default(),
             live: LiveScreen::new(),
             sessions: SessionsScreen::new(),
             player: PlayerScreen::new(),
@@ -519,6 +522,27 @@ impl TuiState {
     /// Returns disjoint mutable references to the spinner state and hit map for rendering.
     pub(crate) fn throbber_and_hit_map_mut(&mut self) -> (&mut ThrobberState, &mut HitMap) {
         (&mut self.throbber_state, &mut self.hit_map)
+    }
+
+    /// Returns disjoint mutable references to spinner state, hit map, and active runtime keymap.
+    pub(crate) fn render_parts_mut(&mut self) -> (&mut ThrobberState, &mut HitMap, &RuntimeKeymap) {
+        (&mut self.throbber_state, &mut self.hit_map, &self.keymap)
+    }
+
+    /// Returns disjoint references to the hit map and active runtime keymap.
+    pub(crate) fn hit_map_and_keymap_mut(&mut self) -> (&mut HitMap, &RuntimeKeymap) {
+        (&mut self.hit_map, &self.keymap)
+    }
+
+    /// Returns the startup-resolved [`RuntimeKeymap`].
+    #[must_use]
+    pub fn keymap(&self) -> &RuntimeKeymap {
+        &self.keymap
+    }
+
+    /// Replaces the active [`RuntimeKeymap`] (intended for startup wiring and tests).
+    pub fn set_keymap(&mut self, keymap: RuntimeKeymap) {
+        self.keymap = keymap;
     }
 
     /// Returns whether mouse input is enabled (`tui.json` `mouse`, M-10).
@@ -1214,9 +1238,11 @@ impl TuiState {
             | KeyContext::OnboardingModel => {}
         }
 
-        // Global keys (U-6): Tab / Shift+Tab, F2, F3, F4, F8, F9, q/Q/Korean IME q-key alias.
-        if let Some(binding) = keymap::lookup(KeyContext::Global, &key) {
-            return self.perform_global(binding.action);
+        // Global keys (U-6): Tab / Shift+Tab, F2, F3, F4, F8, F9, q/Q/Korean IME q-key alias
+        // (or their user-configured overrides in RuntimeKeymap).
+        if let Some(binding) = self.keymap.lookup(KeyContext::Global, &key) {
+            let action = binding.action;
+            return self.perform_global(action);
         }
 
         let no_ctrl_alt = !key
@@ -1228,8 +1254,9 @@ impl TuiState {
             | KeyContext::LiveRecordOnly
             | KeyContext::LiveReplyOpen
             | KeyContext::LiveReplyGenerating => {
-                if let Some(binding) = keymap::lookup(primary, &key) {
-                    crate::screens::live::keys::perform(self, binding.action, now)
+                if let Some(binding) = self.keymap.lookup(primary, &key) {
+                    let action = binding.action;
+                    crate::screens::live::keys::perform(self, action, now)
                 } else {
                     (false, TuiAction::None)
                 }

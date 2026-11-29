@@ -290,7 +290,7 @@ pub(crate) const GLOBAL_BINDINGS: &[Binding] = &[
     },
     Binding {
         id: BindingId::Global(GlobalBinding::Record),
-        keys: &[KeyMatch::new(KeyCode::F(2), ModMatch::NoCtrlAlt)],
+        keys: &[KeyMatch::new(KeyCode::F(2), ModMatch::NoCtrlAltNoShift)],
         hint_key: "F2",
         hint_label: " Record",
         clickable: true,
@@ -298,7 +298,7 @@ pub(crate) const GLOBAL_BINDINGS: &[Binding] = &[
     },
     Binding {
         id: BindingId::Global(GlobalBinding::CycleMode),
-        keys: &[KeyMatch::new(KeyCode::F(3), ModMatch::NoCtrlAlt)],
+        keys: &[KeyMatch::new(KeyCode::F(3), ModMatch::NoCtrlAltNoShift)],
         hint_key: "F3",
         hint_label: " Mode",
         clickable: true,
@@ -306,7 +306,7 @@ pub(crate) const GLOBAL_BINDINGS: &[Binding] = &[
     },
     Binding {
         id: BindingId::Global(GlobalBinding::NewSession),
-        keys: &[KeyMatch::new(KeyCode::F(4), ModMatch::NoCtrlAlt)],
+        keys: &[KeyMatch::new(KeyCode::F(4), ModMatch::NoCtrlAltNoShift)],
         hint_key: "F4",
         hint_label: " New",
         clickable: true,
@@ -314,7 +314,7 @@ pub(crate) const GLOBAL_BINDINGS: &[Binding] = &[
     },
     Binding {
         id: BindingId::Global(GlobalBinding::Summary),
-        keys: &[KeyMatch::new(KeyCode::F(8), ModMatch::NoCtrlAlt)],
+        keys: &[KeyMatch::new(KeyCode::F(8), ModMatch::NoCtrlAltNoShift)],
         hint_key: "F8",
         hint_label: " Summary",
         clickable: true,
@@ -322,7 +322,7 @@ pub(crate) const GLOBAL_BINDINGS: &[Binding] = &[
     },
     Binding {
         id: BindingId::Global(GlobalBinding::CycleMic),
-        keys: &[KeyMatch::new(KeyCode::F(9), ModMatch::NoCtrlAlt)],
+        keys: &[KeyMatch::new(KeyCode::F(9), ModMatch::NoCtrlAltNoShift)],
         hint_key: "F9",
         hint_label: " Mic",
         clickable: true,

@@ -129,6 +129,42 @@ It prints one line per merged, rejected, or failed brief followed by `pending <n
 | `↑` / `↓` / `PgUp` / `PgDn` / `End` | Scroll the focused pane and return to the latest line (`Home` jumps to the top in notes) |
 | `q` / `Ctrl+C` | Quit |
 
+## Keys
+
+You can rebind 9 live and global actions in `%LOCALAPPDATA%\RTT\tui.json` under `"keys"`:
+
+| Action | Description | Default |
+|---|---|---|
+| `record` | Start or stop recording | `F2` |
+| `mode` | Switch operating mode | `F3` |
+| `new_session` | Start a new session | `F4` |
+| `summary` | Summarize the current note | `F8` |
+| `mic` | Switch microphone mode | `F9` |
+| `language` | Open the language panel | `F10` |
+| `clear` | Clear the `Live` screen | `Ctrl+L` |
+| `notes` | Show or hide the `Live` notes pane | `n` |
+| `reply` | Request or retry reply suggestions | `Enter` |
+
+Supported key names (case-insensitive): `F1`–`F12`, `Shift+F1`–`Shift+F12`, `Ctrl+<letter>`, and a single ASCII letter or digit (`m`, `7`). Rebinding to a letter automatically adds the matching Korean 2-beolsik IME key on the same physical key, and the previous default key (along with its IME alias) is unbound. Entries with an unknown action name, an unsupported key, or a key that collides with another binding in any active context (including two custom entries that collide with each other) are ignored and reported as a startup notice.
+
+Example in `%LOCALAPPDATA%\RTT\tui.json`:
+
+```json
+{
+  "keys": {
+    "summary": "F12",
+    "clear": "Ctrl+K",
+    "notes": "m"
+  }
+}
+```
+
+Print the active key bindings, their defaults, and any ignored-entry notices without opening the UI:
+
+```powershell
+rtt --keys
+```
+
 ## Mouse
 
 Mouse input is enabled by default (left click, double-click, and scroll wheel). You can click top tabs, bottom key hints, `Live` status-bar controls (mode, mic, and language), `Live` translation/notes panes to focus, reply suggestions (`1`–`3`) to copy, `F10` language panel rows and values, the `Playback` progress bar to seek, and rows in `Sessions`, the file explorer, `Playback` transcripts, `Settings`, language editors, model/export pickers, and first-run setup (double-click opens, seeks, or selects; clicking an already-selected `Settings` row also opens it; the wheel scrolls the pane or moves the list selection under the pointer). Mouse capture pauses automatically on API key entry screens so right-click paste works natively; elsewhere, hold `Shift` and drag to select text in Windows Terminal, or set `"mouse": false` in `%LOCALAPPDATA%\RTT\tui.json` to disable mouse capture.

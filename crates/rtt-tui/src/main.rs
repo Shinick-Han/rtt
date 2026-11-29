@@ -10,7 +10,10 @@ use rtt_runtime::app::{live_captions_source, run_merge_reviews_cli, KeySource};
 use rtt_runtime::logging::init_file_logger;
 use rtt_runtime::single_instance::{InstanceAcquire, SingleInstanceGuard};
 use rtt_runtime::{resolve_data_dir, CredentialKeyStore, APP_VERSION};
-use rtt_tui::{is_stdout_terminal, parse_cli_args, resolve_theme, run_tui_app, TuiLaunchConfig};
+use rtt_tui::{
+    format_keys_for_data_dir, is_stdout_terminal, parse_cli_args, resolve_theme, run_tui_app,
+    TuiLaunchConfig,
+};
 
 /// Error line written to stderr when another RTT instance holds the single-instance lock.
 const ALREADY_RUNNING_MESSAGE: &str = "RTT is already running.";
@@ -34,6 +37,12 @@ fn main() -> ExitCode {
 
     if cli.version {
         println!("rtt {APP_VERSION}");
+        return ExitCode::SUCCESS;
+    }
+
+    if cli.keys {
+        let data_dir = resolve_data_dir();
+        print!("{}", format_keys_for_data_dir(&data_dir));
         return ExitCode::SUCCESS;
     }
 

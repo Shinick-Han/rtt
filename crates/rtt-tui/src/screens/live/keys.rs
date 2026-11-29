@@ -80,7 +80,7 @@ const BINDING_CLEAR: Binding = Binding {
 
 const BINDING_LANG_PANEL: Binding = Binding {
     id: B_F10_LANG,
-    keys: &[KeyMatch::new(KeyCode::F(10), ModMatch::NoCtrlAlt)],
+    keys: &[KeyMatch::new(KeyCode::F(10), ModMatch::NoCtrlAltNoShift)],
     hint_key: "F10",
     hint_label: " Lang",
     clickable: true,

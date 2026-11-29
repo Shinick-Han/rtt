@@ -106,13 +106,17 @@ fn render_framed<R: CurrentSentenceRenderer>(
 
     // 3. Bottom border with right-aligned key hints (U-1, R4-4, U-L3, onboard U-4, M-5).
     let mode = state.display_mode();
+    let active_ctx = state.active_key_context();
+    let lang_panel_open = state.is_lang_panel_open();
+    let settings_subview_open = state.settings_tab().captures_all_keys();
+    let (throbber_state, hit_map, keymap) = state.render_parts_mut();
     let hint_state = BorderHintState {
-        context: state.active_key_context(),
+        context: active_ctx,
         active_tab,
-        lang_panel_open: state.is_lang_panel_open(),
-        settings_subview_open: state.settings_tab().captures_all_keys(),
+        lang_panel_open,
+        settings_subview_open,
+        keymap,
     };
-    let (throbber_state, hit_map) = state.throbber_and_hit_map_mut();
     let mut render_ctx = RenderCtx {
         theme,
         hit_map,
@@ -137,6 +141,7 @@ fn render_framed<R: CurrentSentenceRenderer>(
     } else {
         0
     };
+    let (hit_map, keymap) = state.hit_map_and_keymap_mut();
     let status_bar = StatusBarState {
         recording: recording.as_ref(),
         mode,
@@ -145,9 +150,10 @@ fn render_framed<R: CurrentSentenceRenderer>(
         mic_captions: &mic_captions,
         pending_reviews,
         cost_text: &cost_text,
+        keymap,
     };
     let status_hit_map = if active_tab == ActiveTab::Live {
-        Some(state.hit_map_mut())
+        Some(hit_map)
     } else {
         None
     };
@@ -470,7 +476,7 @@ fn render_frameless_live<R: CurrentSentenceRenderer>(
     let footer_y = area.y.saturating_add(area.height.saturating_sub(footer_h));
     let cost_text = state.status_bar_cost_text();
     let key_ctx = state.frameless_live_key_context();
-    let (throbber_state, hit_map) = state.throbber_and_hit_map_mut();
+    let (throbber_state, hit_map, keymap) = state.render_parts_mut();
     let mut render_ctx = RenderCtx {
         theme,
         hit_map,
@@ -481,6 +487,7 @@ fn render_frameless_live<R: CurrentSentenceRenderer>(
         Rect::new(inner_x, footer_y, inner_w, footer_h),
         &cost_text,
         key_ctx,
+        keymap,
         &mut render_ctx,
         buf,
     );
