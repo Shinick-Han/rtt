@@ -84,6 +84,10 @@ pub const REVIEW_REJECTED_TEXT: &str = "Brief rejected";
 /// Local-only brief saved label when export is off (`review-plan` RV-7).
 pub const REVIEW_LOCAL_TEXT: &str = "Brief saved locally";
 
+/// One-shot alert text when Translate mode has identical caption and target languages (`tidy-plan` T-1).
+const SAME_LANGUAGE_ALERT_TEXT: &str =
+    "Caption language and target language are the same, so nothing is translated";
+
 /// Formats a non-idle [`ReviewState`] into its fixed UI string (`review-plan` 4.6 RV-1..RV-7)
 /// and whether it should be styled as an error (`danger`).
 #[must_use]
@@ -1110,6 +1114,27 @@ impl TuiState {
             )
     }
 
+    /// Shows the one-shot same-language alert when Translate mode newly has equal caption and
+    /// target languages, or clears it once they differ (`tidy-plan` T-1). Returns `true` if it changed.
+    pub(crate) fn refresh_same_language_alert(&mut self, prev_same: bool) -> bool {
+        let now_same = self.is_same_language_in_translate();
+        if now_same && !prev_same {
+            self.session_alert = Some(AlertLine {
+                text: SAME_LANGUAGE_ALERT_TEXT.to_string(),
+                is_error: false,
+                is_raw: false,
+            });
+            self.lang_alert_active = true;
+            true
+        } else if !now_same && self.lang_alert_active {
+            self.session_alert = None;
+            self.lang_alert_active = false;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Applies a single [`SessionUpdate`] from [`rtt_session_core::SessionBackend`], returning
     /// `true` if any visible UI state changed.
     pub fn apply_session_update(&mut self, update: SessionUpdate) -> bool {
@@ -1137,19 +1162,7 @@ impl TuiState {
         let next = DisplayMode::from(mode);
         let mut changed = self.display_mode != next;
         self.display_mode = next;
-        let now_same = self.is_same_language_in_translate();
-        if now_same && !prev_same {
-            self.session_alert = Some(AlertLine {
-                text: "Caption language and target language are the same, so nothing is translated"
-                    .to_string(),
-                is_error: false,
-                is_raw: false,
-            });
-            self.lang_alert_active = true;
-            changed = true;
-        } else if !now_same && self.lang_alert_active {
-            self.session_alert = None;
-            self.lang_alert_active = false;
+        if self.refresh_same_language_alert(prev_same) {
             changed = true;
         }
         changed

@@ -336,20 +336,7 @@ impl TuiState {
                 }
             }
             CaptionLocaleState::Set(_) => {
-                let now_same = self.is_same_language_in_translate();
-                if now_same && !prev_same {
-                    self.session_alert = Some(AlertLine {
-                        text:
-                            "Caption language and target language are the same, so nothing is translated"
-                                .to_string(),
-                        is_error: false,
-                        is_raw: false,
-                    });
-                    self.lang_alert_active = true;
-                    changed = true;
-                } else if !now_same && self.lang_alert_active {
-                    self.session_alert = None;
-                    self.lang_alert_active = false;
+                if self.refresh_same_language_alert(prev_same) {
                     changed = true;
                 }
             }
