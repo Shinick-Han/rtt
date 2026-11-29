@@ -21,9 +21,7 @@ use rtt_session_core::{SettingsCommand, SettingsTask, SettingsUpdate};
 use crate::hit::ScrollTarget;
 use crate::state::{ActiveTab, AlertLine, TuiState, SPINNER_TICK_INTERVAL, TRASH_CONFIRM_DURATION};
 
-pub use destination_picker::{
-    render_destination_picker, DestinationPickerAction, DestinationPickerState,
-};
+pub use destination_picker::{DestinationPickerAction, DestinationPickerState};
 pub use dropdown::{
     compute_dropdown_rect, render_dropdown, DropdownHeader, DropdownItem, DropdownPlacement,
     DropdownView, SettingsDropdownAction, SettingsDropdownKind, SettingsDropdownState,
@@ -31,12 +29,12 @@ pub use dropdown::{
 };
 pub use key_input::{render_key_input_rows, KeyInputAction, KeyInputFocus, KeyInputState};
 pub use model_picker::{
-    format_model_price, format_probe_seconds, render_model_picker, ModelPickerAction,
-    ModelPickerState, ModelPickerUpdateResult,
+    format_model_price, format_probe_seconds, ModelPickerAction, ModelPickerState,
+    ModelPickerUpdateResult,
 };
-pub use render::{compute_settings_popup_rect, render_settings_tab_content};
-pub use review_db_picker::{render_review_db_picker, ReviewDbPickerAction, ReviewDbPickerState};
-pub use review_menu::{render_review_menu, ReviewMenuAction, ReviewMenuItem, ReviewMenuState};
+pub use render::compute_settings_popup_rect;
+pub use review_db_picker::{ReviewDbPickerAction, ReviewDbPickerState};
+pub use review_menu::{ReviewMenuAction, ReviewMenuItem, ReviewMenuState};
 
 /// All providers selectable with `←`/`→` in the key input provider picker (`onboard-plan` U-2).
 pub const ALL_PROVIDERS: [Provider; 7] = [
@@ -284,12 +282,6 @@ impl SettingsTabState {
             | SettingsSubView::LoadingReviewDatabases { .. } => true,
             SettingsSubView::ModelPicker(picker) => picker.is_busy(),
         }
-    }
-
-    /// Returns `true` when a sub-view captures all keyboard input (any sub-view other than Overview).
-    #[must_use]
-    pub fn captures_all_keys(&self) -> bool {
-        !matches!(self.sub_view, SettingsSubView::Overview)
     }
 
     /// Returns `true` when the active Settings sub-view accepts free-text character typing

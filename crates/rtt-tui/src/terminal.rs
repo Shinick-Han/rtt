@@ -121,12 +121,6 @@ impl<O: TerminalOps> TerminalGuard<O> {
         })
     }
 
-    /// Returns whether mouse capture is currently enabled on this guard.
-    #[must_use]
-    pub fn mouse_capture_enabled(&self) -> bool {
-        self.mouse_capture_enabled
-    }
-
     /// Toggles terminal mouse capture only when the desired state changes (M-9, M-10).
     pub fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
         if self.mouse_capture_enabled == enabled {

@@ -76,24 +76,6 @@ impl Default for FakeSessionBackend {
 }
 
 impl FakeSessionBackend {
-    /// Creates an empty synthetic backend with no pre-populated sessions.
-    #[must_use]
-    pub fn empty() -> Self {
-        Self {
-            mode: WorkMode::Translate,
-            mic_mode: MicMode::Off,
-            caption_locale: CaptionLocaleState::Set(CaptionLocale::EnUs),
-            installed_locales: vec![CaptionLocale::EnUs, CaptionLocale::KoKr],
-            target_language: Lang::Ko,
-            sessions: Vec::new(),
-            active_session_id: None,
-            recording: None,
-            player: None,
-            next_session_seq: 1,
-            tick_step_ms: FAKE_TICK_STEP_MS,
-        }
-    }
-
     /// Creates a demo backend pre-populated with synthetic recorded, external, and missing-media
     /// sessions (non-dialogue baseline, `mic_mode = Off`) so all S3b screens can be exercised offline.
     #[must_use]
@@ -248,21 +230,6 @@ impl FakeSessionBackend {
             next_session_seq: 1,
             tick_step_ms: FAKE_TICK_STEP_MS,
         }
-    }
-
-    /// Configures initial caption locale state, installed locale list, and target language
-    /// for offline demos and deterministic tests (U-L7).
-    #[must_use]
-    pub fn with_languages(
-        mut self,
-        caption: CaptionLocaleState,
-        installed: Vec<CaptionLocale>,
-        target: Lang,
-    ) -> Self {
-        self.caption_locale = caption;
-        self.installed_locales = installed;
-        self.target_language = target;
-        self
     }
 
     /// Creates a demo backend configured with an initial [`MicMode`] and a dialogue session
@@ -1124,34 +1091,11 @@ impl FakeSettingsBackend {
         })
     }
 
-    /// Overrides the chat and speech model lists returned on `SubmitKey` / `Refresh`.
-    #[must_use]
-    pub fn with_models(mut self, chat: Vec<ModelInfo>, speech: Vec<ModelInfo>) -> Self {
-        self.chat_models = chat;
-        self.speech_models = speech;
-        self
-    }
-
     /// Overrides the simulated probe latency in milliseconds.
     #[must_use]
     pub fn with_probe_latency_ms(mut self, ms: u64) -> Self {
         self.probe_latency_ms = ms;
         self
-    }
-
-    /// Forces `SubmitKey` / `Refresh` to fail with `reason`.
-    pub fn set_list_error(&mut self, reason: Option<String>) {
-        self.list_error = reason;
-    }
-
-    /// Forces `Choose` probes to fail with `reason`.
-    pub fn set_probe_error(&mut self, reason: Option<String>) {
-        self.probe_error = reason;
-    }
-
-    /// Forces `Apply` to fail with `reason`.
-    pub fn set_apply_error(&mut self, reason: Option<String>) {
-        self.apply_error = reason;
     }
 
     /// Configures an environment-variable key fallback used after `RemoveKey`.
@@ -1183,16 +1127,6 @@ impl FakeSettingsBackend {
         self.review_databases = databases;
         self.review_db_problems = problems;
         self
-    }
-
-    /// Forces `ListReviewDatabases` to emit `Failed(ListingReviewDatabases)` with `reason`.
-    pub fn set_review_db_error(&mut self, reason: Option<String>) {
-        self.review_db_error = reason;
-    }
-
-    /// Forces `SetNotesEnabled` / `SetExport` / `SetReview` / `SetReviewDatabase` to fail.
-    pub fn set_save_notes_error(&mut self, reason: Option<String>) {
-        self.save_notes_error = reason;
     }
 
     /// Returns all [`SettingsCommand`]s received so far.
@@ -1536,12 +1470,6 @@ impl FakeFirstRunCaptions {
     pub fn with_start_error(mut self, reason: impl Into<String>) -> Self {
         self.start_error = Some(reason.into());
         self
-    }
-
-    /// Returns a shared counter incremented whenever `start_consent` is called.
-    #[must_use]
-    pub fn start_counter(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.start_count)
     }
 
     /// Returns a shared counter incremented whenever `ConsentSession::finish` is called.

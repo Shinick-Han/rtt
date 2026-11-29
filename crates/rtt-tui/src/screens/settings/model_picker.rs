@@ -1,18 +1,15 @@
 //! Model picker state machine and renderer (`onboard-plan` U-3).
 
-use std::time::Instant;
-
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
 use rtt_core::{ModelInfo, ModelPurpose, Price};
 use rtt_session_core::{SettingsCommand, SettingsStatus, SettingsTask, SettingsUpdate};
-use throbber_widgets_tui::ThrobberState;
 
 use crate::chrome::ctx::RenderCtx;
 use crate::chrome::SCROLLBAR_THUMB_SYMBOL;
-use crate::hit::{HitMap, HitTarget, ScrollTarget};
+use crate::hit::{HitTarget, ScrollTarget};
 use crate::keymap::{self, Action, KeyContext};
 use crate::screens::settings::dropdown::DropdownItem;
 use crate::screens::settings::keys::SettingsAction;
@@ -212,12 +209,6 @@ impl ModelPickerState {
     #[must_use]
     pub fn scroll_top(&self) -> usize {
         self.scroll_top
-    }
-
-    /// Returns the model purpose (`Translate` or `Reply`).
-    #[must_use]
-    pub fn purpose(&self) -> ModelPurpose {
-        self.purpose
     }
 
     /// Returns whether this picker probes both `Translate` and `Reply` before applying.
@@ -667,31 +658,6 @@ pub fn format_model_price(price: &Price) -> String {
 #[must_use]
 pub fn format_probe_seconds(latency_ms: u64) -> String {
     format!("Test {:.1}s", (latency_ms as f64) / 1_000.0)
-}
-
-/// Renders the U-3 model picker into `area`, with optional vertical scrollbar in `sb_area`.
-///
-/// When `show_bottom_hints` is `true`, renders the U-3 key hint line directly below the summary
-/// line (used in the Settings tab inline expansion; first-run renders hints on the screen footer).
-// Thin public adapter preserving the `lib.rs` P-1 signature (internal callers use `render_model_picker_with_ctx`).
-#[allow(clippy::too_many_arguments)]
-pub fn render_model_picker(
-    area: Rect,
-    sb_area: Option<Rect>,
-    picker: &mut ModelPickerState,
-    show_bottom_hints: bool,
-    theme: Theme,
-    throbber_state: &mut ThrobberState,
-    hit_map: &mut HitMap,
-    buf: &mut Buffer,
-) {
-    let mut ctx = RenderCtx {
-        theme,
-        hit_map,
-        throbber: throbber_state,
-        now: Instant::now(),
-    };
-    render_model_picker_with_ctx(area, sb_area, picker, show_bottom_hints, &mut ctx, buf);
 }
 
 enum PickerEntry {

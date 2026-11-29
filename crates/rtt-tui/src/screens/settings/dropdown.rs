@@ -668,12 +668,6 @@ impl SettingsDropdownState {
         }
     }
 
-    /// Returns the dropdown kind.
-    #[must_use]
-    pub fn kind(&self) -> &SettingsDropdownKind {
-        &self.kind
-    }
-
     /// Returns the pre-built dropdown items.
     #[must_use]
     pub fn items(&self) -> &[DropdownItem] {

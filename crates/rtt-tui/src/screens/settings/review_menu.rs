@@ -1,18 +1,12 @@
 //! Settings Review action menu state machine and renderer (`review-plan` R-19, RV-9).
 
-use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::KeyEvent;
-use ratatui::layout::Rect;
 use rtt_core::NotesExport;
 
-use crate::hit::{HitMap, HitTarget};
 use crate::keymap::{self, Action, KeyContext};
 use crate::screens::settings::dropdown::DropdownItem;
 use crate::screens::settings::keys::SettingsAction;
-use crate::screens::settings::render::{render_settings_subview_hints, StyledSpanLine};
 use crate::screens::settings::REVIEW_CHECK_NOW_LABEL;
-use crate::theme::Theme;
-use crate::wrap::{render_span_line_clipped, truncate_to_width};
 
 /// Selectable entry inside the Settings `Review` action menu (`review-plan` R-19, RV-9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,61 +189,5 @@ impl ReviewMenuState {
             }
             _ => (false, ReviewMenuAction::None),
         }
-    }
-}
-
-/// Renders the small Settings `Review` action menu (`Check now` / `Off`) inside `area` (R-19).
-pub fn render_review_menu(
-    area: Rect,
-    menu: &ReviewMenuState,
-    theme: Theme,
-    hit_map: &mut HitMap,
-    buf: &mut Buffer,
-) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let width = usize::from(area.width);
-    let primary_bold = theme.primary_bold();
-    let body = theme.body();
-    let muted = theme.muted();
-
-    let header_y = area.y;
-    let clipped_title = truncate_to_width("Review", width);
-    buf.set_stringn(area.x, header_y, &clipped_title, width, primary_bold);
-
-    let rem_after_header = area.height.saturating_sub(1);
-    if rem_after_header == 0 {
-        return;
-    }
-
-    let hint_y = area.y.saturating_add(area.height.saturating_sub(1));
-    let hint_rows = u16::from(rem_after_header >= 2);
-    let list_h = usize::from(rem_after_header.saturating_sub(hint_rows));
-    let list_y = header_y.saturating_add(1);
-    let selected = menu.selected();
-
-    for (idx, item) in menu.items().iter().take(list_h).enumerate() {
-        let y = list_y.saturating_add(idx as u16);
-        let style = if idx == selected { primary_bold } else { body };
-        let spans: StyledSpanLine =
-            vec![("  ".to_string(), muted), (item.label().to_string(), style)];
-        render_span_line_clipped(area.x, y, width, &spans, buf);
-        hit_map.push(
-            Rect::new(area.x, y, area.width, 1),
-            HitTarget::PickerRow(idx),
-        );
-    }
-
-    if hint_rows > 0 {
-        render_settings_subview_hints(
-            area.x,
-            hint_y,
-            width,
-            KeyContext::SettingsReviewMenu,
-            theme,
-            hit_map,
-            buf,
-        );
     }
 }

@@ -568,12 +568,6 @@ impl OnboardingState {
         }
     }
 
-    /// Returns the resolved color theme.
-    #[must_use]
-    pub fn theme(&self) -> Theme {
-        self.theme
-    }
-
     /// Returns the current onboarding step.
     #[must_use]
     pub fn step(&self) -> &OnboardingStep {
@@ -601,11 +595,6 @@ impl OnboardingState {
         matches!(self.step, OnboardingStep::LiveCaptionsConsent { .. })
     }
 
-    /// Returns the mutable spinner state for rendering.
-    pub fn throbber_state_mut(&mut self) -> &mut ThrobberState {
-        &mut self.throbber_state
-    }
-
     /// Returns a shared reference to the current frame's [`HitMap`].
     #[must_use]
     pub fn hit_map(&self) -> &HitMap {
@@ -615,12 +604,6 @@ impl OnboardingState {
     /// Returns a mutable reference to the current frame's [`HitMap`] for renderers to populate.
     pub fn hit_map_mut(&mut self) -> &mut HitMap {
         &mut self.hit_map
-    }
-
-    /// Returns whether mouse input is enabled (`tui.json` `mouse`, M-10).
-    #[must_use]
-    pub fn mouse_enabled(&self) -> bool {
-        self.mouse_enabled
     }
 
     /// Sets whether mouse input is enabled (`tui.json` `mouse`, M-10).

@@ -347,57 +347,6 @@ fn render_popup_bottom_hints(
     register_hint_segment_hits(start_x.saturating_add(1), y, hint_w, &segments, ctx.hit_map);
 }
 
-/// Renders the Settings content (`onboard-plan` U-4, `notes-plan` N-U5/N-U6, `review-plan` R-19,
-/// `setpop-plan` 3.3) inside `text_area`.
-// Thin public adapter preserving the `lib.rs` P-1 signature.
-#[allow(clippy::too_many_arguments)]
-pub fn render_settings_tab_content(
-    text_area: Rect,
-    sb_area: Rect,
-    settings_tab: &mut SettingsTabState,
-    status: &SettingsStatus,
-    languages: &LanguageStatus,
-    app_version: &str,
-    exe_path_display: &str,
-    theme: Theme,
-    throbber_state: &mut ThrobberState,
-    hit_map: &mut HitMap,
-    buf: &mut Buffer,
-) {
-    let view = SettingsTabView {
-        status,
-        languages,
-        app_version,
-        exe_path_display,
-    };
-    let mut ctx = RenderCtx {
-        theme,
-        hit_map,
-        throbber: throbber_state,
-        now: Instant::now(),
-    };
-    settings_tab.overview_scrollbar = ScrollbarMetrics::default();
-    settings_tab.list_scrollbar = ScrollbarMetrics::default();
-    if text_area.width == 0 || text_area.height == 0 {
-        return;
-    }
-    if render_full_popup_subview(text_area, sb_area, settings_tab, &mut ctx, buf) {
-        return;
-    }
-    let anchor_row_y = render_overview_body(text_area, sb_area, settings_tab, &view, &mut ctx, buf);
-    if settings_tab.is_dropdown_open() {
-        let preferred_x = text_area.x.saturating_add(VALUE_COLUMN_OFFSET);
-        render_active_dropdown(
-            text_area,
-            anchor_row_y,
-            preferred_x,
-            settings_tab,
-            &mut ctx,
-            buf,
-        );
-    }
-}
-
 fn render_full_popup_subview(
     text_area: Rect,
     sb_area: Rect,
