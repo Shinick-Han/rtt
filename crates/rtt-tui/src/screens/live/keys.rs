@@ -929,7 +929,7 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
             (true, TuiAction::None)
         }
         Action::OpenSavePanel => (state.open_save_panel(), TuiAction::None),
-        Action::RangeSummary => (false, TuiAction::None),
+        Action::RangeSummary => state.trigger_range_summary(),
         Action::Reply => {
             if let Some(cmd) = state.trigger_reply_request() {
                 (false, TuiAction::Command(cmd))

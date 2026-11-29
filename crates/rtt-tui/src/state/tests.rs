@@ -1404,11 +1404,13 @@ mod keymap_invariants {
         DestinationPickerState, KeyInputState, ModelPickerState, ReviewDbPickerState,
         ReviewMenuState,
     };
-    use rtt_core::{ModelPurpose, NotesExport, Provider};
+    use rtt_core::{
+        ModelPurpose, NotesExport, Provider, RangeSummaryState, RangeSummaryView, Timestamp,
+    };
     use rtt_runtime::app::{ConsentProgress, LiveCaptionsAvailability};
     use rtt_session_core::SettingsUpdate;
 
-    const ALL_CONTEXTS: [KeyContext; 24] = [
+    const ALL_CONTEXTS: [KeyContext; 26] = [
         KeyContext::Global,
         KeyContext::LiveIdle,
         KeyContext::LiveRecordOnly,
@@ -1417,6 +1419,8 @@ mod keymap_invariants {
         KeyContext::LiveSay,
         KeyContext::LangPanel,
         KeyContext::LiveSave,
+        KeyContext::RangeSummary,
+        KeyContext::RangeSummaryFailed,
         KeyContext::Sessions,
         KeyContext::SessionsRename,
         KeyContext::Explorer,
@@ -1456,6 +1460,8 @@ mod keymap_invariants {
             | KeyContext::LiveSay
             | KeyContext::LangPanel
             | KeyContext::LiveSave
+            | KeyContext::RangeSummary
+            | KeyContext::RangeSummaryFailed
             | KeyContext::Sessions
             | KeyContext::SessionsRename
             | KeyContext::Explorer
@@ -1653,6 +1659,29 @@ mod keymap_invariants {
                 st.settings.sub_view = SettingsSubView::Dropdown(
                     crate::screens::settings::SettingsDropdownState::target_lang(Lang::Ko),
                 );
+            }
+            KeyContext::RangeSummary => {
+                st.range_summary = Some(RangeSummaryView {
+                    from: Timestamp::from_millis(1_764_424_920_000),
+                    to: Timestamp::from_millis(1_764_426_900_000),
+                    title: "Range 14:02\u{2013}14:35".to_string(),
+                    state: RangeSummaryState::Done {
+                        text: "## Summary\n- Ready".to_string(),
+                        at: Timestamp::from_millis(1_764_426_960_000),
+                    },
+                });
+                st.range_summary_ui.open = true;
+            }
+            KeyContext::RangeSummaryFailed => {
+                st.range_summary = Some(RangeSummaryView {
+                    from: Timestamp::from_millis(1_764_424_920_000),
+                    to: Timestamp::from_millis(1_764_426_900_000),
+                    title: "Range 14:02\u{2013}14:35".to_string(),
+                    state: RangeSummaryState::Failed(
+                        "No saved captions in this range.".to_string(),
+                    ),
+                });
+                st.range_summary_ui.open = true;
             }
             KeyContext::OnboardingCaptionsMissing
             | KeyContext::OnboardingCaptionsConsent

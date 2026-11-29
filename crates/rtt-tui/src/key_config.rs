@@ -13,6 +13,7 @@ use crate::keymap::{
     self, Binding, BindingId, GlobalBinding, KeyContext, KeyMatch, ModMatch, GLOBAL_BINDINGS,
 };
 use crate::screens::live::keys::LiveBinding;
+use crate::screens::range_summary::RangeSummaryBinding;
 
 /// Actions whose shortcuts can be customized via `"keys"` in `tui.json` (`split-plan` 5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -171,8 +172,12 @@ impl RebindableAction {
             BindingId::Live(LiveBinding::NotesPane) => Some(Self::Notes),
             BindingId::Live(LiveBinding::Reply | LiveBinding::RetryReply) => Some(Self::Reply),
             BindingId::Live(LiveBinding::Say) => Some(Self::Say),
-            BindingId::Live(LiveBinding::SavePanel) => Some(Self::Save),
-            BindingId::Live(LiveBinding::RangeSummary) => Some(Self::RangeSummary),
+            BindingId::Live(LiveBinding::SavePanel)
+            | BindingId::RangeSummary(RangeSummaryBinding::Save) => Some(Self::Save),
+            BindingId::Live(LiveBinding::RangeSummary)
+            | BindingId::RangeSummary(RangeSummaryBinding::ToggleOrRetry) => {
+                Some(Self::RangeSummary)
+            }
             _ => None,
         }
     }
@@ -194,6 +199,21 @@ impl RebindableAction {
             KeyContext::LiveReplyOpen,
             KeyContext::LiveReplyGenerating,
         ];
+        const LIVE_SAVE: &[KeyContext] = &[
+            KeyContext::LiveIdle,
+            KeyContext::LiveRecordOnly,
+            KeyContext::LiveReplyOpen,
+            KeyContext::LiveReplyGenerating,
+            KeyContext::RangeSummary,
+        ];
+        const LIVE_RANGE_SUMMARY: &[KeyContext] = &[
+            KeyContext::LiveIdle,
+            KeyContext::LiveRecordOnly,
+            KeyContext::LiveReplyOpen,
+            KeyContext::LiveReplyGenerating,
+            KeyContext::RangeSummary,
+            KeyContext::RangeSummaryFailed,
+        ];
         const LIVE_REPLY: &[KeyContext] = &[KeyContext::LiveIdle, KeyContext::LiveReplyOpen];
 
         match self {
@@ -203,12 +223,9 @@ impl RebindableAction {
             | Self::Summary
             | Self::Mic
             | Self::Settings => GLOBAL_INHERITORS,
-            Self::Language
-            | Self::Clear
-            | Self::Notes
-            | Self::Say
-            | Self::Save
-            | Self::RangeSummary => LIVE_ALL,
+            Self::Language | Self::Clear | Self::Notes | Self::Say => LIVE_ALL,
+            Self::Save => LIVE_SAVE,
+            Self::RangeSummary => LIVE_RANGE_SUMMARY,
             Self::Reply => LIVE_REPLY,
         }
     }
@@ -671,6 +688,8 @@ pub struct RuntimeKeymap {
     live_record_only: Option<Vec<Binding>>,
     live_reply_open: Option<Vec<Binding>>,
     live_reply_generating: Option<Vec<Binding>>,
+    range_summary: Option<Vec<Binding>>,
+    range_summary_failed: Option<Vec<Binding>>,
 }
 
 /// Compile-time default keymap with zero heap allocations.
@@ -799,6 +818,8 @@ impl RuntimeKeymap {
             live_record_only: None,
             live_reply_open: None,
             live_reply_generating: None,
+            range_summary: None,
+            range_summary_failed: None,
         }
     }
 
@@ -838,6 +859,14 @@ impl RuntimeKeymap {
                 keymap::bindings(KeyContext::LiveReplyGenerating),
                 &slots,
             ),
+            range_summary: build_overridden_table(
+                keymap::bindings(KeyContext::RangeSummary),
+                &slots,
+            ),
+            range_summary_failed: build_overridden_table(
+                keymap::bindings(KeyContext::RangeSummaryFailed),
+                &slots,
+            ),
         };
         KeymapLoadResult { keymap, notices }
     }
@@ -861,6 +890,14 @@ impl RuntimeKeymap {
                 .unwrap_or_else(|| keymap::bindings(ctx)),
             KeyContext::LiveReplyGenerating => self
                 .live_reply_generating
+                .as_deref()
+                .unwrap_or_else(|| keymap::bindings(ctx)),
+            KeyContext::RangeSummary => self
+                .range_summary
+                .as_deref()
+                .unwrap_or_else(|| keymap::bindings(ctx)),
+            KeyContext::RangeSummaryFailed => self
+                .range_summary_failed
                 .as_deref()
                 .unwrap_or_else(|| keymap::bindings(ctx)),
             _ => keymap::bindings(ctx),
