@@ -483,6 +483,7 @@ impl TuiState {
             UiUpdate::ReviewStatus(status) => {
                 self.live.review_status = status;
             }
+            UiUpdate::Compose { .. } => {}
         }
     }
 

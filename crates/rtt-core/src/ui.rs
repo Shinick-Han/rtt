@@ -1,11 +1,51 @@
 //! UI update and command contract (W4 <-> W3).
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
     ExportState, Lang, NoteId, NotesView, ReplyOutput, ReviewState, ReviewStatus, SentenceId,
     SourceStatus, Timestamp,
 };
+
+/// Identifier of a Say compose request, incrementing from 1 within a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ComposeId(pub u64);
+
+impl ComposeId {
+    /// Returns the next sequential compose identifier.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+impl fmt::Display for ComposeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Lifecycle state of a single Say compose translation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ComposeState {
+    /// Translation request is in flight.
+    Translating,
+    /// Translation succeeded.
+    Done {
+        /// Translated text in the conversation language.
+        text: String,
+        /// Target language the text was translated into.
+        target: Lang,
+    },
+    /// Translation failed or could not be dispatched.
+    Failed {
+        /// User-facing failure message.
+        message: String,
+    },
+}
 
 /// Display state of a single caption log entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -124,10 +164,17 @@ pub enum UiUpdate {
     },
     /// Pending-review count update for the Live status bar (`review-plan` 4.1, R-18).
     ReviewStatus(ReviewStatus),
+    /// State update for a Say compose translation request.
+    Compose {
+        /// Identifier of the compose request.
+        id: ComposeId,
+        /// Latest translation state.
+        state: ComposeState,
+    },
 }
 
 /// User-initiated command sent from the UI to the pipeline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum UiCommand {
     /// Trigger reply suggestion generation.
     RequestReply,
@@ -140,6 +187,13 @@ pub enum UiCommand {
     ClearLive {
         /// Lowest sentence identifier retained in post-clear context.
         keep_from: SentenceId,
+    },
+    /// Translate what the user wants to say (Say pane).
+    Compose {
+        /// Identifier assigned by the UI.
+        id: ComposeId,
+        /// User-authored text to translate.
+        text: String,
     },
 }
 
