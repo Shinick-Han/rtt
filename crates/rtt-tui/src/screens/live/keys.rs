@@ -1,8 +1,8 @@
-//! Live tab and F10 language panel keyboard handlers.
+//! Live tab and F10 language panel keymap bindings, hint candidates, and action performer.
 
 use std::time::Instant;
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::KeyCode;
 use rtt_core::{Lang, UiCommand};
 use rtt_session_core::{CaptionLocaleState, SessionCommand};
 
@@ -20,6 +20,11 @@ pub(crate) enum LiveBinding {
     Clear,
     LangPanel,
     Reply,
+    RetryReply,
+    ReplyCopy1,
+    ReplyCopy2,
+    ReplyCopy3,
+    CloseReply,
     NotesPane,
     FocusTranslation,
     FocusNotes,
@@ -29,134 +34,296 @@ pub(crate) enum LiveBinding {
     ScrollPageDown,
     Home,
     End,
+    LangClose,
+    LangPrevRow,
+    LangNextRow,
+    LangPrevValue,
+    LangNextValue,
+    LangApply,
 }
 
 const B_ENTER_REPLY: BindingId = BindingId::Live(LiveBinding::Reply);
+const B_RETRY_REPLY: BindingId = BindingId::Live(LiveBinding::RetryReply);
+const B_REPLY_COPY: BindingId = BindingId::Live(LiveBinding::ReplyCopy1);
+const B_CLOSE_REPLY: BindingId = BindingId::Live(LiveBinding::CloseReply);
 const B_F10_LANG: BindingId = BindingId::Live(LiveBinding::LangPanel);
 const B_CTRL_L_CLEAR: BindingId = BindingId::Live(LiveBinding::Clear);
 const B_N_NOTES: BindingId = BindingId::Live(LiveBinding::NotesPane);
+const B_LANG_PREV_ROW: BindingId = BindingId::Live(LiveBinding::LangPrevRow);
+const B_LANG_NEXT_ROW: BindingId = BindingId::Live(LiveBinding::LangNextRow);
+const B_LANG_PREV_VAL: BindingId = BindingId::Live(LiveBinding::LangPrevValue);
+const B_LANG_NEXT_VAL: BindingId = BindingId::Live(LiveBinding::LangNextValue);
+const B_LANG_APPLY: BindingId = BindingId::Live(LiveBinding::LangApply);
+const B_LANG_CLOSE: BindingId = BindingId::Live(LiveBinding::LangClose);
+
 const B_F2_RECORD: BindingId = BindingId::Global(GlobalBinding::Record);
 const B_F9_MIC: BindingId = BindingId::Global(GlobalBinding::CycleMic);
 const B_TAB_NEXT: BindingId = BindingId::Global(GlobalBinding::NextTab);
 const B_F8_SUMMARY: BindingId = BindingId::Global(GlobalBinding::Summary);
+const B_Q_QUIT: BindingId = BindingId::Global(GlobalBinding::Quit);
 
-/// Bindings active in [`KeyContext::LiveIdle`].
+/// Shared Live bindings reused across idle/record-only/reply-generating contexts.
+const BINDING_CLEAR: Binding = Binding {
+    id: B_CTRL_L_CLEAR,
+    keys: &[
+        KeyMatch::new(KeyCode::Char('l'), ModMatch::CtrlNoAlt),
+        KeyMatch::new(KeyCode::Char('L'), ModMatch::CtrlNoAlt),
+        // hangul-ok-begin: Korean IME key alias for Ctrl+L (B-3)
+        KeyMatch::new(KeyCode::Char('ㅣ'), ModMatch::CtrlNoAlt),
+        // hangul-ok-end
+    ],
+    hint_key: "Ctrl+L",
+    hint_label: " Clear",
+    clickable: true,
+    action: Action::ClearLive,
+};
+
+const BINDING_LANG_PANEL: Binding = Binding {
+    id: B_F10_LANG,
+    keys: &[KeyMatch::new(KeyCode::F(10), ModMatch::NoCtrlAlt)],
+    hint_key: "F10",
+    hint_label: " Lang",
+    clickable: true,
+    action: Action::OpenLangPanel,
+};
+
+const REPLY_TRIGGER_KEYS: &[KeyMatch] = &[
+    KeyMatch::new(KeyCode::Enter, ModMatch::NoCtrlAlt),
+    KeyMatch::new(KeyCode::Char(' '), ModMatch::NoCtrlAlt),
+    KeyMatch::new(KeyCode::Char('r'), ModMatch::NoCtrlAlt),
+    KeyMatch::new(KeyCode::Char('R'), ModMatch::NoCtrlAlt),
+    // hangul-ok-begin: Korean IME key alias for r (B-3)
+    KeyMatch::new(KeyCode::Char('ㄱ'), ModMatch::NoCtrlAlt),
+    // hangul-ok-end
+];
+
+const BINDING_NOTES_PANE: Binding = Binding {
+    id: B_N_NOTES,
+    keys: &[
+        KeyMatch::new(KeyCode::Char('n'), ModMatch::NoCtrlAlt),
+        KeyMatch::new(KeyCode::Char('N'), ModMatch::NoCtrlAlt),
+        // hangul-ok-begin: Korean IME key alias for n (liveui-plan L-6)
+        KeyMatch::new(KeyCode::Char('ㅜ'), ModMatch::NoCtrlAlt),
+        // hangul-ok-end
+    ],
+    hint_key: "n",
+    hint_label: " Notes",
+    clickable: true,
+    action: Action::ToggleNotesPane,
+};
+
+const BINDING_FOCUS_TRANSLATION: Binding = Binding {
+    id: BindingId::Live(LiveBinding::FocusTranslation),
+    keys: &[KeyMatch::new(KeyCode::Left, ModMatch::NoCtrlAlt)],
+    hint_key: "←",
+    hint_label: "",
+    clickable: true,
+    action: Action::Focus(LiveFocus::Translation),
+};
+
+const BINDING_FOCUS_NOTES: Binding = Binding {
+    id: BindingId::Live(LiveBinding::FocusNotes),
+    keys: &[KeyMatch::new(KeyCode::Right, ModMatch::NoCtrlAlt)],
+    hint_key: "→",
+    hint_label: "",
+    clickable: true,
+    action: Action::Focus(LiveFocus::Notes),
+};
+
+const BINDING_SCROLL_LINE_UP: Binding = Binding {
+    id: BindingId::Live(LiveBinding::ScrollLineUp),
+    keys: &[KeyMatch::new(KeyCode::Up, ModMatch::Any)],
+    hint_key: "↑",
+    hint_label: "",
+    clickable: true,
+    action: Action::ScrollUp(ScrollStep::Line),
+};
+
+const BINDING_SCROLL_PAGE_UP: Binding = Binding {
+    id: BindingId::Live(LiveBinding::ScrollPageUp),
+    keys: &[KeyMatch::new(KeyCode::PageUp, ModMatch::Any)],
+    hint_key: "PgUp",
+    hint_label: "",
+    clickable: true,
+    action: Action::ScrollUp(ScrollStep::Page),
+};
+
+const BINDING_SCROLL_LINE_DOWN: Binding = Binding {
+    id: BindingId::Live(LiveBinding::ScrollLineDown),
+    keys: &[KeyMatch::new(KeyCode::Down, ModMatch::Any)],
+    hint_key: "↓",
+    hint_label: "",
+    clickable: true,
+    action: Action::ScrollDown(ScrollStep::Line),
+};
+
+const BINDING_SCROLL_PAGE_DOWN: Binding = Binding {
+    id: BindingId::Live(LiveBinding::ScrollPageDown),
+    keys: &[KeyMatch::new(KeyCode::PageDown, ModMatch::Any)],
+    hint_key: "PgDn",
+    hint_label: "",
+    clickable: true,
+    action: Action::ScrollDown(ScrollStep::Page),
+};
+
+const BINDING_HOME: Binding = Binding {
+    id: BindingId::Live(LiveBinding::Home),
+    keys: &[KeyMatch::new(KeyCode::Home, ModMatch::NoCtrlAlt)],
+    hint_key: "Home",
+    hint_label: "",
+    clickable: true,
+    action: Action::Home,
+};
+
+const BINDING_END: Binding = Binding {
+    id: BindingId::Live(LiveBinding::End),
+    keys: &[KeyMatch::new(KeyCode::End, ModMatch::Any)],
+    hint_key: "End",
+    hint_label: "",
+    clickable: true,
+    action: Action::End,
+};
+
+/// Bindings active in [`KeyContext::LiveIdle`] and [`KeyContext::LiveRecordOnly`].
 const LIVE_IDLE_BINDINGS: &[Binding] = &[
-    Binding {
-        id: B_CTRL_L_CLEAR,
-        keys: &[
-            KeyMatch::new(KeyCode::Char('l'), ModMatch::CtrlNoAlt),
-            KeyMatch::new(KeyCode::Char('L'), ModMatch::CtrlNoAlt),
-            // hangul-ok-begin: Korean IME key alias for Ctrl+L (B-3)
-            KeyMatch::new(KeyCode::Char('ㅣ'), ModMatch::CtrlNoAlt),
-            // hangul-ok-end
-        ],
-        hint_key: "Ctrl+L",
-        hint_label: " Clear",
-        clickable: true,
-        action: Action::ClearLive,
-    },
-    Binding {
-        id: B_F10_LANG,
-        keys: &[KeyMatch::new(KeyCode::F(10), ModMatch::NoCtrlAlt)],
-        hint_key: "F10",
-        hint_label: " Lang",
-        clickable: true,
-        action: Action::OpenLangPanel,
-    },
+    BINDING_CLEAR,
+    BINDING_LANG_PANEL,
     Binding {
         id: B_ENTER_REPLY,
-        keys: &[
-            KeyMatch::new(KeyCode::Enter, ModMatch::NoCtrlAlt),
-            KeyMatch::new(KeyCode::Char(' '), ModMatch::NoCtrlAlt),
-            KeyMatch::new(KeyCode::Char('r'), ModMatch::NoCtrlAlt),
-            KeyMatch::new(KeyCode::Char('R'), ModMatch::NoCtrlAlt),
-            // hangul-ok-begin: Korean IME key alias for r (B-3)
-            KeyMatch::new(KeyCode::Char('ㄱ'), ModMatch::NoCtrlAlt),
-            // hangul-ok-end
-        ],
+        keys: REPLY_TRIGGER_KEYS,
         hint_key: "Enter",
         hint_label: " Reply",
         clickable: true,
         action: Action::Reply,
     },
+    BINDING_NOTES_PANE,
+    BINDING_FOCUS_TRANSLATION,
+    BINDING_FOCUS_NOTES,
+    BINDING_SCROLL_LINE_UP,
+    BINDING_SCROLL_PAGE_UP,
+    BINDING_SCROLL_LINE_DOWN,
+    BINDING_SCROLL_PAGE_DOWN,
+    BINDING_HOME,
+    BINDING_END,
+];
+
+/// Bindings active in [`KeyContext::LiveReplyOpen`].
+const LIVE_REPLY_OPEN_BINDINGS: &[Binding] = &[
+    BINDING_CLEAR,
+    BINDING_LANG_PANEL,
     Binding {
-        id: B_N_NOTES,
-        keys: &[
-            KeyMatch::new(KeyCode::Char('n'), ModMatch::NoCtrlAlt),
-            KeyMatch::new(KeyCode::Char('N'), ModMatch::NoCtrlAlt),
-            // hangul-ok-begin: Korean IME key alias for n (liveui-plan L-6)
-            KeyMatch::new(KeyCode::Char('ㅜ'), ModMatch::NoCtrlAlt),
-            // hangul-ok-end
-        ],
-        hint_key: "n",
-        hint_label: " Notes",
+        id: B_RETRY_REPLY,
+        keys: REPLY_TRIGGER_KEYS,
+        hint_key: "Enter",
+        hint_label: " Retry",
         clickable: true,
-        action: Action::ToggleNotesPane,
+        action: Action::Reply,
     },
     Binding {
-        id: BindingId::Live(LiveBinding::FocusTranslation),
+        id: B_REPLY_COPY,
+        keys: &[KeyMatch::new(KeyCode::Char('1'), ModMatch::NoCtrlAlt)],
+        hint_key: "1-3",
+        hint_label: " Copy",
+        clickable: false,
+        action: Action::Copy(0),
+    },
+    Binding {
+        id: BindingId::Live(LiveBinding::ReplyCopy2),
+        keys: &[KeyMatch::new(KeyCode::Char('2'), ModMatch::NoCtrlAlt)],
+        hint_key: "2",
+        hint_label: "",
+        clickable: false,
+        action: Action::Copy(1),
+    },
+    Binding {
+        id: BindingId::Live(LiveBinding::ReplyCopy3),
+        keys: &[KeyMatch::new(KeyCode::Char('3'), ModMatch::NoCtrlAlt)],
+        hint_key: "3",
+        hint_label: "",
+        clickable: false,
+        action: Action::Copy(2),
+    },
+    BINDING_NOTES_PANE,
+    Binding {
+        id: B_CLOSE_REPLY,
+        keys: &[KeyMatch::new(KeyCode::Esc, ModMatch::Any)],
+        hint_key: "Esc",
+        hint_label: " Close",
+        clickable: true,
+        action: Action::Close,
+    },
+    BINDING_SCROLL_LINE_UP,
+    BINDING_SCROLL_PAGE_UP,
+    BINDING_SCROLL_LINE_DOWN,
+    BINDING_SCROLL_PAGE_DOWN,
+    BINDING_HOME,
+    BINDING_END,
+];
+
+/// Bindings active in [`KeyContext::LiveReplyGenerating`].
+const LIVE_REPLY_GENERATING_BINDINGS: &[Binding] = &[
+    BINDING_CLEAR,
+    BINDING_LANG_PANEL,
+    BINDING_NOTES_PANE,
+    BINDING_FOCUS_TRANSLATION,
+    BINDING_FOCUS_NOTES,
+    BINDING_SCROLL_LINE_UP,
+    BINDING_SCROLL_PAGE_UP,
+    BINDING_SCROLL_LINE_DOWN,
+    BINDING_SCROLL_PAGE_DOWN,
+    BINDING_HOME,
+    BINDING_END,
+];
+
+/// Bindings active in [`KeyContext::LangPanel`].
+const LANG_PANEL_BINDINGS: &[Binding] = &[
+    Binding {
+        id: B_LANG_CLOSE,
+        keys: &[KeyMatch::new(KeyCode::Esc, ModMatch::Any)],
+        hint_key: "Esc",
+        hint_label: " Close",
+        clickable: true,
+        action: Action::Close,
+    },
+    Binding {
+        id: B_LANG_PREV_ROW,
+        keys: &[KeyMatch::new(KeyCode::Up, ModMatch::NoCtrlAlt)],
+        hint_key: "↑",
+        hint_label: "",
+        clickable: true,
+        action: Action::LangPanelRow(LangPanelRow::Caption),
+    },
+    Binding {
+        id: B_LANG_NEXT_ROW,
+        keys: &[KeyMatch::new(KeyCode::Down, ModMatch::NoCtrlAlt)],
+        hint_key: "↓",
+        hint_label: "",
+        clickable: true,
+        action: Action::LangPanelRow(LangPanelRow::Target),
+    },
+    Binding {
+        id: B_LANG_PREV_VAL,
         keys: &[KeyMatch::new(KeyCode::Left, ModMatch::NoCtrlAlt)],
         hint_key: "←",
         hint_label: "",
         clickable: true,
-        action: Action::Focus(LiveFocus::Translation),
+        action: Action::LangPanelCycle(false),
     },
     Binding {
-        id: BindingId::Live(LiveBinding::FocusNotes),
+        id: B_LANG_NEXT_VAL,
         keys: &[KeyMatch::new(KeyCode::Right, ModMatch::NoCtrlAlt)],
         hint_key: "→",
         hint_label: "",
         clickable: true,
-        action: Action::Focus(LiveFocus::Notes),
+        action: Action::LangPanelCycle(true),
     },
     Binding {
-        id: BindingId::Live(LiveBinding::ScrollLineUp),
-        keys: &[KeyMatch::new(KeyCode::Up, ModMatch::Any)],
-        hint_key: "↑",
-        hint_label: "",
+        id: B_LANG_APPLY,
+        keys: &[KeyMatch::new(KeyCode::Enter, ModMatch::NoCtrlAlt)],
+        hint_key: "Enter",
+        hint_label: " Apply",
         clickable: true,
-        action: Action::ScrollUp(ScrollStep::Line),
-    },
-    Binding {
-        id: BindingId::Live(LiveBinding::ScrollPageUp),
-        keys: &[KeyMatch::new(KeyCode::PageUp, ModMatch::Any)],
-        hint_key: "PgUp",
-        hint_label: "",
-        clickable: true,
-        action: Action::ScrollUp(ScrollStep::Page),
-    },
-    Binding {
-        id: BindingId::Live(LiveBinding::ScrollLineDown),
-        keys: &[KeyMatch::new(KeyCode::Down, ModMatch::Any)],
-        hint_key: "↓",
-        hint_label: "",
-        clickable: true,
-        action: Action::ScrollDown(ScrollStep::Line),
-    },
-    Binding {
-        id: BindingId::Live(LiveBinding::ScrollPageDown),
-        keys: &[KeyMatch::new(KeyCode::PageDown, ModMatch::Any)],
-        hint_key: "PgDn",
-        hint_label: "",
-        clickable: true,
-        action: Action::ScrollDown(ScrollStep::Page),
-    },
-    Binding {
-        id: BindingId::Live(LiveBinding::Home),
-        keys: &[KeyMatch::new(KeyCode::Home, ModMatch::NoCtrlAlt)],
-        hint_key: "Home",
-        hint_label: "",
-        clickable: true,
-        action: Action::Home,
-    },
-    Binding {
-        id: BindingId::Live(LiveBinding::End),
-        keys: &[KeyMatch::new(KeyCode::End, ModMatch::Any)],
-        hint_key: "End",
-        hint_label: "",
-        clickable: true,
-        action: Action::End,
+        action: Action::ApplyLangPanel,
     },
 ];
 
@@ -246,11 +413,185 @@ const LIVE_IDLE_HINTS_NARROW: HintCandidates = &[
     ],
 ];
 
-/// Returns Live-screen bindings for `ctx` (M0 converts `LiveIdle`; remaining contexts move in M1).
+const LIVE_RECORD_ONLY_HINTS_WIDE: HintCandidates = &[
+    &[
+        HintItem::Full(B_F2_RECORD),
+        HintItem::Sep,
+        HintItem::Full(B_F9_MIC),
+        HintItem::Sep,
+        HintItem::Full(B_TAB_NEXT),
+        HintItem::Sep,
+        HintItem::Full(B_F10_LANG),
+        HintItem::Sep,
+        HintItem::Full(B_CTRL_L_CLEAR),
+        HintItem::Sep,
+        HintItem::Full(B_F8_SUMMARY),
+        HintItem::Sep,
+        HintItem::Full(B_N_NOTES),
+    ],
+    &[
+        HintItem::Full(B_F2_RECORD),
+        HintItem::Sep,
+        HintItem::Full(B_F9_MIC),
+        HintItem::Sep,
+        HintItem::Full(B_TAB_NEXT),
+        HintItem::Sep,
+        HintItem::Full(B_F10_LANG),
+        HintItem::Sep,
+        HintItem::Full(B_CTRL_L_CLEAR),
+    ],
+];
+
+const LIVE_RECORD_ONLY_HINTS_NARROW: HintCandidates = &[
+    &[
+        HintItem::Full(B_F2_RECORD),
+        HintItem::Sep,
+        HintItem::Full(B_F9_MIC),
+        HintItem::Sep,
+        HintItem::Full(B_TAB_NEXT),
+        HintItem::Sep,
+        HintItem::Full(B_F10_LANG),
+        HintItem::Sep,
+        HintItem::Full(B_CTRL_L_CLEAR),
+    ],
+    &[
+        HintItem::Full(B_F2_RECORD),
+        HintItem::Sep,
+        HintItem::Full(B_F9_MIC),
+        HintItem::Sep,
+        HintItem::Full(B_TAB_NEXT),
+        HintItem::Sep,
+        HintItem::Full(B_F10_LANG),
+    ],
+    &[
+        HintItem::Full(B_F2_RECORD),
+        HintItem::Sep,
+        HintItem::Full(B_F9_MIC),
+        HintItem::Sep,
+        HintItem::Full(B_TAB_NEXT),
+    ],
+    &[
+        HintItem::Full(B_F2_RECORD),
+        HintItem::Sep,
+        HintItem::Full(B_TAB_NEXT),
+    ],
+    &[
+        HintItem::KeyOnly(B_F2_RECORD),
+        HintItem::Sep,
+        HintItem::KeyOnly(B_TAB_NEXT),
+    ],
+];
+
+const LIVE_REPLY_OPEN_HINTS: HintCandidates = &[
+    &[
+        HintItem::Full(B_REPLY_COPY),
+        HintItem::Sep,
+        HintItem::Full(B_RETRY_REPLY),
+        HintItem::Sep,
+        HintItem::Full(B_CLOSE_REPLY),
+    ],
+    &[
+        HintItem::Full(B_REPLY_COPY),
+        HintItem::Sep,
+        HintItem::KeyOnly(B_RETRY_REPLY),
+        HintItem::Sep,
+        HintItem::KeyOnly(B_CLOSE_REPLY),
+    ],
+    &[
+        HintItem::KeyOnly(B_REPLY_COPY),
+        HintItem::Sep,
+        HintItem::KeyOnly(B_CLOSE_REPLY),
+    ],
+];
+
+const LIVE_REPLY_GENERATING_HINTS: HintCandidates = &[
+    &[
+        HintItem::Text("Suggesting…"),
+        HintItem::Sep,
+        HintItem::Full(B_Q_QUIT),
+    ],
+    &[HintItem::Text("Suggesting…")],
+];
+
+const LANG_PANEL_HINTS: HintCandidates = &[
+    &[
+        HintItem::KeyOnly(B_LANG_PREV_ROW),
+        HintItem::KeyOnly(B_LANG_NEXT_ROW),
+        HintItem::Text(" Move"),
+        HintItem::Sep,
+        HintItem::KeyOnly(B_LANG_PREV_VAL),
+        HintItem::KeyOnly(B_LANG_NEXT_VAL),
+        HintItem::Text(" Change"),
+        HintItem::Sep,
+        HintItem::Full(B_LANG_APPLY),
+        HintItem::Sep,
+        HintItem::Full(B_LANG_CLOSE),
+    ],
+    &[
+        HintItem::KeyOnly(B_LANG_PREV_ROW),
+        HintItem::KeyOnly(B_LANG_NEXT_ROW),
+        HintItem::KeyOnly(B_LANG_PREV_VAL),
+        HintItem::KeyOnly(B_LANG_NEXT_VAL),
+        HintItem::Sep,
+        HintItem::Full(B_LANG_APPLY),
+        HintItem::Sep,
+        HintItem::Full(B_LANG_CLOSE),
+    ],
+    &[
+        HintItem::Full(B_LANG_APPLY),
+        HintItem::Sep,
+        HintItem::Full(B_LANG_CLOSE),
+    ],
+    &[
+        HintItem::KeyOnly(B_LANG_APPLY),
+        HintItem::Sep,
+        HintItem::KeyOnly(B_LANG_CLOSE),
+    ],
+];
+
+const LIVE_IDLE_FRAMELESS_HINTS: HintCandidates = &[
+    &[
+        HintItem::Full(B_ENTER_REPLY),
+        HintItem::Sep,
+        HintItem::Full(B_Q_QUIT),
+    ],
+    &[
+        HintItem::KeyOnly(B_ENTER_REPLY),
+        HintItem::Sep,
+        HintItem::KeyOnly(B_Q_QUIT),
+    ],
+];
+
+const LIVE_RECORD_ONLY_FRAMELESS_HINTS: HintCandidates = &[
+    &[
+        HintItem::Full(B_F2_RECORD),
+        HintItem::Sep,
+        HintItem::Full(B_Q_QUIT),
+    ],
+    &[HintItem::Full(B_Q_QUIT)],
+];
+
+const LANG_PANEL_FRAMELESS_HINTS: HintCandidates = &[
+    &[
+        HintItem::Full(B_LANG_APPLY),
+        HintItem::Sep,
+        HintItem::Full(B_LANG_CLOSE),
+    ],
+    &[
+        HintItem::KeyOnly(B_LANG_APPLY),
+        HintItem::Sep,
+        HintItem::KeyOnly(B_LANG_CLOSE),
+    ],
+];
+
+/// Returns Live-screen bindings for `ctx`.
 #[must_use]
 pub(crate) fn bindings(ctx: KeyContext) -> &'static [Binding] {
     match ctx {
-        KeyContext::LiveIdle => LIVE_IDLE_BINDINGS,
+        KeyContext::LiveIdle | KeyContext::LiveRecordOnly => LIVE_IDLE_BINDINGS,
+        KeyContext::LiveReplyOpen => LIVE_REPLY_OPEN_BINDINGS,
+        KeyContext::LiveReplyGenerating => LIVE_REPLY_GENERATING_BINDINGS,
+        KeyContext::LangPanel => LANG_PANEL_BINDINGS,
         _ => &[],
     }
 }
@@ -261,12 +602,29 @@ pub(crate) fn hint_candidates(ctx: KeyContext, inner_w: usize) -> HintCandidates
     match ctx {
         KeyContext::LiveIdle if inner_w >= 100 => LIVE_IDLE_HINTS_WIDE,
         KeyContext::LiveIdle => LIVE_IDLE_HINTS_NARROW,
+        KeyContext::LiveRecordOnly if inner_w >= 100 => LIVE_RECORD_ONLY_HINTS_WIDE,
+        KeyContext::LiveRecordOnly => LIVE_RECORD_ONLY_HINTS_NARROW,
+        KeyContext::LiveReplyOpen => LIVE_REPLY_OPEN_HINTS,
+        KeyContext::LiveReplyGenerating => LIVE_REPLY_GENERATING_HINTS,
+        KeyContext::LangPanel => LANG_PANEL_HINTS,
         _ => &[],
     }
 }
 
-/// Performs a Live-screen [`Action`] on `state` (`screens-plan` 4.2 A-1).
-pub(crate) fn perform(state: &mut TuiState, action: Action, _now: Instant) -> (bool, TuiAction) {
+/// Returns frameless narrow-window footer hint candidates for `ctx`.
+#[must_use]
+pub(crate) fn frameless_hint_candidates(ctx: KeyContext) -> HintCandidates {
+    match ctx {
+        KeyContext::LangPanel => LANG_PANEL_FRAMELESS_HINTS,
+        KeyContext::LiveReplyGenerating => LIVE_REPLY_GENERATING_HINTS,
+        KeyContext::LiveReplyOpen => LIVE_REPLY_OPEN_HINTS,
+        KeyContext::LiveRecordOnly => LIVE_RECORD_ONLY_FRAMELESS_HINTS,
+        _ => LIVE_IDLE_FRAMELESS_HINTS,
+    }
+}
+
+/// Performs a Live-screen or F10 language panel [`Action`] on `state` (`screens-plan` 4.2 A-1).
+pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bool, TuiAction) {
     match action {
         Action::ClearLive => {
             let keep_from = state.clear_live();
@@ -279,6 +637,28 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, _now: Instant) -> (b
         Action::Reply => {
             if let Some(cmd) = state.trigger_reply_request() {
                 (false, TuiAction::Command(cmd))
+            } else {
+                (false, TuiAction::None)
+            }
+        }
+        Action::Copy(idx) => {
+            if state.is_reply_open() {
+                if let Some((en, _)) = state.live.reply_options.get(idx) {
+                    state.live.copied_index = Some(idx);
+                    state.live.copied_until = Some(now + COPY_FEEDBACK_DURATION);
+                    return (true, TuiAction::CopyToClipboard(en.clone()));
+                }
+            }
+            (false, TuiAction::None)
+        }
+        Action::Close => {
+            if state.live.lang_panel.take().is_some() {
+                (true, TuiAction::None)
+            } else if state.is_reply_open() {
+                state.live.reply_open = false;
+                state.live.copied_index = None;
+                state.live.copied_until = None;
+                (true, TuiAction::None)
             } else {
                 (false, TuiAction::None)
             }
@@ -339,6 +719,16 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, _now: Instant) -> (b
                 (changed, TuiAction::None)
             }
         }
+        Action::LangPanelRow(row) => {
+            if let Some(ref mut panel) = state.live.lang_panel {
+                let changed = panel.selected_row != row;
+                panel.selected_row = row;
+                return (changed, TuiAction::None);
+            }
+            (false, TuiAction::None)
+        }
+        Action::LangPanelCycle(forward) => (state.cycle_lang_panel_value(forward), TuiAction::None),
+        Action::ApplyLangPanel => state.apply_lang_panel(),
         _ => (false, TuiAction::None),
     }
 }
@@ -416,175 +806,28 @@ impl TuiState {
         }
     }
 
-    pub(crate) fn handle_lang_panel_key(&mut self, key: KeyEvent) -> (bool, TuiAction) {
-        let no_ctrl_alt = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Esc => {
-                self.live.lang_panel = None;
-                (true, TuiAction::None)
+    fn apply_lang_panel(&mut self) -> (bool, TuiAction) {
+        let Some(panel) = self.live.lang_panel.take() else {
+            return (false, TuiAction::None);
+        };
+        let mut cmds = Vec::new();
+        if let Some(loc) = panel.selected_caption {
+            if panel.original_caption != Some(loc) {
+                cmds.push(SessionCommand::SetCaptionLocale(loc));
             }
-            KeyCode::Up if no_ctrl_alt => {
-                if let Some(ref mut panel) = self.live.lang_panel {
-                    let changed = panel.selected_row != LangPanelRow::Caption;
-                    panel.selected_row = LangPanelRow::Caption;
-                    return (changed, TuiAction::None);
-                }
-                (false, TuiAction::None)
-            }
-            KeyCode::Down if no_ctrl_alt => {
-                if let Some(ref mut panel) = self.live.lang_panel {
-                    let changed = panel.selected_row != LangPanelRow::Target;
-                    panel.selected_row = LangPanelRow::Target;
-                    return (changed, TuiAction::None);
-                }
-                (false, TuiAction::None)
-            }
-            KeyCode::Left if no_ctrl_alt => (self.cycle_lang_panel_value(false), TuiAction::None),
-            KeyCode::Right if no_ctrl_alt => (self.cycle_lang_panel_value(true), TuiAction::None),
-            KeyCode::Enter if no_ctrl_alt => {
-                let Some(panel) = self.live.lang_panel.take() else {
-                    return (false, TuiAction::None);
-                };
-                let mut cmds = Vec::new();
-                if let Some(loc) = panel.selected_caption {
-                    if panel.original_caption != Some(loc) {
-                        cmds.push(SessionCommand::SetCaptionLocale(loc));
-                    }
-                }
-                if panel.selected_target != panel.original_target {
-                    cmds.push(SessionCommand::SetTarget(panel.selected_target));
-                }
-                if !cmds.is_empty() {
-                    self.session_alert = None;
-                    self.lang_alert_active = false;
-                }
-                let action = match cmds.len() {
-                    0 => TuiAction::None,
-                    1 => TuiAction::Session(cmds.remove(0)),
-                    _ => TuiAction::Sessions(cmds),
-                };
-                (true, action)
-            }
-            _ => (false, TuiAction::None),
         }
-    }
-
-    pub(crate) fn handle_live_key(
-        &mut self,
-        key: KeyEvent,
-        no_ctrl_alt: bool,
-        now: Instant,
-    ) -> (bool, TuiAction) {
-        let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::ALT);
-        // hangul-ok-begin: Korean IME key aliases for Ctrl+L and r (B-3)
-        if ctrl_only && matches!(key.code, KeyCode::Char('l' | 'L' | 'ㅣ')) {
-            let keep_from = self.clear_live();
-            return (true, TuiAction::Command(UiCommand::ClearLive { keep_from }));
+        if panel.selected_target != panel.original_target {
+            cmds.push(SessionCommand::SetTarget(panel.selected_target));
         }
-
-        match key.code {
-            KeyCode::F(10) if no_ctrl_alt => {
-                self.open_lang_panel();
-                (true, TuiAction::None)
-            }
-            KeyCode::Enter | KeyCode::Char(' ' | 'r' | 'R' | 'ㄱ') if no_ctrl_alt => {
-                // hangul-ok-end
-                if let Some(cmd) = self.trigger_reply_request() {
-                    (false, TuiAction::Command(cmd))
-                } else {
-                    (false, TuiAction::None)
-                }
-            }
-            KeyCode::Char(c @ ('1' | '2' | '3')) if no_ctrl_alt => {
-                if self.is_reply_open() {
-                    let idx = usize::from((c as u8) - b'1');
-                    if let Some((en, _)) = self.live.reply_options.get(idx) {
-                        self.live.copied_index = Some(idx);
-                        self.live.copied_until = Some(now + COPY_FEEDBACK_DURATION);
-                        return (true, TuiAction::CopyToClipboard(en.clone()));
-                    }
-                }
-                (false, TuiAction::None)
-            }
-            // hangul-ok-begin: Korean IME key alias for n (liveui-plan L-6)
-            KeyCode::Char('n' | 'N' | 'ㅜ') if no_ctrl_alt => {
-                // hangul-ok-end
-                (self.toggle_notes_pane(), TuiAction::None)
-            }
-            KeyCode::Left if no_ctrl_alt && !self.is_reply_open() => {
-                (self.set_live_focus(LiveFocus::Translation), TuiAction::None)
-            }
-            KeyCode::Right if no_ctrl_alt && !self.is_reply_open() => {
-                (self.set_live_focus(LiveFocus::Notes), TuiAction::None)
-            }
-            KeyCode::Esc => {
-                if self.is_reply_open() {
-                    self.live.reply_open = false;
-                    self.live.copied_index = None;
-                    self.live.copied_until = None;
-                    (true, TuiAction::None)
-                } else {
-                    (false, TuiAction::None)
-                }
-            }
-            KeyCode::Up => {
-                if self.live_focus() == LiveFocus::Notes {
-                    (self.notes_scroll_up(1), TuiAction::None)
-                } else {
-                    (self.scroll_up(1), TuiAction::None)
-                }
-            }
-            KeyCode::PageUp => {
-                if self.live_focus() == LiveFocus::Notes {
-                    let page = self.live.notes_viewport_height.saturating_sub(1).max(1);
-                    (self.notes_scroll_up(page), TuiAction::None)
-                } else {
-                    let page = self.live.last_viewport_height.saturating_sub(1).max(1);
-                    (self.scroll_up(page), TuiAction::None)
-                }
-            }
-            KeyCode::Down => {
-                if self.live_focus() == LiveFocus::Notes {
-                    (self.notes_scroll_down(1), TuiAction::None)
-                } else {
-                    (self.scroll_down(1), TuiAction::None)
-                }
-            }
-            KeyCode::PageDown => {
-                if self.live_focus() == LiveFocus::Notes {
-                    let page = self.live.notes_viewport_height.saturating_sub(1).max(1);
-                    (self.notes_scroll_down(page), TuiAction::None)
-                } else {
-                    let page = self.live.last_viewport_height.saturating_sub(1).max(1);
-                    (self.scroll_down(page), TuiAction::None)
-                }
-            }
-            KeyCode::Home if no_ctrl_alt => {
-                // L-7: Home scrolls to top only when the notes pane is focused.
-                if self.live_focus() == LiveFocus::Notes {
-                    (self.notes_scroll_home(), TuiAction::None)
-                } else {
-                    (false, TuiAction::None)
-                }
-            }
-            KeyCode::End => {
-                if self.live_focus() == LiveFocus::Notes {
-                    (self.notes_scroll_end(), TuiAction::None)
-                } else {
-                    let max_scroll = self
-                        .live
-                        .last_total_lines
-                        .saturating_sub(self.live.last_viewport_height);
-                    let changed = !self.live.follow || self.live.scroll_top != max_scroll;
-                    self.live.follow = true;
-                    self.live.scroll_top = max_scroll;
-                    (changed, TuiAction::None)
-                }
-            }
-            _ => (false, TuiAction::None),
+        if !cmds.is_empty() {
+            self.session_alert = None;
+            self.lang_alert_active = false;
         }
+        let action = match cmds.len() {
+            0 => TuiAction::None,
+            1 => TuiAction::Session(cmds.remove(0)),
+            _ => TuiAction::Sessions(cmds),
+        };
+        (true, action)
     }
 }
