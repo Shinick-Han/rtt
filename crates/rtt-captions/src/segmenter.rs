@@ -108,14 +108,6 @@ impl Segmenter {
         seg
     }
 
-    /// Configures whether known Windows Live Captions idle/setup guidance placeholders are
-    /// absorbed into the S7 startup baseline before the first real sentence arrives.
-    #[must_use]
-    pub fn with_guidance_filter(mut self, enabled: bool) -> Self {
-        self.filter_initial_guidance = enabled;
-        self
-    }
-
     /// Overrides the trailing-sentence close settle delay in milliseconds (defaults to
     /// [`CLOSE_SETTLE_MS`]). Setting `0` disables the settle delay.
     #[must_use]
