@@ -5,7 +5,7 @@ use std::time::Instant;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::hit::{HitTarget, MouseInput, WHEEL_STEP};
-use crate::settings_ui::{SettingsRow, SettingsSubView};
+use crate::screens::settings::{SettingsRow, SettingsSubView};
 use crate::state::{ActiveTab, TuiAction, TuiState};
 
 impl TuiState {

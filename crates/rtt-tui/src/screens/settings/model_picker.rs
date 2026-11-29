@@ -1,0 +1,788 @@
+//! Model picker state machine and renderer (`onboard-plan` U-3).
+
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
+use rtt_core::{ModelInfo, ModelPurpose, Price};
+use rtt_session_core::{SettingsCommand, SettingsStatus, SettingsTask, SettingsUpdate};
+use throbber_widgets_tui::ThrobberState;
+
+use crate::chrome::SCROLLBAR_THUMB_SYMBOL;
+use crate::hit::{HitMap, HitTarget};
+use crate::screens::settings::render::{
+    render_span_line_clipped_with_hits, render_spinner_line, HitSpanLine, StyledSpanLine,
+};
+use crate::screens::settings::{SettingsSubView, SAME_AS_TRANSLATION_LABEL};
+use crate::theme::Theme;
+use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width};
+
+/// Side effect returned by [`ModelPickerState::handle_key`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModelPickerAction {
+    /// No backend command needed.
+    None,
+    /// Send a [`SettingsCommand`] (e.g. `Choose`).
+    Send(SettingsCommand),
+    /// User pressed `Esc` to close the picker.
+    Cancel,
+}
+
+/// Outcome returned by [`ModelPickerState::apply_settings_update`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModelPickerUpdateResult {
+    /// No follow-up command needed.
+    None,
+    /// Send a chained [`SettingsCommand`] (e.g. second probe `Reply` or `Apply`).
+    SendNext(SettingsCommand),
+    /// Model selection was persisted and applied.
+    Applied(SettingsStatus),
+}
+
+/// Pure state for the U-3 filterable, scrollable model list with inline probe status.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelPickerState {
+    pub(crate) purpose: ModelPurpose,
+    probe_both_then_apply: bool,
+    include_same_as_translation: bool,
+    chat: Vec<ModelInfo>,
+    speech_count: usize,
+    filter: String,
+    selected: usize,
+    scroll_top: usize,
+    viewport_height: usize,
+    probing: Option<(ModelPurpose, String)>,
+    last_probed: Option<(String, u64)>,
+    applying: bool,
+    error: Option<String>,
+}
+
+impl ModelPickerState {
+    /// Creates a new model picker from a [`SettingsUpdate::Models`] payload.
+    #[must_use]
+    pub fn new(
+        purpose: ModelPurpose,
+        probe_both_then_apply: bool,
+        chat: Vec<ModelInfo>,
+        speech_count: usize,
+        initial_model: Option<&str>,
+    ) -> Self {
+        let include_same_as_translation = purpose == ModelPurpose::Notes;
+        let selected = if include_same_as_translation {
+            match initial_model.map(str::trim) {
+                None | Some("") => 0,
+                Some(target) => chat
+                    .iter()
+                    .position(|m| m.id == target)
+                    .map_or(0, |pos| pos + 1),
+            }
+        } else {
+            initial_model
+                .and_then(|target| chat.iter().position(|m| m.id == target))
+                .or_else(|| chat.iter().position(|m| m.suggested))
+                .unwrap_or(0)
+        };
+        Self {
+            purpose,
+            probe_both_then_apply,
+            include_same_as_translation,
+            chat,
+            speech_count,
+            filter: String::new(),
+            selected,
+            scroll_top: 0,
+            viewport_height: 0,
+            probing: None,
+            last_probed: None,
+            applying: false,
+            error: None,
+        }
+    }
+
+    /// Returns the model purpose (`Translate` or `Reply`).
+    #[must_use]
+    pub fn purpose(&self) -> ModelPurpose {
+        self.purpose
+    }
+
+    /// Returns whether this picker probes both `Translate` and `Reply` before applying.
+    #[must_use]
+    pub fn probe_both_then_apply(&self) -> bool {
+        self.probe_both_then_apply
+    }
+
+    /// Returns the English label for this picker's purpose.
+    #[must_use]
+    pub const fn purpose_label(&self) -> &'static str {
+        match self.purpose {
+            ModelPurpose::Translate => "Translation model",
+            ModelPurpose::Reply => "Reply model",
+            ModelPurpose::Notes => "Notes model",
+        }
+    }
+
+    /// Returns the current filter query string.
+    #[must_use]
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    /// Returns the currently highlighted index within [`Self::filtered_models`].
+    #[must_use]
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    /// Selects filtered row `index` when not busy and within bounds (`liveui-plan` 4.1).
+    ///
+    /// Returns `true` when the highlighted row changed.
+    pub fn select_row(&mut self, index: usize) -> bool {
+        if self.is_busy() || index >= self.total_filtered_rows() || self.selected == index {
+            return false;
+        }
+        self.selected = index;
+        self.error = None;
+        true
+    }
+
+    /// Returns the total chat model count before filtering.
+    #[must_use]
+    pub fn total_chat_count(&self) -> usize {
+        self.chat.len()
+    }
+
+    /// Returns the speech model count returned by the provider.
+    #[must_use]
+    pub fn speech_count(&self) -> usize {
+        self.speech_count
+    }
+
+    /// Returns `true` while a probe or apply command is in flight.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.probing.is_some() || self.applying
+    }
+
+    /// Returns the currently probing `(purpose, model_id)`, if any.
+    #[must_use]
+    pub fn probing(&self) -> Option<(ModelPurpose, &str)> {
+        self.probing.as_ref().map(|(p, m)| (*p, m.as_str()))
+    }
+
+    /// Returns the last successfully probed `(model_id, latency_ms)`, if any.
+    #[must_use]
+    pub fn last_probed(&self) -> Option<(&str, u64)> {
+        self.last_probed.as_ref().map(|(m, ms)| (m.as_str(), *ms))
+    }
+
+    /// Returns the latest probe/apply error message, if any.
+    #[must_use]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Returns `true` when the `"Same as translation"` row is currently visible at index 0.
+    #[must_use]
+    pub fn has_same_as_translation_row(&self) -> bool {
+        if !self.include_same_as_translation {
+            return false;
+        }
+        if self.filter.is_empty() {
+            return true;
+        }
+        SAME_AS_TRANSLATION_LABEL
+            .to_ascii_lowercase()
+            .contains(&self.filter.to_ascii_lowercase())
+    }
+
+    /// Returns `true` when the `"Same as translation"` option is currently highlighted.
+    #[must_use]
+    pub fn is_same_as_translation_selected(&self) -> bool {
+        self.has_same_as_translation_row() && self.selected == 0
+    }
+
+    /// Returns total visible selectable rows (including `"Same as translation"` when shown).
+    #[must_use]
+    pub fn total_filtered_rows(&self) -> usize {
+        usize::from(self.has_same_as_translation_row()) + self.filtered_models().len()
+    }
+
+    /// Returns chat models matching `self.filter` (case-insensitive substring match, U-3).
+    #[must_use]
+    pub fn filtered_models(&self) -> Vec<&ModelInfo> {
+        if self.filter.is_empty() {
+            return self.chat.iter().collect();
+        }
+        let needle = self.filter.to_ascii_lowercase();
+        self.chat
+            .iter()
+            .filter(|m| m.id.to_ascii_lowercase().contains(&needle))
+            .collect()
+    }
+
+    /// Returns the currently highlighted model, if a concrete model is selected.
+    #[must_use]
+    pub fn selected_model(&self) -> Option<&ModelInfo> {
+        let filtered = self.filtered_models();
+        if self.has_same_as_translation_row() {
+            if self.selected == 0 {
+                None
+            } else {
+                filtered.get(self.selected - 1).copied()
+            }
+        } else {
+            filtered.get(self.selected).copied()
+        }
+    }
+
+    /// Synchronizes scroll offset so `self.selected` stays inside `viewport_height`.
+    pub fn sync_scroll(&mut self, viewport_height: usize, total: usize) -> usize {
+        self.viewport_height = viewport_height;
+        if viewport_height == 0 || total == 0 {
+            self.scroll_top = 0;
+            return 0;
+        }
+        if self.selected >= total {
+            self.selected = total - 1;
+        }
+        let max_scroll = total.saturating_sub(viewport_height);
+        if self.selected < self.scroll_top {
+            self.scroll_top = self.selected;
+        } else if self.selected >= self.scroll_top.saturating_add(viewport_height) {
+            self.scroll_top = self
+                .selected
+                .saturating_add(1)
+                .saturating_sub(viewport_height);
+        }
+        self.scroll_top = self.scroll_top.min(max_scroll);
+        self.scroll_top
+    }
+
+    /// Appends pasted non-control text into the filter query.
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        if self.is_busy() {
+            return false;
+        }
+        let cleaned: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        if cleaned.is_empty() {
+            return false;
+        }
+        self.filter.push_str(&cleaned);
+        self.selected = 0;
+        self.scroll_top = 0;
+        self.error = None;
+        true
+    }
+
+    /// Handles a key press inside the model picker (U-3).
+    pub fn handle_key(&mut self, key: KeyEvent) -> (bool, ModelPickerAction) {
+        let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT);
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+        if key.code == KeyCode::Esc {
+            self.probing = None;
+            self.applying = false;
+            return (true, ModelPickerAction::Cancel);
+        }
+
+        if self.is_busy() {
+            return (false, ModelPickerAction::None);
+        }
+
+        if ctrl_only && matches!(key.code, KeyCode::Char('u' | 'U')) {
+            if self.filter.is_empty() {
+                return (false, ModelPickerAction::None);
+            }
+            self.filter.clear();
+            self.selected = 0;
+            self.scroll_top = 0;
+            self.error = None;
+            return (true, ModelPickerAction::None);
+        }
+
+        let filtered_len = self.total_filtered_rows();
+
+        match key.code {
+            KeyCode::Up if no_ctrl_alt => {
+                if filtered_len == 0 || self.selected == 0 {
+                    return (false, ModelPickerAction::None);
+                }
+                self.selected -= 1;
+                self.error = None;
+                (true, ModelPickerAction::None)
+            }
+            KeyCode::Down if no_ctrl_alt => {
+                if filtered_len == 0 || self.selected + 1 >= filtered_len {
+                    return (false, ModelPickerAction::None);
+                }
+                self.selected += 1;
+                self.error = None;
+                (true, ModelPickerAction::None)
+            }
+            KeyCode::PageUp if no_ctrl_alt => {
+                if filtered_len == 0 || self.selected == 0 {
+                    return (false, ModelPickerAction::None);
+                }
+                let step = self.viewport_height.saturating_sub(1).max(1);
+                self.selected = self.selected.saturating_sub(step);
+                self.error = None;
+                (true, ModelPickerAction::None)
+            }
+            KeyCode::PageDown if no_ctrl_alt => {
+                if filtered_len == 0 {
+                    return (false, ModelPickerAction::None);
+                }
+                let step = self.viewport_height.saturating_sub(1).max(1);
+                let next = self.selected.saturating_add(step).min(filtered_len - 1);
+                let changed = next != self.selected;
+                self.selected = next;
+                if changed {
+                    self.error = None;
+                }
+                (changed, ModelPickerAction::None)
+            }
+            KeyCode::Home if no_ctrl_alt => {
+                if self.selected == 0 {
+                    return (false, ModelPickerAction::None);
+                }
+                self.selected = 0;
+                self.error = None;
+                (true, ModelPickerAction::None)
+            }
+            KeyCode::End if no_ctrl_alt => {
+                if filtered_len == 0 {
+                    return (false, ModelPickerAction::None);
+                }
+                let last = filtered_len - 1;
+                if self.selected == last {
+                    return (false, ModelPickerAction::None);
+                }
+                self.selected = last;
+                self.error = None;
+                (true, ModelPickerAction::None)
+            }
+            KeyCode::Backspace if no_ctrl_alt => {
+                let popped = self.filter.pop().is_some();
+                if popped {
+                    self.selected = 0;
+                    self.scroll_top = 0;
+                    self.error = None;
+                }
+                (popped, ModelPickerAction::None)
+            }
+            KeyCode::Enter if no_ctrl_alt => {
+                if self.is_same_as_translation_selected() {
+                    self.probing = None;
+                    self.last_probed = None;
+                    self.applying = true;
+                    self.error = None;
+                    return (
+                        true,
+                        ModelPickerAction::Send(SettingsCommand::Choose {
+                            purpose: self.purpose,
+                            model: String::new(),
+                        }),
+                    );
+                }
+                let Some(model) = self.selected_model() else {
+                    return (false, ModelPickerAction::None);
+                };
+                let model_id = model.id.clone();
+                self.probing = Some((self.purpose, model_id.clone()));
+                self.last_probed = None;
+                self.error = None;
+                (
+                    true,
+                    ModelPickerAction::Send(SettingsCommand::Choose {
+                        purpose: self.purpose,
+                        model: model_id,
+                    }),
+                )
+            }
+            KeyCode::Char(ch) if no_ctrl_alt && !ch.is_control() => {
+                self.filter.push(ch);
+                self.selected = 0;
+                self.scroll_top = 0;
+                self.error = None;
+                (true, ModelPickerAction::None)
+            }
+            _ => (false, ModelPickerAction::None),
+        }
+    }
+
+    /// Applies an incoming [`SettingsUpdate`] while this picker is active.
+    pub fn apply_settings_update(
+        &mut self,
+        update: &SettingsUpdate,
+    ) -> (bool, ModelPickerUpdateResult) {
+        match update {
+            SettingsUpdate::Busy(SettingsTask::Probing(purpose)) => {
+                if let Some((ref mut cur_p, _)) = self.probing {
+                    *cur_p = *purpose;
+                }
+                (true, ModelPickerUpdateResult::None)
+            }
+            SettingsUpdate::Busy(SettingsTask::Applying) => {
+                self.applying = true;
+                (true, ModelPickerUpdateResult::None)
+            }
+            SettingsUpdate::Probed {
+                purpose,
+                model,
+                latency_ms,
+            } => {
+                if !model.is_empty() {
+                    self.last_probed = Some((model.clone(), *latency_ms));
+                } else {
+                    self.last_probed = None;
+                }
+                if self.probe_both_then_apply && *purpose == ModelPurpose::Translate {
+                    self.probing = Some((ModelPurpose::Reply, model.clone()));
+                    (
+                        true,
+                        ModelPickerUpdateResult::SendNext(SettingsCommand::Choose {
+                            purpose: ModelPurpose::Reply,
+                            model: model.clone(),
+                        }),
+                    )
+                } else {
+                    self.probing = None;
+                    self.applying = true;
+                    (
+                        true,
+                        ModelPickerUpdateResult::SendNext(SettingsCommand::Apply),
+                    )
+                }
+            }
+            SettingsUpdate::Applied(status) => {
+                self.probing = None;
+                self.applying = false;
+                self.error = None;
+                (true, ModelPickerUpdateResult::Applied(status.clone()))
+            }
+            SettingsUpdate::Failed {
+                task: SettingsTask::Probing(_) | SettingsTask::Applying,
+                reason,
+            } => {
+                self.probing = None;
+                self.applying = false;
+                self.error = Some(reason.clone());
+                (true, ModelPickerUpdateResult::None)
+            }
+            _ => (false, ModelPickerUpdateResult::None),
+        }
+    }
+}
+
+/// Formats model token pricing in USD per 1M tokens (`"$0.75 / $4.50"`, U-3).
+#[must_use]
+pub fn format_model_price(price: &Price) -> String {
+    format!("${:.2} / ${:.2}", price.input, price.output)
+}
+
+/// Formats a model probe duration as `"Test 0.8s"` (U-3, U-4).
+#[must_use]
+pub fn format_probe_seconds(latency_ms: u64) -> String {
+    format!("Test {:.1}s", (latency_ms as f64) / 1_000.0)
+}
+
+/// Renders the U-3 model picker into `area`, with optional vertical scrollbar in `sb_area`.
+///
+/// When `show_bottom_hints` is `true`, renders the U-3 key hint line directly below the summary
+/// line (used in the Settings tab inline expansion; first-run renders hints on the screen footer).
+#[allow(clippy::too_many_arguments)]
+pub fn render_model_picker(
+    area: Rect,
+    sb_area: Option<Rect>,
+    picker: &mut ModelPickerState,
+    show_bottom_hints: bool,
+    theme: Theme,
+    throbber_state: &mut ThrobberState,
+    hit_map: &mut HitMap,
+    buf: &mut Buffer,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let width = usize::from(area.width);
+    let primary_bold = theme.primary_bold();
+    let body = theme.body();
+    let muted = theme.muted();
+    let danger = theme.danger();
+
+    // Row 0: "<purpose>  <filter>_                 Type to filter"
+    let header_y = area.y;
+    let label = picker.purpose_label();
+    let left_prefix = format!("{label}  ");
+    let filter_disp = format!("{}_", picker.filter());
+    let left_w = display_width(&left_prefix).saturating_add(display_width(&filter_disp));
+    let right_hint = "Type to filter";
+    let right_w = display_width(right_hint);
+
+    let left_spans: StyledSpanLine = vec![(left_prefix, muted), (filter_disp, primary_bold)];
+    render_span_line_clipped(area.x, header_y, width, &left_spans, buf);
+    if left_w.saturating_add(2).saturating_add(right_w) <= width {
+        let rx = area.x.saturating_add(width.saturating_sub(right_w) as u16);
+        buf.set_stringn(rx, header_y, right_hint, right_w, muted);
+    }
+
+    let rem_after_header = area.height.saturating_sub(1);
+    if rem_after_header == 0 {
+        return;
+    }
+
+    // Reserve footer rows at the bottom of the picker block: error (0..1) + summary (1) + hints (0..1).
+    let has_error = picker.error().is_some();
+    let error_rows = u16::from(has_error);
+    let hint_rows = u16::from(show_bottom_hints);
+    let summary_rows = 1u16;
+    let reserved = error_rows
+        .saturating_add(summary_rows)
+        .saturating_add(hint_rows);
+
+    let list_h_u16 = rem_after_header.saturating_sub(reserved);
+    let list_y = header_y.saturating_add(1);
+
+    // Build filtered view (including optional "Same as translation" row for Notes) and sync scroll.
+    enum PickerEntry {
+        SameAsTranslation,
+        Model(String, bool, Option<Price>),
+    }
+
+    let mut entries: Vec<PickerEntry> = Vec::new();
+    if picker.has_same_as_translation_row() {
+        entries.push(PickerEntry::SameAsTranslation);
+    }
+    for m in picker.filtered_models() {
+        entries.push(PickerEntry::Model(m.id.clone(), m.suggested, m.price));
+    }
+    let total = entries.len();
+    let list_h = usize::from(list_h_u16);
+    let scroll_top = picker.sync_scroll(list_h, total);
+    let selected = picker.selected();
+    let probing_id = picker.probing().map(|(_, m)| m.to_string());
+    let last_probed = picker.last_probed().map(|(m, ms)| (m.to_string(), ms));
+
+    if list_h > 0 {
+        if total == 0 {
+            let empty_msg = truncate_to_width("  No matching models", width);
+            buf.set_stringn(area.x, list_y, &empty_msg, width, muted);
+        } else {
+            let visible = &entries[scroll_top..total.min(scroll_top.saturating_add(list_h))];
+            let max_id_w = visible
+                .iter()
+                .map(|entry| match entry {
+                    PickerEntry::SameAsTranslation => display_width(SAME_AS_TRANSLATION_LABEL),
+                    PickerEntry::Model(id, _, _) => display_width(id),
+                })
+                .max()
+                .unwrap_or(12)
+                .clamp(16, width.saturating_sub(6).max(16));
+
+            for (row_offset, entry) in visible.iter().enumerate() {
+                let idx = scroll_top + row_offset;
+                let y = list_y.saturating_add(row_offset as u16);
+                let is_selected = idx == selected;
+                let id_style = if is_selected { primary_bold } else { body };
+
+                match entry {
+                    PickerEntry::SameAsTranslation => {
+                        let spans: StyledSpanLine = vec![
+                            ("  ".to_string(), muted),
+                            (SAME_AS_TRANSLATION_LABEL.to_string(), id_style),
+                        ];
+                        render_span_line_clipped(area.x, y, width, &spans, buf);
+                    }
+                    PickerEntry::Model(id, suggested, price) => {
+                        let is_probing_this = probing_id.as_deref() == Some(id.as_str());
+                        let probed_ms = last_probed
+                            .as_ref()
+                            .filter(|(m, _)| m == id)
+                            .map(|(_, ms)| *ms);
+
+                        let id_w = display_width(id);
+                        let pad_after_id = max_id_w.saturating_sub(id_w).saturating_add(4);
+
+                        let mut spans: StyledSpanLine =
+                            vec![("  ".to_string(), muted), (id.clone(), id_style)];
+
+                        let mut meta_parts: Vec<String> = Vec::new();
+                        if *suggested {
+                            meta_parts.push("Default".to_string());
+                        }
+                        if let Some(p) = price {
+                            meta_parts.push(format_model_price(p));
+                        }
+
+                        if is_probing_this {
+                            let prefix_w = 2usize.saturating_add(id_w);
+                            render_span_line_clipped(area.x, y, width, &spans, buf);
+                            let spin_offset = prefix_w.saturating_add(3);
+                            if spin_offset < width {
+                                render_spinner_line(
+                                    area.x.saturating_add(spin_offset as u16),
+                                    y,
+                                    width.saturating_sub(spin_offset),
+                                    "Testing…",
+                                    theme,
+                                    throbber_state,
+                                    buf,
+                                );
+                            }
+                        } else {
+                            if let Some(ms) = probed_ms {
+                                meta_parts.push(format_probe_seconds(ms));
+                            }
+                            if !meta_parts.is_empty() {
+                                spans.push((" ".repeat(pad_after_id), muted));
+                                spans.push((meta_parts.join("      "), muted));
+                            }
+                            render_span_line_clipped(area.x, y, width, &spans, buf);
+                        }
+                    }
+                }
+                hit_map.push(
+                    Rect::new(area.x, y, area.width, 1),
+                    HitTarget::PickerRow(idx),
+                );
+            }
+
+            if total > list_h {
+                if let Some(sb) = sb_area {
+                    let max_scroll = total.saturating_sub(list_h);
+                    let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
+                        .viewport_content_length(list_h)
+                        .position(scroll_top.min(max_scroll));
+                    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                        .begin_symbol(None)
+                        .end_symbol(None)
+                        .track_symbol(None)
+                        .thumb_symbol(SCROLLBAR_THUMB_SYMBOL)
+                        .thumb_style(theme.rule());
+                    StatefulWidget::render(
+                        scrollbar,
+                        Rect::new(sb.x, list_y, 1, list_h_u16),
+                        buf,
+                        &mut sb_state,
+                    );
+                }
+            }
+        }
+    }
+
+    // Place error, summary, and hints right after the rendered rows (or at bottom when full).
+    let rows_used = if total == 0 {
+        1u16.min(list_h_u16)
+    } else {
+        (total.min(list_h)) as u16
+    };
+    let mut footer_y = list_y.saturating_add(rows_used);
+    let max_y = area.y.saturating_add(area.height);
+
+    if let Some(err) = picker.error() {
+        if footer_y < max_y {
+            let clipped = truncate_to_width(err, width);
+            buf.set_stringn(area.x, footer_y, &clipped, width, danger);
+            footer_y = footer_y.saturating_add(1);
+        }
+    }
+
+    if footer_y < max_y {
+        let chat_n = picker.total_chat_count();
+        let chat_word = if chat_n == 1 {
+            "chat model"
+        } else {
+            "chat models"
+        };
+        let summary = if picker.speech_count() > 0 {
+            let speech_n = picker.speech_count();
+            let speech_word = if speech_n == 1 {
+                "speech-to-text model"
+            } else {
+                "speech-to-text models"
+            };
+            let full = format!("{chat_n} {chat_word} · {speech_n} {speech_word} (for future use)");
+            if display_width(&full) <= width {
+                full
+            } else {
+                format!("{chat_n} {chat_word} · {speech_n} {speech_word}")
+            }
+        } else {
+            format!("{chat_n} {chat_word}")
+        };
+        let clipped = truncate_to_width(&summary, width);
+        buf.set_stringn(area.x, footer_y, &clipped, width, muted);
+        footer_y = footer_y.saturating_add(1);
+    }
+
+    if show_bottom_hints && footer_y < max_y {
+        let hint_spans: HitSpanLine = vec![
+            ("↑".to_string(), body, Some(HitTarget::Key(KeyCode::Up))),
+            ("↓".to_string(), body, Some(HitTarget::Key(KeyCode::Down))),
+            (" Select   ".to_string(), muted, None),
+            (
+                "Enter".to_string(),
+                body,
+                Some(HitTarget::Key(KeyCode::Enter)),
+            ),
+            (
+                " Test and select".to_string(),
+                muted,
+                Some(HitTarget::Key(KeyCode::Enter)),
+            ),
+            ("   ".to_string(), muted, None),
+            ("Esc".to_string(), body, Some(HitTarget::Key(KeyCode::Esc))),
+            (
+                " Close".to_string(),
+                muted,
+                Some(HitTarget::Key(KeyCode::Esc)),
+            ),
+        ];
+        render_span_line_clipped_with_hits(area.x, footer_y, width, &hint_spans, hit_map, buf);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_inline_model_subview(
+    text_area: Rect,
+    sb_area: Rect,
+    y: u16,
+    content_end_y: u16,
+    sub_view: &mut SettingsSubView,
+    theme: Theme,
+    throbber_state: &mut ThrobberState,
+    hit_map: &mut HitMap,
+    buf: &mut Buffer,
+) {
+    let width = usize::from(text_area.width);
+    match sub_view {
+        SettingsSubView::LoadingModels { .. } => {
+            render_spinner_line(
+                text_area.x.saturating_add(2),
+                y,
+                width.saturating_sub(2),
+                "Loading models…",
+                theme,
+                throbber_state,
+                buf,
+            );
+        }
+        SettingsSubView::ModelPicker(picker) => {
+            let rem_h = content_end_y.saturating_sub(y);
+            render_model_picker(
+                Rect::new(text_area.x, y, text_area.width, rem_h),
+                Some(sb_area),
+                picker,
+                true,
+                theme,
+                throbber_state,
+                hit_map,
+                buf,
+            );
+        }
+        _ => {}
+    }
+}

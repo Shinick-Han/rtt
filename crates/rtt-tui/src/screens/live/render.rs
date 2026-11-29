@@ -1,0 +1,496 @@
+//! Live transcript, history, and dialogue rendering.
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
+use rtt_core::Speaker;
+use rtt_uicommon::format::{FormattedRow, RowStateKind};
+
+use crate::chrome::hints::register_hint_segment_hits;
+use crate::chrome::{
+    build_alert_lines, render_scrollbar, render_span_lines, render_styled_lines,
+    SCROLLBAR_THUMB_SYMBOL,
+};
+use crate::current_renderer::{CurrentSentenceInput, CurrentSentenceRenderer};
+use crate::hit::HitTarget;
+use crate::screens::live::lang_panel::build_lang_panel_lines;
+use crate::screens::live::reply::build_reply_lines;
+use crate::state::{LangPanelRow, TuiState};
+use crate::theme::Theme;
+use crate::wrap::{dialogue_item_width, render_span_line_clipped, wrap_right_aligned, wrap_text};
+
+/// Renders the Live screen body (alert line, optional reply dock, and scrollable history)
+/// inside `text_area`, with optional scrollbar in `sb_area`.
+pub(crate) fn render_live_content<R: CurrentSentenceRenderer>(
+    text_area: Rect,
+    sb_area: Rect,
+    state: &mut TuiState,
+    current_renderer: &R,
+    buf: &mut Buffer,
+) {
+    let theme = state.theme();
+    let mut remaining_h = text_area.height;
+    if remaining_h == 0 || text_area.width == 0 {
+        state.sync_scroll_metrics(0, 0);
+        return;
+    }
+
+    // Alert/info lines at the bottom of the live content area (only when present).
+    let alert_lines = build_alert_lines(
+        state.active_alert().as_ref(),
+        usize::from(text_area.width),
+        theme,
+    );
+    let alert_h = (alert_lines.len() as u16).min(remaining_h);
+    if alert_h > 0 {
+        let alert_y = text_area
+            .y
+            .saturating_add(remaining_h.saturating_sub(alert_h));
+        render_styled_lines(
+            Rect::new(text_area.x, alert_y, text_area.width, alert_h),
+            &alert_lines[..usize::from(alert_h)],
+            buf,
+        );
+        remaining_h = remaining_h.saturating_sub(alert_h);
+        // R4-3: Reserve 1 blank spacer row above alert lines in both framed and narrow layouts.
+        if remaining_h > 0 {
+            remaining_h = remaining_h.saturating_sub(1);
+        }
+    }
+
+    if remaining_h == 0 {
+        state.sync_scroll_metrics(0, 0);
+        return;
+    }
+
+    // F10 language selection panel or structured reply dock above alert (U-L1, liveui 4.1).
+    if let Some(panel) = state.lang_panel().cloned() {
+        let installed = state.language_status().installed.clone();
+        let (panel_lines, hint_segments) =
+            build_lang_panel_lines(&panel, &installed, usize::from(text_area.width), theme);
+        let panel_h = (panel_lines.len() as u16).min(remaining_h);
+        if panel_h > 0 {
+            let panel_y = text_area
+                .y
+                .saturating_add(remaining_h.saturating_sub(panel_h));
+            render_span_lines(
+                Rect::new(text_area.x, panel_y, text_area.width, panel_h),
+                &panel_lines[..usize::from(panel_h)],
+                buf,
+            );
+            state.set_lang_panel_value_x(text_area.x.saturating_add(19));
+            let hit_map = state.hit_map_mut();
+            if panel_h > 1 {
+                hit_map.push(
+                    Rect::new(text_area.x, panel_y.saturating_add(1), text_area.width, 1),
+                    HitTarget::LangPanelRow(LangPanelRow::Caption),
+                );
+            }
+            if panel_h > 2 {
+                hit_map.push(
+                    Rect::new(text_area.x, panel_y.saturating_add(2), text_area.width, 1),
+                    HitTarget::LangPanelRow(LangPanelRow::Target),
+                );
+            }
+            if usize::from(panel_h) == panel_lines.len() {
+                let hint_y = panel_y.saturating_add(panel_h.saturating_sub(1));
+                register_hint_segment_hits(
+                    text_area.x,
+                    hint_y,
+                    usize::from(text_area.width),
+                    hint_segments,
+                    hit_map,
+                );
+            }
+            remaining_h = remaining_h.saturating_sub(panel_h);
+        }
+    } else if state.is_reply_open() {
+        let reply_lines = build_reply_lines(
+            state.reply_options(),
+            state.copied_index(),
+            usize::from(text_area.width),
+            theme,
+        );
+        let reply_h = (reply_lines.len() as u16).min(remaining_h);
+        if reply_h > 0 {
+            let reply_y = text_area
+                .y
+                .saturating_add(remaining_h.saturating_sub(reply_h));
+            let max_width = usize::from(text_area.width);
+            let hit_map = state.hit_map_mut();
+            for (idx, (spans, option_idx)) in
+                reply_lines.iter().take(usize::from(reply_h)).enumerate()
+            {
+                let y = reply_y.saturating_add(idx as u16);
+                render_span_line_clipped(text_area.x, y, max_width, spans, buf);
+                if let Some(opt) = *option_idx {
+                    hit_map.push(
+                        Rect::new(text_area.x, y, text_area.width, 1),
+                        HitTarget::ReplyOption(opt),
+                    );
+                }
+            }
+            remaining_h = remaining_h.saturating_sub(reply_h);
+        }
+    }
+
+    // History fills all remaining height above replies/alert.
+    if remaining_h > 0 {
+        render_history(
+            Rect::new(text_area.x, text_area.y, text_area.width, remaining_h),
+            Rect::new(sb_area.x, text_area.y, 1, remaining_h),
+            state,
+            current_renderer,
+            buf,
+        );
+    } else {
+        state.sync_scroll_metrics(0, 0);
+    }
+}
+
+fn build_past_entry_lines(row: &FormattedRow, width: usize, theme: Theme) -> Vec<(String, Style)> {
+    let mut lines = Vec::new();
+    let body = theme.body();
+    let muted = theme.muted();
+
+    let has_translation = !row.translation.is_empty();
+    if has_translation {
+        let ko_style = match row.state_kind {
+            RowStateKind::Done => body,
+            RowStateKind::Pending | RowStateKind::Failed => muted,
+        };
+        for line in wrap_text(&row.translation, width) {
+            lines.push((line, ko_style));
+        }
+    }
+
+    // R4-1: In transcribe mode (Done without translation), promote source text to `body`.
+    let en_style = if !has_translation && row.state_kind == RowStateKind::Done {
+        body
+    } else {
+        muted
+    };
+    for line in wrap_text(&row.source, width) {
+        lines.push((line, en_style));
+    }
+
+    lines
+}
+
+struct PositionedLine {
+    text: String,
+    x_offset: usize,
+    style: Style,
+}
+
+fn build_dialogue_me_lines(
+    row: &FormattedRow,
+    content_width: usize,
+    theme: Theme,
+) -> Vec<PositionedLine> {
+    let mut lines = Vec::new();
+    let body = theme.body();
+    let muted = theme.muted();
+
+    // MU-4: Me lines are right-aligned (80% width, or 100% when < 40), English in `body` (no bold),
+    // optional translation (`translate_me`) below in `muted`.
+    for aligned in wrap_right_aligned(&row.source, content_width) {
+        lines.push(PositionedLine {
+            text: aligned.text,
+            x_offset: aligned.x_offset,
+            style: body,
+        });
+    }
+    if !row.translation.is_empty() {
+        for aligned in wrap_right_aligned(&row.translation, content_width) {
+            lines.push(PositionedLine {
+                text: aligned.text,
+                x_offset: aligned.x_offset,
+                style: muted,
+            });
+        }
+    }
+    lines
+}
+
+fn build_dialogue_row_lines(
+    row: &FormattedRow,
+    content_width: usize,
+    item_width: usize,
+    theme: Theme,
+) -> Vec<PositionedLine> {
+    if row.speaker == Some(Speaker::Me) {
+        build_dialogue_me_lines(row, content_width, theme)
+    } else {
+        build_past_entry_lines(row, item_width, theme)
+            .into_iter()
+            .map(|(text, style)| PositionedLine {
+                text,
+                x_offset: 0,
+                style,
+            })
+            .collect()
+    }
+}
+
+fn render_dialogue_history<R: CurrentSentenceRenderer>(
+    text_area: Rect,
+    sb_area: Rect,
+    state: &mut TuiState,
+    current_renderer: &R,
+    buf: &mut Buffer,
+) {
+    let width = usize::from(text_area.width);
+    let viewport_h = usize::from(text_area.height);
+    let row_count = state.rows().len();
+    let theme = state.theme();
+    let item_w = dialogue_item_width(width);
+    let item_w_u16 = item_w as u16;
+
+    // MU-4: Highlight (`primary_bold`) goes ONLY to the last Them/Unknown/None entry.
+    // Chronological order is strictly preserved: trailing Me entries stay below it.
+    let highlight_idx = state
+        .rows()
+        .iter()
+        .rposition(|r| r.speaker != Some(Speaker::Me));
+
+    let mut before_lines: Vec<PositionedLine> = Vec::new();
+    let before_end_idx = highlight_idx.unwrap_or(row_count);
+    for (idx, row) in state.rows()[..before_end_idx].iter().enumerate() {
+        if idx > 0 {
+            before_lines.push(PositionedLine {
+                text: String::new(),
+                x_offset: 0,
+                style: Style::default(),
+            });
+        }
+        before_lines.extend(build_dialogue_row_lines(row, width, item_w, theme));
+    }
+    if highlight_idx.is_some() && before_end_idx > 0 {
+        before_lines.push(PositionedLine {
+            text: String::new(),
+            x_offset: 0,
+            style: Style::default(),
+        });
+    }
+
+    let current_h = if let Some(hi) = highlight_idx {
+        let row = &state.rows()[hi];
+        current_renderer.measure_height(CurrentSentenceInput {
+            korean: &row.translation,
+            english: &row.source,
+            state: row.state_kind,
+            width: item_w_u16,
+            theme,
+        })
+    } else {
+        0
+    };
+
+    let mut after_lines: Vec<PositionedLine> = Vec::new();
+    if let Some(hi) = highlight_idx {
+        for row in &state.rows()[hi + 1..] {
+            after_lines.push(PositionedLine {
+                text: String::new(),
+                x_offset: 0,
+                style: Style::default(),
+            });
+            after_lines.extend(build_dialogue_row_lines(row, width, item_w, theme));
+        }
+    }
+
+    let before_h = before_lines.len();
+    let cur_end_h = before_h.saturating_add(current_h);
+    let total_lines = cur_end_h.saturating_add(after_lines.len());
+    let scroll_top = state.sync_scroll_metrics(total_lines, viewport_h);
+
+    let y_base = if total_lines < viewport_h {
+        text_area
+            .y
+            .saturating_add(viewport_h.saturating_sub(total_lines) as u16)
+    } else {
+        text_area.y
+    };
+    let visible_end = scroll_top.saturating_add(viewport_h).min(total_lines);
+
+    // 1. Render lines before highlighted entry.
+    if scroll_top < before_h {
+        let seg_end = visible_end.min(before_h);
+        for (offset, line) in before_lines[scroll_top..seg_end].iter().enumerate() {
+            if !line.text.is_empty() && line.x_offset < width {
+                let y = y_base.saturating_add(offset as u16);
+                let avail_w = width.saturating_sub(line.x_offset);
+                buf.set_stringn(
+                    text_area.x.saturating_add(line.x_offset as u16),
+                    y,
+                    &line.text,
+                    avail_w,
+                    line.style,
+                );
+            }
+        }
+    }
+
+    // 2. Render highlighted Them/Unknown/None entry at its chronological position via current_renderer.
+    if let Some(hi) = highlight_idx {
+        if current_h > 0 && visible_end > before_h && scroll_top < cur_end_h {
+            let row = &state.rows()[hi];
+            let current_input = CurrentSentenceInput {
+                korean: &row.translation,
+                english: &row.source,
+                state: row.state_kind,
+                width: item_w_u16,
+                theme,
+            };
+            let seg_start = scroll_top.max(before_h);
+            let seg_end = visible_end.min(cur_end_h);
+            let skip_rows = seg_start.saturating_sub(before_h);
+            let visible_rows = seg_end.saturating_sub(seg_start);
+            let y_offset = seg_start.saturating_sub(scroll_top);
+            let slice_rect = Rect::new(
+                text_area.x,
+                y_base.saturating_add(y_offset as u16),
+                item_w_u16,
+                visible_rows as u16,
+            );
+            current_renderer.render(current_input, slice_rect, skip_rows, buf);
+        }
+    }
+
+    // 3. Render trailing Me entries below the highlighted entry.
+    if visible_end > cur_end_h {
+        let seg_start = scroll_top.max(cur_end_h);
+        let after_start = seg_start.saturating_sub(cur_end_h);
+        let after_end = visible_end.saturating_sub(cur_end_h);
+        let y_start_offset = seg_start.saturating_sub(scroll_top);
+        for (offset, line) in after_lines[after_start..after_end].iter().enumerate() {
+            if !line.text.is_empty() && line.x_offset < width {
+                let y = y_base
+                    .saturating_add(y_start_offset as u16)
+                    .saturating_add(offset as u16);
+                let avail_w = width.saturating_sub(line.x_offset);
+                buf.set_stringn(
+                    text_area.x.saturating_add(line.x_offset as u16),
+                    y,
+                    &line.text,
+                    avail_w,
+                    line.style,
+                );
+            }
+        }
+    }
+
+    if !state.is_following() && total_lines > viewport_h {
+        render_scrollbar(sb_area, total_lines, viewport_h, scroll_top, theme, buf);
+    }
+}
+
+fn render_history<R: CurrentSentenceRenderer>(
+    text_area: Rect,
+    sb_area: Rect,
+    state: &mut TuiState,
+    current_renderer: &R,
+    buf: &mut Buffer,
+) {
+    let text_w = text_area.width;
+    let width = usize::from(text_w);
+    let viewport_h = usize::from(text_area.height);
+    if width == 0 || viewport_h == 0 {
+        state.sync_scroll_metrics(0, viewport_h);
+        return;
+    }
+
+    let row_count = state.rows().len();
+    if row_count == 0 {
+        state.sync_scroll_metrics(0, viewport_h);
+        return;
+    }
+
+    // MU-4: Switch to dialogue layout ONLY when at least one row has `speaker.is_some()`.
+    // When all rows have `speaker == None`, the render path below is 100% unchanged.
+    if state.rows().iter().any(|r| r.speaker.is_some()) {
+        render_dialogue_history(text_area, sb_area, state, current_renderer, buf);
+        return;
+    }
+
+    let theme = state.theme();
+
+    let mut past_lines: Vec<(String, Style)> = Vec::new();
+    for row in &state.rows()[..row_count - 1] {
+        let entry_lines = build_past_entry_lines(row, width, theme);
+        past_lines.extend(entry_lines);
+        past_lines.push((String::new(), Style::default()));
+    }
+
+    let current_h = {
+        let last_row = &state.rows()[row_count - 1];
+        current_renderer.measure_height(CurrentSentenceInput {
+            korean: &last_row.translation,
+            english: &last_row.source,
+            state: last_row.state_kind,
+            width: text_w,
+            theme,
+        })
+    };
+
+    let past_h = past_lines.len();
+    let total_lines = past_h.saturating_add(current_h);
+    let scroll_top = state.sync_scroll_metrics(total_lines, viewport_h);
+
+    let y_base = if total_lines < viewport_h {
+        text_area
+            .y
+            .saturating_add(viewport_h.saturating_sub(total_lines) as u16)
+    } else {
+        text_area.y
+    };
+
+    let visible_end = scroll_top.saturating_add(viewport_h).min(total_lines);
+
+    if scroll_top < past_h {
+        let past_end = visible_end.min(past_h);
+        for (offset, (text, style)) in past_lines[scroll_top..past_end].iter().enumerate() {
+            if !text.is_empty() {
+                let y = y_base.saturating_add(offset as u16);
+                buf.set_stringn(text_area.x, y, text, width, *style);
+            }
+        }
+    }
+
+    if visible_end > past_h && current_h > 0 {
+        let last_row = &state.rows()[row_count - 1];
+        let current_input = CurrentSentenceInput {
+            korean: &last_row.translation,
+            english: &last_row.source,
+            state: last_row.state_kind,
+            width: text_w,
+            theme,
+        };
+        let cur_start = scroll_top.max(past_h);
+        let skip_rows = cur_start.saturating_sub(past_h);
+        let visible_rows = visible_end.saturating_sub(cur_start);
+        let y_offset = cur_start.saturating_sub(scroll_top);
+        let slice_rect = Rect::new(
+            text_area.x,
+            y_base.saturating_add(y_offset as u16),
+            text_w,
+            visible_rows as u16,
+        );
+        current_renderer.render(current_input, slice_rect, skip_rows, buf);
+    }
+
+    if !state.is_following() && total_lines > viewport_h {
+        let max_scroll = total_lines.saturating_sub(viewport_h);
+        let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
+            .viewport_content_length(viewport_h)
+            .position(scroll_top);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(None)
+            .thumb_symbol(SCROLLBAR_THUMB_SYMBOL)
+            .thumb_style(theme.rule());
+        StatefulWidget::render(scrollbar, sb_area, buf, &mut sb_state);
+    }
+}
