@@ -360,7 +360,9 @@ fn main() -> ExitCode {
                             Ok(
                                 UiCommand::RequestReply
                                 | UiCommand::RequestSummary
-                                | UiCommand::Compose { .. },
+                                | UiCommand::Compose { .. }
+                                | UiCommand::LoadOlderHistory { .. }
+                                | UiCommand::SaveLive { .. },
                             )
                             | Err(mpsc::RecvTimeoutError::Timeout) => {
                                 elapsed = elapsed.saturating_add(50);
@@ -373,6 +375,7 @@ fn main() -> ExitCode {
                 }
                 Ok(UiCommand::RequestSummary) => {}
                 Ok(UiCommand::Compose { .. }) => {}
+                Ok(UiCommand::LoadOlderHistory { .. } | UiCommand::SaveLive { .. }) => {}
                 Ok(UiCommand::ClearLive { .. }) => {
                     reply_sink.send(UiUpdate::Reply(ReplyState::Idle));
                 }

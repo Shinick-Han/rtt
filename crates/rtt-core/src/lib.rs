@@ -36,8 +36,8 @@ pub use provider::{
     SecretText,
 };
 pub use ui::{
-    ComposeId, ComposeState, EntryState, LogEntry, ReplyState, Speaker, StatsSnapshot, UiCommand,
-    UiCommandSink, UiSink, UiUpdate,
+    ComposeId, ComposeState, EntryState, LogEntry, ReplyState, SaveOutcome, SaveRange, Speaker,
+    StatsSnapshot, UiCommand, UiCommandSink, UiSink, UiUpdate,
 };
 
 /// Monotonically incremented contract version for `rtt-core`.
@@ -333,5 +333,81 @@ mod tests {
             .compose(&req, &CancelToken::new())
             .expect("default compose delegates to translate");
         assert_eq!(out.text, "fallback:잠깐만");
+    }
+
+    #[test]
+    fn keep_contract_types_roundtrip() {
+        for range in [
+            SaveRange::LastMinutes(10),
+            SaveRange::SinceClear,
+            SaveRange::Today,
+            SaveRange::Between {
+                from: Timestamp::from_millis(1_000),
+                to: Timestamp::from_millis(2_000),
+            },
+        ] {
+            let json = serde_json::to_string(&range).unwrap();
+            assert_eq!(serde_json::from_str::<SaveRange>(&json).unwrap(), range);
+
+            let cmd = UiCommand::SaveLive { range };
+            let cmd_json = serde_json::to_string(&cmd).unwrap();
+            assert_eq!(serde_json::from_str::<UiCommand>(&cmd_json).unwrap(), cmd);
+        }
+
+        let load_cmd = UiCommand::LoadOlderHistory {
+            before: Timestamp::from_millis(5_000),
+            limit: 300,
+        };
+        let load_json = serde_json::to_string(&load_cmd).unwrap();
+        assert_eq!(
+            serde_json::from_str::<UiCommand>(&load_json).unwrap(),
+            load_cmd
+        );
+
+        let older_upd = UiUpdate::HistoryOlder {
+            entries: vec![LogEntry {
+                id: SentenceId(1),
+                at: Timestamp::from_millis(4_000),
+                source: "hello".to_string(),
+                translation: Some("hi".to_string()),
+                state: EntryState::Done,
+                speaker: Some(Speaker::Them),
+                lang: Some(Lang::En),
+            }],
+            reached_start: true,
+        };
+        let older_json = serde_json::to_string(&older_upd).unwrap();
+        assert_eq!(
+            serde_json::from_str::<UiUpdate>(&older_json).unwrap(),
+            older_upd
+        );
+
+        let prev_upd = UiUpdate::PreviousNote(NotesView::default());
+        let prev_json = serde_json::to_string(&prev_upd).unwrap();
+        assert_eq!(
+            serde_json::from_str::<UiUpdate>(&prev_json).unwrap(),
+            prev_upd
+        );
+
+        for outcome in [
+            SaveOutcome::Saved {
+                path: "C:\\Saved\\Live.md".to_string(),
+                lines: 12,
+            },
+            SaveOutcome::Empty,
+            SaveOutcome::Failed {
+                message: "disk full".to_string(),
+            },
+        ] {
+            let outcome_json = serde_json::to_string(&outcome).unwrap();
+            assert_eq!(
+                serde_json::from_str::<SaveOutcome>(&outcome_json).unwrap(),
+                outcome
+            );
+
+            let upd = UiUpdate::SaveResult(outcome);
+            let upd_json = serde_json::to_string(&upd).unwrap();
+            assert_eq!(serde_json::from_str::<UiUpdate>(&upd_json).unwrap(), upd);
+        }
     }
 }

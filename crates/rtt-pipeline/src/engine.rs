@@ -1295,6 +1295,7 @@ impl PipelineEngine {
             }
             UiCommand::ClearLive { keep_from } => self.on_clear_live(keep_from, actions),
             UiCommand::Compose { id, text } => self.on_compose(id, text, actions),
+            UiCommand::LoadOlderHistory { .. } | UiCommand::SaveLive { .. } => {}
         }
     }
 
