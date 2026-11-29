@@ -43,6 +43,10 @@ const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
 const MAX_TRANSLATE_BODY_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum character length of [`LlmError::Api::message`] (section 6.3).
 const MAX_API_ERROR_CHARS: usize = 300;
+/// Reserved body keys filtered from `extra` for non-streaming translate/compose requests.
+const RESERVED_BASIC_KEYS: &[&str] = &["model", "messages"];
+/// Reserved body keys filtered from `extra` for reply/notes requests.
+const RESERVED_STREAM_KEYS: &[&str] = &["model", "messages", "stream", "stream_options"];
 
 /// Timeout budgets for [`OpenAiClient`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +171,29 @@ impl OpenAiClient {
         self.inner.api_key.as_ref().ok_or(LlmError::MissingKey)
     }
 
+    fn begin_call(&self, cancel: &CancelToken) -> Result<&ApiKey, LlmError> {
+        let api_key = self.require_key()?;
+        if cancel.is_cancelled() {
+            return Err(LlmError::Cancelled);
+        }
+        Ok(api_key)
+    }
+
+    fn send_checked(
+        &self,
+        body: &[u8],
+        timeout: Duration,
+        api_key: &ApiKey,
+        cancel: &CancelToken,
+    ) -> Result<Response<Body>, LlmError> {
+        let resp = self.post_json(body, timeout, api_key, cancel)?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(self.handle_non_success(resp, api_key, cancel));
+        }
+        Ok(resp)
+    }
+
     fn build_translate_body(&self, req: &TranslateRequest) -> Result<Vec<u8>, LlmError> {
         let system_prompt = translate_system_prompt(req.source, req.target);
         let mut messages = Vec::with_capacity(2 + req.context.len() * 2);
@@ -183,20 +210,8 @@ impl OpenAiClient {
             &format!("{TRANSLATE_MARKER} {} {TRANSLATE_MARKER}", req.text),
         ));
 
-        let mut root = Map::new();
-        root.insert(
-            "model".to_string(),
-            Value::String(self.inner.translate_model.clone()),
-        );
-        root.insert("messages".to_string(), Value::Array(messages));
-        for (k, v) in &self.inner.translate_extra {
-            if k != "model" && k != "messages" {
-                root.insert(k.clone(), v.clone());
-            }
-        }
-
-        serde_json::to_vec(&Value::Object(root))
-            .map_err(|e| LlmError::BadResponse(format!("failed to serialize request: {e}")))
+        let root = chat_root(&self.inner.translate_model, messages, false);
+        finish_body(root, &self.inner.translate_extra, RESERVED_BASIC_KEYS)
     }
 
     fn build_compose_body(&self, req: &ComposeRequest) -> Result<Vec<u8>, LlmError> {
@@ -220,20 +235,8 @@ impl OpenAiClient {
             json_message("user", &user_content),
         ];
 
-        let mut root = Map::new();
-        root.insert(
-            "model".to_string(),
-            Value::String(self.inner.translate_model.clone()),
-        );
-        root.insert("messages".to_string(), Value::Array(messages));
-        for (k, v) in &self.inner.translate_extra {
-            if k != "model" && k != "messages" {
-                root.insert(k.clone(), v.clone());
-            }
-        }
-
-        serde_json::to_vec(&Value::Object(root))
-            .map_err(|e| LlmError::BadResponse(format!("failed to serialize request: {e}")))
+        let root = chat_root(&self.inner.translate_model, messages, false);
+        finish_body(root, &self.inner.translate_extra, RESERVED_BASIC_KEYS)
     }
 
     fn build_reply_body(&self, req: &ReplyRequest) -> Result<Vec<u8>, LlmError> {
@@ -249,28 +252,8 @@ impl OpenAiClient {
             json_message("user", &user),
         ];
 
-        let mut stream_options = Map::new();
-        stream_options.insert("include_usage".to_string(), Value::Bool(true));
-
-        let mut root = Map::new();
-        root.insert(
-            "model".to_string(),
-            Value::String(self.inner.reply_model.clone()),
-        );
-        root.insert("messages".to_string(), Value::Array(messages));
-        root.insert("stream".to_string(), Value::Bool(true));
-        root.insert("stream_options".to_string(), Value::Object(stream_options));
-        for (k, v) in &self.inner.reply_extra {
-            if !matches!(
-                k.as_str(),
-                "model" | "messages" | "stream" | "stream_options"
-            ) {
-                root.insert(k.clone(), v.clone());
-            }
-        }
-
-        serde_json::to_vec(&Value::Object(root))
-            .map_err(|e| LlmError::BadResponse(format!("failed to serialize request: {e}")))
+        let root = chat_root(&self.inner.reply_model, messages, true);
+        finish_body(root, &self.inner.reply_extra, RESERVED_STREAM_KEYS)
     }
 
     fn build_keynotes_body(&self, req: &KeynoteRequest) -> Result<Vec<u8>, LlmError> {
@@ -295,23 +278,8 @@ impl OpenAiClient {
             json_message("user", &user),
         ];
 
-        let mut root = Map::new();
-        root.insert(
-            "model".to_string(),
-            Value::String(self.inner.notes_model.clone()),
-        );
-        root.insert("messages".to_string(), Value::Array(messages));
-        for (k, v) in &self.inner.notes_extra {
-            if !matches!(
-                k.as_str(),
-                "model" | "messages" | "stream" | "stream_options"
-            ) {
-                root.insert(k.clone(), v.clone());
-            }
-        }
-
-        serde_json::to_vec(&Value::Object(root))
-            .map_err(|e| LlmError::BadResponse(format!("failed to serialize request: {e}")))
+        let root = chat_root(&self.inner.notes_model, messages, false);
+        finish_body(root, &self.inner.notes_extra, RESERVED_STREAM_KEYS)
     }
 
     fn build_summary_body(&self, req: &SummaryRequest) -> Result<Vec<u8>, LlmError> {
@@ -340,28 +308,8 @@ impl OpenAiClient {
             json_message("user", &user),
         ];
 
-        let mut stream_options = Map::new();
-        stream_options.insert("include_usage".to_string(), Value::Bool(true));
-
-        let mut root = Map::new();
-        root.insert(
-            "model".to_string(),
-            Value::String(self.inner.notes_model.clone()),
-        );
-        root.insert("messages".to_string(), Value::Array(messages));
-        root.insert("stream".to_string(), Value::Bool(true));
-        root.insert("stream_options".to_string(), Value::Object(stream_options));
-        for (k, v) in &self.inner.notes_extra {
-            if !matches!(
-                k.as_str(),
-                "model" | "messages" | "stream" | "stream_options"
-            ) {
-                root.insert(k.clone(), v.clone());
-            }
-        }
-
-        serde_json::to_vec(&Value::Object(root))
-            .map_err(|e| LlmError::BadResponse(format!("failed to serialize request: {e}")))
+        let root = chat_root(&self.inner.notes_model, messages, true);
+        finish_body(root, &self.inner.notes_extra, RESERVED_STREAM_KEYS)
     }
 
     fn build_brief_body(&self, req: &BriefRequest, retry_hint: bool) -> Result<Vec<u8>, LlmError> {
@@ -393,28 +341,13 @@ impl OpenAiClient {
             ));
         }
 
-        let mut root = Map::new();
-        root.insert(
-            "model".to_string(),
-            Value::String(self.inner.notes_model.clone()),
-        );
-        root.insert("messages".to_string(), Value::Array(messages));
+        let mut root = chat_root(&self.inner.notes_model, messages, false);
         if supports_json_object_mode(self.inner.provider) {
             let mut rf = Map::new();
             rf.insert("type".to_string(), Value::String("json_object".to_string()));
             root.insert("response_format".to_string(), Value::Object(rf));
         }
-        for (k, v) in &self.inner.notes_extra {
-            if !matches!(
-                k.as_str(),
-                "model" | "messages" | "stream" | "stream_options"
-            ) {
-                root.insert(k.clone(), v.clone());
-            }
-        }
-
-        serde_json::to_vec(&Value::Object(root))
-            .map_err(|e| LlmError::BadResponse(format!("failed to serialize request: {e}")))
+        finish_body(root, &self.inner.notes_extra, RESERVED_STREAM_KEYS)
     }
 
     /// Sends a JSON POST request with at most one automatic reconnect when an idle
@@ -518,56 +451,21 @@ impl Translator for OpenAiClient {
         req: &TranslateRequest,
         cancel: &CancelToken,
     ) -> Result<TranslateOutput, LlmError> {
-        let api_key = self.require_key()?;
-        if cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
-        }
+        let api_key = self.begin_call(cancel)?;
 
         let started = Instant::now();
         let body_bytes = self.build_translate_body(req)?;
         let _guard = self.inner.active_calls.register(cancel.clone());
 
         let mut resp =
-            self.post_json(&body_bytes, self.inner.timeouts.translate, api_key, cancel)?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(self.handle_non_success(resp, api_key, cancel));
-        }
+            self.send_checked(&body_bytes, self.inner.timeouts.translate, api_key, cancel)?;
+        let log_ctx = format!("translate id={}", req.id);
+        let (content, api_usage) =
+            read_chat_content(&mut resp, api_key, cancel, "translation", &log_ctx)?;
 
-        let raw_body = resp
-            .body_mut()
-            .with_config()
-            .limit(MAX_TRANSLATE_BODY_BYTES)
-            .read_to_string()
-            .map_err(|e| map_ureq_error(e, Some(api_key), cancel))?;
-
-        if cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
-        }
-
-        let parsed: ChatCompletionResponse = serde_json::from_str(&raw_body).map_err(|e| {
-            let msg = sanitize_message(
-                &format!("invalid translation JSON: {e}"),
-                Some(api_key),
-                Some(MAX_API_ERROR_CHARS),
-            );
-            log::warn!("translate id={} failed to parse JSON response", req.id);
-            LlmError::BadResponse(msg)
-        })?;
-
-        let content = parsed
-            .choices
-            .first()
-            .and_then(|c| c.message.as_ref())
-            .and_then(|m| m.content.as_deref())
-            .ok_or_else(|| {
-                log::warn!("translate id={} missing choices[0].message.content", req.id);
-                LlmError::BadResponse("missing choices[0].message.content".to_string())
-            })?;
-
-        let text = clean_translation(content);
-        let usage = build_usage(&self.inner.translate_model, parsed.usage);
-        let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+        let text = clean_translation(&content);
+        let usage = build_usage(&self.inner.translate_model, api_usage);
+        let latency_ms = elapsed_ms(started);
 
         // C-SEC-4: log metadata only (id, lengths, token counts, latency), never caption text.
         log::debug!(
@@ -593,56 +491,20 @@ impl Translator for OpenAiClient {
         req: &ComposeRequest,
         cancel: &CancelToken,
     ) -> Result<TranslateOutput, LlmError> {
-        let api_key = self.require_key()?;
-        if cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
-        }
+        let api_key = self.begin_call(cancel)?;
 
         let started = Instant::now();
         let body_bytes = self.build_compose_body(req)?;
         let _guard = self.inner.active_calls.register(cancel.clone());
 
         let mut resp =
-            self.post_json(&body_bytes, self.inner.timeouts.translate, api_key, cancel)?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(self.handle_non_success(resp, api_key, cancel));
-        }
+            self.send_checked(&body_bytes, self.inner.timeouts.translate, api_key, cancel)?;
+        let (content, api_usage) =
+            read_chat_content(&mut resp, api_key, cancel, "compose", "compose")?;
 
-        let raw_body = resp
-            .body_mut()
-            .with_config()
-            .limit(MAX_TRANSLATE_BODY_BYTES)
-            .read_to_string()
-            .map_err(|e| map_ureq_error(e, Some(api_key), cancel))?;
-
-        if cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
-        }
-
-        let parsed: ChatCompletionResponse = serde_json::from_str(&raw_body).map_err(|e| {
-            let msg = sanitize_message(
-                &format!("invalid compose JSON: {e}"),
-                Some(api_key),
-                Some(MAX_API_ERROR_CHARS),
-            );
-            log::warn!("compose failed to parse JSON response");
-            LlmError::BadResponse(msg)
-        })?;
-
-        let content = parsed
-            .choices
-            .first()
-            .and_then(|c| c.message.as_ref())
-            .and_then(|m| m.content.as_deref())
-            .ok_or_else(|| {
-                log::warn!("compose missing choices[0].message.content");
-                LlmError::BadResponse("missing choices[0].message.content".to_string())
-            })?;
-
-        let text = clean_translation(content);
-        let usage = build_usage(&self.inner.translate_model, parsed.usage);
-        let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+        let text = clean_translation(&content);
+        let usage = build_usage(&self.inner.translate_model, api_usage);
+        let latency_ms = elapsed_ms(started);
 
         // C-SEC-4: log metadata only (languages, counts, latency), never user text.
         log::debug!(
@@ -673,90 +535,20 @@ impl ReplySuggester for OpenAiClient {
         on_delta: &mut dyn FnMut(&str),
         cancel: &CancelToken,
     ) -> Result<ReplyOutput, LlmError> {
-        let api_key = self.require_key()?;
-        if cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
-        }
+        let api_key = self.begin_call(cancel)?;
 
         let started = Instant::now();
         let body_bytes = self.build_reply_body(req)?;
         let _guard = self.inner.active_calls.register(cancel.clone());
 
-        let resp = self.post_json(&body_bytes, self.inner.timeouts.reply, api_key, cancel)?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(self.handle_non_success(resp, api_key, cancel));
-        }
-
-        let reader = resp.into_body().into_reader();
-        let mut buf_reader = BufReader::new(reader);
-        let mut raw_line = Vec::new();
-        let mut accumulated = String::new();
-        let mut last_usage: Option<ApiUsage> = None;
-
-        loop {
-            if cancel.is_cancelled() {
-                return Err(LlmError::Cancelled);
-            }
-
-            raw_line.clear();
-            let bytes_read = buf_reader
-                .read_until(b'\n', &mut raw_line)
-                .map_err(|e| map_io_error(e, Some(api_key), cancel))?;
-
-            if bytes_read == 0 {
-                break;
-            }
-
-            if cancel.is_cancelled() {
-                return Err(LlmError::Cancelled);
-            }
-
-            let line = String::from_utf8_lossy(&raw_line);
-            let trimmed = line.trim_end_matches(['\r', '\n']);
-
-            let Some(rest) = trimmed.strip_prefix("data:") else {
-                continue;
-            };
-            let payload = rest.strip_prefix(' ').unwrap_or(rest).trim();
-            if payload.is_empty() {
-                continue;
-            }
-            if payload == "[DONE]" {
-                break;
-            }
-
-            let chunk: StreamChunk = serde_json::from_str(payload).map_err(|e| {
-                let msg = sanitize_message(
-                    &format!("invalid SSE chunk JSON: {e}"),
-                    Some(api_key),
-                    Some(MAX_API_ERROR_CHARS),
-                );
-                log::warn!("reply stream failed to parse SSE JSON chunk");
-                LlmError::BadResponse(msg)
-            })?;
-
-            if let Some(chunk_usage) = chunk.usage {
-                last_usage = Some(chunk_usage);
-            }
-
-            if let Some(delta) = chunk
-                .choices
-                .first()
-                .and_then(|c| c.delta.as_ref())
-                .and_then(|d| d.content.as_deref())
-            {
-                if !delta.is_empty() {
-                    accumulated.push_str(delta);
-                    on_delta(&accumulated);
-                }
-            }
-        }
+        let resp = self.send_checked(&body_bytes, self.inner.timeouts.reply, api_key, cancel)?;
+        let (accumulated, last_usage) =
+            read_sse_text(resp, api_key, cancel, on_delta, "reply stream")?;
 
         let usage = build_usage(&self.inner.reply_model, last_usage);
         let glossed = req.conversation != Some(req.gloss);
         let parsed = parse_reply(&accumulated, glossed);
-        let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+        let latency_ms = elapsed_ms(started);
 
         log::debug!(
             "reply model={} lines={} out_chars={} parsed={} latency_ms={} tokens={}/{}",
@@ -783,56 +575,20 @@ impl NoteTaker for OpenAiClient {
         req: &KeynoteRequest,
         cancel: &CancelToken,
     ) -> Result<KeynoteOutput, LlmError> {
-        let api_key = self.require_key()?;
-        if cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
-        }
+        let api_key = self.begin_call(cancel)?;
 
         let started = Instant::now();
         let body_bytes = self.build_keynotes_body(req)?;
         let _guard = self.inner.active_calls.register(cancel.clone());
 
         let mut resp =
-            self.post_json(&body_bytes, self.inner.timeouts.keynotes, api_key, cancel)?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(self.handle_non_success(resp, api_key, cancel));
-        }
+            self.send_checked(&body_bytes, self.inner.timeouts.keynotes, api_key, cancel)?;
+        let (content, api_usage) =
+            read_chat_content(&mut resp, api_key, cancel, "keynotes", "keynotes")?;
 
-        let raw_body = resp
-            .body_mut()
-            .with_config()
-            .limit(MAX_TRANSLATE_BODY_BYTES)
-            .read_to_string()
-            .map_err(|e| map_ureq_error(e, Some(api_key), cancel))?;
-
-        if cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
-        }
-
-        let parsed: ChatCompletionResponse = serde_json::from_str(&raw_body).map_err(|e| {
-            let msg = sanitize_message(
-                &format!("invalid keynotes JSON: {e}"),
-                Some(api_key),
-                Some(MAX_API_ERROR_CHARS),
-            );
-            log::warn!("keynotes failed to parse JSON response");
-            LlmError::BadResponse(msg)
-        })?;
-
-        let content = parsed
-            .choices
-            .first()
-            .and_then(|c| c.message.as_ref())
-            .and_then(|m| m.content.as_deref())
-            .ok_or_else(|| {
-                log::warn!("keynotes missing choices[0].message.content");
-                LlmError::BadResponse("missing choices[0].message.content".to_string())
-            })?;
-
-        let items = parse_keynotes(content);
-        let usage = build_usage(&self.inner.notes_model, parsed.usage);
-        let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+        let items = parse_keynotes(&content);
+        let usage = build_usage(&self.inner.notes_model, api_usage);
+        let latency_ms = elapsed_ms(started);
 
         // N-L6 / C-SEC-4: log metadata only, never transcript text, note text, or key.
         log::debug!(
@@ -855,89 +611,19 @@ impl NoteTaker for OpenAiClient {
         on_delta: &mut dyn FnMut(&str),
         cancel: &CancelToken,
     ) -> Result<SummaryOutput, LlmError> {
-        let api_key = self.require_key()?;
-        if cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
-        }
+        let api_key = self.begin_call(cancel)?;
 
         let started = Instant::now();
         let body_bytes = self.build_summary_body(req)?;
         let _guard = self.inner.active_calls.register(cancel.clone());
 
-        let resp = self.post_json(&body_bytes, self.inner.timeouts.summary, api_key, cancel)?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(self.handle_non_success(resp, api_key, cancel));
-        }
-
-        let reader = resp.into_body().into_reader();
-        let mut buf_reader = BufReader::new(reader);
-        let mut raw_line = Vec::new();
-        let mut accumulated = String::new();
-        let mut last_usage: Option<ApiUsage> = None;
-
-        loop {
-            if cancel.is_cancelled() {
-                return Err(LlmError::Cancelled);
-            }
-
-            raw_line.clear();
-            let bytes_read = buf_reader
-                .read_until(b'\n', &mut raw_line)
-                .map_err(|e| map_io_error(e, Some(api_key), cancel))?;
-
-            if bytes_read == 0 {
-                break;
-            }
-
-            if cancel.is_cancelled() {
-                return Err(LlmError::Cancelled);
-            }
-
-            let line = String::from_utf8_lossy(&raw_line);
-            let trimmed = line.trim_end_matches(['\r', '\n']);
-
-            let Some(rest) = trimmed.strip_prefix("data:") else {
-                continue;
-            };
-            let payload = rest.strip_prefix(' ').unwrap_or(rest).trim();
-            if payload.is_empty() {
-                continue;
-            }
-            if payload == "[DONE]" {
-                break;
-            }
-
-            let chunk: StreamChunk = serde_json::from_str(payload).map_err(|e| {
-                let msg = sanitize_message(
-                    &format!("invalid SSE chunk JSON: {e}"),
-                    Some(api_key),
-                    Some(MAX_API_ERROR_CHARS),
-                );
-                log::warn!("summary stream failed to parse SSE JSON chunk");
-                LlmError::BadResponse(msg)
-            })?;
-
-            if let Some(chunk_usage) = chunk.usage {
-                last_usage = Some(chunk_usage);
-            }
-
-            if let Some(delta) = chunk
-                .choices
-                .first()
-                .and_then(|c| c.delta.as_ref())
-                .and_then(|d| d.content.as_deref())
-            {
-                if !delta.is_empty() {
-                    accumulated.push_str(delta);
-                    on_delta(&accumulated);
-                }
-            }
-        }
+        let resp = self.send_checked(&body_bytes, self.inner.timeouts.summary, api_key, cancel)?;
+        let (accumulated, last_usage) =
+            read_sse_text(resp, api_key, cancel, on_delta, "summary stream")?;
 
         let markdown = parse_summary(&accumulated)?;
         let usage = build_usage(&self.inner.notes_model, last_usage);
-        let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+        let latency_ms = elapsed_ms(started);
 
         // N-L6 / C-SEC-4: log metadata only, never transcript text, summary text, or key.
         log::debug!(
@@ -965,18 +651,8 @@ impl NoteTaker for OpenAiClient {
         for attempt in 0..2 {
             let body_bytes = self.build_brief_body(req, attempt > 0)?;
             let mut resp =
-                self.post_json(&body_bytes, self.inner.timeouts.summary, api_key, &cancel)?;
-            let status = resp.status().as_u16();
-            if !(200..300).contains(&status) {
-                return Err(self.handle_non_success(resp, api_key, &cancel));
-            }
-
-            let raw_body = resp
-                .body_mut()
-                .with_config()
-                .limit(MAX_TRANSLATE_BODY_BYTES)
-                .read_to_string()
-                .map_err(|e| map_ureq_error(e, Some(api_key), &cancel))?;
+                self.send_checked(&body_bytes, self.inner.timeouts.summary, api_key, &cancel)?;
+            let raw_body = read_body_text(&mut resp, api_key, &cancel)?;
 
             let parsed_resp: Result<ChatCompletionResponse, LlmError> =
                 serde_json::from_str(&raw_body).map_err(|_| {
@@ -1010,8 +686,7 @@ impl NoteTaker for OpenAiClient {
             match parse_brief(content) {
                 Ok(brief) => {
                     let usage = build_usage(&self.inner.notes_model, parsed_resp.usage);
-                    let latency_ms =
-                        u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+                    let latency_ms = elapsed_ms(started);
                     // R-L1 / C-SEC-4: log metadata only, never key, transcript, summary, or brief text.
                     log::debug!(
                         "brief model={} attempt={} decisions={} actions={} questions={} latency_ms={} tokens={}/{}",
@@ -1041,6 +716,162 @@ impl NoteTaker for OpenAiClient {
             "brief generation failed after retry".to_string(),
         ))
     }
+}
+
+fn chat_root(model: &str, messages: Vec<Value>, stream: bool) -> Map<String, Value> {
+    let mut root = Map::new();
+    root.insert("model".to_string(), Value::String(model.to_string()));
+    root.insert("messages".to_string(), Value::Array(messages));
+    if stream {
+        let mut stream_options = Map::new();
+        stream_options.insert("include_usage".to_string(), Value::Bool(true));
+        root.insert("stream".to_string(), Value::Bool(true));
+        root.insert("stream_options".to_string(), Value::Object(stream_options));
+    }
+    root
+}
+
+fn finish_body(
+    mut root: Map<String, Value>,
+    extra: &BTreeMap<String, Value>,
+    reserved: &[&str],
+) -> Result<Vec<u8>, LlmError> {
+    for (k, v) in extra {
+        if !reserved.contains(&k.as_str()) {
+            root.insert(k.clone(), v.clone());
+        }
+    }
+
+    serde_json::to_vec(&Value::Object(root))
+        .map_err(|e| LlmError::BadResponse(format!("failed to serialize request: {e}")))
+}
+
+fn read_body_text(
+    resp: &mut Response<Body>,
+    api_key: &ApiKey,
+    cancel: &CancelToken,
+) -> Result<String, LlmError> {
+    resp.body_mut()
+        .with_config()
+        .limit(MAX_TRANSLATE_BODY_BYTES)
+        .read_to_string()
+        .map_err(|e| map_ureq_error(e, Some(api_key), cancel))
+}
+
+fn read_chat_content(
+    resp: &mut Response<Body>,
+    api_key: &ApiKey,
+    cancel: &CancelToken,
+    json_label: &str,
+    log_ctx: &str,
+) -> Result<(String, Option<ApiUsage>), LlmError> {
+    let raw_body = read_body_text(resp, api_key, cancel)?;
+
+    if cancel.is_cancelled() {
+        return Err(LlmError::Cancelled);
+    }
+
+    let parsed: ChatCompletionResponse = serde_json::from_str(&raw_body).map_err(|e| {
+        let msg = sanitize_message(
+            &format!("invalid {json_label} JSON: {e}"),
+            Some(api_key),
+            Some(MAX_API_ERROR_CHARS),
+        );
+        log::warn!("{log_ctx} failed to parse JSON response");
+        LlmError::BadResponse(msg)
+    })?;
+
+    let content = parsed
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|c| c.message)
+        .and_then(|m| m.content)
+        .ok_or_else(|| {
+            log::warn!("{log_ctx} missing choices[0].message.content");
+            LlmError::BadResponse("missing choices[0].message.content".to_string())
+        })?;
+
+    Ok((content, parsed.usage))
+}
+
+fn read_sse_text(
+    resp: Response<Body>,
+    api_key: &ApiKey,
+    cancel: &CancelToken,
+    on_delta: &mut dyn FnMut(&str),
+    log_label: &str,
+) -> Result<(String, Option<ApiUsage>), LlmError> {
+    let reader = resp.into_body().into_reader();
+    let mut buf_reader = BufReader::new(reader);
+    let mut raw_line = Vec::new();
+    let mut accumulated = String::new();
+    let mut last_usage: Option<ApiUsage> = None;
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err(LlmError::Cancelled);
+        }
+
+        raw_line.clear();
+        let bytes_read = buf_reader
+            .read_until(b'\n', &mut raw_line)
+            .map_err(|e| map_io_error(e, Some(api_key), cancel))?;
+
+        if bytes_read == 0 {
+            break;
+        }
+
+        if cancel.is_cancelled() {
+            return Err(LlmError::Cancelled);
+        }
+
+        let line = String::from_utf8_lossy(&raw_line);
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+
+        let Some(rest) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = rest.strip_prefix(' ').unwrap_or(rest).trim();
+        if payload.is_empty() {
+            continue;
+        }
+        if payload == "[DONE]" {
+            break;
+        }
+
+        let chunk: StreamChunk = serde_json::from_str(payload).map_err(|e| {
+            let msg = sanitize_message(
+                &format!("invalid SSE chunk JSON: {e}"),
+                Some(api_key),
+                Some(MAX_API_ERROR_CHARS),
+            );
+            log::warn!("{log_label} failed to parse SSE JSON chunk");
+            LlmError::BadResponse(msg)
+        })?;
+
+        if let Some(chunk_usage) = chunk.usage {
+            last_usage = Some(chunk_usage);
+        }
+
+        if let Some(delta) = chunk
+            .choices
+            .first()
+            .and_then(|c| c.delta.as_ref())
+            .and_then(|d| d.content.as_deref())
+        {
+            if !delta.is_empty() {
+                accumulated.push_str(delta);
+                on_delta(&accumulated);
+            }
+        }
+    }
+
+    Ok((accumulated, last_usage))
+}
+
+fn elapsed_ms(started: Instant) -> u32 {
+    u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)
 }
 
 const fn supports_json_object_mode(provider: Provider) -> bool {
