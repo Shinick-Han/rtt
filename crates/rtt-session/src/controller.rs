@@ -1817,6 +1817,474 @@ impl SessionController {
             log::warn!("failed to persist last_open_dir in tui.json: {err}");
         }
     }
+
+    fn handle_toggle_recording(&mut self, updates: &mut Vec<SessionUpdate>) {
+        if self.recording.is_some() {
+            self.stop_recording(updates);
+        } else if self.player_state.is_some() {
+            updates.push(SessionUpdate::Notice(
+                "Cannot record during playback".to_string(),
+            ));
+        } else {
+            let target = self.active_session.clone();
+            self.start_recording_into(target, updates);
+        }
+    }
+
+    fn handle_new_session(&mut self, updates: &mut Vec<SessionUpdate>) {
+        if self.recording.is_some() {
+            self.stop_recording(updates);
+            self.active_session = None;
+            let prev_len = updates.len();
+            if self.start_recording_into(None, updates) {
+                let mut filtered = Vec::with_capacity(updates.len());
+                for (idx, u) in std::mem::take(updates).into_iter().enumerate() {
+                    if idx < prev_len
+                        && matches!(
+                            u,
+                            SessionUpdate::Recording(RecordingStatus::Idle)
+                                | SessionUpdate::List(_)
+                        )
+                    {
+                        continue;
+                    }
+                    filtered.push(u);
+                }
+                *updates = filtered;
+            }
+        } else {
+            self.active_session = None;
+            updates.push(SessionUpdate::Notice(
+                "Next recording will start a new session.".to_string(),
+            ));
+        }
+    }
+
+    fn handle_continue_session(&mut self, id: SessionId, updates: &mut Vec<SessionUpdate>) {
+        if self.player_state.is_some() {
+            updates.push(SessionUpdate::Notice(
+                "Cannot record during playback".to_string(),
+            ));
+            return;
+        }
+        match self.store.load_manifest(&id) {
+            Ok(m) if m.is_external() => {
+                updates.push(SessionUpdate::Notice(
+                    "Cannot continue recording in an external file session.".to_string(),
+                ));
+                return;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                updates.push(SessionUpdate::Error(format!("Session not found: {err}")));
+                return;
+            }
+        }
+        if self.recording.is_some() {
+            self.stop_recording(updates);
+        }
+        self.start_recording_into(Some(id), updates);
+    }
+
+    fn handle_refresh_list(&mut self, updates: &mut Vec<SessionUpdate>) {
+        let notice = self.refresh_summaries();
+        updates.push(SessionUpdate::List(self.summaries.clone()));
+        self.maybe_push_corrupt_notice(notice, updates);
+    }
+
+    fn handle_rename(&mut self, id: SessionId, name: String, updates: &mut Vec<SessionUpdate>) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            updates.push(SessionUpdate::Notice(
+                "Session name cannot be empty.".to_string(),
+            ));
+            return;
+        }
+        match self.store.load_manifest(&id) {
+            Ok(mut manifest) => {
+                manifest.name = trimmed.to_string();
+                manifest.updated_at = self.clock.now();
+                if let Err(err) = self.store.save_manifest(&manifest) {
+                    updates.push(SessionUpdate::Error(format!(
+                        "Could not rename session: {err}"
+                    )));
+                    return;
+                }
+                if let Some(rec) = &mut self.recording {
+                    if rec.manifest.id == id {
+                        rec.manifest.name = trimmed.to_string();
+                        let mic_level = if rec.mic.is_some() {
+                            self.mic_recorder.as_ref().map(|r| r.level())
+                        } else {
+                            None
+                        };
+                        updates.push(SessionUpdate::Recording(rec.status(
+                            self.recorder.elapsed_ms(),
+                            self.recorder.level(),
+                            mic_level,
+                        )));
+                    }
+                }
+                if let Some(p) = &mut self.player_state {
+                    if p.manifest.id == id {
+                        p.manifest.name = trimmed.to_string();
+                        updates.push(SessionUpdate::Player(p.status()));
+                    }
+                }
+                let _ = self.refresh_summaries();
+                updates.push(SessionUpdate::List(self.summaries.clone()));
+            }
+            Err(err) => {
+                updates.push(SessionUpdate::Error(format!(
+                    "Could not rename session: {err}"
+                )));
+            }
+        }
+    }
+
+    fn handle_trash(&mut self, id: SessionId, updates: &mut Vec<SessionUpdate>) {
+        let is_recording_target = self.recording.as_ref().is_some_and(|r| r.manifest.id == id);
+        let is_open_in_player = self
+            .player_state
+            .as_ref()
+            .is_some_and(|p| p.manifest.id == id);
+        if is_recording_target || is_open_in_player {
+            updates.push(SessionUpdate::Notice(
+                "Cannot move a session to trash while recording or playing.".to_string(),
+            ));
+            return;
+        }
+        match self.store.trash_session(&id, self.clock.now()) {
+            Ok(_) => {
+                if self.active_session.as_ref() == Some(&id) {
+                    self.active_session = None;
+                }
+                let _ = self.refresh_summaries();
+                updates.push(SessionUpdate::List(self.summaries.clone()));
+            }
+            Err(err) => {
+                updates.push(SessionUpdate::Error(format!(
+                    "Could not move session to trash: {err}"
+                )));
+            }
+        }
+    }
+
+    fn handle_open_session(&mut self, id: SessionId, updates: &mut Vec<SessionUpdate>) {
+        if self.recording.is_some() {
+            updates.push(SessionUpdate::Notice(
+                "Cannot play while recording".to_string(),
+            ));
+            return;
+        }
+        match self.store.load_manifest(&id) {
+            Ok(manifest) => self.open_manifest_in_player(manifest, false, updates),
+            Err(err) => {
+                self.close_previous_for_failed_open(updates);
+                updates.push(SessionUpdate::Error(format!(
+                    "Could not open session: {err}"
+                )));
+            }
+        }
+    }
+
+    fn handle_open_file(&mut self, path: PathBuf, updates: &mut Vec<SessionUpdate>) {
+        if self.recording.is_some() {
+            updates.push(SessionUpdate::Notice(
+                "Cannot play while recording".to_string(),
+            ));
+            return;
+        }
+        let normalized = normalize_external_path(&path);
+        if !normalized.is_file() {
+            self.close_previous_for_failed_open(updates);
+            updates.push(SessionUpdate::Error(
+                "Original audio file not found.".to_string(),
+            ));
+            return;
+        }
+        match self
+            .store
+            .find_or_create_external_session(&normalized, self.clock.now())
+        {
+            Ok((manifest, created)) => {
+                self.persist_last_open_dir(&normalized);
+                self.open_manifest_in_player(manifest, created, updates);
+            }
+            Err(err) => {
+                self.close_previous_for_failed_open(updates);
+                updates.push(SessionUpdate::Error(format!(
+                    "Could not open external file: {err}"
+                )));
+            }
+        }
+    }
+
+    fn handle_play_pause(&mut self, updates: &mut Vec<SessionUpdate>) {
+        let Some((was_finished, need_reload_first)) = self
+            .player_state
+            .as_ref()
+            .map(|s| (s.finished, s.current_part_idx != 0))
+        else {
+            return;
+        };
+
+        let mut manifest_updated = false;
+        if was_finished {
+            if need_reload_first {
+                match self.switch_player_to_part(0, updates) {
+                    Ok(updated) => manifest_updated = updated,
+                    Err(err) => {
+                        updates.push(SessionUpdate::Error(format!(
+                            "Could not start playback: {err}"
+                        )));
+                        return;
+                    }
+                }
+            }
+            let _ = self.player.seek_to(0);
+            self.player.play();
+            if let Some(state) = &mut self.player_state {
+                state.position_ms = 0;
+                state.finished = false;
+                state.playing = self.player.is_playing();
+            }
+        } else if self.player.is_playing() {
+            self.player.pause();
+            if let Some(state) = &mut self.player_state {
+                state.playing = self.player.is_playing();
+            }
+        } else {
+            self.player.play();
+            if let Some(state) = &mut self.player_state {
+                state.playing = self.player.is_playing();
+            }
+        }
+
+        if let Some(state) = &mut self.player_state {
+            state.current_line = state.compute_current_line(state.position_ms);
+            state.last_emitted_playing = state.playing;
+            state.last_emitted_finished = state.finished;
+            state.last_emitted_line = state.current_line;
+            state.last_emit_at = self.clock.now();
+            let status = state.status();
+            if manifest_updated {
+                let _ = self.refresh_summaries();
+                updates.push(SessionUpdate::List(self.summaries.clone()));
+            }
+            updates.push(SessionUpdate::Player(status));
+        }
+    }
+
+    fn handle_seek_by(&mut self, delta_ms: i64, updates: &mut Vec<SessionUpdate>) {
+        let Some(current) = self.player_state.as_ref().map(|p| p.position_ms) else {
+            return;
+        };
+        let target = if delta_ms >= 0 {
+            current.saturating_add(delta_ms.unsigned_abs())
+        } else {
+            current.saturating_sub(delta_ms.unsigned_abs())
+        };
+        self.seek_to_cumulative(target, updates);
+    }
+
+    fn tick_poll_failures(&mut self, updates: &mut Vec<SessionUpdate>) {
+        if let Some(err) = self.recorder.take_failure() {
+            self.finalize_recording_after_failure(err, updates);
+        }
+
+        // MS-5: if only the microphone recorder died, finalize the mic track and keep system recording.
+        if let Some(mic_err) = self.mic_recorder.as_mut().and_then(|r| r.take_failure()) {
+            let mic_elapsed = self.mic_recorder.as_ref().map_or(0, |r| r.elapsed_ms());
+            if let Some(rec) = &mut self.recording {
+                if let Some(mic_track) = rec.mic.take() {
+                    Self::finalize_mic_record_from_probe(
+                        &mut rec.manifest,
+                        rec.part_index,
+                        &mic_track,
+                        mic_elapsed,
+                    );
+                    rec.manifest.updated_at = self.clock.now();
+                    let _ = self.store.save_manifest(&rec.manifest);
+                    let elapsed_ms = self.recorder.elapsed_ms();
+                    let level = self.recorder.level();
+                    updates.push(SessionUpdate::Recording(
+                        rec.status(elapsed_ms, level, None),
+                    ));
+                }
+            }
+            updates.push(SessionUpdate::Error(format!(
+                "Mic recording stopped: {}",
+                mic_err.message
+            )));
+        }
+
+        if let Some(err) = self.player.take_failure() {
+            if self.player_state.is_some() {
+                self.close_player_internal(updates, true);
+            }
+            updates.push(SessionUpdate::Error(format!("Playback error: {err}")));
+        }
+    }
+
+    fn tick_recording_progress(&mut self, now: Timestamp, updates: &mut Vec<SessionUpdate>) {
+        let Some(rec) = &mut self.recording else {
+            return;
+        };
+        let elapsed_ms = self.recorder.elapsed_ms();
+        let level = self.recorder.level();
+        rec.last_elapsed_ms = elapsed_ms;
+
+        let mic_level = if let Some(mic_track) = &mut rec.mic {
+            if let Some(mic_rec) = &self.mic_recorder {
+                mic_track.last_elapsed_ms = mic_rec.elapsed_ms();
+                Some(mic_rec.level())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let sec = elapsed_ms / 1_000;
+        let bucket = level_bucket(level);
+        let mic_bucket_changed = match (&rec.mic, mic_level) {
+            (Some(mt), Some(ml)) => level_bucket(ml) != mt.last_emitted_level_bucket,
+            _ => false,
+        };
+        let changed = sec != rec.last_emitted_sec
+            || bucket != rec.last_emitted_level_bucket
+            || mic_bucket_changed;
+        let elapsed_wall = now.as_millis().saturating_sub(rec.last_emit_at.as_millis());
+        let throttled = elapsed_wall > 0 && elapsed_wall < TICK_MIN_INTERVAL_MS;
+
+        if changed && !throttled {
+            rec.last_emitted_sec = sec;
+            rec.last_emitted_level_bucket = bucket;
+            if let (Some(mt), Some(ml)) = (&mut rec.mic, mic_level) {
+                mt.last_emitted_level_bucket = level_bucket(ml);
+            }
+            rec.last_emit_at = now;
+            updates.push(SessionUpdate::Recording(
+                rec.status(elapsed_ms, level, mic_level),
+            ));
+        }
+    }
+
+    fn tick_player_progress(&mut self, now: Timestamp, updates: &mut Vec<SessionUpdate>) -> bool {
+        let (mut list_needs_refresh, advance_to_next_part) = self.tick_check_part_finish(now);
+
+        let mut force_emit = false;
+        if let Some(next_idx) = advance_to_next_part {
+            match self.switch_player_to_part(next_idx, updates) {
+                Ok(updated) => {
+                    if updated {
+                        list_needs_refresh = true;
+                    }
+                    self.player.play();
+                    if let Some(state) = &mut self.player_state {
+                        state.finished = false;
+                    }
+                    force_emit = true;
+                }
+                Err(err) => {
+                    if let Some(state) = &mut self.player_state {
+                        state.playing = false;
+                        state.finished = true;
+                    }
+                    updates.push(SessionUpdate::Error(format!(
+                        "Could not open next part: {err}"
+                    )));
+                    force_emit = true;
+                }
+            }
+        }
+
+        self.tick_emit_player_status(now, force_emit, updates);
+        list_needs_refresh
+    }
+
+    fn tick_check_part_finish(&mut self, now: Timestamp) -> (bool, Option<usize>) {
+        let mut list_needs_refresh = false;
+        let mut advance_to_next_part: Option<usize> = None;
+        if let Some(state) = &mut self.player_state {
+            let local_pos = self.player.position_ms();
+            state.current_part_max_pos_ms = state.current_part_max_pos_ms.max(local_pos);
+
+            if self.player.is_finished() && !state.finished {
+                let idx = state.current_part_idx;
+                let end_pos = local_pos.max(state.current_part_max_pos_ms);
+                if let Some(slot) = state.observed_part_durations.get_mut(idx) {
+                    *slot = (*slot).max(end_pos);
+                }
+
+                // R1-7: if this part's duration was still unknown (0), record its end position.
+                if let Some(part) = state.manifest.parts.get_mut(idx) {
+                    if part.duration_ms == 0 && end_pos > 0 {
+                        part.duration_ms = end_pos;
+                        state.manifest.updated_at = now;
+                        let _ = self.store.save_manifest(&state.manifest);
+                        state.recompute_total_duration();
+                        list_needs_refresh = true;
+                    }
+                }
+
+                if idx + 1 < state.part_paths.len() {
+                    advance_to_next_part = Some(idx + 1);
+                } else {
+                    state.finished = true;
+                    state.playing = false;
+                    state.position_ms = state
+                        .total_duration_ms
+                        .unwrap_or_else(|| state.part_base_ms(idx).saturating_add(end_pos));
+                }
+            }
+        }
+        (list_needs_refresh, advance_to_next_part)
+    }
+
+    fn tick_emit_player_status(
+        &mut self,
+        now: Timestamp,
+        mut force_emit: bool,
+        updates: &mut Vec<SessionUpdate>,
+    ) {
+        let Some(state) = &mut self.player_state else {
+            return;
+        };
+        if state.finished && !state.last_emitted_finished {
+            force_emit = true;
+        }
+        if !state.finished {
+            let cur_local = self.player.position_ms();
+            state.current_part_max_pos_ms = state.current_part_max_pos_ms.max(cur_local);
+            state.position_ms = state
+                .part_base_ms(state.current_part_idx)
+                .saturating_add(cur_local);
+            state.playing = self.player.is_playing();
+        }
+        state.current_line = state.compute_current_line(state.position_ms);
+
+        let sec = state.position_ms / 1_000;
+        let state_changed = force_emit
+            || state.playing != state.last_emitted_playing
+            || state.finished != state.last_emitted_finished
+            || state.current_line != state.last_emitted_line;
+        let sec_changed = sec != state.last_emitted_sec;
+        let elapsed_wall = now
+            .as_millis()
+            .saturating_sub(state.last_emit_at.as_millis());
+        let throttled = elapsed_wall > 0 && elapsed_wall < TICK_MIN_INTERVAL_MS;
+
+        if state_changed || (sec_changed && !throttled) {
+            state.last_emitted_sec = sec;
+            state.last_emitted_playing = state.playing;
+            state.last_emitted_finished = state.finished;
+            state.last_emitted_line = state.current_line;
+            state.last_emit_at = now;
+            updates.push(SessionUpdate::Player(state.status()));
+        }
+    }
 }
 
 impl SessionBackend for SessionController {
@@ -1829,288 +2297,19 @@ impl SessionBackend for SessionController {
             SessionCommand::CycleMic => return self.set_mic(self.mic_mode.next()),
             SessionCommand::SetCaptionLocale(locale) => return self.set_caption_locale(locale),
             SessionCommand::SetTarget(lang) => return self.set_target_language(lang),
-            SessionCommand::ToggleRecording => {
-                if self.recording.is_some() {
-                    self.stop_recording(&mut updates);
-                } else if self.player_state.is_some() {
-                    updates.push(SessionUpdate::Notice(
-                        "Cannot record during playback".to_string(),
-                    ));
-                } else {
-                    let target = self.active_session.clone();
-                    self.start_recording_into(target, &mut updates);
-                }
-            }
-            SessionCommand::NewSession => {
-                if self.recording.is_some() {
-                    self.stop_recording(&mut updates);
-                    self.active_session = None;
-                    let prev_len = updates.len();
-                    if self.start_recording_into(None, &mut updates) {
-                        let mut filtered = Vec::with_capacity(updates.len());
-                        for (idx, u) in updates.into_iter().enumerate() {
-                            if idx < prev_len
-                                && matches!(
-                                    u,
-                                    SessionUpdate::Recording(RecordingStatus::Idle)
-                                        | SessionUpdate::List(_)
-                                )
-                            {
-                                continue;
-                            }
-                            filtered.push(u);
-                        }
-                        updates = filtered;
-                    }
-                } else {
-                    self.active_session = None;
-                    updates.push(SessionUpdate::Notice(
-                        "Next recording will start a new session.".to_string(),
-                    ));
-                }
-            }
-            SessionCommand::ContinueSession(id) => {
-                if self.player_state.is_some() {
-                    updates.push(SessionUpdate::Notice(
-                        "Cannot record during playback".to_string(),
-                    ));
-                    self.poll_mic_captions_state(false, &mut updates);
-                    return updates;
-                }
-                match self.store.load_manifest(&id) {
-                    Ok(m) if m.is_external() => {
-                        updates.push(SessionUpdate::Notice(
-                            "Cannot continue recording in an external file session.".to_string(),
-                        ));
-                        self.poll_mic_captions_state(false, &mut updates);
-                        return updates;
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        updates.push(SessionUpdate::Error(format!("Session not found: {err}")));
-                        self.poll_mic_captions_state(false, &mut updates);
-                        return updates;
-                    }
-                }
-                if self.recording.is_some() {
-                    self.stop_recording(&mut updates);
-                }
-                self.start_recording_into(Some(id), &mut updates);
-            }
-            SessionCommand::RefreshList => {
-                let notice = self.refresh_summaries();
-                updates.push(SessionUpdate::List(self.summaries.clone()));
-                self.maybe_push_corrupt_notice(notice, &mut updates);
-            }
-            SessionCommand::Rename { id, name } => {
-                let trimmed = name.trim();
-                if trimmed.is_empty() {
-                    updates.push(SessionUpdate::Notice(
-                        "Session name cannot be empty.".to_string(),
-                    ));
-                    self.poll_mic_captions_state(false, &mut updates);
-                    return updates;
-                }
-                match self.store.load_manifest(&id) {
-                    Ok(mut manifest) => {
-                        manifest.name = trimmed.to_string();
-                        manifest.updated_at = self.clock.now();
-                        if let Err(err) = self.store.save_manifest(&manifest) {
-                            updates.push(SessionUpdate::Error(format!(
-                                "Could not rename session: {err}"
-                            )));
-                            self.poll_mic_captions_state(false, &mut updates);
-                            return updates;
-                        }
-                        if let Some(rec) = &mut self.recording {
-                            if rec.manifest.id == id {
-                                rec.manifest.name = trimmed.to_string();
-                                let mic_level = if rec.mic.is_some() {
-                                    self.mic_recorder.as_ref().map(|r| r.level())
-                                } else {
-                                    None
-                                };
-                                updates.push(SessionUpdate::Recording(rec.status(
-                                    self.recorder.elapsed_ms(),
-                                    self.recorder.level(),
-                                    mic_level,
-                                )));
-                            }
-                        }
-                        if let Some(p) = &mut self.player_state {
-                            if p.manifest.id == id {
-                                p.manifest.name = trimmed.to_string();
-                                updates.push(SessionUpdate::Player(p.status()));
-                            }
-                        }
-                        let _ = self.refresh_summaries();
-                        updates.push(SessionUpdate::List(self.summaries.clone()));
-                    }
-                    Err(err) => {
-                        updates.push(SessionUpdate::Error(format!(
-                            "Could not rename session: {err}"
-                        )));
-                    }
-                }
-            }
-            SessionCommand::Trash(id) => {
-                let is_recording_target =
-                    self.recording.as_ref().is_some_and(|r| r.manifest.id == id);
-                let is_open_in_player = self
-                    .player_state
-                    .as_ref()
-                    .is_some_and(|p| p.manifest.id == id);
-                if is_recording_target || is_open_in_player {
-                    updates.push(SessionUpdate::Notice(
-                        "Cannot move a session to trash while recording or playing.".to_string(),
-                    ));
-                    self.poll_mic_captions_state(false, &mut updates);
-                    return updates;
-                }
-                match self.store.trash_session(&id, self.clock.now()) {
-                    Ok(_) => {
-                        if self.active_session.as_ref() == Some(&id) {
-                            self.active_session = None;
-                        }
-                        let _ = self.refresh_summaries();
-                        updates.push(SessionUpdate::List(self.summaries.clone()));
-                    }
-                    Err(err) => {
-                        updates.push(SessionUpdate::Error(format!(
-                            "Could not move session to trash: {err}"
-                        )));
-                    }
-                }
-            }
-            SessionCommand::OpenSession(id) => {
-                if self.recording.is_some() {
-                    updates.push(SessionUpdate::Notice(
-                        "Cannot play while recording".to_string(),
-                    ));
-                    self.poll_mic_captions_state(false, &mut updates);
-                    return updates;
-                }
-                match self.store.load_manifest(&id) {
-                    Ok(manifest) => self.open_manifest_in_player(manifest, false, &mut updates),
-                    Err(err) => {
-                        self.close_previous_for_failed_open(&mut updates);
-                        updates.push(SessionUpdate::Error(format!(
-                            "Could not open session: {err}"
-                        )));
-                    }
-                }
-            }
-            SessionCommand::OpenFile(path) => {
-                if self.recording.is_some() {
-                    updates.push(SessionUpdate::Notice(
-                        "Cannot play while recording".to_string(),
-                    ));
-                    self.poll_mic_captions_state(false, &mut updates);
-                    return updates;
-                }
-                let normalized = normalize_external_path(&path);
-                if !normalized.is_file() {
-                    self.close_previous_for_failed_open(&mut updates);
-                    updates.push(SessionUpdate::Error(
-                        "Original audio file not found.".to_string(),
-                    ));
-                    self.poll_mic_captions_state(false, &mut updates);
-                    return updates;
-                }
-                match self
-                    .store
-                    .find_or_create_external_session(&normalized, self.clock.now())
-                {
-                    Ok((manifest, created)) => {
-                        self.persist_last_open_dir(&normalized);
-                        self.open_manifest_in_player(manifest, created, &mut updates);
-                    }
-                    Err(err) => {
-                        self.close_previous_for_failed_open(&mut updates);
-                        updates.push(SessionUpdate::Error(format!(
-                            "Could not open external file: {err}"
-                        )));
-                    }
-                }
-            }
-            SessionCommand::ClosePlayer => {
-                self.close_player_internal(&mut updates, true);
-            }
-            SessionCommand::PlayPause => {
-                let Some((was_finished, need_reload_first)) = self
-                    .player_state
-                    .as_ref()
-                    .map(|s| (s.finished, s.current_part_idx != 0))
-                else {
-                    self.poll_mic_captions_state(false, &mut updates);
-                    return updates;
-                };
-
-                let mut manifest_updated = false;
-                if was_finished {
-                    if need_reload_first {
-                        match self.switch_player_to_part(0, &mut updates) {
-                            Ok(updated) => manifest_updated = updated,
-                            Err(err) => {
-                                updates.push(SessionUpdate::Error(format!(
-                                    "Could not start playback: {err}"
-                                )));
-                                self.poll_mic_captions_state(false, &mut updates);
-                                return updates;
-                            }
-                        }
-                    }
-                    let _ = self.player.seek_to(0);
-                    self.player.play();
-                    if let Some(state) = &mut self.player_state {
-                        state.position_ms = 0;
-                        state.finished = false;
-                        state.playing = self.player.is_playing();
-                    }
-                } else if self.player.is_playing() {
-                    self.player.pause();
-                    if let Some(state) = &mut self.player_state {
-                        state.playing = self.player.is_playing();
-                    }
-                } else {
-                    self.player.play();
-                    if let Some(state) = &mut self.player_state {
-                        state.playing = self.player.is_playing();
-                    }
-                }
-
-                if let Some(state) = &mut self.player_state {
-                    state.current_line = state.compute_current_line(state.position_ms);
-                    state.last_emitted_playing = state.playing;
-                    state.last_emitted_finished = state.finished;
-                    state.last_emitted_line = state.current_line;
-                    state.last_emit_at = self.clock.now();
-                    let status = state.status();
-                    if manifest_updated {
-                        let _ = self.refresh_summaries();
-                        updates.push(SessionUpdate::List(self.summaries.clone()));
-                    }
-                    updates.push(SessionUpdate::Player(status));
-                }
-            }
-            SessionCommand::SeekBy(delta_ms) => {
-                let Some(current) = self.player_state.as_ref().map(|p| p.position_ms) else {
-                    self.poll_mic_captions_state(false, &mut updates);
-                    return updates;
-                };
-                let target = if delta_ms >= 0 {
-                    current.saturating_add(delta_ms.unsigned_abs())
-                } else {
-                    current.saturating_sub(delta_ms.unsigned_abs())
-                };
-                self.seek_to_cumulative(target, &mut updates);
-            }
-            SessionCommand::SeekTo(target_ms) => {
-                self.seek_to_cumulative(target_ms, &mut updates);
-            }
-            SessionCommand::SeekToLine(idx) => {
-                self.seek_to_line_index(idx, &mut updates);
-            }
+            SessionCommand::ToggleRecording => self.handle_toggle_recording(&mut updates),
+            SessionCommand::NewSession => self.handle_new_session(&mut updates),
+            SessionCommand::ContinueSession(id) => self.handle_continue_session(id, &mut updates),
+            SessionCommand::RefreshList => self.handle_refresh_list(&mut updates),
+            SessionCommand::Rename { id, name } => self.handle_rename(id, name, &mut updates),
+            SessionCommand::Trash(id) => self.handle_trash(id, &mut updates),
+            SessionCommand::OpenSession(id) => self.handle_open_session(id, &mut updates),
+            SessionCommand::OpenFile(path) => self.handle_open_file(path, &mut updates),
+            SessionCommand::ClosePlayer => self.close_player_internal(&mut updates, true),
+            SessionCommand::PlayPause => self.handle_play_pause(&mut updates),
+            SessionCommand::SeekBy(delta_ms) => self.handle_seek_by(delta_ms, &mut updates),
+            SessionCommand::SeekTo(target_ms) => self.seek_to_cumulative(target_ms, &mut updates),
+            SessionCommand::SeekToLine(idx) => self.seek_to_line_index(idx, &mut updates),
         }
         self.poll_mic_captions_state(false, &mut updates);
         updates
@@ -2172,183 +2371,11 @@ impl SessionBackend for SessionController {
 
     fn tick(&mut self) -> Vec<SessionUpdate> {
         let mut updates = Vec::new();
-
-        if let Some(err) = self.recorder.take_failure() {
-            self.finalize_recording_after_failure(err, &mut updates);
-        }
-
-        // MS-5: if only the microphone recorder died, finalize the mic track and keep system recording.
-        if let Some(mic_err) = self.mic_recorder.as_mut().and_then(|r| r.take_failure()) {
-            let mic_elapsed = self.mic_recorder.as_ref().map_or(0, |r| r.elapsed_ms());
-            if let Some(rec) = &mut self.recording {
-                if let Some(mic_track) = rec.mic.take() {
-                    Self::finalize_mic_record_from_probe(
-                        &mut rec.manifest,
-                        rec.part_index,
-                        &mic_track,
-                        mic_elapsed,
-                    );
-                    rec.manifest.updated_at = self.clock.now();
-                    let _ = self.store.save_manifest(&rec.manifest);
-                    let elapsed_ms = self.recorder.elapsed_ms();
-                    let level = self.recorder.level();
-                    updates.push(SessionUpdate::Recording(
-                        rec.status(elapsed_ms, level, None),
-                    ));
-                }
-            }
-            updates.push(SessionUpdate::Error(format!(
-                "Mic recording stopped: {}",
-                mic_err.message
-            )));
-        }
-
-        if let Some(err) = self.player.take_failure() {
-            if self.player_state.is_some() {
-                self.close_player_internal(&mut updates, true);
-            }
-            updates.push(SessionUpdate::Error(format!("Playback error: {err}")));
-        }
+        self.tick_poll_failures(&mut updates);
 
         let now = self.clock.now();
-
-        if let Some(rec) = &mut self.recording {
-            let elapsed_ms = self.recorder.elapsed_ms();
-            let level = self.recorder.level();
-            rec.last_elapsed_ms = elapsed_ms;
-
-            let mic_level = if let Some(mic_track) = &mut rec.mic {
-                if let Some(mic_rec) = &self.mic_recorder {
-                    mic_track.last_elapsed_ms = mic_rec.elapsed_ms();
-                    Some(mic_rec.level())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let sec = elapsed_ms / 1_000;
-            let bucket = level_bucket(level);
-            let mic_bucket_changed = match (&rec.mic, mic_level) {
-                (Some(mt), Some(ml)) => level_bucket(ml) != mt.last_emitted_level_bucket,
-                _ => false,
-            };
-            let changed = sec != rec.last_emitted_sec
-                || bucket != rec.last_emitted_level_bucket
-                || mic_bucket_changed;
-            let elapsed_wall = now.as_millis().saturating_sub(rec.last_emit_at.as_millis());
-            let throttled = elapsed_wall > 0 && elapsed_wall < TICK_MIN_INTERVAL_MS;
-
-            if changed && !throttled {
-                rec.last_emitted_sec = sec;
-                rec.last_emitted_level_bucket = bucket;
-                if let (Some(mt), Some(ml)) = (&mut rec.mic, mic_level) {
-                    mt.last_emitted_level_bucket = level_bucket(ml);
-                }
-                rec.last_emit_at = now;
-                updates.push(SessionUpdate::Recording(
-                    rec.status(elapsed_ms, level, mic_level),
-                ));
-            }
-        }
-
-        let mut list_needs_refresh = false;
-        let mut advance_to_next_part: Option<usize> = None;
-        if let Some(state) = &mut self.player_state {
-            let local_pos = self.player.position_ms();
-            state.current_part_max_pos_ms = state.current_part_max_pos_ms.max(local_pos);
-
-            if self.player.is_finished() && !state.finished {
-                let idx = state.current_part_idx;
-                let end_pos = local_pos.max(state.current_part_max_pos_ms);
-                if let Some(slot) = state.observed_part_durations.get_mut(idx) {
-                    *slot = (*slot).max(end_pos);
-                }
-
-                // R1-7: if this part's duration was still unknown (0), record its end position.
-                if let Some(part) = state.manifest.parts.get_mut(idx) {
-                    if part.duration_ms == 0 && end_pos > 0 {
-                        part.duration_ms = end_pos;
-                        state.manifest.updated_at = now;
-                        let _ = self.store.save_manifest(&state.manifest);
-                        state.recompute_total_duration();
-                        list_needs_refresh = true;
-                    }
-                }
-
-                if idx + 1 < state.part_paths.len() {
-                    advance_to_next_part = Some(idx + 1);
-                } else {
-                    state.finished = true;
-                    state.playing = false;
-                    state.position_ms = state
-                        .total_duration_ms
-                        .unwrap_or_else(|| state.part_base_ms(idx).saturating_add(end_pos));
-                }
-            }
-        }
-
-        let mut force_emit = false;
-        if let Some(next_idx) = advance_to_next_part {
-            match self.switch_player_to_part(next_idx, &mut updates) {
-                Ok(updated) => {
-                    if updated {
-                        list_needs_refresh = true;
-                    }
-                    self.player.play();
-                    if let Some(state) = &mut self.player_state {
-                        state.finished = false;
-                    }
-                    force_emit = true;
-                }
-                Err(err) => {
-                    if let Some(state) = &mut self.player_state {
-                        state.playing = false;
-                        state.finished = true;
-                    }
-                    updates.push(SessionUpdate::Error(format!(
-                        "Could not open next part: {err}"
-                    )));
-                    force_emit = true;
-                }
-            }
-        }
-
-        if let Some(state) = &mut self.player_state {
-            if state.finished && !state.last_emitted_finished {
-                force_emit = true;
-            }
-            if !state.finished {
-                let cur_local = self.player.position_ms();
-                state.current_part_max_pos_ms = state.current_part_max_pos_ms.max(cur_local);
-                state.position_ms = state
-                    .part_base_ms(state.current_part_idx)
-                    .saturating_add(cur_local);
-                state.playing = self.player.is_playing();
-            }
-            state.current_line = state.compute_current_line(state.position_ms);
-
-            let sec = state.position_ms / 1_000;
-            let state_changed = force_emit
-                || state.playing != state.last_emitted_playing
-                || state.finished != state.last_emitted_finished
-                || state.current_line != state.last_emitted_line;
-            let sec_changed = sec != state.last_emitted_sec;
-            let elapsed_wall = now
-                .as_millis()
-                .saturating_sub(state.last_emit_at.as_millis());
-            let throttled = elapsed_wall > 0 && elapsed_wall < TICK_MIN_INTERVAL_MS;
-
-            if state_changed || (sec_changed && !throttled) {
-                state.last_emitted_sec = sec;
-                state.last_emitted_playing = state.playing;
-                state.last_emitted_finished = state.finished;
-                state.last_emitted_line = state.current_line;
-                state.last_emit_at = now;
-                updates.push(SessionUpdate::Player(state.status()));
-            }
-        }
+        self.tick_recording_progress(now, &mut updates);
+        let list_needs_refresh = self.tick_player_progress(now, &mut updates);
 
         if list_needs_refresh {
             let _ = self.refresh_summaries();
