@@ -32,9 +32,6 @@ pub(crate) fn render_sessions_content(
 
     let width = usize::from(text_area.width);
     let muted = theme.muted();
-    let body = theme.body();
-    let selected_style = theme.selected();
-    let rec_style = theme.recording();
 
     // Row 0: sessions_dir path (muted, middle-truncated if wider than content width, U-7).
     let mut cur_y = text_area.y;
@@ -102,6 +99,30 @@ pub(crate) fn render_sessions_content(
         return;
     }
 
+    render_session_rows(
+        Rect::new(text_area.x, cur_y, text_area.width, rem_h),
+        Rect::new(sb_area.x, cur_y, 1, rem_h),
+        scroll_top,
+        state,
+        buf,
+    );
+}
+
+fn render_session_rows(
+    list_area: Rect,
+    sb_area: Rect,
+    scroll_top: usize,
+    state: &mut TuiState,
+    buf: &mut Buffer,
+) {
+    let theme = state.theme();
+    let width = usize::from(list_area.width);
+    let list_h = usize::from(list_area.height);
+    let muted = theme.muted();
+    let body = theme.body();
+    let selected_style = theme.selected();
+    let rec_style = theme.recording();
+
     let local_offset = state.local_offset();
     let selected_idx = state.session_selected();
     let rec_id = state.recording_session_id().cloned();
@@ -115,13 +136,13 @@ pub(crate) fn render_sessions_content(
         .enumerate()
     {
         let idx = scroll_top + row_offset;
-        let y = cur_y.saturating_add(row_offset as u16);
+        let y = list_area.y.saturating_add(row_offset as u16);
         let is_selected = idx == selected_idx;
         let is_recording = rec_id.as_ref() == Some(&session.id);
 
         if is_selected {
-            for dx in 0..text_area.width {
-                buf[(text_area.x.saturating_add(dx), y)].set_style(selected_style);
+            for dx in 0..list_area.width {
+                buf[(list_area.x.saturating_add(dx), y)].set_style(selected_style);
             }
         }
 
@@ -166,7 +187,7 @@ pub(crate) fn render_sessions_content(
             spans.push((format!("  {meta_str}"), apply_sel(muted)));
         }
 
-        render_span_line_clipped(text_area.x, y, width, &spans, buf);
+        render_span_line_clipped(list_area.x, y, width, &spans, buf);
     }
 
     let visible_rows = total.saturating_sub(scroll_top).min(list_h);
@@ -174,22 +195,15 @@ pub(crate) fn render_sessions_content(
         let hit_map = state.hit_map_mut();
         for row_offset in 0..visible_rows {
             let idx = scroll_top + row_offset;
-            let y = cur_y.saturating_add(row_offset as u16);
+            let y = list_area.y.saturating_add(row_offset as u16);
             hit_map.push(
-                Rect::new(text_area.x, y, text_area.width, 1),
+                Rect::new(list_area.x, y, list_area.width, 1),
                 HitTarget::SessionRow(idx),
             );
         }
     }
 
     if total > list_h {
-        render_scrollbar(
-            Rect::new(sb_area.x, cur_y, 1, rem_h),
-            total,
-            list_h,
-            scroll_top,
-            theme,
-            buf,
-        );
+        render_scrollbar(sb_area, total, list_h, scroll_top, theme, buf);
     }
 }

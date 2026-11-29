@@ -407,3 +407,46 @@ fn player_hints_pin_all_candidates_and_click_targets() {
         ]
     );
 }
+
+#[test]
+fn player_keymap_invariants_hold() {
+    use crate::hit::HitTarget;
+    use crate::keymap::{self, HintItem, KeyContext};
+
+    let ctx = KeyContext::Player;
+    let table = keymap::bindings(ctx);
+    assert!(!table.is_empty());
+
+    // I-2: no duplicate KeyMatch in Player.
+    let mut seen = Vec::new();
+    for b in table {
+        for &km in b.keys {
+            assert!(!seen.contains(&km), "duplicate KeyMatch {km:?} in Player");
+            seen.push(km);
+        }
+    }
+
+    // I-1 & I-3: every hint item resolves and clickable targets round-trip through lookup.
+    let candidates = keymap::hint_candidates(ctx, 80);
+    assert!(!candidates.is_empty());
+    for candidate in candidates {
+        for &item in *candidate {
+            let id = match item {
+                HintItem::Full(id) | HintItem::KeyOnly(id) => id,
+                HintItem::Sep | HintItem::Text(_) => continue,
+            };
+            let b = keymap::find_binding(ctx, id)
+                .unwrap_or_else(|| panic!("missing binding {id:?} in Player"));
+            if let Some(target) = b.click_target() {
+                let ev = match target {
+                    HitTarget::Key(code) => KeyEvent::new(code, KeyModifiers::NONE),
+                    HitTarget::KeyWith(code, mods) => KeyEvent::new(code, mods),
+                    other => panic!("unexpected hint click target {other:?}"),
+                };
+                let resolved = keymap::lookup(ctx, &ev)
+                    .unwrap_or_else(|| panic!("click {ev:?} did not resolve in Player"));
+                assert_eq!(resolved.id, b.id, "click mismatch in Player");
+            }
+        }
+    }
+}

@@ -477,3 +477,59 @@ fn sessions_rename_explorer_hints_pin_all_candidates_and_click_targets() {
         vec![HitTarget::Key(KeyCode::Enter), HitTarget::Key(KeyCode::Esc)]
     );
 }
+
+#[test]
+fn sessions_rename_explorer_keymap_invariants_hold() {
+    use crate::hit::HitTarget;
+    use crate::keymap::{self, HintItem, KeyContext};
+    use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
+
+    for ctx in [
+        KeyContext::Sessions,
+        KeyContext::SessionsRename,
+        KeyContext::Explorer,
+    ] {
+        let table = keymap::bindings(ctx);
+        assert!(!table.is_empty(), "{ctx:?} binding table must not be empty");
+
+        // I-2: no duplicate KeyMatch within a context.
+        let mut seen = Vec::new();
+        for b in table {
+            for &km in b.keys {
+                assert!(
+                    !seen.contains(&km),
+                    "duplicate KeyMatch {km:?} in {ctx:?} ({:?})",
+                    b.id
+                );
+                seen.push(km);
+            }
+        }
+
+        // I-1 & I-3: every hint item resolves to a binding in ctx and clickable targets round-trip.
+        let candidates = keymap::hint_candidates(ctx, 80);
+        assert!(
+            !candidates.is_empty(),
+            "{ctx:?} hint candidates must not be empty"
+        );
+        for candidate in candidates {
+            for &item in *candidate {
+                let id = match item {
+                    HintItem::Full(id) | HintItem::KeyOnly(id) => id,
+                    HintItem::Sep | HintItem::Text(_) => continue,
+                };
+                let b = keymap::find_binding(ctx, id)
+                    .unwrap_or_else(|| panic!("missing binding {id:?} in {ctx:?}"));
+                if let Some(target) = b.click_target() {
+                    let ev = match target {
+                        HitTarget::Key(code) => KeyEvent::new(code, KeyModifiers::NONE),
+                        HitTarget::KeyWith(code, mods) => KeyEvent::new(code, mods),
+                        other => panic!("unexpected hint click target {other:?}"),
+                    };
+                    let resolved = keymap::lookup(ctx, &ev)
+                        .unwrap_or_else(|| panic!("click {ev:?} did not resolve in {ctx:?}"));
+                    assert_eq!(resolved.id, b.id, "click mismatch in {ctx:?}");
+                }
+            }
+        }
+    }
+}
