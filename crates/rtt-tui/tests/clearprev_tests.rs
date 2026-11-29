@@ -9,8 +9,8 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use rtt_core::{
-    CaptionLocale, EntryState, Keynote, Lang, LogEntry, NoteId, NotesView, ReviewState, SentenceId,
-    SummaryState, Timestamp, UiCommand, UiUpdate,
+    CaptionLocale, EntryState, Keynote, KeynoteKind, Lang, LogEntry, NoteId, NotesView,
+    ReviewState, SentenceId, SummaryState, Timestamp, UiCommand, UiUpdate,
 };
 use rtt_session_core::{CaptionLocaleState, LanguageStatus, SettingsBackend};
 use rtt_tui::test_support::{buffer_to_text, find_text, render_to_buffer};
@@ -48,6 +48,7 @@ fn sample_previous_note() -> NotesView {
         .map(|i| Keynote {
             at: Timestamp::from_millis(base_ms + i * 60_000),
             text: format!("Prev keypoint {i:02}: detail line"),
+            kind: KeynoteKind::Auto,
         })
         .collect();
     let mut md = String::from("## Overview\nPrevious summary intro.\n\n");

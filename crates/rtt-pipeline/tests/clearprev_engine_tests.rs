@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rtt_core::{
-    Config, Keynote, NoteEvent, NoteId, NoteSink, NotesExport, NotesSettings, SentenceId,
-    SharedNotesSettings, Timestamp, UiCommand, UiUpdate,
+    Config, Keynote, KeynoteKind, NoteEvent, NoteId, NoteSink, NotesExport, NotesSettings,
+    SentenceId, SharedNotesSettings, Timestamp, UiCommand, UiUpdate,
 };
 use rtt_notes::{load_note_from_path, note_json_path, save_note, NoteRecord};
 use rtt_pipeline::{PipelineAction, PipelineEngine, PipelineInput};
@@ -82,6 +82,7 @@ fn seed_previous_note(dir: &Path, started_at: Timestamp) -> NoteRecord {
     rec.push_keynotes(vec![Keynote {
         at: started_at.add_ms(60_000),
         text: "Previous note key point".to_string(),
+        kind: KeynoteKind::Auto,
     }]);
     rec.push_summary(
         started_at.add_ms(120_000),
