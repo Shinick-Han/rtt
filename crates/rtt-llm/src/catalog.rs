@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader};
 use std::time::{Duration, Instant};
 
 use rtt_core::{Lang, ModelInfo, ModelKind, ModelPurpose, Price, PriceTable, Provider};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use ureq::http::Response;
@@ -269,7 +270,7 @@ pub fn fetch_public_prices_from(url: &str) -> Result<PriceTable, CatalogError> {
         .timeout_global(Some(LIST_TIMEOUT))
         .build()
         .call()
-        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
+        .map_err(|_| network_error())?;
 
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
@@ -284,12 +285,7 @@ pub fn fetch_public_prices_from(url: &str) -> Result<PriceTable, CatalogError> {
         });
     }
 
-    let raw = resp
-        .body_mut()
-        .with_config()
-        .limit(MAX_CATALOG_BODY_BYTES)
-        .read_to_string()
-        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
+    let raw = read_catalog_text(&mut resp)?;
 
     parse_public_prices_json(&raw)
 }
@@ -334,7 +330,7 @@ pub fn probe_model(
             .header("Content-Type", "application/json")
             .header("Authorization", &key.authorization_header())
             .send(&body)
-            .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
+            .map_err(|_| network_error())?;
 
         let status = resp.status().as_u16();
         if (200..300).contains(&status) {
@@ -365,21 +361,25 @@ pub fn probe_model(
     Err(CatalogError::Other("Model test failed.".to_string()))
 }
 
-fn list_openai_compat(
+fn network_error() -> CatalogError {
+    CatalogError::Network("Check your internet connection.".to_string())
+}
+
+fn get_checked(
     agent: &Agent,
-    provider: Provider,
-    base: &str,
+    url: &str,
+    headers: &[(&str, &str)],
     key: &ApiKey,
-) -> Result<ModelCatalog, CatalogError> {
-    let url = format!("{base}/models");
-    let mut resp = agent
-        .get(&url)
+) -> Result<Response<Body>, CatalogError> {
+    let mut req = agent
+        .get(url)
         .config()
         .timeout_global(Some(LIST_TIMEOUT))
-        .build()
-        .header("Authorization", &key.authorization_header())
-        .call()
-        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
+        .build();
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let resp = req.call().map_err(|_| network_error())?;
 
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
@@ -387,20 +387,38 @@ fn list_openai_compat(
         return Err(map_http_error(status, &body, key));
     }
 
-    let raw = resp
-        .body_mut()
+    Ok(resp)
+}
+
+fn read_catalog_text(resp: &mut Response<Body>) -> Result<String, CatalogError> {
+    resp.body_mut()
         .with_config()
         .limit(MAX_CATALOG_BODY_BYTES)
         .read_to_string()
-        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
+        .map_err(|_| network_error())
+}
 
-    let parsed: OpenAiModelsResponse = serde_json::from_str(&raw).map_err(|e| {
+fn parse_model_list<T: DeserializeOwned>(raw: &str, key: &ApiKey) -> Result<T, CatalogError> {
+    serde_json::from_str(raw).map_err(|e| {
         CatalogError::Other(sanitize_message(
             &format!("Could not read model list response: {e}"),
             Some(key),
             Some(MAX_ERROR_CHARS),
         ))
-    })?;
+    })
+}
+
+fn list_openai_compat(
+    agent: &Agent,
+    provider: Provider,
+    base: &str,
+    key: &ApiKey,
+) -> Result<ModelCatalog, CatalogError> {
+    let url = format!("{base}/models");
+    let auth = key.authorization_header();
+    let mut resp = get_checked(agent, &url, &[("Authorization", auth.as_str())], key)?;
+    let raw = read_catalog_text(&mut resp)?;
+    let parsed: OpenAiModelsResponse = parse_model_list(&raw, key)?;
 
     let entries: Vec<RawModelEntry> = parsed
         .data
@@ -428,36 +446,17 @@ fn list_openai_compat(
 
 fn list_anthropic(agent: &Agent, base: &str, key: &ApiKey) -> Result<ModelCatalog, CatalogError> {
     let url = format!("{base}/models?limit=1000");
-    let mut resp = agent
-        .get(&url)
-        .config()
-        .timeout_global(Some(LIST_TIMEOUT))
-        .build()
-        .header("x-api-key", key.as_secret())
-        .header("anthropic-version", ANTHROPIC_VERSION_HEADER)
-        .call()
-        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
-
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
-        let body = read_error_body(resp);
-        return Err(map_http_error(status, &body, key));
-    }
-
-    let raw = resp
-        .body_mut()
-        .with_config()
-        .limit(MAX_CATALOG_BODY_BYTES)
-        .read_to_string()
-        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
-
-    let parsed: OpenAiModelsResponse = serde_json::from_str(&raw).map_err(|e| {
-        CatalogError::Other(sanitize_message(
-            &format!("Could not read model list response: {e}"),
-            Some(key),
-            Some(MAX_ERROR_CHARS),
-        ))
-    })?;
+    let mut resp = get_checked(
+        agent,
+        &url,
+        &[
+            ("x-api-key", key.as_secret()),
+            ("anthropic-version", ANTHROPIC_VERSION_HEADER),
+        ],
+        key,
+    )?;
+    let raw = read_catalog_text(&mut resp)?;
+    let parsed: OpenAiModelsResponse = parse_model_list(&raw, key)?;
 
     let entries: Vec<RawModelEntry> = parsed
         .data
@@ -482,55 +481,17 @@ fn list_anthropic(agent: &Agent, base: &str, key: &ApiKey) -> Result<ModelCatalo
 
 fn list_openrouter(agent: &Agent, base: &str, key: &ApiKey) -> Result<ModelCatalog, CatalogError> {
     // C-1: Validate key first via GET {base}/key.
+    let auth = key.authorization_header();
     let key_url = format!("{base}/key");
-    let key_resp = agent
-        .get(&key_url)
-        .config()
-        .timeout_global(Some(LIST_TIMEOUT))
-        .build()
-        .header("Authorization", &key.authorization_header())
-        .call()
-        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
-
-    let key_status = key_resp.status().as_u16();
-    if !(200..300).contains(&key_status) {
-        let body = read_error_body(key_resp);
-        return Err(map_http_error(key_status, &body, key));
-    }
+    let key_resp = get_checked(agent, &key_url, &[("Authorization", auth.as_str())], key)?;
     // Drain key response body so keep-alive socket can be reused.
     let _ = read_error_body(key_resp);
 
     // Then fetch GET {base}/models.
     let models_url = format!("{base}/models");
-    let mut resp = agent
-        .get(&models_url)
-        .config()
-        .timeout_global(Some(LIST_TIMEOUT))
-        .build()
-        .header("Authorization", &key.authorization_header())
-        .call()
-        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
-
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
-        let body = read_error_body(resp);
-        return Err(map_http_error(status, &body, key));
-    }
-
-    let raw = resp
-        .body_mut()
-        .with_config()
-        .limit(MAX_CATALOG_BODY_BYTES)
-        .read_to_string()
-        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
-
-    let parsed: OpenRouterModelsResponse = serde_json::from_str(&raw).map_err(|e| {
-        CatalogError::Other(sanitize_message(
-            &format!("Could not read model list response: {e}"),
-            Some(key),
-            Some(MAX_ERROR_CHARS),
-        ))
-    })?;
+    let mut resp = get_checked(agent, &models_url, &[("Authorization", auth.as_str())], key)?;
+    let raw = read_catalog_text(&mut resp)?;
+    let parsed: OpenRouterModelsResponse = parse_model_list(&raw, key)?;
 
     let entries: Vec<RawModelEntry> = parsed
         .data
@@ -836,7 +797,7 @@ fn read_probe_translate_non_empty(
         .with_config()
         .limit(MAX_PROBE_BODY_BYTES)
         .read_to_string()
-        .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
+        .map_err(|_| network_error())?;
 
     let parsed: ChatCompletionResponse = serde_json::from_str(&raw).map_err(|e| {
         CatalogError::Other(sanitize_message(
@@ -867,7 +828,7 @@ fn read_probe_reply_non_empty(resp: Response<Body>, key: &ApiKey) -> Result<bool
         raw_line.clear();
         let bytes_read = buf_reader
             .read_until(b'\n', &mut raw_line)
-            .map_err(|_| CatalogError::Network("Check your internet connection.".to_string()))?;
+            .map_err(|_| network_error())?;
         if bytes_read == 0 {
             break;
         }
