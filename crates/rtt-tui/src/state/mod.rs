@@ -602,7 +602,9 @@ impl TuiState {
         let Some(input) = self.mouse_tracker.classify(ev, &self.hit_map, now) else {
             return (false, TuiAction::None);
         };
-        let target = input.target();
+        let Some(target) = input.target() else {
+            return (false, TuiAction::None);
+        };
 
         if !self.modal_allows_target(target) {
             return (false, TuiAction::None);
@@ -613,19 +615,19 @@ impl TuiState {
                 MouseInput::Click { .. } | MouseInput::DoubleClick { .. } => {
                     self.handle_key(KeyEvent::new(code, KeyModifiers::NONE), now)
                 }
-                MouseInput::Wheel { .. } => (false, TuiAction::None),
+                _ => (false, TuiAction::None),
             },
             HitTarget::KeyWith(code, modifiers) => match input {
                 MouseInput::Click { .. } | MouseInput::DoubleClick { .. } => {
                     self.handle_key(KeyEvent::new(code, modifiers), now)
                 }
-                MouseInput::Wheel { .. } => (false, TuiAction::None),
+                _ => (false, TuiAction::None),
             },
             HitTarget::Tab(tab) => match input {
                 MouseInput::Click { .. } | MouseInput::DoubleClick { .. } => {
                     (self.select_tab(tab), TuiAction::None)
                 }
-                MouseInput::Wheel { .. } => (false, TuiAction::None),
+                _ => (false, TuiAction::None),
             },
             HitTarget::LivePane
             | HitTarget::NotesPane
@@ -636,6 +638,7 @@ impl TuiState {
                 self.mouse_player(input, now)
             }
             HitTarget::SettingsRow(_) | HitTarget::PickerRow(_) => self.mouse_settings(input, now),
+            HitTarget::Splitter(_) => (false, TuiAction::None),
         }
     }
 

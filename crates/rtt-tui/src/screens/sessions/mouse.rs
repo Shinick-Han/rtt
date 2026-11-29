@@ -10,8 +10,8 @@ use crate::state::{ActiveTab, TuiAction, TuiState};
 impl TuiState {
     pub(crate) fn mouse_sessions(&mut self, input: MouseInput, now: Instant) -> (bool, TuiAction) {
         match input.target() {
-            HitTarget::SessionRow(idx) => self.mouse_session_row(idx, input, now),
-            HitTarget::ExplorerRow(idx) => self.mouse_explorer_row(idx, input, now),
+            Some(HitTarget::SessionRow(idx)) => self.mouse_session_row(idx, input, now),
+            Some(HitTarget::ExplorerRow(idx)) => self.mouse_explorer_row(idx, input, now),
             _ => (false, TuiAction::None),
         }
     }
@@ -41,6 +41,7 @@ impl TuiState {
                 (sel_changed || act_changed, action)
             }
             MouseInput::Wheel { down, .. } => self.send_sessions_wheel_keys(down, now),
+            _ => (false, TuiAction::None),
         }
     }
 
@@ -69,6 +70,7 @@ impl TuiState {
                 (sel_changed || act_changed, action)
             }
             MouseInput::Wheel { down, .. } => self.send_sessions_wheel_keys(down, now),
+            _ => (false, TuiAction::None),
         }
     }
 

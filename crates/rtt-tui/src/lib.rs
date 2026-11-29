@@ -15,6 +15,7 @@ pub mod fake_backend;
 pub mod hit;
 pub mod key_config;
 pub(crate) mod keymap;
+pub mod layout;
 pub mod onboarding;
 pub mod runner;
 pub(crate) mod screens;
@@ -44,6 +45,13 @@ pub use hit::{HitMap, HitTarget, MouseInput, MouseTracker, DOUBLE_CLICK_MS, WHEE
 pub use key_config::{
     format_keys_for_data_dir, format_keys_report, korean_jamo_for_ascii_letter, KeymapLoadResult,
     RebindableAction, RuntimeKeymap,
+};
+pub use layout::{
+    drag_splitter_pct, live_layout, LiveLayout, LiveLayoutFlags, PaneSizes, Splitter,
+    DEFAULT_NOTES_HEIGHT_PCT, DEFAULT_NOTES_MAX_HEIGHT, DEFAULT_NOTES_MIN_HEIGHT,
+    DEFAULT_NOTES_MIN_WIDTH, DEFAULT_NOTES_WIDTH_PCT, DEFAULT_SAY_HEIGHT_PCT, MIN_NOTES_HEIGHT,
+    MIN_NOTES_WIDTH, MIN_SAY_HEIGHT, MIN_TRANSLATION_HEIGHT, MIN_TRANSLATION_WIDTH, PANE_PCT_MAX,
+    PANE_PCT_MIN, WIDE_LAYOUT_MIN_WIDTH,
 };
 pub use onboarding::{
     format_consent_elapsed, render_onboarding, render_onboarding_in_buffer, ConsentSession,

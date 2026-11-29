@@ -30,8 +30,10 @@ pub(crate) fn progress_bar_seek_ms(x: u16, x0: u16, width: u16, duration_ms: u64
 impl TuiState {
     pub(crate) fn mouse_player(&mut self, input: MouseInput, now: Instant) -> (bool, TuiAction) {
         match input.target() {
-            HitTarget::PlayerLine(idx) => self.mouse_player_line(idx, input, now),
-            HitTarget::PlayerProgress { x0, width } => self.mouse_player_progress(x0, width, input),
+            Some(HitTarget::PlayerLine(idx)) => self.mouse_player_line(idx, input, now),
+            Some(HitTarget::PlayerProgress { x0, width }) => {
+                self.mouse_player_progress(x0, width, input)
+            }
             _ => (false, TuiAction::None),
         }
     }
@@ -58,6 +60,7 @@ impl TuiState {
                 (sel_changed || act_changed, action)
             }
             MouseInput::Wheel { down, .. } => self.send_player_wheel_keys(down, now),
+            _ => (false, TuiAction::None),
         }
     }
 
@@ -85,7 +88,7 @@ impl TuiState {
                 };
                 (false, TuiAction::Session(SessionCommand::SeekTo(ms)))
             }
-            MouseInput::Wheel { .. } => (false, TuiAction::None),
+            _ => (false, TuiAction::None),
         }
     }
 
