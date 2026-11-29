@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
 use ratatui::layout::Rect;
-use ratatui::style::Style;
 use ratatui::widgets::StatefulWidget;
 use ratatui::Frame;
 use rtt_core::ModelPurpose;
@@ -15,7 +14,14 @@ use rtt_session_core::{SettingsCommand, SettingsTask, SettingsUpdate};
 use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 
 use crate::chrome::ctx::RenderCtx;
+use crate::chrome::hints::{
+    border_hint_segments_to_spans, register_hint_segment_hits, select_hint_candidate_or_shortest,
+};
 use crate::hit::{HitMap, HitTarget, MouseInput, MouseTracker, WHEEL_STEP};
+use crate::keymap::{
+    self, Action, Binding, BindingId, HintCandidates, HintItem, KeyContext, KeyMatch, ModMatch,
+};
+use crate::screens::settings::keys::SettingsAction;
 use crate::screens::settings::model_picker::render_model_picker_with_ctx;
 use crate::screens::settings::{
     render_key_input_rows, KeyInputAction, KeyInputState, ModelPickerAction, ModelPickerState,
@@ -23,7 +29,7 @@ use crate::screens::settings::{
 };
 use crate::state::SPINNER_TICK_INTERVAL;
 use crate::theme::Theme;
-use crate::wrap::{display_width, truncate_to_width, wrap_text};
+use crate::wrap::{render_span_line_clipped, truncate_to_width, wrap_text};
 
 /// Notice displayed and forwarded to runtime when Windows Live Captions is absent (`onboard-plan` L-5).
 pub const MISSING_LIVE_CAPTIONS_NOTICE: &str =
@@ -85,6 +91,409 @@ pub enum OnboardingAction {
     Settings(SettingsCommand),
     /// Finish any active consent helper and terminate onboarding with [`FirstRunOutcome::Quit`].
     Quit,
+}
+
+/// First-run onboarding binding identifiers (`split-plan` 4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnboardingBinding {
+    MissingContinue,
+    ConsentSkip,
+    ConsentReopen,
+
+    KeyCancel,
+    KeyClear,
+    KeyBackspace,
+    KeyPrevProvider,
+    KeyNextProvider,
+    KeyFocusUp,
+    KeyFocusDown,
+    KeyConfirm,
+
+    ModelClose,
+    ModelClear,
+    ModelUp,
+    ModelDown,
+    ModelPageUp,
+    ModelPageDown,
+    ModelFirst,
+    ModelLast,
+    ModelBackspace,
+    ModelConfirm,
+}
+
+/// Semantic actions performed by first-run onboarding keybindings (`split-plan` 4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnboardingKeyAction {
+    ContinueWithoutCaptions,
+    SkipConsent,
+    ReopenConsent,
+    KeyInput(SettingsAction),
+    ModelPicker(SettingsAction),
+}
+
+const B_MISSING_CONTINUE: BindingId = BindingId::Onboarding(OnboardingBinding::MissingContinue);
+const B_CONSENT_SKIP: BindingId = BindingId::Onboarding(OnboardingBinding::ConsentSkip);
+const B_CONSENT_REOPEN: BindingId = BindingId::Onboarding(OnboardingBinding::ConsentReopen);
+
+const B_KEY_CONFIRM: BindingId = BindingId::Onboarding(OnboardingBinding::KeyConfirm);
+const B_KEY_CANCEL: BindingId = BindingId::Onboarding(OnboardingBinding::KeyCancel);
+
+const B_MODEL_UP: BindingId = BindingId::Onboarding(OnboardingBinding::ModelUp);
+const B_MODEL_DOWN: BindingId = BindingId::Onboarding(OnboardingBinding::ModelDown);
+const B_MODEL_CONFIRM: BindingId = BindingId::Onboarding(OnboardingBinding::ModelConfirm);
+const B_MODEL_CLOSE: BindingId = BindingId::Onboarding(OnboardingBinding::ModelClose);
+
+const BINDING_CONSENT_SKIP: Binding = Binding {
+    id: B_CONSENT_SKIP,
+    keys: &[KeyMatch::new(KeyCode::Esc, ModMatch::NoCtrlAlt)],
+    hint_key: "Esc",
+    hint_label: " Skip (record only this run)",
+    clickable: true,
+    action: Action::Onboarding(OnboardingKeyAction::SkipConsent),
+};
+
+const ONBOARDING_MISSING_BINDINGS: &[Binding] = &[Binding {
+    id: B_MISSING_CONTINUE,
+    keys: &[
+        KeyMatch::new(KeyCode::Enter, ModMatch::NoCtrlAlt),
+        KeyMatch::new(KeyCode::Esc, ModMatch::NoCtrlAlt),
+    ],
+    hint_key: "Enter",
+    hint_label: " Continue",
+    clickable: true,
+    action: Action::Onboarding(OnboardingKeyAction::ContinueWithoutCaptions),
+}];
+
+const ONBOARDING_CONSENT_BINDINGS: &[Binding] = &[BINDING_CONSENT_SKIP];
+
+const ONBOARDING_CLOSED_BINDINGS: &[Binding] = &[
+    Binding {
+        id: B_CONSENT_REOPEN,
+        keys: &[KeyMatch::new(KeyCode::Enter, ModMatch::NoCtrlAlt)],
+        hint_key: "Enter",
+        hint_label: " Reopen",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::ReopenConsent),
+    },
+    BINDING_CONSENT_SKIP,
+];
+
+const ONBOARDING_KEY_BINDINGS: &[Binding] = &[
+    Binding {
+        id: B_KEY_CANCEL,
+        keys: &[KeyMatch::new(KeyCode::Esc, ModMatch::Any)],
+        hint_key: "Esc",
+        hint_label: " Start without key (transcription only)",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::KeyInput(SettingsAction::Cancel)),
+    },
+    Binding {
+        id: BindingId::Onboarding(OnboardingBinding::KeyClear),
+        keys: &[
+            KeyMatch::new(KeyCode::Char('u'), ModMatch::CtrlNoAlt),
+            KeyMatch::new(KeyCode::Char('U'), ModMatch::CtrlNoAlt),
+        ],
+        hint_key: "Ctrl+U",
+        hint_label: " Clear",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::KeyInput(SettingsAction::ClearInput)),
+    },
+    Binding {
+        id: BindingId::Onboarding(OnboardingBinding::KeyBackspace),
+        keys: &[KeyMatch::new(KeyCode::Backspace, ModMatch::NoCtrlAlt)],
+        hint_key: "Backspace",
+        hint_label: "",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::KeyInput(SettingsAction::Backspace)),
+    },
+    Binding {
+        id: BindingId::Onboarding(OnboardingBinding::KeyPrevProvider),
+        keys: &[KeyMatch::new(KeyCode::Left, ModMatch::NoCtrlAlt)],
+        hint_key: "←",
+        hint_label: "",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::KeyInput(SettingsAction::PrevValue)),
+    },
+    Binding {
+        id: BindingId::Onboarding(OnboardingBinding::KeyNextProvider),
+        keys: &[KeyMatch::new(KeyCode::Right, ModMatch::NoCtrlAlt)],
+        hint_key: "→",
+        hint_label: "",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::KeyInput(SettingsAction::NextValue)),
+    },
+    Binding {
+        id: BindingId::Onboarding(OnboardingBinding::KeyFocusUp),
+        keys: &[KeyMatch::new(KeyCode::Up, ModMatch::NoCtrlAlt)],
+        hint_key: "↑",
+        hint_label: "",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::KeyInput(SettingsAction::MoveUp)),
+    },
+    Binding {
+        id: BindingId::Onboarding(OnboardingBinding::KeyFocusDown),
+        keys: &[KeyMatch::new(KeyCode::Down, ModMatch::NoCtrlAlt)],
+        hint_key: "↓",
+        hint_label: "",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::KeyInput(SettingsAction::MoveDown)),
+    },
+    Binding {
+        id: B_KEY_CONFIRM,
+        keys: &[KeyMatch::new(KeyCode::Enter, ModMatch::NoCtrlAlt)],
+        hint_key: "Enter",
+        hint_label: " OK",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::KeyInput(SettingsAction::Confirm)),
+    },
+];
+
+const ONBOARDING_MODEL_BINDINGS: &[Binding] = &[
+    Binding {
+        id: B_MODEL_CLOSE,
+        keys: &[KeyMatch::new(KeyCode::Esc, ModMatch::Any)],
+        hint_key: "Esc",
+        hint_label: " Close",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::ModelPicker(SettingsAction::Cancel)),
+    },
+    Binding {
+        id: BindingId::Onboarding(OnboardingBinding::ModelClear),
+        keys: &[
+            KeyMatch::new(KeyCode::Char('u'), ModMatch::CtrlNoAlt),
+            KeyMatch::new(KeyCode::Char('U'), ModMatch::CtrlNoAlt),
+        ],
+        hint_key: "Ctrl+U",
+        hint_label: " Clear",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::ModelPicker(SettingsAction::ClearInput)),
+    },
+    Binding {
+        id: B_MODEL_UP,
+        keys: &[KeyMatch::new(KeyCode::Up, ModMatch::NoCtrlAlt)],
+        hint_key: "↑",
+        hint_label: "",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::ModelPicker(SettingsAction::MoveUp)),
+    },
+    Binding {
+        id: B_MODEL_DOWN,
+        keys: &[KeyMatch::new(KeyCode::Down, ModMatch::NoCtrlAlt)],
+        hint_key: "↓",
+        hint_label: "",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::ModelPicker(SettingsAction::MoveDown)),
+    },
+    Binding {
+        id: BindingId::Onboarding(OnboardingBinding::ModelPageUp),
+        keys: &[KeyMatch::new(KeyCode::PageUp, ModMatch::NoCtrlAlt)],
+        hint_key: "PgUp",
+        hint_label: "",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::ModelPicker(SettingsAction::PageUp)),
+    },
+    Binding {
+        id: BindingId::Onboarding(OnboardingBinding::ModelPageDown),
+        keys: &[KeyMatch::new(KeyCode::PageDown, ModMatch::NoCtrlAlt)],
+        hint_key: "PgDn",
+        hint_label: "",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::ModelPicker(SettingsAction::PageDown)),
+    },
+    Binding {
+        id: BindingId::Onboarding(OnboardingBinding::ModelFirst),
+        keys: &[KeyMatch::new(KeyCode::Home, ModMatch::NoCtrlAlt)],
+        hint_key: "Home",
+        hint_label: "",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::ModelPicker(SettingsAction::First)),
+    },
+    Binding {
+        id: BindingId::Onboarding(OnboardingBinding::ModelLast),
+        keys: &[KeyMatch::new(KeyCode::End, ModMatch::NoCtrlAlt)],
+        hint_key: "End",
+        hint_label: "",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::ModelPicker(SettingsAction::Last)),
+    },
+    Binding {
+        id: BindingId::Onboarding(OnboardingBinding::ModelBackspace),
+        keys: &[KeyMatch::new(KeyCode::Backspace, ModMatch::NoCtrlAlt)],
+        hint_key: "Backspace",
+        hint_label: "",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::ModelPicker(SettingsAction::Backspace)),
+    },
+    Binding {
+        id: B_MODEL_CONFIRM,
+        keys: &[KeyMatch::new(KeyCode::Enter, ModMatch::NoCtrlAlt)],
+        hint_key: "Enter",
+        hint_label: " Test and select",
+        clickable: true,
+        action: Action::Onboarding(OnboardingKeyAction::ModelPicker(SettingsAction::Confirm)),
+    },
+];
+
+const ONBOARDING_MISSING_HINTS: HintCandidates = &[&[HintItem::Full(B_MISSING_CONTINUE)]];
+
+const ONBOARDING_CONSENT_HINTS: HintCandidates = &[&[HintItem::Full(B_CONSENT_SKIP)]];
+
+const ONBOARDING_CLOSED_HINTS: HintCandidates = &[&[
+    HintItem::Full(B_CONSENT_REOPEN),
+    HintItem::Text("   "),
+    HintItem::Full(B_CONSENT_SKIP),
+]];
+
+const ONBOARDING_KEY_HINTS: HintCandidates = &[
+    &[
+        HintItem::Full(B_KEY_CONFIRM),
+        HintItem::Text("   "),
+        HintItem::Full(B_KEY_CANCEL),
+    ],
+    &[
+        HintItem::Full(B_KEY_CONFIRM),
+        HintItem::Text("   "),
+        HintItem::WithLabel(B_KEY_CANCEL, " Skip (transcription only)"),
+    ],
+];
+
+const ONBOARDING_MODEL_HINTS: HintCandidates = &[&[
+    HintItem::KeyOnly(B_MODEL_UP),
+    HintItem::KeyOnly(B_MODEL_DOWN),
+    HintItem::Text(" Select   "),
+    HintItem::Full(B_MODEL_CONFIRM),
+    HintItem::Text("   "),
+    HintItem::Full(B_MODEL_CLOSE),
+]];
+
+/// Returns first-run onboarding bindings for `ctx` (`split-plan` 4.1).
+#[must_use]
+pub(crate) fn bindings(ctx: KeyContext) -> &'static [Binding] {
+    match ctx {
+        KeyContext::OnboardingCaptionsMissing => ONBOARDING_MISSING_BINDINGS,
+        KeyContext::OnboardingCaptionsConsent => ONBOARDING_CONSENT_BINDINGS,
+        KeyContext::OnboardingCaptionsClosed => ONBOARDING_CLOSED_BINDINGS,
+        KeyContext::OnboardingKey => ONBOARDING_KEY_BINDINGS,
+        KeyContext::OnboardingModel => ONBOARDING_MODEL_BINDINGS,
+        _ => &[],
+    }
+}
+
+/// Returns first-run onboarding hint candidates for `ctx` (`split-plan` 4.1).
+#[must_use]
+pub(crate) fn hint_candidates(ctx: KeyContext, _inner_w: usize) -> HintCandidates {
+    match ctx {
+        KeyContext::OnboardingCaptionsMissing => ONBOARDING_MISSING_HINTS,
+        KeyContext::OnboardingCaptionsConsent => ONBOARDING_CONSENT_HINTS,
+        KeyContext::OnboardingCaptionsClosed => ONBOARDING_CLOSED_HINTS,
+        KeyContext::OnboardingKey => ONBOARDING_KEY_HINTS,
+        KeyContext::OnboardingModel => ONBOARDING_MODEL_HINTS,
+        _ => &[],
+    }
+}
+
+/// Performs a first-run onboarding [`Action`] on `state` (`split-plan` 4.1).
+pub(crate) fn perform(
+    state: &mut OnboardingState,
+    action: Action,
+    now: Instant,
+) -> (bool, OnboardingAction) {
+    let Action::Onboarding(action) = action else {
+        return (false, OnboardingAction::None);
+    };
+
+    match action {
+        OnboardingKeyAction::ContinueWithoutCaptions => {
+            if !matches!(state.step, OnboardingStep::LiveCaptionsMissing) {
+                return (false, OnboardingAction::None);
+            }
+            state.record_only = true;
+            if !state
+                .startup_notices
+                .iter()
+                .any(|n| n == MISSING_LIVE_CAPTIONS_NOTICE)
+            {
+                state
+                    .startup_notices
+                    .push(MISSING_LIVE_CAPTIONS_NOTICE.to_string());
+            }
+            state.advance_after_captions();
+            (true, OnboardingAction::None)
+        }
+        OnboardingKeyAction::SkipConsent => {
+            if !matches!(state.step, OnboardingStep::LiveCaptionsConsent { .. }) {
+                return (false, OnboardingAction::None);
+            }
+            state.record_only = true;
+            state.advance_after_captions();
+            (true, OnboardingAction::FinishConsent)
+        }
+        OnboardingKeyAction::ReopenConsent => {
+            let can_reopen = matches!(
+                state.step,
+                OnboardingStep::LiveCaptionsConsent {
+                    progress,
+                    ref error,
+                    ..
+                } if progress == ConsentProgress::Closed || error.is_some()
+            );
+            if !can_reopen {
+                return (false, OnboardingAction::None);
+            }
+            state.step = OnboardingStep::LiveCaptionsConsent {
+                progress: ConsentProgress::WaitingForUser,
+                started_at: now,
+                elapsed: Duration::ZERO,
+                error: None,
+            };
+            state.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
+            state.next_consent_poll = Some(now + CONSENT_POLL_INTERVAL);
+            (true, OnboardingAction::StartConsent)
+        }
+        OnboardingKeyAction::KeyInput(settings_action) => {
+            let OnboardingStep::ApiKey(input) = &mut state.step else {
+                return (false, OnboardingAction::None);
+            };
+            let (changed, outcome) = input.perform_action(settings_action);
+            match outcome {
+                KeyInputAction::None => (changed, OnboardingAction::None),
+                KeyInputAction::Submit(cmd) => {
+                    state.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
+                    (true, OnboardingAction::Settings(cmd))
+                }
+                KeyInputAction::Cancel => {
+                    // Esc: start without API key (transcribe/record only, U-1).
+                    let was_busy = input.is_busy();
+                    state.finish_proceed();
+                    let next_action = if was_busy {
+                        OnboardingAction::Settings(SettingsCommand::Cancel)
+                    } else {
+                        OnboardingAction::None
+                    };
+                    (true, next_action)
+                }
+            }
+        }
+        OnboardingKeyAction::ModelPicker(settings_action) => {
+            let OnboardingStep::ModelSelect(picker) = &mut state.step else {
+                return (false, OnboardingAction::None);
+            };
+            let (changed, outcome) = picker.perform_action(settings_action);
+            match outcome {
+                ModelPickerAction::None => (changed, OnboardingAction::None),
+                ModelPickerAction::Send(cmd) => {
+                    state.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
+                    (true, OnboardingAction::Settings(cmd))
+                }
+                ModelPickerAction::Cancel => {
+                    // Esc returns to API key entry and cancels pending backend state.
+                    state.step = OnboardingStep::ApiKey(KeyInputState::new());
+                    state.next_spinner_tick = None;
+                    (true, OnboardingAction::Settings(SettingsCommand::Cancel))
+                }
+            }
+        }
+    }
 }
 
 /// Pure state machine driving the first-run onboarding screens (`onboard-plan` U-1..U-3, U-7).
@@ -443,6 +852,26 @@ impl OnboardingState {
         }
     }
 
+    /// Returns the active onboarding [`KeyContext`], or `None` once finished.
+    #[must_use]
+    pub(crate) fn active_key_context(&self) -> Option<KeyContext> {
+        match &self.step {
+            OnboardingStep::LiveCaptionsMissing => Some(KeyContext::OnboardingCaptionsMissing),
+            OnboardingStep::LiveCaptionsConsent {
+                progress, error, ..
+            } => {
+                if *progress == ConsentProgress::Closed || error.is_some() {
+                    Some(KeyContext::OnboardingCaptionsClosed)
+                } else {
+                    Some(KeyContext::OnboardingCaptionsConsent)
+                }
+            }
+            OnboardingStep::ApiKey(_) => Some(KeyContext::OnboardingKey),
+            OnboardingStep::ModelSelect(_) => Some(KeyContext::OnboardingModel),
+            OnboardingStep::Done(_) => None,
+        }
+    }
+
     /// Handles a keyboard event during first-run steps (U-1, U-2, U-3, U-7).
     ///
     /// `Ctrl+C` always terminates onboarding cleanly; unrelated global shortcuts (`F2`, `F3`,
@@ -476,88 +905,25 @@ impl OnboardingState {
             return (true, OnboardingAction::Quit);
         }
 
-        let no_ctrl_alt = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let Some(ctx) = self.active_key_context() else {
+            return (false, OnboardingAction::None);
+        };
 
+        if let Some(binding) = keymap::lookup(ctx, &key) {
+            return perform(self, binding.action, now);
+        }
+
+        // Free-text character typing stays outside bindings for key input and model filter.
         match &mut self.step {
-            OnboardingStep::LiveCaptionsMissing => match key.code {
-                KeyCode::Enter | KeyCode::Esc if no_ctrl_alt => {
-                    self.record_only = true;
-                    if !self
-                        .startup_notices
-                        .iter()
-                        .any(|n| n == MISSING_LIVE_CAPTIONS_NOTICE)
-                    {
-                        self.startup_notices
-                            .push(MISSING_LIVE_CAPTIONS_NOTICE.to_string());
-                    }
-                    self.advance_after_captions();
-                    (true, OnboardingAction::None)
-                }
-                _ => (false, OnboardingAction::None),
-            },
-            OnboardingStep::LiveCaptionsConsent {
-                progress, error, ..
-            } => match key.code {
-                KeyCode::Esc if no_ctrl_alt => {
-                    self.record_only = true;
-                    self.advance_after_captions();
-                    (true, OnboardingAction::FinishConsent)
-                }
-                KeyCode::Enter
-                    if no_ctrl_alt && (*progress == ConsentProgress::Closed || error.is_some()) =>
-                {
-                    self.step = OnboardingStep::LiveCaptionsConsent {
-                        progress: ConsentProgress::WaitingForUser,
-                        started_at: now,
-                        elapsed: Duration::ZERO,
-                        error: None,
-                    };
-                    self.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
-                    self.next_consent_poll = Some(now + CONSENT_POLL_INTERVAL);
-                    (true, OnboardingAction::StartConsent)
-                }
-                _ => (false, OnboardingAction::None),
-            },
             OnboardingStep::ApiKey(input) => {
-                let (changed, action) = input.handle_key(key);
-                match action {
-                    KeyInputAction::None => (changed, OnboardingAction::None),
-                    KeyInputAction::Submit(cmd) => {
-                        self.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
-                        (true, OnboardingAction::Settings(cmd))
-                    }
-                    KeyInputAction::Cancel => {
-                        // Esc: start without API key (transcribe/record only, U-1).
-                        let was_busy = input.is_busy();
-                        self.finish_proceed();
-                        let next_action = if was_busy {
-                            OnboardingAction::Settings(SettingsCommand::Cancel)
-                        } else {
-                            OnboardingAction::None
-                        };
-                        (true, next_action)
-                    }
-                }
+                let (changed, _) = input.handle_char_key(key);
+                (changed, OnboardingAction::None)
             }
             OnboardingStep::ModelSelect(picker) => {
-                let (changed, action) = picker.handle_key(key);
-                match action {
-                    ModelPickerAction::None => (changed, OnboardingAction::None),
-                    ModelPickerAction::Send(cmd) => {
-                        self.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
-                        (true, OnboardingAction::Settings(cmd))
-                    }
-                    ModelPickerAction::Cancel => {
-                        // Esc returns to API key entry and cancels pending backend state.
-                        self.step = OnboardingStep::ApiKey(KeyInputState::new());
-                        self.next_spinner_tick = None;
-                        (true, OnboardingAction::Settings(SettingsCommand::Cancel))
-                    }
-                }
+                let (changed, _) = picker.handle_char_key(key);
+                (changed, OnboardingAction::None)
             }
-            OnboardingStep::Done(_) => (false, OnboardingAction::None),
+            _ => (false, OnboardingAction::None),
         }
     }
 
@@ -698,14 +1064,12 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
                     }
                 }
             }
-            render_hint_spans(
+            render_onboarding_hints(
                 x,
                 bottom_y,
                 width,
-                &[
-                    ("Enter", body, Some(HitTarget::Key(KeyCode::Enter))),
-                    (" Continue", muted, Some(HitTarget::Key(KeyCode::Enter))),
-                ],
+                KeyContext::OnboardingCaptionsMissing,
+                theme,
                 &mut state.hit_map,
                 buf,
             );
@@ -773,42 +1137,12 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
                 }
             }
 
-            if progress == ConsentProgress::Closed || error_msg.is_some() {
-                render_hint_spans(
-                    x,
-                    bottom_y,
-                    width,
-                    &[
-                        ("Enter", body, Some(HitTarget::Key(KeyCode::Enter))),
-                        (" Reopen", muted, Some(HitTarget::Key(KeyCode::Enter))),
-                        ("   ", muted, None),
-                        ("Esc", body, Some(HitTarget::Key(KeyCode::Esc))),
-                        (
-                            " Skip (record only this run)",
-                            muted,
-                            Some(HitTarget::Key(KeyCode::Esc)),
-                        ),
-                    ],
-                    &mut state.hit_map,
-                    buf,
-                );
+            let hint_ctx = if progress == ConsentProgress::Closed || error_msg.is_some() {
+                KeyContext::OnboardingCaptionsClosed
             } else {
-                render_hint_spans(
-                    x,
-                    bottom_y,
-                    width,
-                    &[
-                        ("Esc", body, Some(HitTarget::Key(KeyCode::Esc))),
-                        (
-                            " Skip (record only this run)",
-                            muted,
-                            Some(HitTarget::Key(KeyCode::Esc)),
-                        ),
-                    ],
-                    &mut state.hit_map,
-                    buf,
-                );
-            }
+                KeyContext::OnboardingCaptionsConsent
+            };
+            render_onboarding_hints(x, bottom_y, width, hint_ctx, theme, &mut state.hit_map, buf);
         }
         OnboardingStep::ApiKey(input) => {
             let mut y = top_y;
@@ -847,35 +1181,15 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
                 );
             }
 
-            let full_hints: &[(&str, Style, Option<HitTarget>)] = &[
-                ("Enter", body, Some(HitTarget::Key(KeyCode::Enter))),
-                (" OK", muted, Some(HitTarget::Key(KeyCode::Enter))),
-                ("   ", muted, None),
-                ("Esc", body, Some(HitTarget::Key(KeyCode::Esc))),
-                (
-                    " Start without key (transcription only)",
-                    muted,
-                    Some(HitTarget::Key(KeyCode::Esc)),
-                ),
-            ];
-            let compact_hints: &[(&str, Style, Option<HitTarget>)] = &[
-                ("Enter", body, Some(HitTarget::Key(KeyCode::Enter))),
-                (" OK", muted, Some(HitTarget::Key(KeyCode::Enter))),
-                ("   ", muted, None),
-                ("Esc", body, Some(HitTarget::Key(KeyCode::Esc))),
-                (
-                    " Skip (transcription only)",
-                    muted,
-                    Some(HitTarget::Key(KeyCode::Esc)),
-                ),
-            ];
-            let full_w: usize = full_hints.iter().map(|(s, _, _)| display_width(s)).sum();
-            let chosen_hints = if full_w <= width {
-                full_hints
-            } else {
-                compact_hints
-            };
-            render_hint_spans(x, bottom_y, width, chosen_hints, &mut state.hit_map, buf);
+            render_onboarding_hints(
+                x,
+                bottom_y,
+                width,
+                KeyContext::OnboardingKey,
+                theme,
+                &mut state.hit_map,
+                buf,
+            );
         }
         OnboardingStep::ModelSelect(picker) => {
             let mut y = top_y;
@@ -901,24 +1215,12 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
                     buf,
                 );
             }
-            render_hint_spans(
+            render_onboarding_hints(
                 x,
                 bottom_y,
                 width,
-                &[
-                    ("↑", body, Some(HitTarget::Key(KeyCode::Up))),
-                    ("↓", body, Some(HitTarget::Key(KeyCode::Down))),
-                    (" Select   ", muted, None),
-                    ("Enter", body, Some(HitTarget::Key(KeyCode::Enter))),
-                    (
-                        " Test and select",
-                        muted,
-                        Some(HitTarget::Key(KeyCode::Enter)),
-                    ),
-                    ("   ", muted, None),
-                    ("Esc", body, Some(HitTarget::Key(KeyCode::Esc))),
-                    (" Close", muted, Some(HitTarget::Key(KeyCode::Esc))),
-                ],
+                KeyContext::OnboardingModel,
+                theme,
                 &mut state.hit_map,
                 buf,
             );
@@ -931,49 +1233,25 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
     }
 }
 
-fn render_hint_spans(
+fn render_onboarding_hints(
     x: u16,
     y: u16,
     max_width: usize,
-    spans: &[(&str, Style, Option<HitTarget>)],
+    ctx: KeyContext,
+    theme: Theme,
     hit_map: &mut HitMap,
     buf: &mut Buffer,
 ) {
-    let mut cursor = 0usize;
-    let mut active_hit: Option<(u16, u16, HitTarget)> = None;
-    for &(text, style, target) in spans {
-        if cursor >= max_width {
-            break;
-        }
-        let rem = max_width.saturating_sub(cursor);
-        let clipped = truncate_to_width(text, rem);
-        let w = display_width(&clipped);
-        if w > 0 {
-            let cell_x = x.saturating_add(cursor as u16);
-            buf.set_stringn(cell_x, y, &clipped, w, style);
-            let w_u16 = w as u16;
-            match (active_hit, target) {
-                (Some((hx, hw, ht)), Some(t)) if ht == t && hx.saturating_add(hw) == cell_x => {
-                    active_hit = Some((hx, hw.saturating_add(w_u16), ht));
-                }
-                (prev, next) => {
-                    if let Some((hx, hw, ht)) = prev {
-                        hit_map.push(Rect::new(hx, y, hw, 1), ht);
-                    }
-                    active_hit = next.map(|t| (cell_x, w_u16, t));
-                }
-            }
-            cursor = cursor.saturating_add(w);
-        }
-    }
-    if let Some((hx, hw, ht)) = active_hit {
-        hit_map.push(Rect::new(hx, y, hw, 1), ht);
-    }
+    let segments = select_hint_candidate_or_shortest(ctx, max_width, max_width);
+    let spans = border_hint_segments_to_spans(&segments, theme);
+    render_span_line_clipped(x, y, max_width, &spans, buf);
+    register_hint_segment_hits(x, y, max_width, &segments, hit_map);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wrap::display_width;
     use ratatui::crossterm::event::KeyEventState;
     use rtt_core::{ModelInfo, ModelKind, Provider};
 

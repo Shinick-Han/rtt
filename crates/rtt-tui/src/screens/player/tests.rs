@@ -421,7 +421,7 @@ fn player_keymap_invariants_hold() {
     for candidate in candidates {
         for &item in *candidate {
             let id = match item {
-                HintItem::Full(id) | HintItem::KeyOnly(id) => id,
+                HintItem::Full(id) | HintItem::WithLabel(id, _) | HintItem::KeyOnly(id) => id,
                 HintItem::Sep | HintItem::Text(_) => continue,
             };
             let b = keymap::find_binding(ctx, id)

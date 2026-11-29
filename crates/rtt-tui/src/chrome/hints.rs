@@ -52,6 +52,15 @@ pub(crate) fn expand_hint_items(ctx: KeyContext, items: &[HintItem]) -> Vec<Hint
                     }
                 }
             }
+            HintItem::WithLabel(id, label) => {
+                if let Some(binding) = keymap::find_binding(ctx, id) {
+                    let target = binding.click_target();
+                    out.push((binding.hint_key, true, target));
+                    if !label.is_empty() {
+                        out.push((label, false, target));
+                    }
+                }
+            }
             HintItem::KeyOnly(id) => {
                 if let Some(binding) = keymap::find_binding(ctx, id) {
                     out.push((binding.hint_key, true, binding.click_target()));

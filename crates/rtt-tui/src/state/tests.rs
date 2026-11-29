@@ -1404,19 +1404,22 @@ fn lang_t4_status_bar_renders_all_language_states_and_drops_lang_first_when_narr
     );
 }
 
-/// Cross-context keymap invariant tests (`screens-plan` 5.3 I-1, I-2, I-3).
+/// Cross-context keymap invariant tests (`screens-plan` 5.3 & `split-plan` 4.1 I-1, I-2, I-3).
 mod keymap_invariants {
     use super::*;
     use crate::explorer::AudioFileExplorer;
     use crate::keymap::{HintItem, KeyMatch, ModMatch};
+    use crate::onboarding::OnboardingState;
     use crate::screens::sessions::RenameInput;
     use crate::screens::settings::{
         DestinationPickerState, KeyInputState, ModelPickerState, ReviewDbPickerState,
         ReviewMenuState,
     };
-    use rtt_core::{ModelPurpose, NotesExport};
+    use rtt_core::{ModelPurpose, NotesExport, Provider};
+    use rtt_runtime::app::{ConsentProgress, LiveCaptionsAvailability};
+    use rtt_session_core::SettingsUpdate;
 
-    const ALL_CONTEXTS: [KeyContext; 17] = [
+    const ALL_CONTEXTS: [KeyContext; 22] = [
         KeyContext::Global,
         KeyContext::LiveIdle,
         KeyContext::LiveRecordOnly,
@@ -1434,6 +1437,11 @@ mod keymap_invariants {
         KeyContext::SettingsReviewMenu,
         KeyContext::SettingsReviewDbPicker,
         KeyContext::SettingsLangEdit,
+        KeyContext::OnboardingCaptionsMissing,
+        KeyContext::OnboardingCaptionsConsent,
+        KeyContext::OnboardingCaptionsClosed,
+        KeyContext::OnboardingKey,
+        KeyContext::OnboardingModel,
     ];
 
     const LIVE_FRAMELESS_CONTEXTS: [KeyContext; 5] = [
@@ -1464,9 +1472,76 @@ mod keymap_invariants {
             | KeyContext::SettingsDestinationPicker
             | KeyContext::SettingsReviewMenu
             | KeyContext::SettingsReviewDbPicker
-            | KeyContext::SettingsLangEdit => ALL_CONTEXTS.contains(&ctx),
+            | KeyContext::SettingsLangEdit
+            | KeyContext::OnboardingCaptionsMissing
+            | KeyContext::OnboardingCaptionsConsent
+            | KeyContext::OnboardingCaptionsClosed
+            | KeyContext::OnboardingKey
+            | KeyContext::OnboardingModel => ALL_CONTEXTS.contains(&ctx),
         };
         assert!(listed, "{ctx:?} missing from ALL_CONTEXTS");
+    }
+
+    fn is_onboarding_context(ctx: KeyContext) -> bool {
+        matches!(
+            ctx,
+            KeyContext::OnboardingCaptionsMissing
+                | KeyContext::OnboardingCaptionsConsent
+                | KeyContext::OnboardingCaptionsClosed
+                | KeyContext::OnboardingKey
+                | KeyContext::OnboardingModel
+        )
+    }
+
+    /// Constructs an [`OnboardingState`] whose `active_key_context()` equals `Some(ctx)`.
+    fn onboarding_state_for_context(ctx: KeyContext) -> OnboardingState {
+        let t0 = Instant::now();
+        let st = match ctx {
+            KeyContext::OnboardingCaptionsMissing => {
+                OnboardingState::new(LiveCaptionsAvailability::Missing, false, Theme::Plain, t0)
+            }
+            KeyContext::OnboardingCaptionsConsent => OnboardingState::new(
+                LiveCaptionsAvailability::NeedsConsent,
+                false,
+                Theme::Plain,
+                t0,
+            ),
+            KeyContext::OnboardingCaptionsClosed => {
+                let mut ob = OnboardingState::new(
+                    LiveCaptionsAvailability::NeedsConsent,
+                    false,
+                    Theme::Plain,
+                    t0,
+                );
+                let _ = ob.on_consent_progress(ConsentProgress::Closed, t0);
+                ob
+            }
+            KeyContext::OnboardingKey => {
+                OnboardingState::new(LiveCaptionsAvailability::Ready, false, Theme::Plain, t0)
+            }
+            KeyContext::OnboardingModel => {
+                let mut ob =
+                    OnboardingState::new(LiveCaptionsAvailability::Ready, false, Theme::Plain, t0);
+                let _ = ob.apply_settings_update(
+                    &SettingsUpdate::Models {
+                        provider: Provider::OpenAi,
+                        last4: "1234".to_string(),
+                        pending: true,
+                        chat: Vec::new(),
+                        speech: Vec::new(),
+                    },
+                    t0,
+                );
+                ob
+            }
+            other => panic!("not an onboarding context: {other:?}"),
+        };
+        assert_eq!(
+            st.active_key_context(),
+            Some(ctx),
+            "onboarding_state_for_context({ctx:?}) must resolve to Some({ctx:?})"
+        );
+        st
     }
 
     fn key_event_from_hit_target(target: HitTarget) -> KeyEvent {
@@ -1582,6 +1657,13 @@ mod keymap_invariants {
                     original_target: Lang::Ko,
                 };
             }
+            KeyContext::OnboardingCaptionsMissing
+            | KeyContext::OnboardingCaptionsConsent
+            | KeyContext::OnboardingCaptionsClosed
+            | KeyContext::OnboardingKey
+            | KeyContext::OnboardingModel => {
+                panic!("onboarding context {ctx:?} uses OnboardingState, not TuiState")
+            }
         }
         assert_eq!(
             st.active_key_context(),
@@ -1611,7 +1693,10 @@ mod keymap_invariants {
             for inner_w in [40usize, 120usize] {
                 for candidate in keymap::hint_candidates(ctx, inner_w) {
                     for item in *candidate {
-                        if let HintItem::Full(id) | HintItem::KeyOnly(id) = *item {
+                        if let HintItem::Full(id)
+                        | HintItem::WithLabel(id, _)
+                        | HintItem::KeyOnly(id) = *item
+                        {
                             assert!(
                                 keymap::find_binding(ctx, id).is_some(),
                                 "I-1 violation: {ctx:?} (width {inner_w}) hint item references missing binding {id:?}"
@@ -1625,7 +1710,9 @@ mod keymap_invariants {
         for ctx in LIVE_FRAMELESS_CONTEXTS {
             for candidate in keymap::frameless_hint_candidates(ctx) {
                 for item in *candidate {
-                    if let HintItem::Full(id) | HintItem::KeyOnly(id) = *item {
+                    if let HintItem::Full(id) | HintItem::WithLabel(id, _) | HintItem::KeyOnly(id) =
+                        *item
+                    {
                         assert!(
                             keymap::find_binding(ctx, id).is_some(),
                             "I-1 violation: frameless {ctx:?} hint item references missing binding {id:?}"
@@ -1698,6 +1785,48 @@ mod keymap_invariants {
             if ctx == KeyContext::Global {
                 continue;
             }
+            if is_onboarding_context(ctx) {
+                let onboarding = onboarding_state_for_context(ctx);
+                let active = onboarding
+                    .active_key_context()
+                    .expect("active onboarding context");
+                for candidates in [
+                    keymap::hint_candidates(ctx, 40),
+                    keymap::hint_candidates(ctx, 120),
+                ] {
+                    for candidate in candidates {
+                        for item in *candidate {
+                            let (HintItem::Full(id)
+                            | HintItem::WithLabel(id, _)
+                            | HintItem::KeyOnly(id)) = *item
+                            else {
+                                continue;
+                            };
+                            let binding = keymap::find_binding(ctx, id)
+                                .unwrap_or_else(|| panic!("missing binding {id:?} in {ctx:?}"));
+                            if !binding.clickable {
+                                continue;
+                            }
+                            let target = binding.click_target().unwrap_or_else(|| {
+                                panic!(
+                                    "I-3 violation: clickable binding {:?} in {ctx:?} has no click_target",
+                                    binding.id
+                                )
+                            });
+                            let key = key_event_from_hit_target(target);
+                            let resolved = keymap::lookup(active, &key);
+                            assert_eq!(
+                                resolved.map(|b| b.id),
+                                Some(binding.id),
+                                "I-3 violation: clicking onboarding hint {:?} ({key:?}) in {ctx:?} resolved to {:?}",
+                                binding.id,
+                                resolved.map(|b| b.id)
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
             let state = state_for_context(ctx);
             let mut candidate_sets = vec![
                 keymap::hint_candidates(ctx, 40),
@@ -1711,7 +1840,10 @@ mod keymap_invariants {
             for candidates in candidate_sets {
                 for candidate in candidates {
                     for item in *candidate {
-                        let (HintItem::Full(id) | HintItem::KeyOnly(id)) = *item else {
+                        let (HintItem::Full(id)
+                        | HintItem::WithLabel(id, _)
+                        | HintItem::KeyOnly(id)) = *item
+                        else {
                             continue;
                         };
                         let binding = keymap::find_binding(ctx, id)
