@@ -27,6 +27,8 @@ pub enum HitTarget {
     LivePane,
     /// Live notes pane area.
     NotesPane,
+    /// Live notes split summary sub-pane area (`notesplit-plan` 3.4).
+    SummaryPane,
     /// Reply suggestion option index (`0..3`).
     ReplyOption(usize),
     /// Row inside the F10 language selection panel.
@@ -213,7 +215,11 @@ impl MouseInput {
 const fn is_selectable_target(target: HitTarget) -> bool {
     matches!(
         target,
-        HitTarget::LivePane | HitTarget::NotesPane | HitTarget::SayPane | HitTarget::SayEntry(_)
+        HitTarget::LivePane
+            | HitTarget::NotesPane
+            | HitTarget::SummaryPane
+            | HitTarget::SayPane
+            | HitTarget::SayEntry(_)
     )
 }
 

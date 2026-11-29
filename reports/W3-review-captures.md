@@ -18,11 +18,11 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │                                                                              │
 │                                                                              │
 │─ Notes ──────────────────────────────────────────────────────────────────────│
-│ RTT 2026-11-27 14:30 · 18 lines                     Saved to Obsidian · Work │
-│                                                                              │
-│ - Alex: Publish runbook.                                                     │
-│                                                                              │
-│ Brief sent for review · Obsidian · RTT/Review                               ││
+│ RTT 2026-11-27 14:30 · 18 lines      │ Summary · 14:42 ───────────────────── │
+│             Saved to Obsidian · Work │                                       │
+│                                      │ Decisions                            ││
+│ 14:35  Alex will prepare the         │ - Ship release on Thursday.           │
+│        migration runbook.           ││ Action items                          │
 │─ Say · Korean → English ─────────────────────────────────────────────────────│
 │                                                                              │
 │                                                                              │
@@ -70,11 +70,11 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │                                                                              │
 │                                                                              │
 │─ Notes ──────────────────────────────────────────────────────────────────────│
-│ RTT 2026-11-27 14:30 · 18 lines                     Saved to Obsidian · Work │
-│                                                                              │
-│ - Alex: Publish runbook.                                                     │
-│                                                                              │
-│ Brief merged into RTT/Decisions                                             ││
+│ RTT 2026-11-27 14:30 · 18 lines      │ Summary · 14:42 ───────────────────── │
+│             Saved to Obsidian · Work │                                       │
+│                                      │ Decisions                            ││
+│ 14:35  Alex will prepare the         │ - Ship release on Thursday.          ││
+│        migration runbook.           ││ Action items                          │
 │─ Say · Korean → English ─────────────────────────────────────────────────────│
 │                                                                              │
 │                                                                              │

@@ -943,56 +943,143 @@ fn fill_dialogue_selectable_lines(
     }
 }
 
-fn notes_fingerprint(
-    notes: &NotesView,
-    notes_enabled: bool,
-    summary_key: &str,
-    local_offset: UtcOffset,
-    width: usize,
-) -> u64 {
-    let mut h = DefaultHasher::new();
-    width.hash(&mut h);
-    notes_enabled.hash(&mut h);
-    summary_key.hash(&mut h);
-    local_offset.whole_seconds().hash(&mut h);
-    notes.id.as_ref().map(|id| id.0.as_str()).hash(&mut h);
-    notes.lines.hash(&mut h);
-    notes.keynotes.len().hash(&mut h);
-    for kn in &notes.keynotes {
-        kn.at.as_millis().hash(&mut h);
-        kn.text.hash(&mut h);
-    }
+fn hash_summary_and_review(notes: &NotesView, h: &mut DefaultHasher) {
     match &notes.summary {
-        SummaryState::Idle => 0u8.hash(&mut h),
+        SummaryState::Idle => 0u8.hash(h),
         SummaryState::Generating { text } => {
-            1u8.hash(&mut h);
-            text.hash(&mut h);
+            1u8.hash(h);
+            text.hash(h);
         }
         SummaryState::Done { at, markdown } => {
-            2u8.hash(&mut h);
-            at.as_millis().hash(&mut h);
-            markdown.hash(&mut h);
+            2u8.hash(h);
+            at.as_millis().hash(h);
+            markdown.hash(h);
         }
         SummaryState::Failed { message } => {
-            3u8.hash(&mut h);
-            message.hash(&mut h);
+            3u8.hash(h);
+            message.hash(h);
         }
     }
     if let Some((review_text, is_error)) = format_review_state(&notes.review) {
-        review_text.hash(&mut h);
-        is_error.hash(&mut h);
+        review_text.hash(h);
+        is_error.hash(h);
     }
+}
+
+fn notes_fingerprint(params: &NotesSelectableParams<'_>, width: usize) -> u64 {
+    let mut h = DefaultHasher::new();
+    width.hash(&mut h);
+    params.include_summary.hash(&mut h);
+    params.notes_enabled.hash(&mut h);
+    params.summary_key.hash(&mut h);
+    params.local_offset.whole_seconds().hash(&mut h);
+    params
+        .notes
+        .id
+        .as_ref()
+        .map(|id| id.0.as_str())
+        .hash(&mut h);
+    params.notes.lines.hash(&mut h);
+    params.notes.keynotes.len().hash(&mut h);
+    for kn in &params.notes.keynotes {
+        kn.at.as_millis().hash(&mut h);
+        kn.text.hash(&mut h);
+    }
+    hash_summary_and_review(params.notes, &mut h);
     h.finish()
 }
 
-/// Rebuilds the Notes pane's [`SelectableLines`] only when its content or width changed, and
-/// records its latest rendered [`PaneViewport`].
+fn summary_fingerprint(notes: &NotesView, width: usize) -> u64 {
+    let mut h = DefaultHasher::new();
+    width.hash(&mut h);
+    hash_summary_and_review(notes, &mut h);
+    h.finish()
+}
+
+struct NotesSelectableParams<'a> {
+    notes: &'a NotesView,
+    notes_enabled: bool,
+    summary_key: &'a str,
+    local_offset: UtcOffset,
+    viewport: PaneViewport,
+    include_summary: bool,
+}
+
+/// Rebuilds the Notes pane's [`SelectableLines`] (combined keynotes + summary when unsplit) only
+/// when its content or width changed, and records its latest rendered [`PaneViewport`].
 pub(crate) fn sync_notes_selectable_lines(
     cache: &mut PaneSelectionCache,
     notes: &NotesView,
     notes_enabled: bool,
     summary_key: &str,
     local_offset: UtcOffset,
+    viewport: PaneViewport,
+) {
+    sync_notes_selectable_inner(
+        cache,
+        NotesSelectableParams {
+            notes,
+            notes_enabled,
+            summary_key,
+            local_offset,
+            viewport,
+            include_summary: true,
+        },
+    );
+}
+
+/// Rebuilds the split Notes key-points sub-pane's [`SelectableLines`] (key points only, excluding
+/// summary/review) only when its content or width changed, and records its latest [`PaneViewport`].
+pub(crate) fn sync_notes_keynotes_selectable_lines(
+    cache: &mut PaneSelectionCache,
+    notes: &NotesView,
+    notes_enabled: bool,
+    summary_key: &str,
+    local_offset: UtcOffset,
+    viewport: PaneViewport,
+) {
+    sync_notes_selectable_inner(
+        cache,
+        NotesSelectableParams {
+            notes,
+            notes_enabled,
+            summary_key,
+            local_offset,
+            viewport,
+            include_summary: false,
+        },
+    );
+}
+
+fn sync_notes_selectable_inner(cache: &mut PaneSelectionCache, params: NotesSelectableParams<'_>) {
+    cache.viewport = params.viewport;
+    let width = usize::from(params.viewport.area.width);
+    if width == 0 || params.viewport.area.height == 0 {
+        if !cache.lines.is_empty() || cache.fingerprint.is_some() {
+            cache.lines.clear();
+            cache.fingerprint = None;
+        }
+        return;
+    }
+
+    let fp = notes_fingerprint(&params, width);
+    if cache.fingerprint == Some(fp) {
+        return;
+    }
+
+    cache.lines.clear();
+    fill_notes_keynotes_selectable_lines(&mut cache.lines, &params, width);
+    if params.include_summary {
+        append_notes_summary_selectable(&mut cache.lines, params.notes, params.local_offset, width);
+    }
+    cache.fingerprint = Some(fp);
+}
+
+/// Rebuilds the split Summary sub-pane's [`SelectableLines`] (excluding the divider/header row)
+/// only when its content or width changed, and records its latest [`PaneViewport`].
+pub(crate) fn sync_summary_selectable_lines(
+    cache: &mut PaneSelectionCache,
+    notes: &NotesView,
     viewport: PaneViewport,
 ) {
     cache.viewport = viewport;
@@ -1005,31 +1092,25 @@ pub(crate) fn sync_notes_selectable_lines(
         return;
     }
 
-    let fp = notes_fingerprint(notes, notes_enabled, summary_key, local_offset, width);
+    let fp = summary_fingerprint(notes, width);
     if cache.fingerprint == Some(fp) {
         return;
     }
 
     cache.lines.clear();
-    fill_notes_selectable_lines(
-        &mut cache.lines,
-        notes,
-        notes_enabled,
-        summary_key,
-        local_offset,
-        width,
-    );
+    fill_summary_body_selectable(&mut cache.lines, notes, width);
     cache.fingerprint = Some(fp);
 }
 
-fn fill_notes_selectable_lines(
+fn fill_notes_keynotes_selectable_lines(
     out: &mut SelectableLines,
-    notes: &NotesView,
-    notes_enabled: bool,
-    summary_key: &str,
-    local_offset: UtcOffset,
+    params: &NotesSelectableParams<'_>,
     width: usize,
 ) {
+    let notes = params.notes;
+    let notes_enabled = params.notes_enabled;
+    let summary_key = params.summary_key;
+    let local_offset = params.local_offset;
     let empty_copy = || {
         if notes_enabled {
             NOTES_EMPTY_ENABLED_TEXT.to_string()
@@ -1097,8 +1178,34 @@ fn fill_notes_selectable_lines(
         let wrapped = wrap_text(&copy, width);
         out.push_wrapped(&copy, wrapped, 0, None, None);
     }
+}
 
-    append_notes_summary_selectable(out, notes, local_offset, width);
+fn fill_summary_body_selectable(out: &mut SelectableLines, notes: &NotesView, width: usize) {
+    match &notes.summary {
+        SummaryState::Idle => {}
+        SummaryState::Generating { text } => {
+            if !text.trim().is_empty() {
+                append_notes_markdown_selectable(out, text, width);
+            }
+        }
+        SummaryState::Done { markdown, .. } => {
+            if !markdown.trim().is_empty() {
+                append_notes_markdown_selectable(out, markdown, width);
+            }
+        }
+        SummaryState::Failed { message } => {
+            let wrapped = wrap_text(message, width);
+            out.push_wrapped(message, wrapped, 0, None, None);
+        }
+    }
+
+    if let Some((review_text, _)) = format_review_state(&notes.review) {
+        if !out.is_empty() {
+            out.push_blank();
+        }
+        let wrapped = wrap_text(&review_text, width);
+        out.push_wrapped(&review_text, wrapped, 0, None, None);
+    }
 }
 
 fn append_notes_summary_selectable(

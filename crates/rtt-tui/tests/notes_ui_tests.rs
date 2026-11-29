@@ -742,7 +742,13 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
         if h >= 20 {
             assert!(screen.contains("Saved to Obsidian · Vault"), "{screen}");
             if w >= 80 {
-                assert!(screen.contains("Action items"), "{screen}");
+                // Split summary sub-pane starts at the top (`Overview`); scrolling down reveals `Action items`.
+                assert!(screen.contains("Summary · 14:47"), "{screen}");
+                assert!(screen.contains("Overview"), "{screen}");
+                let _ = st.summary_scroll_end();
+                let _ = st.summary_scroll_up(2);
+                let scrolled = render_tui_text(&mut st, w, h);
+                assert!(scrolled.contains("Action items"), "{scrolled}");
             }
         } else {
             assert!(!screen.contains(" Notes "), "{screen}");

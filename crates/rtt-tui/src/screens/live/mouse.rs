@@ -31,12 +31,30 @@ impl TuiState {
 
             MouseInput::Click {
                 target: HitTarget::NotesPane,
-                ..
+                x,
+                y,
             }
             | MouseInput::DoubleClick {
                 target: HitTarget::NotesPane,
+                x,
+                y,
+            } => {
+                let focus = if self.point_in_summary_pane(x, y) {
+                    LiveFocus::Summary
+                } else {
+                    LiveFocus::Notes
+                };
+                (self.set_live_focus(focus), TuiAction::None)
+            }
+
+            MouseInput::Click {
+                target: HitTarget::SummaryPane,
                 ..
-            } => (self.set_live_focus(LiveFocus::Notes), TuiAction::None),
+            }
+            | MouseInput::DoubleClick {
+                target: HitTarget::SummaryPane,
+                ..
+            } => (self.set_live_focus(LiveFocus::Summary), TuiAction::None),
 
             MouseInput::Click {
                 target: HitTarget::SayPane,
@@ -62,44 +80,7 @@ impl TuiState {
                 }
             }
 
-            MouseInput::Wheel {
-                target: HitTarget::SayPane | HitTarget::SayEntry(_),
-                down,
-            } => {
-                // Scroll Say entry list under pointer without changing focus.
-                let changed = if down {
-                    self.say_scroll_down(WHEEL_STEP)
-                } else {
-                    self.say_scroll_up(WHEEL_STEP)
-                };
-                (changed, TuiAction::None)
-            }
-
-            MouseInput::Wheel {
-                target: HitTarget::LivePane,
-                down,
-            } => {
-                // M-3: scroll pane under pointer without changing focus.
-                let changed = if down {
-                    self.scroll_down(WHEEL_STEP)
-                } else {
-                    self.scroll_up(WHEEL_STEP)
-                };
-                (changed, TuiAction::None)
-            }
-
-            MouseInput::Wheel {
-                target: HitTarget::NotesPane,
-                down,
-            } => {
-                // M-3: scroll notes pane under pointer without changing focus.
-                let changed = if down {
-                    self.notes_scroll_down(WHEEL_STEP)
-                } else {
-                    self.notes_scroll_up(WHEEL_STEP)
-                };
-                (changed, TuiAction::None)
-            }
+            MouseInput::Wheel { target, down } => self.mouse_live_wheel(target, down, now),
 
             MouseInput::Click {
                 target: HitTarget::ReplyOption(idx),
@@ -140,14 +121,53 @@ impl TuiState {
                 }
             }
 
-            MouseInput::Wheel {
-                target: HitTarget::LangPanelRow(_),
-                down,
-            } => {
+            _ => (false, TuiAction::None),
+        }
+    }
+
+    fn mouse_live_wheel(
+        &mut self,
+        target: HitTarget,
+        down: bool,
+        now: Instant,
+    ) -> (bool, TuiAction) {
+        match target {
+            HitTarget::SayPane | HitTarget::SayEntry(_) => {
+                let changed = if down {
+                    self.say_scroll_down(WHEEL_STEP)
+                } else {
+                    self.say_scroll_up(WHEEL_STEP)
+                };
+                (changed, TuiAction::None)
+            }
+            HitTarget::LivePane => {
+                let changed = if down {
+                    self.scroll_down(WHEEL_STEP)
+                } else {
+                    self.scroll_up(WHEEL_STEP)
+                };
+                (changed, TuiAction::None)
+            }
+            HitTarget::NotesPane => {
+                let changed = if down {
+                    self.notes_scroll_down(WHEEL_STEP)
+                } else {
+                    self.notes_scroll_up(WHEEL_STEP)
+                };
+                (changed, TuiAction::None)
+            }
+            HitTarget::SummaryPane => {
+                let changed = if down {
+                    self.summary_scroll_down(WHEEL_STEP)
+                } else {
+                    self.summary_scroll_up(WHEEL_STEP)
+                };
+                (changed, TuiAction::None)
+            }
+            HitTarget::LangPanelRow(_) => {
                 let code = if down { KeyCode::Down } else { KeyCode::Up };
                 self.handle_key(KeyEvent::new(code, KeyModifiers::NONE), now)
             }
-
             _ => (false, TuiAction::None),
         }
     }
@@ -226,7 +246,7 @@ impl TuiState {
                 if self.active_tab != ActiveTab::Live {
                     return (false, TuiAction::None);
                 }
-                let Some(pane) = selectable_pane_for_target(target) else {
+                let Some(pane) = self.selectable_pane_for_target(target, anchor_x, anchor_y) else {
                     return (false, TuiAction::None);
                 };
                 let vp = self.live.selection.pane_cache(pane).viewport;
@@ -290,14 +310,14 @@ impl TuiState {
             scrolled = match pane {
                 SelectablePane::Translation => self.scroll_up(1),
                 SelectablePane::Notes => self.notes_scroll_up(1),
-                SelectablePane::Summary => false,
+                SelectablePane::Summary => self.summary_scroll_up(1),
                 SelectablePane::Say => self.say_scroll_up(1),
             };
         } else if y >= area_bottom {
             scrolled = match pane {
                 SelectablePane::Translation => self.scroll_down(1),
                 SelectablePane::Notes => self.notes_scroll_down(1),
-                SelectablePane::Summary => false,
+                SelectablePane::Summary => self.summary_scroll_down(1),
                 SelectablePane::Say => self.say_scroll_down(1),
             };
         }
@@ -306,7 +326,7 @@ impl TuiState {
             let new_top = match pane {
                 SelectablePane::Translation => self.scroll_top(),
                 SelectablePane::Notes => self.notes_scroll_top(),
-                SelectablePane::Summary => 0,
+                SelectablePane::Summary => self.summary_scroll_top(),
                 SelectablePane::Say => self.say_scroll_top(),
             };
             vp.scroll_top = new_top;
@@ -315,14 +335,37 @@ impl TuiState {
 
         (scrolled, vp.map_point(total_lines, x, y))
     }
-}
 
-const fn selectable_pane_for_target(target: HitTarget) -> Option<SelectablePane> {
-    match target {
-        HitTarget::LivePane => Some(SelectablePane::Translation),
-        HitTarget::NotesPane => Some(SelectablePane::Notes),
-        HitTarget::SayPane | HitTarget::SayEntry(_) => Some(SelectablePane::Say),
-        _ => None,
+    fn point_in_summary_pane(&self, x: u16, y: u16) -> bool {
+        self.live.last_summary_rect.is_some_and(|r| {
+            r.width > 0
+                && r.height > 0
+                && x >= r.x
+                && x < r.x.saturating_add(r.width)
+                && y >= r.y
+                && y < r.y.saturating_add(r.height)
+        })
+    }
+
+    fn selectable_pane_for_target(
+        &self,
+        target: HitTarget,
+        anchor_x: u16,
+        anchor_y: u16,
+    ) -> Option<SelectablePane> {
+        match target {
+            HitTarget::LivePane => Some(SelectablePane::Translation),
+            HitTarget::NotesPane => {
+                if self.point_in_summary_pane(anchor_x, anchor_y) {
+                    Some(SelectablePane::Summary)
+                } else {
+                    Some(SelectablePane::Notes)
+                }
+            }
+            HitTarget::SummaryPane => Some(SelectablePane::Summary),
+            HitTarget::SayPane | HitTarget::SayEntry(_) => Some(SelectablePane::Say),
+            _ => None,
+        }
     }
 }
 
