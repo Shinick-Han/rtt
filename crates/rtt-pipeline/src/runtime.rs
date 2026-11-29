@@ -19,6 +19,7 @@ use crate::engine::{
     PipelineAction, PipelineEngine, PipelineInput, TranslateKind, TranslationSwitch,
     DEFAULT_HISTORY_LOAD_LIMIT,
 };
+use crate::notes::load_annotations_in_range;
 use crate::speaker::SpeakerAttribution;
 
 const LOOP_TICK_SLICE: Duration = Duration::from_millis(50);
@@ -1000,6 +1001,14 @@ fn dispatch_action(
             }));
             false
         }
+        PipelineAction::LoadAnnotations { data_dir, from, to } => {
+            let tx = tx.clone();
+            spawner.spawn_io(Box::new(move || {
+                let annotations = load_annotations_in_range(&data_dir, from, to);
+                let _ = tx.send(PipelineInput::AnnotationsLoaded { annotations });
+            }));
+            false
+        }
         PipelineAction::Shutdown => true,
     }
 }
@@ -1117,6 +1126,7 @@ fn dispatch_notes_action(
         | PipelineAction::SaveLive { .. }
         | PipelineAction::LoadRangeLines { .. }
         | PipelineAction::SaveRangeSummary { .. }
+        | PipelineAction::LoadAnnotations { .. }
         | PipelineAction::Shutdown => {}
     }
 }

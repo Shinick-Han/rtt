@@ -6,20 +6,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rtt_core::{
-    BriefOutput, BriefRequest, CancelToken, CaptionEvent, Clock, ComposeId, ComposeRequest,
-    ComposeState, Config, ContextPair, EntryState, FixedAvailability, FixedLanguages,
-    KeynoteOutput, KeynoteRequest, Lang, LanguageSettings, LanguageView, LlmAvailability, LlmError,
-    LogEntry, NoteId, NoteSink, Phase, ReplyOutput, ReplyRequest, ReplyState, SaveOutcome,
-    SaveRange, SentenceId, SentenceUpdate, SharedNotesSettings, SharedPriceTable, Speaker,
-    SummaryOutput, SummaryRequest, Timestamp, TranslateOutput, TranslateRequest, UiCommand, UiSink,
-    UiUpdate,
+    Annotation, BriefOutput, BriefRequest, CancelToken, CaptionEvent, Clock, ComposeId,
+    ComposeRequest, ComposeState, Config, ContextPair, EntryState, FixedAvailability,
+    FixedLanguages, KeynoteOutput, KeynoteRequest, Lang, LanguageSettings, LanguageView,
+    LlmAvailability, LlmError, LogEntry, NoteId, NoteSink, Phase, ReplyOutput, ReplyRequest,
+    ReplyState, SaveOutcome, SaveRange, SentenceId, SentenceUpdate, SharedNotesSettings,
+    SharedPriceTable, Speaker, SummaryOutput, SummaryRequest, Timestamp, TranslateOutput,
+    TranslateRequest, UiCommand, UiSink, UiUpdate,
 };
 use rtt_session_core::{CaptureSource, MicCaptionsState};
 use rtt_store::{local_date_string, local_day_bounds, DataStore, RangeSummaryFile, UtcOffset};
 
 use crate::notes::{
-    BriefDispatchCtx, BriefResultInput, KeynotesResultInput, NoteCallEffect, NotesDispatchCtx,
-    NotesManager, SummaryResultInput,
+    BriefDispatchCtx, BriefResultInput, EditNoteItemInput, KeynotesResultInput, NoteCallEffect,
+    NotesDispatchCtx, NotesManager, SummaryResultInput,
 };
 use crate::range_summary::{RangeSummaryController, RangeSummaryRequestCtx};
 use crate::speaker::{attribution_window, judge, SpeakerAttribution};
@@ -274,6 +274,11 @@ pub enum PipelineInput {
         /// Outcome of `NoteTaker::summarize`.
         outcome: Result<SummaryOutput, LlmError>,
     },
+    /// Completed off-thread scan of persisted note annotations for a timeline range (`annot-plan` H-1).
+    AnnotationsLoaded {
+        /// Annotations within the requested `[from, to]` range, ordered chronologically.
+        annotations: Vec<Annotation>,
+    },
     /// Periodic timer tick driving retries, stats snapshots, usage persistence, and budget rechecks.
     Tick,
     /// External one-line notice forwarded to the UI (e.g., hotkey failure or worker panic).
@@ -418,6 +423,16 @@ pub enum PipelineAction {
         offset: UtcOffset,
         /// Completed range summary snapshot to persist.
         summary: RangeSummaryFile,
+    },
+    /// Launch an off-thread notes folder scan for timeline annotations in `[from, to]` inclusive
+    /// (`annot-plan` H-1).
+    LoadAnnotations {
+        /// Application data directory containing the `notes` subdirectory.
+        data_dir: PathBuf,
+        /// Inclusive lower UTC timestamp bound.
+        from: Timestamp,
+        /// Inclusive upper UTC timestamp bound.
+        to: Timestamp,
     },
     /// Stop the pipeline loop cleanly (triggered by `UiCommand::Quit`).
     Shutdown,
@@ -1006,6 +1021,9 @@ impl PipelineEngine {
                 );
                 self.apply_note_call_effect(effect, now);
             }
+            PipelineInput::AnnotationsLoaded { annotations } => {
+                self.ui.send(UiUpdate::Annotations(annotations));
+            }
             PipelineInput::Tick => self.on_tick(&mut actions),
             PipelineInput::Notice(msg) => self.ui.send(UiUpdate::Notice(msg)),
         }
@@ -1504,12 +1522,62 @@ impl PipelineEngine {
                 self.on_request_range_summary(from, to, actions);
             }
             UiCommand::SaveRangeSummary => self.on_save_range_summary(actions),
-            UiCommand::AddMemo { .. }
-            | UiCommand::PinKeynote { .. }
-            | UiCommand::RemoveNoteItem { .. }
-            | UiCommand::EditNoteItem { .. }
-            | UiCommand::LoadAnnotations { .. } => {}
+            UiCommand::AddMemo { at, text } => {
+                let now = self.clock.now();
+                self.notes.on_add_memo(at, &text, now, self.ui.as_ref());
+            }
+            UiCommand::PinKeynote { at, text } => {
+                let now = self.clock.now();
+                self.notes.on_pin_keynote(at, &text, now, self.ui.as_ref());
+            }
+            UiCommand::RemoveNoteItem { note, at, text } => {
+                let now = self.clock.now();
+                self.notes
+                    .on_remove_note_item(note, at, text, now, self.ui.as_ref());
+            }
+            UiCommand::EditNoteItem {
+                note,
+                at,
+                old_text,
+                new_text,
+            } => {
+                let now = self.clock.now();
+                self.notes.on_edit_note_item(
+                    EditNoteItemInput {
+                        note_id: note,
+                        at,
+                        old_text,
+                        new_text,
+                    },
+                    now,
+                    self.ui.as_ref(),
+                );
+            }
+            UiCommand::LoadAnnotations { from, to } => {
+                self.on_load_annotations(from, to, actions);
+            }
         }
+    }
+
+    fn on_load_annotations(
+        &mut self,
+        from: Timestamp,
+        to: Timestamp,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        if from > to {
+            self.ui.send(UiUpdate::Annotations(Vec::new()));
+            return;
+        }
+        let Some(ref store) = self.store else {
+            self.ui.send(UiUpdate::Annotations(Vec::new()));
+            return;
+        };
+        actions.push(PipelineAction::LoadAnnotations {
+            data_dir: store.data_dir().to_path_buf(),
+            from,
+            to,
+        });
     }
 
     fn on_load_older_history(

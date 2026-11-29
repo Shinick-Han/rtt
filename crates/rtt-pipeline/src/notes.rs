@@ -2,14 +2,16 @@
 //! (`notes-plan` sections 3.1-3.3, 4.7, 5.2 N-E1..N-E7).
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::Arc;
 
 use rtt_core::config::MIN_NOTES_INTERVAL_S;
 use rtt_core::{
-    BriefOutput, BriefRequest, CancelToken, Keynote, KeynoteOutput, KeynoteRequest, Lang, LlmError,
-    LogEntry, NoteEvent, NoteId, NoteLine, NoteSink, NotesExport, NotesSettings, NotesView,
-    NullNoteSink, ReviewState, SentenceId, SharedNotesSettings, Speaker, SummaryOutput,
-    SummaryRequest, SummaryState, Timestamp, UiSink, UiUpdate, Usage, NOTES_MAX_TRANSCRIPT_CHARS,
+    Annotation, BriefOutput, BriefRequest, CancelToken, Keynote, KeynoteKind, KeynoteOutput,
+    KeynoteRequest, Lang, LlmError, LogEntry, NoteEvent, NoteId, NoteLine, NoteSink, NotesExport,
+    NotesSettings, NotesView, NullNoteSink, ReviewState, SentenceId, SharedNotesSettings, Speaker,
+    SummaryOutput, SummaryRequest, SummaryState, Timestamp, UiSink, UiUpdate, Usage,
+    NOTES_MAX_TRANSCRIPT_CHARS,
 };
 use rtt_notes::{NoteBlock, NoteRecord};
 use rtt_store::{format_rfc3339_millis, DataStore, UtcOffset, HISTORY_ID_BASE};
@@ -41,6 +43,12 @@ pub const KEYNOTE_FAILURE_NOTICE_THRESHOLD: u32 = 3;
 
 /// Maximum character length of `{err}` interpolated into user-facing note errors (4.7).
 pub const MAX_NOTES_ERROR_CHARS: usize = 120;
+
+/// Maximum character length of a personal memo (`annot-plan` A-1).
+pub const MEMO_MAX_CHARS: usize = 500;
+
+/// Maximum character length of a user-pinned key point (`annot-plan` A-2).
+pub const PIN_MAX_CHARS: usize = 300;
 
 const NOTES_LINES_UI_INTERVAL_MS: u64 = 1_000;
 const SUMMARY_DELTA_MIN_INTERVAL_MS: u64 = 100;
@@ -378,11 +386,13 @@ impl ActiveNote {
             return None;
         }
 
-        let start = self.keynotes.len().saturating_sub(KEYNOTE_EXISTING_LIMIT);
-        let existing = self.keynotes[start..]
+        let eligible: Vec<&Keynote> = self
+            .keynotes
             .iter()
-            .map(|k| k.text.clone())
+            .filter(|k| matches!(k.kind, KeynoteKind::Auto | KeynoteKind::Pinned))
             .collect();
+        let start = eligible.len().saturating_sub(KEYNOTE_EXISTING_LIMIT);
+        let existing = eligible[start..].iter().map(|k| k.text.clone()).collect();
 
         Some((
             KeynoteRequest {
@@ -596,6 +606,138 @@ pub(crate) struct BriefResultInput {
     pub(crate) job_id: u64,
     pub(crate) note_id: NoteId,
     pub(crate) outcome: Result<BriefOutput, LlmError>,
+}
+
+/// Payload for [`NotesManager::on_edit_note_item`] (`annot-plan` D-4).
+pub(crate) struct EditNoteItemInput {
+    pub(crate) note_id: NoteId,
+    pub(crate) at: Timestamp,
+    pub(crate) old_text: String,
+    pub(crate) new_text: String,
+}
+
+fn sanitize_memo_text(raw: &str) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' => ' ',
+            other => other,
+        })
+        .collect();
+    let trimmed = single_line.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let capped: String = trimmed.chars().take(MEMO_MAX_CHARS).collect();
+    capped.trim().to_string()
+}
+
+fn sanitize_pin_text(raw: &str) -> String {
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return String::new();
+    }
+    let capped: String = normalized.chars().take(PIN_MAX_CHARS).collect();
+    capped.trim().to_string()
+}
+
+fn remove_item_from_record(record: &mut NoteRecord, at: Timestamp, text: &str) -> bool {
+    for block in &mut record.blocks {
+        if let NoteBlock::Keynotes { items } = block {
+            if let Some(pos) = items.iter().position(|k| k.at == at && k.text == text) {
+                items.remove(pos);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Mutates the first matching `(at, old_text)` item in `record`.
+/// Returns `Some(true)` if edited, `Some(false)` if matched an uneditable `Auto` item,
+/// or `None` if not found.
+fn edit_item_in_record(
+    record: &mut NoteRecord,
+    at: Timestamp,
+    old_text: &str,
+    new_text: &str,
+) -> Option<bool> {
+    for block in &mut record.blocks {
+        if let NoteBlock::Keynotes { items } = block {
+            if let Some(item) = items.iter_mut().find(|k| k.at == at && k.text == old_text) {
+                if item.kind == KeynoteKind::Auto {
+                    return Some(false);
+                }
+                item.text = new_text.to_string();
+                return Some(true);
+            }
+        }
+    }
+    None
+}
+
+/// Scans persisted `<data_dir>/notes/*.json` files and returns all key points and memos
+/// whose timestamp falls within `[from, to]` inclusive, sorted chronologically (`annot-plan` H-1).
+#[must_use]
+pub fn load_annotations_in_range(
+    data_dir: &Path,
+    from: Timestamp,
+    to: Timestamp,
+) -> Vec<Annotation> {
+    if from > to {
+        return Vec::new();
+    }
+    let dir = rtt_notes::notes_dir(data_dir);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+
+    let mut annotations = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_json = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        let is_reviews_index = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(rtt_notes::REVIEWS_FILE_NAME));
+        if !is_json || is_reviews_index || !path.is_file() {
+            continue;
+        }
+        let record = match rtt_notes::load_note_from_path(&path) {
+            Ok(rec) => rec,
+            Err(err) => {
+                log::warn!(
+                    "skipping unreadable note file while loading annotations {}: {err}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        for block in record.blocks {
+            if let NoteBlock::Keynotes { items } = block {
+                for item in items {
+                    if item.at >= from && item.at <= to {
+                        annotations.push(Annotation {
+                            at: item.at,
+                            kind: item.kind,
+                            text: item.text,
+                            note: record.id.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    annotations.sort_by(|a, b| {
+        a.at.cmp(&b.at)
+            .then_with(|| a.note.cmp(&b.note))
+            .then_with(|| a.text.cmp(&b.text))
+    });
+    annotations
 }
 
 fn schedule_or_supersede_brief(
@@ -993,6 +1135,199 @@ impl NotesManager {
             title,
             request,
             cancel,
+        });
+    }
+
+    /// Handles `UiCommand::AddMemo` (`annot-plan` A-1, A-3).
+    pub(crate) fn on_add_memo(
+        &mut self,
+        at: Timestamp,
+        text: &str,
+        now: Timestamp,
+        ui: &dyn UiSink,
+    ) {
+        let sanitized = sanitize_memo_text(text);
+        if sanitized.is_empty() {
+            return;
+        }
+        self.add_user_note_item(at, sanitized, KeynoteKind::Memo, now, ui);
+    }
+
+    /// Handles `UiCommand::PinKeynote` (`annot-plan` A-2, A-3).
+    pub(crate) fn on_pin_keynote(
+        &mut self,
+        at: Timestamp,
+        text: &str,
+        now: Timestamp,
+        ui: &dyn UiSink,
+    ) {
+        let sanitized = sanitize_pin_text(text);
+        if sanitized.is_empty() {
+            return;
+        }
+        self.add_user_note_item(at, sanitized, KeynoteKind::Pinned, now, ui);
+    }
+
+    fn add_user_note_item(
+        &mut self,
+        at: Timestamp,
+        text: String,
+        kind: KeynoteKind,
+        now: Timestamp,
+        ui: &dyn UiSink,
+    ) {
+        // A-3: If a previous note is currently shown, put the item into a new note rather than
+        // resuming the previous note.
+        let prev_id = self.resume_candidate.take().map(|r| r.id);
+        let utc_offset = self.utc_offset;
+        let note = self.current.get_or_insert_with(|| {
+            let created_at = if prev_id
+                .as_ref()
+                .is_some_and(|id| format_note_id_and_title(now, utc_offset).0 == *id)
+            {
+                now.add_ms(1_000)
+            } else {
+                now
+            };
+            ActiveNote::new(created_at, now, utc_offset)
+        });
+
+        let item = Keynote { at, text, kind };
+        note.emit_started_if_needed(self.note_sink.as_ref());
+        note.keynotes.push(item.clone());
+        self.note_sink.send(NoteEvent::Keynotes {
+            id: note.id.clone(),
+            items: vec![item],
+        });
+        self.push_current_view_now(now, ui);
+    }
+
+    /// Handles `UiCommand::RemoveNoteItem` (`annot-plan` D-4, D-6).
+    pub(crate) fn on_remove_note_item(
+        &mut self,
+        note_id: NoteId,
+        at: Timestamp,
+        text: String,
+        now: Timestamp,
+        ui: &dyn UiSink,
+    ) {
+        if self.current.as_ref().is_some_and(|n| n.id == note_id) {
+            let removed = self.current.as_mut().is_some_and(|note| {
+                if let Some(pos) = note
+                    .keynotes
+                    .iter()
+                    .position(|k| k.at == at && k.text == text)
+                {
+                    note.keynotes.remove(pos);
+                    true
+                } else {
+                    false
+                }
+            });
+            if !removed {
+                return;
+            }
+            self.note_sink.send(NoteEvent::ItemRemoved {
+                id: note_id,
+                at,
+                text,
+            });
+            self.push_current_view_now(now, ui);
+            return;
+        }
+
+        if let Some(ref mut prev) = self.resume_candidate {
+            if prev.id == note_id {
+                let _ = remove_item_from_record(prev, at, &text);
+            }
+        }
+        if let Some(ending) = self.ending.iter_mut().find(|n| n.id == note_id) {
+            if let Some(pos) = ending
+                .keynotes
+                .iter()
+                .position(|k| k.at == at && k.text == text)
+            {
+                ending.keynotes.remove(pos);
+            }
+        }
+        self.note_sink.send(NoteEvent::ItemRemoved {
+            id: note_id,
+            at,
+            text,
+        });
+    }
+
+    /// Handles `UiCommand::EditNoteItem` (`annot-plan` D-3, D-4, D-6).
+    pub(crate) fn on_edit_note_item(
+        &mut self,
+        input: EditNoteItemInput,
+        now: Timestamp,
+        ui: &dyn UiSink,
+    ) {
+        let EditNoteItemInput {
+            note_id,
+            at,
+            old_text,
+            new_text,
+        } = input;
+        let sanitized = sanitize_memo_text(&new_text);
+        if sanitized.is_empty() || sanitized == old_text {
+            return;
+        }
+
+        if self.current.as_ref().is_some_and(|n| n.id == note_id) {
+            let edited = self.current.as_mut().is_some_and(|note| {
+                if let Some(item) = note
+                    .keynotes
+                    .iter_mut()
+                    .find(|k| k.at == at && k.text == old_text)
+                {
+                    if item.kind == KeynoteKind::Auto {
+                        return false;
+                    }
+                    item.text = sanitized.clone();
+                    true
+                } else {
+                    false
+                }
+            });
+            if !edited {
+                return;
+            }
+            self.note_sink.send(NoteEvent::ItemEdited {
+                id: note_id,
+                at,
+                old_text,
+                new_text: sanitized,
+            });
+            self.push_current_view_now(now, ui);
+            return;
+        }
+
+        if let Some(ref mut prev) = self.resume_candidate {
+            if prev.id == note_id
+                && edit_item_in_record(prev, at, &old_text, &sanitized) == Some(false)
+            {
+                return;
+            }
+        }
+        if let Some(ending) = self.ending.iter_mut().find(|n| n.id == note_id) {
+            if let Some(item) = ending
+                .keynotes
+                .iter_mut()
+                .find(|k| k.at == at && k.text == old_text)
+            {
+                if item.kind == KeynoteKind::Auto {
+                    return;
+                }
+                item.text = sanitized.clone();
+            }
+        }
+        self.note_sink.send(NoteEvent::ItemEdited {
+            id: note_id,
+            at,
+            old_text,
+            new_text: sanitized,
         });
     }
 
