@@ -11,6 +11,7 @@ use crate::chrome::{build_alert_lines, render_scrollbar, render_span_lines, rend
 use crate::current_renderer::{CurrentSentenceInput, CurrentSentenceRenderer};
 use crate::hit::{HitTarget, ScrollTarget};
 use crate::screens::live::lang_panel::build_lang_panel_lines;
+use crate::screens::live::memo_input::render_memo_input_row;
 use crate::screens::live::reply::build_reply_lines;
 use crate::screens::live::save::{build_save_panel_lines, SavePanelState};
 use crate::selection::{
@@ -37,6 +38,29 @@ pub(crate) fn render_live_content<R: CurrentSentenceRenderer>(
         state.sync_scroll_metrics(0, 0);
         state.live.selection.translation.viewport = PaneViewport::default();
         return;
+    }
+
+    // Fallback single-row inline memo input when the Say pane is hidden on tight windows (A-1).
+    if !state.is_say_pane_visible()
+        && !state.is_lang_panel_open()
+        && !state.is_save_panel_open()
+        && state.live.memo_input.is_some()
+        && remaining_h > 0
+    {
+        let memo_y = text_area.y.saturating_add(remaining_h.saturating_sub(1));
+        let local_offset = state.local_offset();
+        if let Some(ref mut memo) = state.live.memo_input {
+            state.live.memo_cursor_pos = render_memo_input_row(
+                text_area.x,
+                memo_y,
+                usize::from(text_area.width),
+                memo,
+                local_offset,
+                theme,
+                buf,
+            );
+        }
+        remaining_h = remaining_h.saturating_sub(1);
     }
 
     // Alert/info lines at the bottom of the live content area (only when present).

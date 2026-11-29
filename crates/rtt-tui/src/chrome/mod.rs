@@ -62,6 +62,7 @@ pub fn render_tui<R: CurrentSentenceRenderer>(
 ) {
     state.hit_map_mut().clear();
     state.clear_say_cursor_position();
+    state.clear_memo_cursor_position();
     let area = frame.area();
     if area.width >= MIN_FRAMED_WIDTH && area.height >= MIN_FRAMED_HEIGHT {
         render_framed(frame, state, current_renderer);
@@ -207,7 +208,7 @@ fn render_framed<R: CurrentSentenceRenderer>(
 
     if active_tab == ActiveTab::Live && !state.is_settings_open() && !state.is_range_summary_open()
     {
-        if let Some((cx, cy)) = state.say_cursor_position() {
+        if let Some((cx, cy)) = state.active_live_cursor_position() {
             frame.set_cursor_position((cx, cy));
         }
     }

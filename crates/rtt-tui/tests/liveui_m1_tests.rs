@@ -153,7 +153,7 @@ fn ut4_layouts_side_by_side_stacked_six_row_rule_and_frameless() {
     assert!(note_x > 71, "notes must be right of divider: {note_x}");
     assert!(
         st.hit_map().hit(live_x, live_y) == Some(HitTarget::LivePane)
-            && st.hit_map().hit(note_x, note_y) == Some(HitTarget::NotesPane)
+            && st.hit_map().hit(note_x, note_y) == Some(HitTarget::NoteItem(2))
     );
 
     // 2. 80x24 (inner_w = 78 < 100): stacked with horizontal ` Notes ` and ` Say ` dividers.

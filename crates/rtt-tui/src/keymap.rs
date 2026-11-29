@@ -170,6 +170,15 @@ pub(crate) enum Action {
     SayClearLine,
     SayScrollUp,
     SayScrollDown,
+    MemoSubmit,
+    MemoCancel,
+    MemoCursorLeft,
+    MemoCursorRight,
+    MemoCursorHome,
+    MemoCursorEnd,
+    MemoBackspace,
+    MemoDelete,
+    MemoClearLine,
 
     // Sessions / Rename / Explorer / Player actions
     OpenExplorer,       // W2
@@ -250,6 +259,7 @@ pub(crate) enum KeyContext {
     LiveReplyOpen,
     LiveReplyGenerating,
     LiveSay,
+    LiveMemo,
     LangPanel,
     LiveSave,
     /// Centered ad-hoc range summary popup (`Loading` / `Writing` / `Done`, `timeline-plan` S-3).
@@ -291,6 +301,7 @@ impl KeyContext {
                 | Self::LiveReplyOpen
                 | Self::LiveReplyGenerating
                 | Self::LiveSay
+                | Self::LiveMemo
                 | Self::Sessions
                 | Self::Player
         )
@@ -392,6 +403,7 @@ pub(crate) fn bindings(ctx: KeyContext) -> &'static [Binding] {
         | KeyContext::LiveReplyOpen
         | KeyContext::LiveReplyGenerating
         | KeyContext::LiveSay
+        | KeyContext::LiveMemo
         | KeyContext::LangPanel
         | KeyContext::LiveSave => crate::screens::live::keys::bindings(ctx),
         KeyContext::RangeSummary | KeyContext::RangeSummaryFailed => {
@@ -426,6 +438,7 @@ pub(crate) fn hint_candidates(ctx: KeyContext, inner_w: usize) -> HintCandidates
         | KeyContext::LiveReplyOpen
         | KeyContext::LiveReplyGenerating
         | KeyContext::LiveSay
+        | KeyContext::LiveMemo
         | KeyContext::LangPanel
         | KeyContext::LiveSave => crate::screens::live::keys::hint_candidates(ctx, inner_w),
         KeyContext::RangeSummary | KeyContext::RangeSummaryFailed => {

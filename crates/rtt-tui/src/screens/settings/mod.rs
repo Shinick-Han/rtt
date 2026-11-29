@@ -623,13 +623,17 @@ impl TuiState {
         if self.active_tab == ActiveTab::Live
             && self.live.lang_panel.is_none()
             && self.live.save_panel.is_none()
-            && self.is_say_pane_visible()
             && !text.is_empty()
         {
-            let cleared = self.clear_selection();
-            let focused = self.set_live_focus(crate::state::LiveFocus::Say);
-            let pasted = self.live.say.paste(text);
-            return cleared || focused || pasted;
+            if let Some(ref mut memo) = self.live.memo_input {
+                return memo.paste(text);
+            }
+            if self.is_say_pane_visible() {
+                let cleared = self.clear_selection();
+                let focused = self.set_live_focus(crate::state::LiveFocus::Say);
+                let pasted = self.live.say.paste(text);
+                return cleared || focused || pasted;
+            }
         }
         false
     }

@@ -73,6 +73,10 @@ pub use runner::{
     TuiLaunchConfig, TuiOptions, TuiSessionDeps, TuiSessionOverrides, TuiSink,
     SESSION_TICK_INTERVAL,
 };
+pub use screens::live::memo_input::{
+    normalize_pin_text, MAX_MEMO_INPUT_CHARS, MAX_PIN_KEYNOTE_CHARS, NOTE_DELETE_CONFIRM_TEXT,
+    PIN_EMPTY_NOTICE,
+};
 pub use screens::live::save::{format_save_outcome, SaveOption, SavePanelState, SAVE_EMPTY_TEXT};
 pub use screens::live::say::{
     resolve_say_languages, SayEntry, MAX_SAY_ENTRIES, MAX_SAY_INPUT_CHARS, SAY_TRANSLATING_TEXT,
