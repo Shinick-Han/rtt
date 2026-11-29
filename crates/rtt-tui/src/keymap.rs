@@ -6,6 +6,7 @@ use crate::hit::HitTarget;
 use crate::onboarding::{OnboardingBinding, OnboardingKeyAction};
 use crate::screens::live::keys::LiveBinding;
 use crate::screens::player::keys::PlayerBinding;
+use crate::screens::range_summary::RangeSummaryBinding;
 use crate::screens::sessions::keys::SessionsBinding;
 use crate::screens::settings::keys::SettingsBinding;
 use crate::state::{LangPanelRow, LiveFocus};
@@ -91,6 +92,7 @@ impl KeyMatch {
 pub(crate) enum BindingId {
     Global(GlobalBinding),
     Live(LiveBinding),
+    RangeSummary(RangeSummaryBinding),
     Sessions(SessionsBinding),
     Player(PlayerBinding),
     Settings(SettingsBinding),
@@ -139,6 +141,9 @@ pub(crate) enum Action {
     OpenLangPanel,
     OpenSavePanel,
     RangeSummary,
+    RangeSummarySave,
+    RangeSummaryCopy,
+    RangeSummaryClose,
     Reply,
     Copy(usize),
     Close,
@@ -245,6 +250,10 @@ pub(crate) enum KeyContext {
     LiveSay,
     LangPanel,
     LiveSave,
+    /// Centered ad-hoc range summary popup (`Loading` / `Writing` / `Done`, `timeline-plan` S-3).
+    RangeSummary,
+    /// Centered ad-hoc range summary popup in `Failed` state (`Shift+F8 Retry`, `timeline-plan` S-3).
+    RangeSummaryFailed,
     Sessions,
     SessionsRename,
     Explorer,
@@ -383,6 +392,9 @@ pub(crate) fn bindings(ctx: KeyContext) -> &'static [Binding] {
         | KeyContext::LiveSay
         | KeyContext::LangPanel
         | KeyContext::LiveSave => crate::screens::live::keys::bindings(ctx),
+        KeyContext::RangeSummary | KeyContext::RangeSummaryFailed => {
+            crate::screens::range_summary::bindings(ctx)
+        }
         KeyContext::Sessions | KeyContext::SessionsRename | KeyContext::Explorer => {
             crate::screens::sessions::keys::bindings(ctx)
         }
@@ -414,6 +426,9 @@ pub(crate) fn hint_candidates(ctx: KeyContext, inner_w: usize) -> HintCandidates
         | KeyContext::LiveSay
         | KeyContext::LangPanel
         | KeyContext::LiveSave => crate::screens::live::keys::hint_candidates(ctx, inner_w),
+        KeyContext::RangeSummary | KeyContext::RangeSummaryFailed => {
+            crate::screens::range_summary::hint_candidates(ctx, inner_w)
+        }
         KeyContext::Sessions | KeyContext::SessionsRename | KeyContext::Explorer => {
             crate::screens::sessions::keys::hint_candidates(ctx, inner_w)
         }

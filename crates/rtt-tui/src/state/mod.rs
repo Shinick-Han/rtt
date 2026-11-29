@@ -8,8 +8,8 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use rtt_core::{
-    CaptionLocale, Config, Lang, Provider, RangeSummaryView, ReviewState, StatsSnapshot, Timestamp,
-    UiCommand,
+    CaptionLocale, Config, Lang, Provider, RangeSummaryState, RangeSummaryView, ReviewState,
+    StatsSnapshot, Timestamp, UiCommand,
 };
 use rtt_session_core::{
     CaptionLocaleState, LanguageStatus, Level, MicCaptionsState, MicMode, RecordingStatus,
@@ -24,6 +24,7 @@ use crate::key_config::{korean_jamo_for_ascii_letter, RuntimeKeymap};
 use crate::keymap::{self, Action, KeyContext};
 use crate::screens::live::LiveScreen;
 use crate::screens::player::PlayerScreen;
+use crate::screens::range_summary::RangeSummaryUiState;
 use crate::screens::sessions::SessionsScreen;
 use crate::screens::settings::{SettingsSubView, SettingsTabState};
 use crate::theme::Theme;
@@ -375,6 +376,7 @@ pub struct TuiState {
     pub(crate) settings_open: bool,
     pub(crate) settings: SettingsTabState,
     pub(crate) range_summary: Option<RangeSummaryView>,
+    pub(crate) range_summary_ui: RangeSummaryUiState,
 }
 
 impl TuiState {
@@ -441,6 +443,7 @@ impl TuiState {
             settings_open: false,
             settings: SettingsTabState::new(),
             range_summary: None,
+            range_summary_ui: RangeSummaryUiState::default(),
         }
     }
 
@@ -500,6 +503,7 @@ impl TuiState {
             return false;
         }
         self.settings_open = true;
+        self.close_range_summary();
         self.settings.sub_view = SettingsSubView::Overview;
         self.settings.pending_key_remove = None;
         self.settings.alert = None;
@@ -673,6 +677,9 @@ impl TuiState {
                     )
             );
         }
+        if self.range_summary_ui.open {
+            return matches!(target, HitTarget::Scrollbar(ScrollTarget::RangeSummary));
+        }
         if self.sessions.rename_input.is_some() {
             return false;
         }
@@ -698,6 +705,9 @@ impl TuiState {
             return res;
         }
         let Some(input) = self.mouse_tracker.classify(ev, &self.hit_map, now) else {
+            if self.range_summary_ui.open {
+                return self.handle_range_summary_untargeted_mouse(ev);
+            }
             if !ev
                 .modifiers
                 .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -723,6 +733,8 @@ impl TuiState {
         ) {
             return if self.settings_open {
                 self.mouse_settings(input, now)
+            } else if self.range_summary_ui.open {
+                self.mouse_range_summary(input)
             } else {
                 match self.active_tab {
                     ActiveTab::Live => self.mouse_live(input, now),
@@ -739,10 +751,13 @@ impl TuiState {
             return (false, TuiAction::None);
         }
 
+        let preserves_selection = self.live.save_panel.is_some()
+            || self.range_summary_ui.open
+            || self.is_range_summary_click_target(target);
         let cleared_selection = if matches!(
             input,
             MouseInput::Click { .. } | MouseInput::DoubleClick { .. }
-        ) && self.live.save_panel.is_none()
+        ) && !preserves_selection
         {
             self.clear_selection()
         } else {
@@ -811,10 +826,21 @@ impl TuiState {
             HitTarget::Scrollbar(ScrollTarget::SettingsPopup | ScrollTarget::SettingsList) => {
                 self.mouse_settings(input, now)
             }
-            HitTarget::Scrollbar(ScrollTarget::RangeSummary) => (false, TuiAction::None),
+            HitTarget::Scrollbar(ScrollTarget::RangeSummary) => self.mouse_range_summary(input),
             HitTarget::Timeline => self.mouse_live(input, now),
         };
         (changed || cleared_selection, action)
+    }
+
+    fn is_range_summary_click_target(&self, target: HitTarget) -> bool {
+        let key = match target {
+            HitTarget::Key(code) => KeyEvent::new(code, KeyModifiers::NONE),
+            HitTarget::KeyWith(code, mods) => KeyEvent::new(code, mods),
+            _ => return false,
+        };
+        self.keymap
+            .lookup(self.background_key_context(), &key)
+            .is_some_and(|b| b.action == Action::RangeSummary)
     }
 
     /// Returns the current work mode label for the status bar.
@@ -1235,7 +1261,10 @@ impl TuiState {
         if self.settings.expire_timers(now) {
             changed = true;
         }
-        if self.live.reply_generating || self.settings.is_busy() {
+        if self.live.reply_generating
+            || self.settings.is_busy()
+            || self.range_summary_needs_spinner()
+        {
             if let Some(deadline) = self.next_spinner_tick {
                 if now >= deadline {
                     self.throbber_state.calc_next();
@@ -1268,6 +1297,16 @@ impl TuiState {
                 SettingsSubView::ReviewMenu(_) => KeyContext::SettingsReviewMenu,
                 SettingsSubView::LoadingReviewDatabases { .. }
                 | SettingsSubView::ReviewDbPicker(_) => KeyContext::SettingsReviewDbPicker,
+            };
+        }
+        if self.range_summary_ui.open {
+            return if matches!(
+                self.range_summary.as_ref().map(|v| &v.state),
+                Some(RangeSummaryState::Failed(_))
+            ) {
+                KeyContext::RangeSummaryFailed
+            } else {
+                KeyContext::RangeSummary
             };
         }
         self.background_key_context()
@@ -1475,6 +1514,9 @@ impl TuiState {
                 }
                 return self.handle_settings_key(key, now);
             }
+            KeyContext::RangeSummary | KeyContext::RangeSummaryFailed => {
+                return self.handle_range_summary_key(primary, key, now);
+            }
             KeyContext::Global
             | KeyContext::LiveIdle
             | KeyContext::LiveRecordOnly
@@ -1551,7 +1593,10 @@ impl TuiState {
         //   SessionsRename; plus first-run Onboarding in OnboardingState) keep Ctrl+C -> Quit.
         // - All main tabs and non-text overlays/pickers treat Ctrl+C as copy-only.
         if ctrl_only && is_ascii_or_jamo_key(key.code, 'c') {
-            if self.live.selection.selection.is_some() {
+            if self.live.selection.selection.is_some()
+                && !self.settings_open
+                && !self.range_summary_ui.open
+            {
                 return Some(self.copy_active_selection(now));
             }
             if matches!(
@@ -1581,9 +1626,12 @@ impl TuiState {
         }
 
         // Esc clears an active pane selection without triggering any other Esc behavior
-        // (`keep-plan` 3.5), except when the LiveSave modal is open (Esc closes Save panel).
+        // (`keep-plan` 3.5), except when a modal popup (LiveSave, RangeSummary) is open.
         if key.code == KeyCode::Esc
-            && primary != KeyContext::LiveSave
+            && !matches!(
+                primary,
+                KeyContext::LiveSave | KeyContext::RangeSummary | KeyContext::RangeSummaryFailed
+            )
             && self.live.selection.selection.is_some()
         {
             self.clear_selection();

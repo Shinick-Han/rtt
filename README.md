@@ -144,6 +144,18 @@ Press `Ctrl+C` to copy the selected text (rejoining wrapped continuation lines c
 
 Press `Ctrl+V` (or use terminal paste) in the `Live` tab to paste clipboard text into the `Say` input line and focus it (newlines are collapsed to spaces, up to 500 characters). Hold `Shift` while dragging to use your terminal's native text selection.
 
+## Timeline and range summary
+
+At the bottom of the `Live` tab (below `Say`, hidden on tiny windows), a single-row timeline bar spans from the earliest loaded caption timestamp to `now` (compressing gaps longer than 10 minutes into a `┊` marker and highlighting the currently visible viewport with `━`). Click a position on the bar to jump the translation pane to that time (click `now` to return to live follow), roll the mouse wheel over the bar to scroll translations, or drag across the bar to pick a time range (`Esc` or clicking the bar clears the picked range).
+
+Press `Shift+F8` (rebindable via `range_summary`, or click `Shift+F8 Summarize` in the bottom hint bar when text is selected in the translation pane) to summarize a specific range in a centered popup without affecting your current live note or exports:
+
+1. Summarizes the current translation selection when lines are selected.
+2. Otherwise summarizes the range dragged on the timeline bar.
+3. Otherwise reopens the last range summary popup (closing with `Esc`, `Shift+F8`, or clicking outside keeps the result and continues streaming in the background).
+
+Inside the range summary popup, scroll with `↑` / `↓` / `PgUp` / `PgDn` / `Home` / `End`, mouse wheel, or by dragging the scrollbar; press `c` to copy the summary text, `Ctrl+S` once finished to save it to `Documents\RTT\Saved\Summary YYYY-MM-DD HHMM-HHMM.md`, or `Shift+F8` to retry if generation fails.
+
 ## Key bindings
 
 | Key | Action |
@@ -160,6 +172,7 @@ Press `Ctrl+V` (or use terminal paste) in the `Live` tab to paste clipboard text
 | `F2` | Start or stop recording |
 | `F3` | Switch mode (`Translate` / `Transcribe` / `Record only`) |
 | `F8` | Summarize the current note in the `Live` notes pane |
+| `Shift+F8` | Summarize the selected translation lines or timeline range in a popup, or reopen/close the range summary popup (rebindable via `range_summary`) |
 | `F9` | Switch mic mode (`Mic off` / `Mic record` / `Mic transcribe`) |
 | `F10` | Open the language panel (`Caption language` and `Translate to`) |
 | `n` | Show or hide the `Live` notes pane |
@@ -171,7 +184,7 @@ Press `Ctrl+V` (or use terminal paste) in the `Live` tab to paste clipboard text
 
 ## Keys
 
-You can rebind 12 live and global actions in `%LOCALAPPDATA%\RTT\tui.json` under `"keys"`:
+You can rebind 13 live and global actions in `%LOCALAPPDATA%\RTT\tui.json` under `"keys"`:
 
 | Action | Description | Default |
 |---|---|---|
@@ -187,6 +200,7 @@ You can rebind 12 live and global actions in `%LOCALAPPDATA%\RTT\tui.json` under
 | `say` | Focus the `Live` Say pane | `i` |
 | `save` | Open the `Live` save panel | `Ctrl+S` |
 | `settings` | Open or close the `Settings` popup | `F1` |
+| `range_summary` | Summarize the selected range or reopen the range summary popup | `Shift+F8` |
 
 Supported key names (case-insensitive): `F1`–`F12`, `Shift+F1`–`Shift+F12`, `Ctrl+<letter>`, and a single ASCII letter or digit (`m`, `7`). Rebinding to a letter automatically adds the matching Korean 2-beolsik IME key on the same physical key, and the previous default key (along with its IME alias) is unbound. Entries with an unknown action name, an unsupported key, or a key that collides with another binding in any active context (including two custom entries that collide with each other) are ignored and reported as a startup notice.
 

@@ -25,6 +25,7 @@ use crate::screens::live::render::render_live_content;
 use crate::screens::live::say::{render_say_content, say_border_label};
 use crate::screens::live::timeline_bar::render_timeline_bar;
 use crate::screens::player::render::render_player_content;
+use crate::screens::range_summary::render_range_summary_popup;
 use crate::screens::sessions::render::render_sessions_content;
 use crate::screens::settings::render::render_settings_popup;
 use crate::state::{ActiveTab, AlertLine, LiveFocus, TuiState};
@@ -70,6 +71,9 @@ pub fn render_tui<R: CurrentSentenceRenderer>(
     if state.is_settings_open() {
         let buf = frame.buffer_mut();
         render_settings_popup(area, state, buf);
+    } else if state.is_range_summary_open() {
+        let buf = frame.buffer_mut();
+        render_range_summary_popup(area, state, buf);
     }
     if !state.mouse_enabled() {
         state.hit_map_mut().clear();
@@ -115,11 +119,14 @@ fn render_framed<R: CurrentSentenceRenderer>(
     let mode = state.display_mode();
     let active_ctx = state.background_key_context();
     let lang_panel_open = state.is_lang_panel_open() || state.is_save_panel_open();
+    let has_translation_selection =
+        active_tab == ActiveTab::Live && state.selection_time_range().is_some();
     let (throbber_state, hit_map, keymap) = state.render_parts_mut();
     let hint_state = BorderHintState {
         context: active_ctx,
         active_tab,
         lang_panel_open,
+        has_translation_selection,
         keymap,
     };
     let mut render_ctx = RenderCtx {
@@ -198,7 +205,8 @@ fn render_framed<R: CurrentSentenceRenderer>(
         }
     }
 
-    if active_tab == ActiveTab::Live && !state.is_settings_open() {
+    if active_tab == ActiveTab::Live && !state.is_settings_open() && !state.is_range_summary_open()
+    {
         if let Some((cx, cy)) = state.say_cursor_position() {
             frame.set_cursor_position((cx, cy));
         }

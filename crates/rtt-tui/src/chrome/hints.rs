@@ -9,7 +9,8 @@ use crate::chrome::ctx::RenderCtx;
 use crate::chrome::StyledSpanLine;
 use crate::hit::{HitMap, HitTarget};
 use crate::key_config::{RuntimeKeymap, DEFAULT_KEYMAP};
-use crate::keymap::{self, HintItem, KeyContext};
+use crate::keymap::{self, BindingId, HintItem, KeyContext};
+use crate::screens::live::keys::LiveBinding;
 use crate::state::ActiveTab;
 use crate::theme::Theme;
 use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width};
@@ -19,6 +20,7 @@ pub(crate) struct BorderHintState<'a> {
     pub(crate) context: KeyContext,
     pub(crate) active_tab: ActiveTab,
     pub(crate) lang_panel_open: bool,
+    pub(crate) has_translation_selection: bool,
     pub(crate) keymap: &'a RuntimeKeymap,
 }
 
@@ -31,6 +33,7 @@ impl BorderHintState<'static> {
             context,
             active_tab,
             lang_panel_open: false,
+            has_translation_selection: false,
             keymap: &DEFAULT_KEYMAP,
         }
     }
@@ -301,11 +304,56 @@ pub(crate) fn render_bottom_border_hints(
         return;
     }
 
+    if hint_state.has_translation_selection && hint_state.active_tab == ActiveTab::Live {
+        if let Some(segments) = select_selection_range_summary_hints(
+            hint_state.keymap,
+            hint_state.context,
+            inner_w,
+            max_hint_w,
+        ) {
+            render_border_hint_segments(area, y, trailing_rule, &segments, ctx, buf);
+            return;
+        }
+    }
+
     if let Some(segments) =
         select_hint_candidate_with(hint_state.keymap, hint_state.context, inner_w, max_hint_w)
     {
         render_border_hint_segments(area, y, trailing_rule, &segments, ctx, buf);
     }
+}
+
+/// Prepends `Shift+F8 Summarize` (`range_summary`, clickable) to the Live bottom hint bar while
+/// lines are selected in the translation pane (`timeline-plan` S-2).
+fn select_selection_range_summary_hints(
+    keymap: &RuntimeKeymap,
+    ctx: KeyContext,
+    inner_w: usize,
+    max_width: usize,
+) -> Option<Vec<HintSegment>> {
+    const SUMMARIZE: HintItem = HintItem::Full(BindingId::Live(LiveBinding::RangeSummary));
+    let prefix = expand_hint_items_with(keymap, ctx, &[SUMMARIZE]);
+    if prefix.is_empty() {
+        return None;
+    }
+    let sep = expand_hint_items_with(keymap, ctx, &[HintItem::Sep]);
+    let prefix_w = border_hint_segments_width(&prefix);
+    let sep_w = border_hint_segments_width(&sep);
+    let candidates = keymap::hint_candidates(ctx, inner_w);
+    for items in candidates {
+        let rest = expand_hint_items_with(keymap, ctx, items);
+        let total_w = prefix_w
+            .saturating_add(sep_w)
+            .saturating_add(border_hint_segments_width(&rest));
+        if total_w <= max_width {
+            let mut combined = Vec::with_capacity(prefix.len() + sep.len() + rest.len());
+            combined.extend_from_slice(&prefix);
+            combined.extend_from_slice(&sep);
+            combined.extend_from_slice(&rest);
+            return Some(combined);
+        }
+    }
+    (prefix_w <= max_width).then_some(prefix)
 }
 
 /// R3b footer used only in frameless narrow mode (`width < 40` or `height < 10`).

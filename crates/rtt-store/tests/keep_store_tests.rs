@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rtt_core::{EntryState, LogEntry, SaveOutcome, SentenceId, Speaker, Timestamp};
 use rtt_store::{
     default_saved_dir, live_save_file_stem, load_history_in_range, load_older_history,
-    local_day_bounds, render_live_markdown, save_live_entries, DataStore, UtcOffset,
+    local_day_bounds, range_summary_file_stem, render_live_markdown, render_range_summary_markdown,
+    save_live_entries, save_range_summary_markdown, DataStore, RangeSummaryFile, UtcOffset,
     HISTORY_ID_BASE, HISTORY_OLDER_ID_BASE,
 };
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
@@ -438,4 +439,77 @@ fn default_saved_dir_and_local_day_bounds() {
     let (start, end) = local_day_bounds(now, kst());
     assert_eq!(start, ts_kst(2026, 11, 29, 0, 0, 0, 0));
     assert_eq!(end, ts_kst(2026, 11, 29, 23, 59, 59, 999));
+}
+
+#[test]
+fn range_summary_markdown_filename_contents_collision_and_multiday() {
+    let from = ts_kst(2026, 11, 29, 14, 2, 10, 0);
+    let to = ts_kst(2026, 11, 29, 14, 35, 45, 0);
+    let created = ts_kst(2026, 11, 29, 14, 36, 0, 0);
+
+    assert_eq!(
+        range_summary_file_stem(from, to, kst()),
+        "Summary 2026-11-29 1402-1435"
+    );
+    // Swapped endpoints normalize cleanly.
+    assert_eq!(
+        range_summary_file_stem(to, from, kst()),
+        "Summary 2026-11-29 1402-1435"
+    );
+
+    let day1 = ts_kst(2026, 11, 28, 23, 40, 0, 0);
+    let day2 = ts_kst(2026, 11, 29, 0, 15, 0, 0);
+    assert_eq!(
+        range_summary_file_stem(day1, day2, kst()),
+        "Summary 2026-11-28 2340-2026-11-29 0015"
+    );
+
+    let summary = RangeSummaryFile {
+        from,
+        to,
+        title: "Range 14:02\u{2013}14:35".to_string(),
+        created_at: created,
+        model: "gpt-5-mini".to_string(),
+        markdown: "## Decisions\n- Ship timeline phase 1.".to_string(),
+    };
+    let rendered = render_range_summary_markdown(&summary, kst());
+    assert_eq!(
+        rendered,
+        "# Range 14:02\u{2013}14:35\n\
+         \n\
+         - Range: 2026-11-29 14:02\u{2013}14:35\n\
+         - Created: 2026-11-29 14:36\n\
+         - Model: gpt-5-mini\n\
+         \n\
+         ## Decisions\n\
+         - Ship timeline phase 1.\n"
+    );
+
+    let root = TempDir::new("range_summary_save");
+    let saved_dir = root.path().join("Saved");
+
+    let first = save_range_summary_markdown(&saved_dir, &summary, kst());
+    let first_path = match first {
+        SaveOutcome::Saved { path, lines } => {
+            assert_eq!(lines, rendered.lines().count());
+            PathBuf::from(path)
+        }
+        other => panic!("expected Saved, got {other:?}"),
+    };
+    assert_eq!(
+        first_path.file_name().and_then(|n| n.to_str()),
+        Some("Summary 2026-11-29 1402-1435.md")
+    );
+    assert_eq!(fs::read_to_string(&first_path).unwrap(), rendered);
+
+    // Second save for the same range avoids overwriting via " (2).md".
+    let second = save_range_summary_markdown(&saved_dir, &summary, kst());
+    let second_path = match second {
+        SaveOutcome::Saved { path, .. } => PathBuf::from(path),
+        other => panic!("expected Saved, got {other:?}"),
+    };
+    assert_eq!(
+        second_path.file_name().and_then(|n| n.to_str()),
+        Some("Summary 2026-11-29 1402-1435 (2).md")
+    );
 }

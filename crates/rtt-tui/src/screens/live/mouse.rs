@@ -607,7 +607,10 @@ impl TuiState {
         }
 
         if let Some(mut drag) = self.live.timeline_drag {
-            if self.active_tab != ActiveTab::Live || self.is_settings_open() {
+            if self.active_tab != ActiveTab::Live
+                || self.is_settings_open()
+                || self.range_summary_ui.open
+            {
                 self.live.timeline_drag = None;
                 return None;
             }
