@@ -419,28 +419,10 @@ impl ReviewQueue {
         }
     }
 
-    /// Returns the injected [`CliRunner`].
-    #[must_use]
-    pub fn runner(&self) -> &dyn CliRunner {
-        self.runner.as_ref()
-    }
-
     /// Returns the underlying [`ReviewStore`].
     #[must_use]
     pub fn store(&self) -> &ReviewStore {
         &self.store
-    }
-
-    /// Returns the shared hot-swappable [`SharedNotesSettings`].
-    #[must_use]
-    pub fn settings(&self) -> &SharedNotesSettings {
-        &self.settings
-    }
-
-    /// Returns the optional `PATH` override used for CLI discovery in tests.
-    #[must_use]
-    pub fn path_override(&self) -> Option<&OsStr> {
-        self.path_override.as_deref()
     }
 
     fn effective_path_var(&self) -> OsString {

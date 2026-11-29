@@ -28,12 +28,6 @@ pub struct GuardedThread {
 }
 
 impl GuardedThread {
-    /// Returns the worker thread name.
-    #[must_use]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
     /// Waits for the worker thread to exit without propagating panics.
     #[must_use]
     pub fn join(self) -> ThreadExit {

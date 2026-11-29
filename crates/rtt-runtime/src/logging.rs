@@ -70,12 +70,6 @@ impl RotatingFileWriter {
         Ok(())
     }
 
-    /// Returns the primary log file path.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     /// Returns the rotated backup file path (`<path>.1`).
     #[must_use]
     pub fn backup_path(&self) -> &Path {

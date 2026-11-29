@@ -405,12 +405,6 @@ impl SessionController {
         self.active_session.as_ref()
     }
 
-    /// Returns the startup recovery notice, if any corrupt files were skipped during initialization.
-    #[must_use]
-    pub fn startup_notice(&self) -> Option<&str> {
-        self.startup_notice.as_deref()
-    }
-
     fn sync_gate(&self) {
         let following = self
             .player_state

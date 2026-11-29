@@ -312,12 +312,6 @@ impl SettingsController {
         self
     }
 
-    /// Returns a reference to the shared live [`SharedPriceTable`].
-    #[must_use]
-    pub fn shared_prices(&self) -> &SharedPriceTable {
-        &self.shared_prices
-    }
-
     /// Attaches the shared live [`SharedNotesSettings`] updated by `SetNotesEnabled` and `SetExport`
     /// (`notes-plan` 4.6).
     #[must_use]
@@ -334,18 +328,6 @@ impl SettingsController {
         self
     }
 
-    /// Returns a reference to the shared live [`SharedNotesSettings`].
-    #[must_use]
-    pub fn notes_settings(&self) -> &SharedNotesSettings {
-        &self.notes_settings
-    }
-
-    /// Returns a reference to the attached [`DestinationLister`].
-    #[must_use]
-    pub fn destination_lister(&self) -> &Arc<dyn DestinationLister> {
-        &self.destination_lister
-    }
-
     /// Attaches the [`ReviewDbLister`] (typically [`rtt_notes::NotesService`]) used by
     /// `ListReviewDatabases` (`review-plan` 4.3).
     #[must_use]
@@ -354,24 +336,12 @@ impl SettingsController {
         self
     }
 
-    /// Returns a reference to the attached [`ReviewDbLister`].
-    #[must_use]
-    pub fn review_db_lister(&self) -> &Arc<dyn ReviewDbLister> {
-        &self.review_db_lister
-    }
-
     /// Attaches the [`ReviewTrigger`] (typically [`rtt_notes::NotesService`]) used by
     /// `CheckReviews` (`review-plan` 4.3).
     #[must_use]
     pub fn with_review_trigger(mut self, trigger: Arc<dyn ReviewTrigger>) -> Self {
         self.review_trigger = trigger;
         self
-    }
-
-    /// Returns a reference to the attached [`ReviewTrigger`].
-    #[must_use]
-    pub fn review_trigger(&self) -> &Arc<dyn ReviewTrigger> {
-        &self.review_trigger
     }
 
     /// Starts a one-time non-blocking background fetch of the public OpenRouter price catalog
@@ -409,30 +379,6 @@ impl SettingsController {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-    }
-
-    /// Returns the data directory containing `config.json`.
-    #[must_use]
-    pub fn data_dir(&self) -> &Path {
-        &self.data_dir
-    }
-
-    /// Returns the shared [`KeyStore`].
-    #[must_use]
-    pub fn key_store(&self) -> &Arc<dyn KeyStore> {
-        &self.key_store
-    }
-
-    /// Returns the fallback environment [`KeySource`].
-    #[must_use]
-    pub fn key_source(&self) -> &KeySource {
-        &self.key_source
-    }
-
-    /// Returns the shared [`LlmSwitch`].
-    #[must_use]
-    pub fn llm_switch(&self) -> &Arc<LlmSwitch> {
-        &self.llm_switch
     }
 
     fn current_generation(&self) -> u64 {

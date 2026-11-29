@@ -147,18 +147,6 @@ impl AudioRingConsumer {
         }
         dropped
     }
-
-    /// Returns cumulative frames dropped across the recording.
-    #[must_use]
-    pub fn total_dropped_frames(&self) -> u64 {
-        self.overflow.total_dropped_frames.load(Ordering::Relaxed)
-    }
-
-    /// Returns whether the producer half has been dropped.
-    #[must_use]
-    pub fn is_abandoned(&self) -> bool {
-        self.consumer.is_abandoned()
-    }
 }
 
 #[cfg(test)]

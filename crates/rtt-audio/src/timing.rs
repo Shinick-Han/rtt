@@ -123,12 +123,6 @@ impl SilencePadder {
         self.written_frames = self.written_frames.saturating_add(frames);
     }
 
-    /// Total PCM frames written so far.
-    #[must_use]
-    pub const fn written_frames(&self) -> u64 {
-        self.written_frames
-    }
-
     /// Recorded audio duration in milliseconds.
     #[must_use]
     pub const fn elapsed_ms(&self) -> u64 {

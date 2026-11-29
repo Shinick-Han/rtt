@@ -13,7 +13,7 @@ use rtt_session_core::{
 };
 
 use crate::controller::{ControllerError, LiveCaptionsController};
-pub use crate::locale_reg::{current_caption_locale, installed_caption_locales};
+pub use crate::locale_reg::installed_caption_locales;
 use crate::locale_reg::{current_caption_locale_with, CaptionRegistry, Win32CaptionRegistry};
 use crate::segmenter::{Segmenter, CLOSE_SETTLE_MS};
 use crate::uia::{sleep_with_stop, UiaCaptionReader, UiaError};

@@ -401,13 +401,6 @@ pub fn installed_caption_locales_with(reg: &dyn CaptionRegistry) -> Vec<CaptionL
         .collect()
 }
 
-/// Reads the Live Captions recognition locale from `HKCU\Software\Microsoft\LiveCaptions\UI\CaptionLanguage`
-/// (C-L1).
-#[must_use]
-pub fn current_caption_locale() -> Option<CaptionLocale> {
-    current_caption_locale_with(&Win32CaptionRegistry)
-}
-
 /// Lists installed Live Captions speech packs on this machine in [`CaptionLocale::ALL`] order
 /// (C-L2).
 #[must_use]

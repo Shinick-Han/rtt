@@ -172,13 +172,6 @@ pub fn default_sessions_dir(user_profile: Option<&Path>, data_dir: &Path) -> Pat
     data_dir.join("sessions")
 }
 
-/// Computes the default sessions directory using the current process's `USERPROFILE` environment variable.
-#[must_use]
-pub fn resolve_default_sessions_dir(data_dir: &Path) -> PathBuf {
-    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
-    default_sessions_dir(profile.as_deref(), data_dir)
-}
-
 /// Loads `<data_dir>/tui.json` with resilient per-field fallback (S-9, MS-12).
 ///
 /// Missing files silently return [`TuiConfig::default`] with no notices.

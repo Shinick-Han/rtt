@@ -75,11 +75,6 @@ impl FakeRecorder {
         }
     }
 
-    /// Configures whether `start` creates a stub file at `out_path` (default `true`).
-    pub fn set_create_stub_files(&self, enabled: bool) {
-        self.lock().create_stub_files = enabled;
-    }
-
     /// Marks `codec` as unsupported so `start` returns `AudioErrorKind::Unsupported`.
     pub fn set_unsupported_codec(&self, codec: AudioCodec) {
         let mut g = self.lock();
@@ -93,30 +88,14 @@ impl FakeRecorder {
         self.lock().elapsed_ms = ms;
     }
 
-    /// Advances the reported elapsed recording duration by `delta_ms`.
-    pub fn advance_elapsed_ms(&self, delta_ms: u64) {
-        let mut g = self.lock();
-        g.elapsed_ms = g.elapsed_ms.saturating_add(delta_ms);
-    }
-
     /// Sets the reported live audio input level.
     pub fn set_level(&self, level: Level) {
         self.lock().level = level;
     }
 
-    /// Sets the sample rate reported in [`PartInfo`].
-    pub fn set_sample_rate(&self, hz: u32) {
-        self.lock().sample_rate = hz;
-    }
-
     /// Forces the next `start` call to return `err`.
     pub fn fail_next_start(&self, err: AudioError) {
         self.lock().next_start_error = Some(err);
-    }
-
-    /// Forces the next `stop` call to return `err`.
-    pub fn fail_next_stop(&self, err: AudioError) {
-        self.lock().next_stop_error = Some(err);
     }
 
     /// Simulates an asynchronous capture failure (e.g. device unplugged).
@@ -314,11 +293,6 @@ impl FakePlayer {
         }
     }
 
-    /// Sets the fallback duration returned by `load` when no per-file override or header exists.
-    pub fn set_default_duration_ms(&self, duration_ms: Option<u64>) {
-        self.lock().default_duration_ms = duration_ms;
-    }
-
     /// Overrides the duration reported when `path` is loaded.
     pub fn set_file_duration(&self, path: impl Into<PathBuf>, duration_ms: Option<u64>) {
         self.lock().file_durations.insert(path.into(), duration_ms);
@@ -337,21 +311,6 @@ impl FakePlayer {
         }
         g.position_ms = ms;
         g.finished = false;
-    }
-
-    /// Advances playback position by `delta_ms` while marking finished if the end is reached.
-    pub fn advance_position_ms(&self, delta_ms: u64) {
-        let mut g = self.lock();
-        let next = g.position_ms.saturating_add(delta_ms);
-        if let Some(dur) = g.duration_ms {
-            if next >= dur {
-                g.position_ms = dur;
-                g.playing = false;
-                g.finished = true;
-                return;
-            }
-        }
-        g.position_ms = next;
     }
 
     /// Immediately marks the currently loaded track as finished at its end position.
@@ -384,12 +343,6 @@ impl FakePlayer {
         let mut g = self.lock();
         g.playing = false;
         g.pending_failure = Some(err);
-    }
-
-    /// Returns all paths passed to successful `load` (or primary track of `load_tracks`) calls.
-    #[must_use]
-    pub fn loaded_paths(&self) -> Vec<PathBuf> {
-        self.lock().loaded_paths.clone()
     }
 
     /// Returns all track slices passed to successful `load_tracks` calls.
@@ -618,24 +571,6 @@ impl FakeEngineGate {
     #[must_use]
     pub fn requested_caption_locales(&self) -> Vec<CaptionLocale> {
         self.requested_locales
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Returns recorded `(captions, translation)` pairs after each setter call.
-    #[must_use]
-    pub fn history(&self) -> Vec<(bool, bool)> {
-        self.history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Returns recorded `mic_captions` values written via [`EngineGate::set_mic_captions`].
-    #[must_use]
-    pub fn mic_captions_history(&self) -> Vec<bool> {
-        self.mic_history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
