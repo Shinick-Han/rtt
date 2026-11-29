@@ -169,6 +169,16 @@ struct ModelDraft {
     raw_provider_prices: BTreeMap<String, Price>,
 }
 
+struct ApplyPlan {
+    target_provider: Provider,
+    target_base_url: String,
+    next_translate_model: String,
+    next_translate_extra: BTreeMap<String, Value>,
+    next_reply_model: String,
+    next_reply_extra: BTreeMap<String, Value>,
+    next_notes: Option<(String, BTreeMap<String, Value>)>,
+}
+
 struct EmptyDestinationLister;
 
 impl DestinationLister for EmptyDestinationLister {
@@ -563,6 +573,50 @@ impl SettingsController {
     }
 
     fn handle_apply(&mut self) {
+        let plan = match self.validate_and_build_apply_plan() {
+            Ok(plan) => plan,
+            Err(reason) => {
+                self.pending_updates.push(SettingsUpdate::Failed {
+                    task: SettingsTask::Applying,
+                    reason,
+                });
+                return;
+            }
+        };
+
+        // Step 1 (SC-3): Snapshot current config.json bytes for exact rollback on failure.
+        let previous_bytes = match self.snapshot_config_bytes() {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                self.pending_updates.push(SettingsUpdate::Failed {
+                    task: SettingsTask::Applying,
+                    reason,
+                });
+                return;
+            }
+        };
+
+        // Step 2 & Step 3 (F-2, N-S1, SC-3): Build updates, write config.json, then save key
+        // with config.json rollback on KeyStore failure.
+        let (owned_updates, updated_prices) =
+            self.build_apply_config_updates(&plan, previous_bytes.as_deref());
+        let (next_key, next_hint) =
+            match self.persist_apply_changes(&owned_updates, previous_bytes.as_deref()) {
+                Ok(res) => res,
+                Err(reason) => {
+                    self.pending_updates.push(SettingsUpdate::Failed {
+                        task: SettingsTask::Applying,
+                        reason,
+                    });
+                    return;
+                }
+            };
+
+        // Step 4 (SC-3, N-S1): Update in-memory config, swap live LlmSwitch client, emit Applied.
+        self.commit_applied_settings(plan, updated_prices, next_key, next_hint);
+    }
+
+    fn validate_and_build_apply_plan(&self) -> Result<ApplyPlan, String> {
         // SC-3: Every chosen model must have passed its probe, and at least one probe must exist.
         let translate_pending_unprobed =
             match (&self.models.chosen_translate, &self.models.probed_translate) {
@@ -588,11 +642,7 @@ impl SettingsController {
                 && self.models.probed_reply.is_none()
                 && self.models.probed_notes.is_none())
         {
-            self.pending_updates.push(SettingsUpdate::Failed {
-                task: SettingsTask::Applying,
-                reason: "Pass the model test first.".to_string(),
-            });
-            return;
+            return Err("Pass the model test first.".to_string());
         }
 
         let target_provider = self
@@ -620,35 +670,46 @@ impl SettingsController {
         };
         let next_notes = self.models.probed_notes.clone();
 
-        // Step 1 (SC-3): Snapshot current config.json bytes for exact rollback on failure.
-        let config_path = self.data_dir.join("config.json");
-        let previous_bytes = match fs::read(&config_path) {
-            Ok(bytes) => Some(bytes),
-            Err(err) if err.kind() == ErrorKind::NotFound => None,
-            Err(err) => {
-                self.pending_updates.push(SettingsUpdate::Failed {
-                    task: SettingsTask::Applying,
-                    reason: format!("Could not read config file: {err}"),
-                });
-                return;
-            }
-        };
+        Ok(ApplyPlan {
+            target_provider,
+            target_base_url,
+            next_translate_model,
+            next_translate_extra,
+            next_reply_model,
+            next_reply_extra,
+            next_notes,
+        })
+    }
 
+    fn snapshot_config_bytes(&self) -> Result<Option<Vec<u8>>, String> {
+        let config_path = self.data_dir.join("config.json");
+        match fs::read(&config_path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(format!("Could not read config file: {err}")),
+        }
+    }
+
+    fn build_apply_config_updates(
+        &self,
+        plan: &ApplyPlan,
+        previous_bytes: Option<&[u8]>,
+    ) -> (Vec<(String, Value)>, PriceTable) {
         // Step 2 (F-2, N-S1): Write provider, translate_model/extra, reply_model/extra,
         // notes_model(/extra), api_base (Custom), prices.<model>. NEVER write any key value!
         let mut owned_updates: Vec<(String, Value)> = vec![
             (
                 "provider".to_string(),
-                Value::String(target_provider.code().to_string()),
+                Value::String(plan.target_provider.code().to_string()),
             ),
             (
                 "translate_model".to_string(),
-                Value::String(next_translate_model.clone()),
+                Value::String(plan.next_translate_model.clone()),
             ),
             (
                 "translate_extra".to_string(),
                 Value::Object(
-                    next_translate_extra
+                    plan.next_translate_extra
                         .iter()
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect(),
@@ -656,12 +717,12 @@ impl SettingsController {
             ),
             (
                 "reply_model".to_string(),
-                Value::String(next_reply_model.clone()),
+                Value::String(plan.next_reply_model.clone()),
             ),
             (
                 "reply_extra".to_string(),
                 Value::Object(
-                    next_reply_extra
+                    plan.next_reply_extra
                         .iter()
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect(),
@@ -669,7 +730,7 @@ impl SettingsController {
             ),
         ];
 
-        if let Some((ref notes_model, ref notes_extra)) = next_notes {
+        if let Some((ref notes_model, ref notes_extra)) = plan.next_notes {
             owned_updates.push((
                 "notes_model".to_string(),
                 Value::String(notes_model.clone()),
@@ -687,19 +748,19 @@ impl SettingsController {
             }
         }
 
-        if target_provider == Provider::Custom {
+        if plan.target_provider == Provider::Custom {
             owned_updates.push((
                 "api_base".to_string(),
-                Value::String(target_base_url.clone()),
+                Value::String(plan.target_base_url.clone()),
             ));
         }
 
         let mut updated_prices = self.config.prices.clone();
-        let mut target_models = vec![next_translate_model.as_str()];
-        if next_reply_model != next_translate_model {
-            target_models.push(next_reply_model.as_str());
+        let mut target_models = vec![plan.next_translate_model.as_str()];
+        if plan.next_reply_model != plan.next_translate_model {
+            target_models.push(plan.next_reply_model.as_str());
         }
-        let notes_model_for_price: Option<&str> = match &next_notes {
+        let notes_model_for_price: Option<&str> = match &plan.next_notes {
             Some((m, _)) if !m.is_empty() => Some(m.as_str()),
             Some(_) => None,
             None => {
@@ -717,7 +778,7 @@ impl SettingsController {
             }
         }
 
-        if target_provider == Provider::OpenRouter {
+        if plan.target_provider == Provider::OpenRouter {
             for model_id in target_models {
                 if let Some(&price) = self.models.raw_provider_prices.get(model_id) {
                     updated_prices.insert(model_id.to_string(), price);
@@ -729,9 +790,9 @@ impl SettingsController {
         } else {
             let public_prices = self.cached_public_prices();
             let price_updates = collect_missing_price_updates(
-                target_provider,
+                plan.target_provider,
                 &target_models,
-                previous_bytes.as_deref(),
+                previous_bytes,
                 public_prices.as_ref(),
             );
             for (model_id, price) in price_updates {
@@ -742,56 +803,63 @@ impl SettingsController {
             }
         }
 
+        (owned_updates, updated_prices)
+    }
+
+    fn persist_apply_changes(
+        &mut self,
+        owned_updates: &[(String, Value)],
+        previous_bytes: Option<&[u8]>,
+    ) -> Result<(Option<ApiKey>, Option<KeyHint>), String> {
         let update_refs: Vec<(&str, Value)> = owned_updates
             .iter()
             .map(|(k, v)| (k.as_str(), v.clone()))
             .collect();
 
         if let Err(err) = rtt_store::update_config_keys(&self.data_dir, &update_refs) {
-            self.pending_updates.push(SettingsUpdate::Failed {
-                task: SettingsTask::Applying,
-                reason: format!("Could not save settings: {err}"),
-            });
-            return;
+            return Err(format!("Could not save settings: {err}"));
         }
 
         // Step 3 (SC-3): Save pending key to KeyStore; rollback config.json on failure.
-        let (next_key, next_hint) = if let Some(ref draft) = self.pending {
+        if let Some(ref draft) = self.pending {
             let stored = StoredKey {
                 provider: draft.provider,
                 key: draft.key.clone(),
             };
             if let Err(err) = self.key_store.save(&stored) {
-                rollback_config_file(&self.data_dir, previous_bytes.as_deref());
-                self.pending_updates.push(SettingsUpdate::Failed {
-                    task: SettingsTask::Applying,
-                    reason: err.to_string(),
-                });
-                return;
+                rollback_config_file(&self.data_dir, previous_bytes);
+                return Err(err.to_string());
             }
-            (
+            Ok((
                 Some(draft.key.clone()),
                 Some(KeyHint {
                     provider: draft.provider,
                     last4: draft.key.last4(),
                     origin: KeyOrigin::Stored,
                 }),
-            )
+            ))
         } else {
             let existing_key = self.resolve_active_key();
-            (existing_key, self.key_hint.clone())
-        };
-
-        // Step 4 (SC-3, N-S1): Update in-memory config, swap live LlmSwitch client, emit Applied.
-        self.config.provider = target_provider;
-        if target_provider == Provider::Custom {
-            self.config.api_base = target_base_url;
+            Ok((existing_key, self.key_hint.clone()))
         }
-        self.config.translate_model = next_translate_model;
-        self.config.translate_extra = next_translate_extra;
-        self.config.reply_model = next_reply_model;
-        self.config.reply_extra = next_reply_extra;
-        if let Some((notes_model, notes_extra)) = next_notes {
+    }
+
+    fn commit_applied_settings(
+        &mut self,
+        plan: ApplyPlan,
+        updated_prices: PriceTable,
+        next_key: Option<ApiKey>,
+        next_hint: Option<KeyHint>,
+    ) {
+        self.config.provider = plan.target_provider;
+        if plan.target_provider == Provider::Custom {
+            self.config.api_base = plan.target_base_url;
+        }
+        self.config.translate_model = plan.next_translate_model;
+        self.config.translate_extra = plan.next_translate_extra;
+        self.config.reply_model = plan.next_reply_model;
+        self.config.reply_extra = plan.next_reply_extra;
+        if let Some((notes_model, notes_extra)) = plan.next_notes {
             if notes_model.is_empty() {
                 self.config.notes_model.clear();
             } else {
