@@ -1022,6 +1022,37 @@ pub fn render_onboarding(frame: &mut Frame<'_>, state: &mut OnboardingState) {
     render_onboarding_in_buffer(area, state, buf);
 }
 
+struct OnboardingLayout {
+    area: Rect,
+    x: u16,
+    w: u16,
+    width: usize,
+    top_y: u16,
+    bottom_y: u16,
+}
+
+impl OnboardingLayout {
+    fn from_area(area: Rect) -> Self {
+        let x = area.x.saturating_add(1);
+        let w = area.width.saturating_sub(2);
+        let width = usize::from(w);
+        let top_y = if area.height >= 8 {
+            area.y.saturating_add(1)
+        } else {
+            area.y
+        };
+        let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
+        Self {
+            area,
+            x,
+            w,
+            width,
+            top_y,
+            bottom_y,
+        }
+    }
+}
+
 /// Buffer-level renderer backing [`render_onboarding`].
 pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf: &mut Buffer) {
     state.hit_map.clear();
@@ -1029,201 +1060,33 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
         return;
     }
 
-    let theme = state.theme();
+    let layout = OnboardingLayout::from_area(area);
     let mouse_enabled = state.mouse_enabled;
-    let primary_bold = theme.primary_bold();
-    let body = theme.body();
-    let muted = theme.muted();
-    let danger = theme.danger();
-
-    let x = area.x.saturating_add(1);
-    let w = area.width.saturating_sub(2);
-    let width = usize::from(w);
-    let top_y = if area.height >= 8 {
-        area.y.saturating_add(1)
-    } else {
-        area.y
+    let mut render_ctx = RenderCtx {
+        theme: state.theme,
+        hit_map: &mut state.hit_map,
+        throbber: &mut state.throbber_state,
+        now: Instant::now(),
     };
-    let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
 
     match &mut state.step {
-        OnboardingStep::LiveCaptionsMissing => {
-            let mut y = top_y;
-            if y < bottom_y {
-                buf.set_stringn(x, y, "Live Captions unavailable", width, primary_bold);
-                y = y.saturating_add(2);
-            }
-            for line in [
-                "Live Captions is not available on this version of Windows (requires Windows 11 22H2 or later).",
-                "Only recording and playback work.",
-            ] {
-                for wrapped in wrap_text(line, width) {
-                    if y < bottom_y {
-                        buf.set_stringn(x, y, &wrapped, width, body);
-                        y = y.saturating_add(1);
-                    }
-                }
-            }
-            render_onboarding_hints(
-                x,
-                bottom_y,
-                width,
-                KeyContext::OnboardingCaptionsMissing,
-                theme,
-                &mut state.hit_map,
-                buf,
-            );
-        }
+        OnboardingStep::LiveCaptionsMissing => render_missing_step(&layout, &mut render_ctx, buf),
         OnboardingStep::LiveCaptionsConsent {
             progress,
             elapsed,
             error,
             ..
-        } => {
-            let progress = *progress;
-            let elapsed = *elapsed;
-            let error_msg = error.clone();
-            let mut y = top_y;
-
-            if y < bottom_y {
-                buf.set_stringn(x, y, "Live Captions setup", width, primary_bold);
-                y = y.saturating_add(2);
-            }
-            for line in [
-                "Accept the prompt in the Live Captions window to download speech files (internet required).",
-                "Setup continues automatically when ready.",
-            ] {
-                for wrapped in wrap_text(line, width) {
-                    if y < bottom_y {
-                        buf.set_stringn(x, y, &wrapped, width, body);
-                        y = y.saturating_add(1);
-                    }
-                }
-            }
-            y = y.saturating_add(1);
-
-            if y < bottom_y {
-                if let Some(ref err) = error_msg {
-                    let clipped = truncate_to_width(err, width);
-                    buf.set_stringn(x, y, &clipped, width, danger);
-                } else if progress == ConsentProgress::Closed {
-                    let msg = truncate_to_width(
-                        "Live Captions window was closed. Press Enter to reopen or Esc to skip.",
-                        width,
-                    );
-                    buf.set_stringn(x, y, &msg, width, danger);
-                } else {
-                    let status_text = match progress {
-                        ConsentProgress::Preparing => "Downloading speech files",
-                        _ => "Waiting for consent",
-                    };
-                    let label = format!("{status_text} · {}", format_consent_elapsed(elapsed));
-                    let throbber = Throbber::default()
-                        .style(muted)
-                        .throbber_style(muted)
-                        .throbber_set(BRAILLE_SIX)
-                        .use_type(WhichUse::Spin);
-                    let spin_w = width.min(2) as u16;
-                    StatefulWidget::render(
-                        throbber,
-                        Rect::new(x, y, spin_w, 1),
-                        buf,
-                        &mut state.throbber_state,
-                    );
-                    if width > 2 {
-                        let clipped = truncate_to_width(&label, width - 2);
-                        buf.set_stringn(x.saturating_add(2), y, &clipped, width - 2, muted);
-                    }
-                }
-            }
-
-            let hint_ctx = if progress == ConsentProgress::Closed || error_msg.is_some() {
-                KeyContext::OnboardingCaptionsClosed
-            } else {
-                KeyContext::OnboardingCaptionsConsent
-            };
-            render_onboarding_hints(x, bottom_y, width, hint_ctx, theme, &mut state.hit_map, buf);
-        }
-        OnboardingStep::ApiKey(input) => {
-            let mut y = top_y;
-            if y < bottom_y {
-                buf.set_stringn(x, y, "API key", width, primary_bold);
-                y = y.saturating_add(2);
-            }
-            for wrapped in wrap_text(
-                "Paste an API key for translation and reply suggestions. Stored only in Windows Credential Manager.",
-                width,
-            ) {
-                if y < bottom_y {
-                    buf.set_stringn(x, y, &wrapped, width, body);
-                    y = y.saturating_add(1);
-                }
-            }
-            for wrapped in wrap_text(
-                "OpenAI · Google Gemini · Anthropic · OpenRouter · Groq · NVIDIA",
-                width,
-            ) {
-                if y < bottom_y {
-                    buf.set_stringn(x, y, &wrapped, width, muted);
-                    y = y.saturating_add(1);
-                }
-            }
-            y = y.saturating_add(1);
-
-            if y < bottom_y {
-                let rem_h = bottom_y.saturating_sub(y);
-                let _ = render_key_input_rows(
-                    Rect::new(x, y, w, rem_h),
-                    input,
-                    theme,
-                    &mut state.throbber_state,
-                    buf,
-                );
-            }
-
-            render_onboarding_hints(
-                x,
-                bottom_y,
-                width,
-                KeyContext::OnboardingKey,
-                theme,
-                &mut state.hit_map,
-                buf,
-            );
-        }
+        } => render_consent_step(
+            &layout,
+            *progress,
+            *elapsed,
+            error.as_deref(),
+            &mut render_ctx,
+            buf,
+        ),
+        OnboardingStep::ApiKey(input) => render_api_key_step(&layout, input, &mut render_ctx, buf),
         OnboardingStep::ModelSelect(picker) => {
-            let mut y = top_y;
-            if y < bottom_y {
-                buf.set_stringn(x, y, "Select model", width, primary_bold);
-                y = y.saturating_add(2);
-            }
-            if y < bottom_y {
-                let picker_h = bottom_y.saturating_sub(y);
-                let sb_x = area.x.saturating_add(area.width.saturating_sub(1));
-                let mut render_ctx = RenderCtx {
-                    theme,
-                    hit_map: &mut state.hit_map,
-                    throbber: &mut state.throbber_state,
-                    now: Instant::now(),
-                };
-                render_model_picker_with_ctx(
-                    Rect::new(x, y, w, picker_h),
-                    Some(Rect::new(sb_x, y, 1, picker_h)),
-                    picker,
-                    false,
-                    &mut render_ctx,
-                    buf,
-                );
-            }
-            render_onboarding_hints(
-                x,
-                bottom_y,
-                width,
-                KeyContext::OnboardingModel,
-                theme,
-                &mut state.hit_map,
-                buf,
-            );
+            render_model_select_step(&layout, picker, &mut render_ctx, buf)
         }
         OnboardingStep::Done(_) => {}
     }
@@ -1233,19 +1096,217 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
     }
 }
 
-fn render_onboarding_hints(
-    x: u16,
-    y: u16,
-    max_width: usize,
-    ctx: KeyContext,
-    theme: Theme,
-    hit_map: &mut HitMap,
+fn render_missing_step(layout: &OnboardingLayout, ctx: &mut RenderCtx<'_>, buf: &mut Buffer) {
+    let primary_bold = ctx.theme.primary_bold();
+    let body = ctx.theme.body();
+    let mut y = layout.top_y;
+
+    if y < layout.bottom_y {
+        buf.set_stringn(
+            layout.x,
+            y,
+            "Live Captions unavailable",
+            layout.width,
+            primary_bold,
+        );
+        y = y.saturating_add(2);
+    }
+    for line in [
+        "Live Captions is not available on this version of Windows (requires Windows 11 22H2 or later).",
+        "Only recording and playback work.",
+    ] {
+        for wrapped in wrap_text(line, layout.width) {
+            if y < layout.bottom_y {
+                buf.set_stringn(layout.x, y, &wrapped, layout.width, body);
+                y = y.saturating_add(1);
+            }
+        }
+    }
+    render_onboarding_hints(layout, KeyContext::OnboardingCaptionsMissing, ctx, buf);
+}
+
+fn render_consent_step(
+    layout: &OnboardingLayout,
+    progress: ConsentProgress,
+    elapsed: Duration,
+    error_msg: Option<&str>,
+    ctx: &mut RenderCtx<'_>,
     buf: &mut Buffer,
 ) {
-    let segments = select_hint_candidate_or_shortest(ctx, max_width, max_width);
-    let spans = border_hint_segments_to_spans(&segments, theme);
-    render_span_line_clipped(x, y, max_width, &spans, buf);
-    register_hint_segment_hits(x, y, max_width, &segments, hit_map);
+    let primary_bold = ctx.theme.primary_bold();
+    let body = ctx.theme.body();
+    let muted = ctx.theme.muted();
+    let danger = ctx.theme.danger();
+    let mut y = layout.top_y;
+
+    if y < layout.bottom_y {
+        buf.set_stringn(
+            layout.x,
+            y,
+            "Live Captions setup",
+            layout.width,
+            primary_bold,
+        );
+        y = y.saturating_add(2);
+    }
+    for line in [
+        "Accept the prompt in the Live Captions window to download speech files (internet required).",
+        "Setup continues automatically when ready.",
+    ] {
+        for wrapped in wrap_text(line, layout.width) {
+            if y < layout.bottom_y {
+                buf.set_stringn(layout.x, y, &wrapped, layout.width, body);
+                y = y.saturating_add(1);
+            }
+        }
+    }
+    y = y.saturating_add(1);
+
+    if y < layout.bottom_y {
+        if let Some(err) = error_msg {
+            let clipped = truncate_to_width(err, layout.width);
+            buf.set_stringn(layout.x, y, &clipped, layout.width, danger);
+        } else if progress == ConsentProgress::Closed {
+            let msg = truncate_to_width(
+                "Live Captions window was closed. Press Enter to reopen or Esc to skip.",
+                layout.width,
+            );
+            buf.set_stringn(layout.x, y, &msg, layout.width, danger);
+        } else {
+            let status_text = match progress {
+                ConsentProgress::Preparing => "Downloading speech files",
+                _ => "Waiting for consent",
+            };
+            let label = format!("{status_text} · {}", format_consent_elapsed(elapsed));
+            let throbber = Throbber::default()
+                .style(muted)
+                .throbber_style(muted)
+                .throbber_set(BRAILLE_SIX)
+                .use_type(WhichUse::Spin);
+            let spin_w = layout.width.min(2) as u16;
+            StatefulWidget::render(
+                throbber,
+                Rect::new(layout.x, y, spin_w, 1),
+                buf,
+                ctx.throbber,
+            );
+            if layout.width > 2 {
+                let clipped = truncate_to_width(&label, layout.width - 2);
+                buf.set_stringn(
+                    layout.x.saturating_add(2),
+                    y,
+                    &clipped,
+                    layout.width - 2,
+                    muted,
+                );
+            }
+        }
+    }
+
+    let hint_ctx = if progress == ConsentProgress::Closed || error_msg.is_some() {
+        KeyContext::OnboardingCaptionsClosed
+    } else {
+        KeyContext::OnboardingCaptionsConsent
+    };
+    render_onboarding_hints(layout, hint_ctx, ctx, buf);
+}
+
+fn render_api_key_step(
+    layout: &OnboardingLayout,
+    input: &KeyInputState,
+    ctx: &mut RenderCtx<'_>,
+    buf: &mut Buffer,
+) {
+    let primary_bold = ctx.theme.primary_bold();
+    let body = ctx.theme.body();
+    let muted = ctx.theme.muted();
+    let mut y = layout.top_y;
+
+    if y < layout.bottom_y {
+        buf.set_stringn(layout.x, y, "API key", layout.width, primary_bold);
+        y = y.saturating_add(2);
+    }
+    for wrapped in wrap_text(
+        "Paste an API key for translation and reply suggestions. Stored only in Windows Credential Manager.",
+        layout.width,
+    ) {
+        if y < layout.bottom_y {
+            buf.set_stringn(layout.x, y, &wrapped, layout.width, body);
+            y = y.saturating_add(1);
+        }
+    }
+    for wrapped in wrap_text(
+        "OpenAI · Google Gemini · Anthropic · OpenRouter · Groq · NVIDIA",
+        layout.width,
+    ) {
+        if y < layout.bottom_y {
+            buf.set_stringn(layout.x, y, &wrapped, layout.width, muted);
+            y = y.saturating_add(1);
+        }
+    }
+    y = y.saturating_add(1);
+
+    if y < layout.bottom_y {
+        let rem_h = layout.bottom_y.saturating_sub(y);
+        let _ = render_key_input_rows(
+            Rect::new(layout.x, y, layout.w, rem_h),
+            input,
+            ctx.theme,
+            ctx.throbber,
+            buf,
+        );
+    }
+
+    render_onboarding_hints(layout, KeyContext::OnboardingKey, ctx, buf);
+}
+
+fn render_model_select_step(
+    layout: &OnboardingLayout,
+    picker: &mut ModelPickerState,
+    ctx: &mut RenderCtx<'_>,
+    buf: &mut Buffer,
+) {
+    let primary_bold = ctx.theme.primary_bold();
+    let mut y = layout.top_y;
+
+    if y < layout.bottom_y {
+        buf.set_stringn(layout.x, y, "Select model", layout.width, primary_bold);
+        y = y.saturating_add(2);
+    }
+    if y < layout.bottom_y {
+        let picker_h = layout.bottom_y.saturating_sub(y);
+        let sb_x = layout
+            .area
+            .x
+            .saturating_add(layout.area.width.saturating_sub(1));
+        render_model_picker_with_ctx(
+            Rect::new(layout.x, y, layout.w, picker_h),
+            Some(Rect::new(sb_x, y, 1, picker_h)),
+            picker,
+            false,
+            ctx,
+            buf,
+        );
+    }
+    render_onboarding_hints(layout, KeyContext::OnboardingModel, ctx, buf);
+}
+
+fn render_onboarding_hints(
+    layout: &OnboardingLayout,
+    key_ctx: KeyContext,
+    ctx: &mut RenderCtx<'_>,
+    buf: &mut Buffer,
+) {
+    let segments = select_hint_candidate_or_shortest(key_ctx, layout.width, layout.width);
+    let spans = border_hint_segments_to_spans(&segments, ctx.theme);
+    render_span_line_clipped(layout.x, layout.bottom_y, layout.width, &spans, buf);
+    register_hint_segment_hits(
+        layout.x,
+        layout.bottom_y,
+        layout.width,
+        &segments,
+        ctx.hit_map,
+    );
 }
 
 #[cfg(test)]
