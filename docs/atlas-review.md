@@ -90,3 +90,21 @@ atlas 수치는 그대로 믿지 않았다. 아래 "검수 결과"의 모든 항
 2. 3장 조립 코드를 `rtt-runtime`으로 — 작업자 1명.
 3. 2장 화면 모듈 분리 + 키맵 표 — 가장 크고 효과도 가장 큼. 먼저 키맵 표와 `RenderCtx` 계약을 정하고(M0), 화면별로 작업자를 나눈다. 이후 화면 작업 병렬 충돌이 크게 줄어든다.
 4. 4장 엔진·세션 거대 함수 분할 — 기능 추가 때마다 조금씩.
+
+## 9. 1단계 정리 뒤 (2026-11-29, main `38f4bac`)
+
+계획: `docs/refactor-plan.md`. 작업자 W1(작은 정리), W2(조립 코드 이동), 오케스트레이터가 병합마다 `check.ps1` 재확인.
+
+| 항목 | 전 (`7f9dcd3`) | 후 (`38f4bac`) | 확인 방법 |
+|---|---|---|---|
+| `rtt-tui` 일반 의존 워크스페이스 크레이트 | 10 | 4 (`rtt-core`, `rtt-runtime`, `rtt-session-core`, `rtt-uicommon`) | `cargo metadata`, `scripts/check-deps.mjs`(이제 `check.ps1`에서 강제) |
+| 아무도 안 쓰는 함수 | 12 | 3 (`probes/`가 부르므로 유지: `WasapiActivityMeter::with_frame_observer`, `device_format`, `UiaCaptionReader::read_ready_guidance`) | `rg -w` |
+| 똑같은 함수 쌍 | 3 | 0 | 본문 비교 |
+| 일반 빌드에 테스트 가짜 구현 | 컴파일됨 | 안 됨(`testing` feature, dev-dependency에서만) | `cargo tree -e features --edges normal`에 `testing` 0건 |
+| 캡처 테스트의 버전 결합 | 버전마다 깨짐 | `rtt <version>`으로 비교 | 임시 `0.7.9`에서 통과 |
+| atlas 함수 수 / 닿지 않는 함수 | 1,762 / 245 | 1,756 / 238 | `repo-atlas build` |
+| 테스트 | 565 통과 | 570 통과, 0 실패, 17 무시 | `cargo test --workspace` |
+
+동작 변화 없음: 옮긴 함수 본문을 전후로 비교(`prepare_session_with_overrides`는 이름과 같은 동작의 시각 함수 `rtt_store::local_utc_offset`만 다름), 릴리스 빌드·`check-imports`(DLL 15개)·`npm-smoke` 5/5 통과.
+
+남은 것: 2장(화면 모듈 분리 + 키맵 표), 4장(엔진·세션 거대 함수), 테스트에서만 쓰는 제품 함수 25개.
