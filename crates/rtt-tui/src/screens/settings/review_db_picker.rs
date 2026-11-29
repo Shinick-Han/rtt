@@ -1,16 +1,16 @@
 //! Notion review database picker state machine and renderer (`review-plan` R-19, RV-10).
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
 use rtt_core::ReviewDatabase;
 
 use crate::chrome::SCROLLBAR_THUMB_SYMBOL;
 use crate::hit::{HitMap, HitTarget};
-use crate::screens::settings::render::{
-    render_span_line_clipped_with_hits, HitSpanLine, StyledSpanLine,
-};
+use crate::keymap::{self, Action, KeyContext};
+use crate::screens::settings::keys::SettingsAction;
+use crate::screens::settings::render::{render_settings_subview_hints, StyledSpanLine};
 use crate::screens::settings::REVIEW_DB_INVALID_REASON;
 use crate::theme::Theme;
 use crate::wrap::{render_span_line_clipped, truncate_to_width, wrap_text};
@@ -141,15 +141,21 @@ impl ReviewDbPickerState {
 
     /// Handles a key press inside the Notion review database picker (never selects invalid rows).
     pub fn handle_key(&mut self, key: KeyEvent) -> (bool, ReviewDbPickerAction) {
-        let no_ctrl_alt = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-
-        if key.code == KeyCode::Esc {
-            return (true, ReviewDbPickerAction::Cancel);
+        if let Some(binding) = keymap::lookup(KeyContext::SettingsReviewDbPicker, &key) {
+            if let Action::Settings(action) = binding.action {
+                return self.perform_action(action);
+            }
         }
-        if !no_ctrl_alt {
-            return (false, ReviewDbPickerAction::None);
+        (false, ReviewDbPickerAction::None)
+    }
+
+    /// Executes a keymap-dispatched [`SettingsAction`] on the Notion review database picker state.
+    pub(crate) fn perform_action(
+        &mut self,
+        action: SettingsAction,
+    ) -> (bool, ReviewDbPickerAction) {
+        if action == SettingsAction::Cancel {
+            return (true, ReviewDbPickerAction::Cancel);
         }
 
         let valid = self.valid_indices();
@@ -161,22 +167,22 @@ impl ReviewDbPickerState {
             .and_then(|sel| valid.iter().position(|&idx| idx == sel))
             .unwrap_or(0);
 
-        match key.code {
-            KeyCode::Up => {
+        match action {
+            SettingsAction::MoveUp => {
                 if cur_pos == 0 {
                     return (false, ReviewDbPickerAction::None);
                 }
                 self.selected = Some(valid[cur_pos - 1]);
                 (true, ReviewDbPickerAction::None)
             }
-            KeyCode::Down => {
+            SettingsAction::MoveDown => {
                 if cur_pos + 1 >= valid.len() {
                     return (false, ReviewDbPickerAction::None);
                 }
                 self.selected = Some(valid[cur_pos + 1]);
                 (true, ReviewDbPickerAction::None)
             }
-            KeyCode::PageUp => {
+            SettingsAction::PageUp => {
                 if cur_pos == 0 {
                     return (false, ReviewDbPickerAction::None);
                 }
@@ -184,21 +190,21 @@ impl ReviewDbPickerState {
                 self.selected = Some(valid[cur_pos.saturating_sub(step)]);
                 (true, ReviewDbPickerAction::None)
             }
-            KeyCode::PageDown => {
+            SettingsAction::PageDown => {
                 let step = self.viewport_height.saturating_sub(1).max(1);
                 let next_pos = cur_pos.saturating_add(step).min(valid.len() - 1);
                 let changed = next_pos != cur_pos;
                 self.selected = Some(valid[next_pos]);
                 (changed, ReviewDbPickerAction::None)
             }
-            KeyCode::Home => {
+            SettingsAction::First => {
                 if cur_pos == 0 {
                     return (false, ReviewDbPickerAction::None);
                 }
                 self.selected = Some(valid[0]);
                 (true, ReviewDbPickerAction::None)
             }
-            KeyCode::End => {
+            SettingsAction::Last => {
                 let last = valid.len() - 1;
                 if cur_pos == last {
                     return (false, ReviewDbPickerAction::None);
@@ -206,7 +212,7 @@ impl ReviewDbPickerState {
                 self.selected = Some(valid[last]);
                 (true, ReviewDbPickerAction::None)
             }
-            KeyCode::Enter => {
+            SettingsAction::Confirm => {
                 let Some(idx) = self.selected else {
                     return (false, ReviewDbPickerAction::None);
                 };
@@ -378,28 +384,14 @@ pub fn render_review_db_picker(
     }
 
     if hint_rows > 0 {
-        let hint_spans: HitSpanLine = vec![
-            ("↑".to_string(), body, Some(HitTarget::Key(KeyCode::Up))),
-            ("↓".to_string(), body, Some(HitTarget::Key(KeyCode::Down))),
-            (" Select   ".to_string(), muted, None),
-            (
-                "Enter".to_string(),
-                body,
-                Some(HitTarget::Key(KeyCode::Enter)),
-            ),
-            (
-                " OK".to_string(),
-                muted,
-                Some(HitTarget::Key(KeyCode::Enter)),
-            ),
-            ("   ".to_string(), muted, None),
-            ("Esc".to_string(), body, Some(HitTarget::Key(KeyCode::Esc))),
-            (
-                " Close".to_string(),
-                muted,
-                Some(HitTarget::Key(KeyCode::Esc)),
-            ),
-        ];
-        render_span_line_clipped_with_hits(area.x, hint_y, width, &hint_spans, hit_map, buf);
+        render_settings_subview_hints(
+            area.x,
+            hint_y,
+            width,
+            KeyContext::SettingsReviewDbPicker,
+            theme,
+            hit_map,
+            buf,
+        );
     }
 }

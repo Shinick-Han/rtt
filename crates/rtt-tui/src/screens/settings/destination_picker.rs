@@ -1,16 +1,16 @@
 //! Notes export destination picker state machine and renderer (`notes-plan` N-U5).
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
 use rtt_core::{Destination, NotesExport};
 
 use crate::chrome::SCROLLBAR_THUMB_SYMBOL;
 use crate::hit::{HitMap, HitTarget};
-use crate::screens::settings::render::{
-    render_span_line_clipped_with_hits, HitSpanLine, StyledSpanLine,
-};
+use crate::keymap::{self, Action, KeyContext};
+use crate::screens::settings::keys::SettingsAction;
+use crate::screens::settings::render::{render_settings_subview_hints, StyledSpanLine};
 use crate::theme::Theme;
 use crate::wrap::{render_span_line_clipped, truncate_to_width, wrap_text};
 
@@ -130,34 +130,40 @@ impl DestinationPickerState {
 
     /// Handles a key press inside the destination picker (never selects problem lines).
     pub fn handle_key(&mut self, key: KeyEvent) -> (bool, DestinationPickerAction) {
-        let no_ctrl_alt = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-
-        if key.code == KeyCode::Esc {
-            return (true, DestinationPickerAction::Cancel);
+        if let Some(binding) = keymap::lookup(KeyContext::SettingsDestinationPicker, &key) {
+            if let Action::Settings(action) = binding.action {
+                return self.perform_action(action);
+            }
         }
-        if !no_ctrl_alt {
-            return (false, DestinationPickerAction::None);
+        (false, DestinationPickerAction::None)
+    }
+
+    /// Executes a keymap-dispatched [`SettingsAction`] on the destination picker state.
+    pub(crate) fn perform_action(
+        &mut self,
+        action: SettingsAction,
+    ) -> (bool, DestinationPickerAction) {
+        if action == SettingsAction::Cancel {
+            return (true, DestinationPickerAction::Cancel);
         }
 
         let len = self.items.len();
-        match key.code {
-            KeyCode::Up => {
+        match action {
+            SettingsAction::MoveUp => {
                 if len == 0 || self.selected == 0 {
                     return (false, DestinationPickerAction::None);
                 }
                 self.selected -= 1;
                 (true, DestinationPickerAction::None)
             }
-            KeyCode::Down => {
+            SettingsAction::MoveDown => {
                 if len == 0 || self.selected + 1 >= len {
                     return (false, DestinationPickerAction::None);
                 }
                 self.selected += 1;
                 (true, DestinationPickerAction::None)
             }
-            KeyCode::PageUp => {
+            SettingsAction::PageUp => {
                 if len == 0 || self.selected == 0 {
                     return (false, DestinationPickerAction::None);
                 }
@@ -165,7 +171,7 @@ impl DestinationPickerState {
                 self.selected = self.selected.saturating_sub(step);
                 (true, DestinationPickerAction::None)
             }
-            KeyCode::PageDown => {
+            SettingsAction::PageDown => {
                 if len == 0 {
                     return (false, DestinationPickerAction::None);
                 }
@@ -175,14 +181,14 @@ impl DestinationPickerState {
                 self.selected = next;
                 (changed, DestinationPickerAction::None)
             }
-            KeyCode::Home => {
+            SettingsAction::First => {
                 if self.selected == 0 {
                     return (false, DestinationPickerAction::None);
                 }
                 self.selected = 0;
                 (true, DestinationPickerAction::None)
             }
-            KeyCode::End => {
+            SettingsAction::Last => {
                 if len == 0 {
                     return (false, DestinationPickerAction::None);
                 }
@@ -193,7 +199,7 @@ impl DestinationPickerState {
                 self.selected = last;
                 (true, DestinationPickerAction::None)
             }
-            KeyCode::Enter => (
+            SettingsAction::Confirm => (
                 true,
                 DestinationPickerAction::Select(self.selected_export()),
             ),
@@ -324,28 +330,14 @@ pub fn render_destination_picker(
     }
 
     if hint_rows > 0 {
-        let hint_spans: HitSpanLine = vec![
-            ("↑".to_string(), body, Some(HitTarget::Key(KeyCode::Up))),
-            ("↓".to_string(), body, Some(HitTarget::Key(KeyCode::Down))),
-            (" Select   ".to_string(), muted, None),
-            (
-                "Enter".to_string(),
-                body,
-                Some(HitTarget::Key(KeyCode::Enter)),
-            ),
-            (
-                " OK".to_string(),
-                muted,
-                Some(HitTarget::Key(KeyCode::Enter)),
-            ),
-            ("   ".to_string(), muted, None),
-            ("Esc".to_string(), body, Some(HitTarget::Key(KeyCode::Esc))),
-            (
-                " Close".to_string(),
-                muted,
-                Some(HitTarget::Key(KeyCode::Esc)),
-            ),
-        ];
-        render_span_line_clipped_with_hits(area.x, hint_y, width, &hint_spans, hit_map, buf);
+        render_settings_subview_hints(
+            area.x,
+            hint_y,
+            width,
+            KeyContext::SettingsDestinationPicker,
+            theme,
+            hit_map,
+            buf,
+        );
     }
 }

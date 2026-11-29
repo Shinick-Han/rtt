@@ -9,8 +9,10 @@ use rtt_core::{CaptionLocale, ModelPurpose, Provider};
 use rtt_session_core::{CaptionLocaleState, KeyOrigin, LanguageStatus, SettingsStatus};
 use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 
+use crate::chrome::hints::expand_hint_items;
 use crate::chrome::SCROLLBAR_THUMB_SYMBOL;
 use crate::hit::{HitMap, HitTarget};
+use crate::keymap::{self, KeyContext};
 use crate::screens::settings::destination_picker::render_destination_picker;
 use crate::screens::settings::key_input::render_key_input_rows;
 use crate::screens::settings::model_picker::{
@@ -71,6 +73,29 @@ pub(crate) fn render_span_line_clipped_with_hits(
     if let Some((hx, hw, ht)) = active_hit {
         hit_map.push(Rect::new(hx, y, hw, 1), ht);
     }
+}
+
+/// Renders the in-pane key hint row for a Settings sub-view directly from its keymap table.
+pub(crate) fn render_settings_subview_hints(
+    x: u16,
+    y: u16,
+    max_width: usize,
+    ctx: KeyContext,
+    theme: Theme,
+    hit_map: &mut HitMap,
+    buf: &mut Buffer,
+) {
+    let Some(&items) = keymap::hint_candidates(ctx, max_width).first() else {
+        return;
+    };
+    let spans: HitSpanLine = expand_hint_items(ctx, items)
+        .into_iter()
+        .map(|(text, is_key, target)| {
+            let style = if is_key { theme.body() } else { theme.muted() };
+            (text.to_string(), style, target)
+        })
+        .collect();
+    render_span_line_clipped_with_hits(x, y, max_width, &spans, hit_map, buf);
 }
 
 pub(crate) fn render_spinner_line(
@@ -158,33 +183,12 @@ pub fn render_settings_tab_content(
             }
             if y < end_y {
                 let hint_y = end_y.saturating_sub(1);
-                let hints: HitSpanLine = vec![
-                    (
-                        "Enter".to_string(),
-                        body,
-                        Some(HitTarget::Key(KeyCode::Enter)),
-                    ),
-                    (
-                        " OK".to_string(),
-                        muted,
-                        Some(HitTarget::Key(KeyCode::Enter)),
-                    ),
-                    ("   ".to_string(), muted, None),
-                    ("←".to_string(), body, Some(HitTarget::Key(KeyCode::Left))),
-                    ("→".to_string(), body, Some(HitTarget::Key(KeyCode::Right))),
-                    (" Provider   ".to_string(), muted, None),
-                    ("Esc".to_string(), body, Some(HitTarget::Key(KeyCode::Esc))),
-                    (
-                        " Cancel".to_string(),
-                        muted,
-                        Some(HitTarget::Key(KeyCode::Esc)),
-                    ),
-                ];
-                render_span_line_clipped_with_hits(
+                render_settings_subview_hints(
                     text_area.x,
                     hint_y,
                     width,
-                    &hints,
+                    KeyContext::SettingsKeyInput,
+                    theme,
                     hit_map,
                     buf,
                 );

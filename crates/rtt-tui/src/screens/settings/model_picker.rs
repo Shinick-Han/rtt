@@ -10,8 +10,10 @@ use throbber_widgets_tui::ThrobberState;
 
 use crate::chrome::SCROLLBAR_THUMB_SYMBOL;
 use crate::hit::{HitMap, HitTarget};
+use crate::keymap::{self, Action, KeyContext};
+use crate::screens::settings::keys::SettingsAction;
 use crate::screens::settings::render::{
-    render_span_line_clipped_with_hits, render_spinner_line, HitSpanLine, StyledSpanLine,
+    render_settings_subview_hints, render_spinner_line, StyledSpanLine,
 };
 use crate::screens::settings::{SettingsSubView, SAME_AS_TRANSLATION_LABEL};
 use crate::theme::Theme;
@@ -276,23 +278,26 @@ impl ModelPickerState {
 
     /// Handles a key press inside the model picker (U-3).
     pub fn handle_key(&mut self, key: KeyEvent) -> (bool, ModelPickerAction) {
-        let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::ALT);
-        let no_ctrl_alt = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if let Some(binding) = keymap::lookup(KeyContext::SettingsModelPicker, &key) {
+            if let Action::Settings(action) = binding.action {
+                return self.perform_action(action);
+            }
+        }
+        self.handle_char_key(key)
+    }
 
-        if key.code == KeyCode::Esc {
+    /// Executes a keymap-dispatched [`SettingsAction`] on the model picker state.
+    pub(crate) fn perform_action(&mut self, action: SettingsAction) -> (bool, ModelPickerAction) {
+        if action == SettingsAction::Cancel {
             self.probing = None;
             self.applying = false;
             return (true, ModelPickerAction::Cancel);
         }
-
         if self.is_busy() {
             return (false, ModelPickerAction::None);
         }
 
-        if ctrl_only && matches!(key.code, KeyCode::Char('u' | 'U')) {
+        if action == SettingsAction::ClearInput {
             if self.filter.is_empty() {
                 return (false, ModelPickerAction::None);
             }
@@ -305,8 +310,8 @@ impl ModelPickerState {
 
         let filtered_len = self.total_filtered_rows();
 
-        match key.code {
-            KeyCode::Up if no_ctrl_alt => {
+        match action {
+            SettingsAction::MoveUp => {
                 if filtered_len == 0 || self.selected == 0 {
                     return (false, ModelPickerAction::None);
                 }
@@ -314,7 +319,7 @@ impl ModelPickerState {
                 self.error = None;
                 (true, ModelPickerAction::None)
             }
-            KeyCode::Down if no_ctrl_alt => {
+            SettingsAction::MoveDown => {
                 if filtered_len == 0 || self.selected + 1 >= filtered_len {
                     return (false, ModelPickerAction::None);
                 }
@@ -322,7 +327,7 @@ impl ModelPickerState {
                 self.error = None;
                 (true, ModelPickerAction::None)
             }
-            KeyCode::PageUp if no_ctrl_alt => {
+            SettingsAction::PageUp => {
                 if filtered_len == 0 || self.selected == 0 {
                     return (false, ModelPickerAction::None);
                 }
@@ -331,7 +336,7 @@ impl ModelPickerState {
                 self.error = None;
                 (true, ModelPickerAction::None)
             }
-            KeyCode::PageDown if no_ctrl_alt => {
+            SettingsAction::PageDown => {
                 if filtered_len == 0 {
                     return (false, ModelPickerAction::None);
                 }
@@ -344,7 +349,7 @@ impl ModelPickerState {
                 }
                 (changed, ModelPickerAction::None)
             }
-            KeyCode::Home if no_ctrl_alt => {
+            SettingsAction::First => {
                 if self.selected == 0 {
                     return (false, ModelPickerAction::None);
                 }
@@ -352,7 +357,7 @@ impl ModelPickerState {
                 self.error = None;
                 (true, ModelPickerAction::None)
             }
-            KeyCode::End if no_ctrl_alt => {
+            SettingsAction::Last => {
                 if filtered_len == 0 {
                     return (false, ModelPickerAction::None);
                 }
@@ -364,7 +369,7 @@ impl ModelPickerState {
                 self.error = None;
                 (true, ModelPickerAction::None)
             }
-            KeyCode::Backspace if no_ctrl_alt => {
+            SettingsAction::Backspace => {
                 let popped = self.filter.pop().is_some();
                 if popped {
                     self.selected = 0;
@@ -373,7 +378,7 @@ impl ModelPickerState {
                 }
                 (popped, ModelPickerAction::None)
             }
-            KeyCode::Enter if no_ctrl_alt => {
+            SettingsAction::Confirm => {
                 if self.is_same_as_translation_selected() {
                     self.probing = None;
                     self.last_probed = None;
@@ -402,6 +407,19 @@ impl ModelPickerState {
                     }),
                 )
             }
+            _ => (false, ModelPickerAction::None),
+        }
+    }
+
+    /// Handles free-text filter typing (K-4 fallback outside keymap bindings).
+    pub(crate) fn handle_char_key(&mut self, key: KeyEvent) -> (bool, ModelPickerAction) {
+        if self.is_busy() {
+            return (false, ModelPickerAction::None);
+        }
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
             KeyCode::Char(ch) if no_ctrl_alt && !ch.is_control() => {
                 self.filter.push(ch);
                 self.selected = 0;
@@ -719,29 +737,15 @@ pub fn render_model_picker(
     }
 
     if show_bottom_hints && footer_y < max_y {
-        let hint_spans: HitSpanLine = vec![
-            ("↑".to_string(), body, Some(HitTarget::Key(KeyCode::Up))),
-            ("↓".to_string(), body, Some(HitTarget::Key(KeyCode::Down))),
-            (" Select   ".to_string(), muted, None),
-            (
-                "Enter".to_string(),
-                body,
-                Some(HitTarget::Key(KeyCode::Enter)),
-            ),
-            (
-                " Test and select".to_string(),
-                muted,
-                Some(HitTarget::Key(KeyCode::Enter)),
-            ),
-            ("   ".to_string(), muted, None),
-            ("Esc".to_string(), body, Some(HitTarget::Key(KeyCode::Esc))),
-            (
-                " Close".to_string(),
-                muted,
-                Some(HitTarget::Key(KeyCode::Esc)),
-            ),
-        ];
-        render_span_line_clipped_with_hits(area.x, footer_y, width, &hint_spans, hit_map, buf);
+        render_settings_subview_hints(
+            area.x,
+            footer_y,
+            width,
+            KeyContext::SettingsModelPicker,
+            theme,
+            hit_map,
+            buf,
+        );
     }
 }
 
