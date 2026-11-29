@@ -5,6 +5,8 @@ pub(crate) mod lang_panel;
 pub(crate) mod memo_input;
 pub(crate) mod mouse;
 pub(crate) mod notes;
+#[cfg(test)]
+mod pin_tests;
 pub(crate) mod render;
 pub(crate) mod reply;
 pub(crate) mod save;

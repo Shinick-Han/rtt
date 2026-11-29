@@ -70,71 +70,26 @@ fn build_mode_with_lang_spans(
             }
             DisplayMode::RecordOnly => None,
         },
-        CaptionLocaleState::Applying { to } => {
-            let p2 = format!("{}…", to.lang().label());
-            match mode {
-                DisplayMode::Translate => {
-                    let p3 = format!("→{}", languages.target.label());
-                    let w = mode_w
-                        .saturating_add(1)
-                        .saturating_add(display_width(&p2))
-                        .saturating_add(display_width(&p3));
-                    Some((
-                        vec![
-                            (mode_label.to_string(), body, mode_hit),
-                            (" ".to_string(), body, None),
-                            (p2, muted, lang_hit),
-                            (p3, body, lang_hit),
-                        ],
-                        w,
-                    ))
-                }
-                DisplayMode::Transcribe => {
-                    let w = mode_w.saturating_add(1).saturating_add(display_width(&p2));
-                    Some((
-                        vec![
-                            (mode_label.to_string(), body, mode_hit),
-                            (" ".to_string(), body, None),
-                            (p2, muted, lang_hit),
-                        ],
-                        w,
-                    ))
-                }
-                DisplayMode::RecordOnly => None,
+        CaptionLocaleState::Applying { to }
+        | CaptionLocaleState::NeedsRestart { to }
+        | CaptionLocaleState::Failed { to, .. } => {
+            let p2 = if matches!(languages.caption, CaptionLocaleState::Applying { .. }) {
+                format!("{}…", to.lang().label())
+            } else {
+                to.lang().label().to_string()
+            };
+            let mut w = mode_w.saturating_add(1).saturating_add(display_width(&p2));
+            let mut spans = vec![
+                (mode_label.to_string(), body, mode_hit),
+                (" ".to_string(), body, None),
+                (p2, muted, lang_hit),
+            ];
+            if mode == DisplayMode::Translate {
+                let p3 = format!("→{}", languages.target.label());
+                w = w.saturating_add(display_width(&p3));
+                spans.push((p3, body, lang_hit));
             }
-        }
-        CaptionLocaleState::NeedsRestart { to } | CaptionLocaleState::Failed { to, .. } => {
-            let p2 = to.lang().label().to_string();
-            match mode {
-                DisplayMode::Translate => {
-                    let p3 = format!("→{}", languages.target.label());
-                    let w = mode_w
-                        .saturating_add(1)
-                        .saturating_add(display_width(&p2))
-                        .saturating_add(display_width(&p3));
-                    Some((
-                        vec![
-                            (mode_label.to_string(), body, mode_hit),
-                            (" ".to_string(), body, None),
-                            (p2, muted, lang_hit),
-                            (p3, body, lang_hit),
-                        ],
-                        w,
-                    ))
-                }
-                DisplayMode::Transcribe => {
-                    let w = mode_w.saturating_add(1).saturating_add(display_width(&p2));
-                    Some((
-                        vec![
-                            (mode_label.to_string(), body, mode_hit),
-                            (" ".to_string(), body, None),
-                            (p2, muted, lang_hit),
-                        ],
-                        w,
-                    ))
-                }
-                DisplayMode::RecordOnly => None,
-            }
+            Some((spans, w))
         }
     }
 }
@@ -519,3 +474,6 @@ pub(crate) fn render_status_bar(
         .saturating_add(width.saturating_sub(chosen_right_w) as u16);
     render_hit_span_line_clipped(rx, area.y, chosen_right_w, chosen_right, hit_map, buf);
 }
+
+#[cfg(test)]
+mod pin_tests;

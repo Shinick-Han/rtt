@@ -454,6 +454,38 @@ fn render_translation_scrollbar(
     }
 }
 
+fn finish_translation_pane(
+    sb_area: Rect,
+    total_lines: usize,
+    vp: PaneViewport,
+    state: &mut TuiState,
+    buf: &mut Buffer,
+) {
+    let viewport_h = usize::from(vp.area.height);
+    render_translation_scrollbar(sb_area, total_lines, viewport_h, vp.scroll_top, state, buf);
+
+    let top_banner = state.history_top_banner();
+    let local_offset = state.local_offset();
+    let theme = state.theme();
+    sync_translation_selectable_lines(
+        &mut state.live.selection,
+        &state.live.rows,
+        &state.live.row_meta,
+        state.live.rows_version,
+        top_banner,
+        local_offset,
+        vp,
+    );
+    apply_selection_highlight(
+        SelectablePane::Translation,
+        vp,
+        &state.live.selection.translation.lines,
+        state.live.selection.selection,
+        theme,
+        buf,
+    );
+}
+
 fn render_dialogue_history<R: CurrentSentenceRenderer>(
     text_area: Rect,
     sb_area: Rect,
@@ -562,33 +594,13 @@ fn render_dialogue_history<R: CurrentSentenceRenderer>(
         );
     }
 
-    render_translation_scrollbar(sb_area, total_lines, viewport_h, scroll_top, state, buf);
-
     let vp = PaneViewport {
         area: text_area,
         y_base,
         scroll_top,
         visible_lines: visible_end.saturating_sub(scroll_top),
     };
-    let top_banner = state.history_top_banner();
-    let local_offset = state.local_offset();
-    sync_translation_selectable_lines(
-        &mut state.live.selection,
-        &state.live.rows,
-        &state.live.row_meta,
-        state.live.rows_version,
-        top_banner,
-        local_offset,
-        vp,
-    );
-    apply_selection_highlight(
-        SelectablePane::Translation,
-        vp,
-        &state.live.selection.translation.lines,
-        state.live.selection.selection,
-        theme,
-        buf,
-    );
+    finish_translation_pane(sb_area, total_lines, vp, state, buf);
 }
 
 fn render_history<R: CurrentSentenceRenderer>(
@@ -705,31 +717,11 @@ fn render_history<R: CurrentSentenceRenderer>(
         current_renderer.render(current_input, slice_rect, skip_rows, buf);
     }
 
-    render_translation_scrollbar(sb_area, total_lines, viewport_h, scroll_top, state, buf);
-
     let vp = PaneViewport {
         area: text_area,
         y_base,
         scroll_top,
         visible_lines: visible_end.saturating_sub(scroll_top),
     };
-    let top_banner = state.history_top_banner();
-    let local_offset = state.local_offset();
-    sync_translation_selectable_lines(
-        &mut state.live.selection,
-        &state.live.rows,
-        &state.live.row_meta,
-        state.live.rows_version,
-        top_banner,
-        local_offset,
-        vp,
-    );
-    apply_selection_highlight(
-        SelectablePane::Translation,
-        vp,
-        &state.live.selection.translation.lines,
-        state.live.selection.selection,
-        theme,
-        buf,
-    );
+    finish_translation_pane(sb_area, total_lines, vp, state, buf);
 }

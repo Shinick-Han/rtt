@@ -14,6 +14,12 @@ use crate::screens::live::ActiveSplitterDrag;
 use crate::selection::{SelectablePane, Selection};
 use crate::state::{ActiveTab, LangPanelRow, LiveFocus, TuiAction, TuiState};
 
+#[derive(Clone, Copy)]
+enum SelectionHeadTarget {
+    Drag { x: u16, y: u16 },
+    Wheel { down: bool, x: u16, y: u16 },
+}
+
 impl TuiState {
     pub(crate) fn mouse_live(&mut self, input: MouseInput, now: Instant) -> (bool, TuiAction) {
         if is_splitter_mouse_input(input) {
@@ -248,22 +254,7 @@ impl TuiState {
                 } else {
                     self.live.scroll_top.min(max_scroll)
                 };
-                if target_top < cur_top {
-                    let (scrolled, _) = self.scroll_up_live(cur_top - target_top);
-                    if target_top == 0 {
-                        let (req_changed, req_action) = self.scroll_up_live(1);
-                        return (scrolled || req_changed, req_action);
-                    }
-                    (scrolled, TuiAction::None)
-                } else if target_top > cur_top {
-                    (self.scroll_down(target_top - cur_top), TuiAction::None)
-                } else if target_top == 0 && max_scroll > 0 {
-                    self.scroll_up_live(1)
-                } else if target_top == max_scroll && !self.live.follow {
-                    (self.scroll_down(0), TuiAction::None)
-                } else {
-                    (false, TuiAction::None)
-                }
+                self.scroll_translation_toward(target_top, cur_top, max_scroll, true)
             }
             ScrollTarget::Keynotes => {
                 let Some(sb) = self.live.sb_keynotes else {
@@ -411,27 +402,11 @@ impl TuiState {
                 if self.active_tab != ActiveTab::Live {
                     return (false, TuiAction::None);
                 }
-                let Some(pane) = self.selectable_pane_for_target(target, anchor_x, anchor_y) else {
-                    return (false, TuiAction::None);
-                };
-                let vp = self.live.selection.pane_cache(pane).viewport;
-                if !vp.contains(anchor_x, anchor_y) {
-                    return (false, TuiAction::None);
-                }
-                let total_lines = self.pane_selectable_lines(pane).len();
-                let Some(anchor) = vp.map_point(total_lines, anchor_x, anchor_y) else {
-                    return (false, TuiAction::None);
-                };
-                if pane == SelectablePane::Say {
-                    self.live.say.copied_id = None;
-                    self.live.say.copied_until = None;
-                }
-                self.clear_note_item_selection();
-                let (_, head) = self.scroll_and_map_selection_point(pane, x, y);
-                let head = head.unwrap_or(anchor);
-                self.live.selection.selection = Some(Selection { pane, anchor, head });
-                self.live.selection.dragging = true;
-                (true, TuiAction::None)
+                self.begin_live_selection(
+                    target,
+                    (anchor_x, anchor_y),
+                    SelectionHeadTarget::Drag { x, y },
+                )
             }
             MouseInput::SelectMove { x, y } => {
                 if self.active_tab != ActiveTab::Live || !self.live.selection.dragging {
@@ -476,28 +451,12 @@ impl TuiState {
         if self.active_tab != ActiveTab::Live {
             return (false, TuiAction::None);
         }
-        if let Some((anchor_x, anchor_y)) = start {
-            let Some(pane) = self.selectable_pane_for_target(target, anchor_x, anchor_y) else {
-                return (false, TuiAction::None);
-            };
-            let vp = self.live.selection.pane_cache(pane).viewport;
-            if !vp.contains(anchor_x, anchor_y) {
-                return (false, TuiAction::None);
-            }
-            let total_lines = self.pane_selectable_lines(pane).len();
-            let Some(anchor) = vp.map_point(total_lines, anchor_x, anchor_y) else {
-                return (false, TuiAction::None);
-            };
-            if pane == SelectablePane::Say {
-                self.live.say.copied_id = None;
-                self.live.say.copied_until = None;
-            }
-            self.clear_note_item_selection();
-            let (_, head) = self.wheel_scroll_and_map_selection_point(pane, down, x, y);
-            let head = head.unwrap_or(anchor);
-            self.live.selection.selection = Some(Selection { pane, anchor, head });
-            self.live.selection.dragging = true;
-            return (true, TuiAction::None);
+        if let Some(anchor_pos) = start {
+            return self.begin_live_selection(
+                target,
+                anchor_pos,
+                SelectionHeadTarget::Wheel { down, x, y },
+            );
         }
 
         if !self.live.selection.dragging {
@@ -798,6 +757,16 @@ impl TuiState {
         let target_line = self.live.row_line_starts.get(row_idx).copied().unwrap_or(0);
         let target_top = target_line.min(max_scroll);
 
+        self.scroll_translation_toward(target_top, cur_top, max_scroll, false)
+    }
+
+    fn scroll_translation_toward(
+        &mut self,
+        target_top: usize,
+        cur_top: usize,
+        max_scroll: usize,
+        refollow_at_bottom: bool,
+    ) -> (bool, TuiAction) {
         if target_top < cur_top {
             let (scrolled, _) = self.scroll_up_live(cur_top - target_top);
             if target_top == 0 {
@@ -809,9 +778,46 @@ impl TuiState {
             (self.scroll_down(target_top - cur_top), TuiAction::None)
         } else if target_top == 0 && max_scroll > 0 {
             self.scroll_up_live(1)
+        } else if refollow_at_bottom && target_top == max_scroll && !self.live.follow {
+            (self.scroll_down(0), TuiAction::None)
         } else {
             (false, TuiAction::None)
         }
+    }
+
+    fn begin_live_selection(
+        &mut self,
+        target: HitTarget,
+        anchor_pos: (u16, u16),
+        head_target: SelectionHeadTarget,
+    ) -> (bool, TuiAction) {
+        let (anchor_x, anchor_y) = anchor_pos;
+        let Some(pane) = self.selectable_pane_for_target(target, anchor_x, anchor_y) else {
+            return (false, TuiAction::None);
+        };
+        let vp = self.live.selection.pane_cache(pane).viewport;
+        if !vp.contains(anchor_x, anchor_y) {
+            return (false, TuiAction::None);
+        }
+        let total_lines = self.pane_selectable_lines(pane).len();
+        let Some(anchor) = vp.map_point(total_lines, anchor_x, anchor_y) else {
+            return (false, TuiAction::None);
+        };
+        if pane == SelectablePane::Say {
+            self.live.say.copied_id = None;
+            self.live.say.copied_until = None;
+        }
+        self.clear_note_item_selection();
+        let (_, head) = match head_target {
+            SelectionHeadTarget::Drag { x, y } => self.scroll_and_map_selection_point(pane, x, y),
+            SelectionHeadTarget::Wheel { down, x, y } => {
+                self.wheel_scroll_and_map_selection_point(pane, down, x, y)
+            }
+        };
+        let head = head.unwrap_or(anchor);
+        self.live.selection.selection = Some(Selection { pane, anchor, head });
+        self.live.selection.dragging = true;
+        (true, TuiAction::None)
     }
 
     fn selectable_pane_for_target(
