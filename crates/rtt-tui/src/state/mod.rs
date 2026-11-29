@@ -508,6 +508,7 @@ impl TuiState {
         self.settings.pending_key_remove = None;
         self.settings.alert = None;
         self.live.active_drag = None;
+        self.live.lang_panel = None;
         self.live.pending_note_delete = None;
         self.live.selection.clear();
         self.sessions.pending_trash = None;

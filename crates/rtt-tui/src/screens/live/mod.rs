@@ -292,6 +292,9 @@ impl TuiState {
         let prev_caption = self.language_status.caption.clone();
         let mut changed = self.language_status != status;
         self.language_status = status;
+        if self.sync_lang_panel_with_languages() {
+            changed = true;
+        }
 
         match self.language_status.caption.clone() {
             CaptionLocaleState::NeedsRestart { to } => {

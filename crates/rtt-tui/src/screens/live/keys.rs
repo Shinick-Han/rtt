@@ -1301,6 +1301,28 @@ fn perform_live_scroll_end(state: &mut TuiState) -> bool {
     }
 }
 
+fn resolve_lang_panel_caption(
+    status: &rtt_session_core::LanguageStatus,
+) -> (
+    Option<rtt_core::CaptionLocale>,
+    Option<rtt_core::CaptionLocale>,
+) {
+    let current_caption = match &status.caption {
+        CaptionLocaleState::Set(loc) => Some(*loc),
+        CaptionLocaleState::Applying { to }
+        | CaptionLocaleState::NeedsRestart { to }
+        | CaptionLocaleState::Failed { to, .. } => Some(*to),
+        CaptionLocaleState::Unknown => None,
+    };
+    let selected_caption = match current_caption {
+        Some(loc) if status.installed.contains(&loc) => Some(loc),
+        Some(loc) if status.installed.is_empty() => Some(loc),
+        _ => status.installed.first().copied(),
+    };
+    let original_caption = current_caption.or(selected_caption);
+    (selected_caption, original_caption)
+}
+
 impl TuiState {
     pub(crate) fn open_lang_panel(&mut self) {
         // Opening the language panel closes the reply dock and save panel if open (U-L1, T-1).
@@ -1311,19 +1333,8 @@ impl TuiState {
         self.live.memo_input = None;
         self.live.pending_note_delete = None;
 
-        let current_caption = match &self.language_status.caption {
-            CaptionLocaleState::Set(loc) => Some(*loc),
-            CaptionLocaleState::Applying { to }
-            | CaptionLocaleState::NeedsRestart { to }
-            | CaptionLocaleState::Failed { to, .. } => Some(*to),
-            CaptionLocaleState::Unknown => None,
-        };
-        let selected_caption = match current_caption {
-            Some(loc) if self.language_status.installed.contains(&loc) => Some(loc),
-            Some(loc) if self.language_status.installed.is_empty() => Some(loc),
-            _ => self.language_status.installed.first().copied(),
-        };
-        let original_caption = current_caption.or(selected_caption);
+        let (selected_caption, original_caption) =
+            resolve_lang_panel_caption(&self.language_status);
 
         self.live.lang_panel = Some(LangPanelState {
             selected_row: LangPanelRow::Caption,
@@ -1332,6 +1343,41 @@ impl TuiState {
             selected_target: self.language_status.target,
             original_target: self.language_status.target,
         });
+    }
+
+    /// Synchronizes an open F10 language panel with an incoming `SessionUpdate::Languages`
+    /// (`langsync` LS-2): updates `original_*` to the new values and advances any untouched
+    /// `selected_*` (`selected == previous original`) while preserving user-chosen values.
+    pub(crate) fn sync_lang_panel_with_languages(&mut self) -> bool {
+        let Some(ref mut panel) = self.live.lang_panel else {
+            return false;
+        };
+        let (new_selected_caption, new_original_caption) =
+            resolve_lang_panel_caption(&self.language_status);
+        let new_target = self.language_status.target;
+        let prev_orig_caption = panel.original_caption;
+        let prev_orig_target = panel.original_target;
+        let mut changed = false;
+
+        if panel.original_caption != new_original_caption {
+            panel.original_caption = new_original_caption;
+            changed = true;
+        }
+        if panel.selected_caption == prev_orig_caption
+            && panel.selected_caption != new_selected_caption
+        {
+            panel.selected_caption = new_selected_caption;
+            changed = true;
+        }
+        if panel.original_target != new_target {
+            panel.original_target = new_target;
+            changed = true;
+        }
+        if panel.selected_target == prev_orig_target && panel.selected_target != new_target {
+            panel.selected_target = new_target;
+            changed = true;
+        }
+        changed
     }
 
     fn cycle_lang_panel_value(&mut self, forward: bool) -> bool {
