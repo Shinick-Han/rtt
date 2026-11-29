@@ -10,7 +10,7 @@ use rtt_session_core::{CaptionLocaleState, LanguageStatus};
 use unicode_width::UnicodeWidthChar;
 
 use crate::chrome::{render_scrollbar, StyledSpanLine};
-use crate::hit::HitTarget;
+use crate::hit::{HitTarget, ScrollTarget};
 use crate::key_config::RebindableAction;
 use crate::selection::{
     apply_selection_highlight, build_say_selectable_lines, PaneViewport, SelectableLines,
@@ -603,16 +603,17 @@ pub(crate) fn render_say_content(text: Rect, sb: Rect, state: &mut TuiState, buf
             buf,
         );
         if total_lines > list_h && sb.width > 0 {
-            render_scrollbar(
-                Rect::new(sb.x, text.y, 1, list_h as u16),
-                total_lines,
-                list_h,
-                scroll_top,
-                theme,
-                buf,
-            );
+            let sb_rect = Rect::new(sb.x, text.y, 1, list_h as u16);
+            state.live.sb_say = Some(sb_rect);
+            state
+                .hit_map
+                .push(sb_rect, HitTarget::Scrollbar(ScrollTarget::SayList));
+            render_scrollbar(sb_rect, total_lines, list_h, scroll_top, theme, buf);
+        } else {
+            state.live.sb_say = None;
         }
     } else {
+        state.live.sb_say = None;
         state.live.say.sync_scroll_metrics(0, 0);
         state.live.selection.say.viewport = PaneViewport::default();
     }
