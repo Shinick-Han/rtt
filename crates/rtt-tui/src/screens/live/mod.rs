@@ -869,7 +869,16 @@ impl TuiState {
             }
             UiUpdate::NotesReview { id, state } => {
                 if self.live.notes_view.id.as_ref() == Some(&id) {
+                    let was_showing_prev = self.is_showing_previous_note();
                     self.live.notes_view.review = state;
+                    if self.has_notes_content() {
+                        self.live.previous_note = None;
+                    }
+                    if was_showing_prev && !self.is_showing_previous_note() {
+                        self.live.notes_follow = true;
+                        self.live.notes_scroll_top = 0;
+                        self.live.selection.clear_if_pane(SelectablePane::Notes);
+                    }
                 }
             }
             UiUpdate::ReviewStatus(status) => {
@@ -883,7 +892,9 @@ impl TuiState {
                 reached_start,
             } => self.apply_history_older(entries, reached_start),
             UiUpdate::PreviousNote(view) => {
-                if !view.keynotes.is_empty() || !matches!(view.summary, SummaryState::Idle) {
+                if !self.has_notes_content()
+                    && (!view.keynotes.is_empty() || !matches!(view.summary, SummaryState::Idle))
+                {
                     self.live.previous_note = Some(view);
                 }
             }
@@ -1079,6 +1090,9 @@ impl TuiState {
             view.review = self.live.notes_view.review.clone();
         }
         self.live.notes_view = view;
+        if self.has_notes_content() {
+            self.live.previous_note = None;
+        }
         if was_showing_prev && !self.is_showing_previous_note() {
             self.live.notes_follow = true;
             self.live.notes_scroll_top = 0;

@@ -196,6 +196,12 @@ pub enum NoteEvent {
         /// UTC timestamp of the first closed sentence in this note.
         started_at: Timestamp,
     },
+    /// Reopens an existing persisted note so later Keynotes/Summary/Brief/Ended events continue it
+    /// (`resume-plan` 3.3). Never creates or overwrites the note file.
+    Resumed {
+        /// Identifier of the note to continue.
+        id: NoteId,
+    },
     /// Appends one batch of newly generated key points to a note.
     Keynotes {
         /// Target note identifier.
