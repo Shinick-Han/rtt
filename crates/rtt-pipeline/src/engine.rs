@@ -15,12 +15,13 @@ use rtt_core::{
     UiUpdate,
 };
 use rtt_session_core::{CaptureSource, MicCaptionsState};
-use rtt_store::{local_date_string, local_day_bounds, DataStore, UtcOffset};
+use rtt_store::{local_date_string, local_day_bounds, DataStore, RangeSummaryFile, UtcOffset};
 
 use crate::notes::{
     BriefDispatchCtx, BriefResultInput, KeynotesResultInput, NoteCallEffect, NotesDispatchCtx,
     NotesManager, SummaryResultInput,
 };
+use crate::range_summary::{RangeSummaryController, RangeSummaryRequestCtx};
 use crate::speaker::{attribution_window, judge, SpeakerAttribution};
 use crate::CostMeter;
 
@@ -252,6 +253,27 @@ pub enum PipelineInput {
     },
     /// Completed live Markdown save operation finished off the pipeline thread (`keep-plan` 3.2).
     SaveLiveFinished(SaveOutcome),
+    /// Completed history range load for an ad-hoc range summary (`timeline-plan` R-2).
+    RangeLinesLoaded {
+        /// Monotonic job identifier assigned when the range summary was requested.
+        job_id: u64,
+        /// Loaded entries ordered oldest first, or a formatted storage error message.
+        result: Result<Vec<LogEntry>, String>,
+    },
+    /// Streaming text snapshot from an in-flight range summary call (`timeline-plan` R-6).
+    RangeSummaryDelta {
+        /// Monotonic job identifier for the range summary call.
+        job_id: u64,
+        /// Full accumulated summary text received so far.
+        text: String,
+    },
+    /// Completed ad-hoc range summary call returned from the notes worker (`timeline-plan` R-6).
+    RangeSummaryResult {
+        /// Monotonic job identifier for the range summary call.
+        job_id: u64,
+        /// Outcome of `NoteTaker::summarize`.
+        outcome: Result<SummaryOutput, LlmError>,
+    },
     /// Periodic timer tick driving retries, stats snapshots, usage persistence, and budget rechecks.
     Tick,
     /// External one-line notice forwarded to the UI (e.g., hotkey failure or worker panic).
@@ -367,6 +389,35 @@ pub enum PipelineAction {
         from: Timestamp,
         /// Inclusive upper timestamp bound.
         to: Timestamp,
+    },
+    /// Launch an off-thread history range read for an ad-hoc range summary (`timeline-plan` R-2).
+    LoadRangeLines {
+        /// Monotonic job identifier assigned when the range summary was requested.
+        job_id: u64,
+        /// Data store handle targeting the history directory.
+        store: DataStore,
+        /// Inclusive lower timestamp bound.
+        from: Timestamp,
+        /// Inclusive upper timestamp bound.
+        to: Timestamp,
+    },
+    /// Launch a streaming ad-hoc range summary call on the notes worker lane (`timeline-plan` R-3).
+    StartRangeSummary {
+        /// Monotonic job identifier for the range summary call.
+        job_id: u64,
+        /// Summary payload passed to `NoteTaker::summarize`.
+        request: SummaryRequest,
+        /// Cancellation token checked by `NoteTaker::summarize`.
+        cancel: CancelToken,
+    },
+    /// Launch an off-thread Markdown save for the last completed range summary (`timeline-plan` R-7).
+    SaveRangeSummary {
+        /// Resolved destination directory for the Markdown file.
+        saved_dir: PathBuf,
+        /// Local UTC offset used to format the filename and metadata timestamps.
+        offset: UtcOffset,
+        /// Completed range summary snapshot to persist.
+        summary: RangeSummaryFile,
     },
     /// Stop the pipeline loop cleanly (triggered by `UiCommand::Quit`).
     Shutdown,
@@ -609,6 +660,7 @@ pub struct PipelineEngine {
     last_clear_at: Option<Timestamp>,
 
     notes: NotesManager,
+    range_summary: RangeSummaryController,
 }
 
 impl PipelineEngine {
@@ -677,6 +729,7 @@ impl PipelineEngine {
             started_at: None,
             last_clear_at: None,
             notes,
+            range_summary: RangeSummaryController::new(),
         }
     }
 
@@ -933,6 +986,26 @@ impl PipelineEngine {
             PipelineInput::SaveLiveFinished(outcome) => {
                 self.ui.send(UiUpdate::SaveResult(outcome));
             }
+            PipelineInput::RangeLinesLoaded { job_id, result } => {
+                self.on_range_lines_loaded(job_id, result, &mut actions);
+            }
+            PipelineInput::RangeSummaryDelta { job_id, text } => {
+                let now = self.clock.now();
+                self.range_summary
+                    .on_delta(job_id, text, now, self.ui.as_ref());
+            }
+            PipelineInput::RangeSummaryResult { job_id, outcome } => {
+                let now = self.clock.now();
+                let fallback_model = self.config.effective_notes_model().0.to_string();
+                let effect = self.range_summary.on_result(
+                    job_id,
+                    outcome,
+                    &fallback_model,
+                    now,
+                    self.ui.as_ref(),
+                );
+                self.apply_note_call_effect(effect, now);
+            }
             PipelineInput::Tick => self.on_tick(&mut actions),
             PipelineInput::Notice(msg) => self.ui.send(UiUpdate::Notice(msg)),
         }
@@ -954,6 +1027,7 @@ impl PipelineEngine {
             c.cancel.cancel();
         }
         self.notes.shutdown();
+        self.range_summary.shutdown();
         let now = self.clock.now();
         if let Some((prev_day, prev_usd)) = self.cost_meter.check_rollover(now) {
             self.persist_day_cost(&prev_day, prev_usd);
@@ -1426,7 +1500,10 @@ impl PipelineEngine {
                 self.on_load_older_history(before, limit, actions);
             }
             UiCommand::SaveLive { range } => self.on_save_live(range, actions),
-            UiCommand::RequestRangeSummary { .. } | UiCommand::SaveRangeSummary => {}
+            UiCommand::RequestRangeSummary { from, to } => {
+                self.on_request_range_summary(from, to, actions);
+            }
+            UiCommand::SaveRangeSummary => self.on_save_range_summary(actions),
         }
     }
 
@@ -1474,6 +1551,73 @@ impl PipelineEngine {
             saved_dir,
             from,
             to,
+        });
+    }
+
+    fn on_request_range_summary(
+        &mut self,
+        from: Timestamp,
+        to: Timestamp,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        let now = self.clock.now();
+        let llm_available = self.sync_llm_availability();
+        if self.config.history_enabled && self.store.is_some() && !llm_available {
+            self.notify_missing_key_once();
+        }
+        let job_id = self.alloc_job_id();
+        self.range_summary.on_request(RangeSummaryRequestCtx {
+            from,
+            to,
+            now,
+            utc_offset: self.utc_offset,
+            job_id,
+            store: self.store.as_ref(),
+            history_enabled: self.config.history_enabled,
+            llm_available,
+            ui: self.ui.as_ref(),
+            actions,
+        });
+    }
+
+    fn on_range_lines_loaded(
+        &mut self,
+        job_id: u64,
+        result: Result<Vec<LogEntry>, String>,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        let llm_available = self.sync_llm_availability();
+        if !llm_available {
+            self.notify_missing_key_once();
+        }
+        let target = self.languages.current().target;
+        self.range_summary.on_lines_loaded(
+            job_id,
+            result,
+            target,
+            llm_available,
+            self.ui.as_ref(),
+            actions,
+        );
+    }
+
+    fn on_save_range_summary(&mut self, actions: &mut Vec<PipelineAction>) {
+        let Some(summary) = self.range_summary.last_done().cloned() else {
+            self.ui.send(UiUpdate::SaveResult(SaveOutcome::Empty));
+            return;
+        };
+        let Some(saved_dir) = self
+            .saved_dir
+            .clone()
+            .or_else(|| self.store.as_ref().map(DataStore::saved_dir))
+        else {
+            self.ui.send(UiUpdate::SaveResult(SaveOutcome::Empty));
+            return;
+        };
+        actions.push(PipelineAction::SaveRangeSummary {
+            saved_dir,
+            offset: self.utc_offset,
+            summary,
         });
     }
 
@@ -2472,6 +2616,7 @@ impl PipelineEngine {
 
         // Flush throttled summary deltas (100ms) and note line counts (1s) (N-E4).
         self.notes.on_tick_flush_ui(now, self.ui.as_ref());
+        self.range_summary.on_tick_flush(now, self.ui.as_ref());
 
         // Re-evaluate hourly budget pause after 5 minutes (P10).
         self.evaluate_budget_guard(now);

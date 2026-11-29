@@ -23,6 +23,23 @@ pub struct SavedLiveFile {
     pub lines: usize,
 }
 
+/// Input payload for saving a completed ad-hoc range summary to Markdown (`timeline-plan` R-7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeSummaryFile {
+    /// Inclusive lower timestamp bound of the summarized range.
+    pub from: Timestamp,
+    /// Inclusive upper timestamp bound of the summarized range.
+    pub to: Timestamp,
+    /// Formatted range title (e.g. `"Range 14:02\u{2013}14:35"`).
+    pub title: String,
+    /// UTC timestamp when generation finished.
+    pub created_at: Timestamp,
+    /// Model identifier that produced the summary.
+    pub model: String,
+    /// Completed summary Markdown body.
+    pub markdown: String,
+}
+
 /// Computes the default saved transcripts directory using the same `<Documents>` resolution
 /// as session storage:
 /// `%USERPROFILE%\Documents\RTT\Saved` when `%USERPROFILE%\Documents` exists,
@@ -156,6 +173,151 @@ pub fn save_live_entries(saved_dir: &Path, entries: &[LogEntry], offset: UtcOffs
             lines: saved.lines,
         },
         Ok(None) => SaveOutcome::Empty,
+        Err(err) => SaveOutcome::Failed {
+            message: err.to_string(),
+        },
+    }
+}
+
+/// Builds the base filename stem `Summary YYYY-MM-DD HHMM-HHMM` (or
+/// `Summary YYYY-MM-DD HHMM-YYYY-MM-DD HHMM` when spanning multiple local dates) from
+/// `[from, to]` in `offset` (`timeline-plan` R-7).
+#[must_use]
+pub fn range_summary_file_stem(from: Timestamp, to: Timestamp, offset: UtcOffset) -> String {
+    let (lo, hi) = if from <= to { (from, to) } else { (to, from) };
+    let start = timestamp_to_offset_datetime(lo, offset);
+    let end = timestamp_to_offset_datetime(hi, offset);
+    if start.date() == end.date() {
+        format!(
+            "Summary {:04}-{:02}-{:02} {:02}{:02}-{:02}{:02}",
+            start.year(),
+            u8::from(start.month()),
+            start.day(),
+            start.hour(),
+            start.minute(),
+            end.hour(),
+            end.minute(),
+        )
+    } else {
+        format!(
+            "Summary {:04}-{:02}-{:02} {:02}{:02}-{:04}-{:02}-{:02} {:02}{:02}",
+            start.year(),
+            u8::from(start.month()),
+            start.day(),
+            start.hour(),
+            start.minute(),
+            end.year(),
+            u8::from(end.month()),
+            end.day(),
+            end.hour(),
+            end.minute(),
+        )
+    }
+}
+
+/// Renders a completed [`RangeSummaryFile`] into Markdown containing title, range, creation
+/// timestamp, model, and summary body (`timeline-plan` R-7).
+#[must_use]
+pub fn render_range_summary_markdown(summary: &RangeSummaryFile, offset: UtcOffset) -> String {
+    let (lo, hi) = if summary.from <= summary.to {
+        (summary.from, summary.to)
+    } else {
+        (summary.to, summary.from)
+    };
+    let start = timestamp_to_offset_datetime(lo, offset);
+    let end = timestamp_to_offset_datetime(hi, offset);
+    let created = timestamp_to_offset_datetime(summary.created_at, offset);
+    let title = sanitize_single_line(&summary.title);
+    let model = sanitize_single_line(&summary.model);
+    let body = summary.markdown.trim();
+
+    let mut out = String::new();
+    let _ = writeln!(out, "# {title}");
+    out.push('\n');
+    if start.date() == end.date() {
+        let _ = writeln!(
+            out,
+            "- Range: {:04}-{:02}-{:02} {:02}:{:02}\u{2013}{:02}:{:02}",
+            start.year(),
+            u8::from(start.month()),
+            start.day(),
+            start.hour(),
+            start.minute(),
+            end.hour(),
+            end.minute(),
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "- Range: {:04}-{:02}-{:02} {:02}:{:02}\u{2013}{:04}-{:02}-{:02} {:02}:{:02}",
+            start.year(),
+            u8::from(start.month()),
+            start.day(),
+            start.hour(),
+            start.minute(),
+            end.year(),
+            u8::from(end.month()),
+            end.day(),
+            end.hour(),
+            end.minute(),
+        );
+    }
+    let _ = writeln!(
+        out,
+        "- Created: {:04}-{:02}-{:02} {:02}:{:02}",
+        created.year(),
+        u8::from(created.month()),
+        created.day(),
+        created.hour(),
+        created.minute(),
+    );
+    let _ = writeln!(out, "- Model: {model}");
+    out.push('\n');
+    if !body.is_empty() {
+        out.push_str(body);
+        out.push('\n');
+    }
+    out
+}
+
+/// Writes `summary` to a uniquely named Markdown file inside `saved_dir` atomically
+/// (`timeline-plan` R-7).
+pub fn write_range_summary_markdown(
+    saved_dir: &Path,
+    summary: &RangeSummaryFile,
+    offset: UtcOffset,
+) -> Result<SavedLiveFile, StoreError> {
+    fs::create_dir_all(saved_dir).map_err(|source| StoreError::Io {
+        path: saved_dir.to_path_buf(),
+        source,
+    })?;
+
+    let stem = range_summary_file_stem(summary.from, summary.to, offset);
+    let target_path = pick_unique_markdown_path(saved_dir, &stem);
+    let markdown = render_range_summary_markdown(summary, offset);
+    let lines = markdown.lines().count();
+
+    write_file_atomic(&target_path, markdown.as_bytes())?;
+
+    Ok(SavedLiveFile {
+        path: target_path,
+        lines,
+    })
+}
+
+/// Saves a completed [`RangeSummaryFile`] into `saved_dir` and returns a [`SaveOutcome`]
+/// (`timeline-plan` R-7).
+#[must_use]
+pub fn save_range_summary_markdown(
+    saved_dir: &Path,
+    summary: &RangeSummaryFile,
+    offset: UtcOffset,
+) -> SaveOutcome {
+    match write_range_summary_markdown(saved_dir, summary, offset) {
+        Ok(saved) => SaveOutcome::Saved {
+            path: saved.path.to_string_lossy().into_owned(),
+            lines: saved.lines,
+        },
         Err(err) => SaveOutcome::Failed {
             message: err.to_string(),
         },
