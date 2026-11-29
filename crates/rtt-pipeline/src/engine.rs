@@ -15,7 +15,10 @@ use rtt_core::{
 use rtt_session_core::{CaptureSource, MicCaptionsState};
 use rtt_store::{local_date_string, DataStore, UtcOffset};
 
-use crate::notes::{NoteCallEffect, NotesManager};
+use crate::notes::{
+    BriefDispatchCtx, BriefResultInput, KeynotesResultInput, NoteCallEffect, NotesDispatchCtx,
+    NotesManager, SummaryResultInput,
+};
 use crate::speaker::{attribution_window, judge, SpeakerAttribution};
 use crate::CostMeter;
 
@@ -335,6 +338,67 @@ struct InFlightReply {
     pending_delta: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SentencePrevSnapshot {
+    same_text: bool,
+    phase: Phase,
+    speaker: Option<Speaker>,
+    entry_state: EntryState,
+    has_translation: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SentenceUpsertInfo {
+    is_new: bool,
+    prev: Option<SentencePrevSnapshot>,
+}
+
+impl SentenceUpsertInfo {
+    fn should_emit_for_skipped_me(&self, phase: Phase, state: &SentenceState) -> bool {
+        self.is_new
+            || self.prev.is_none_or(|prev| {
+                !prev.same_text
+                    || prev.phase != phase
+                    || prev.speaker != state.speaker
+                    || prev.entry_state != state.entry_state
+                    || prev.has_translation
+            })
+    }
+
+    fn should_emit_upsert(&self, has_speaker_attribution: bool, state: &SentenceState) -> bool {
+        if !has_speaker_attribution || self.is_new {
+            return true;
+        }
+        self.prev.is_none_or(|prev| {
+            !prev.same_text
+                || prev.phase != state.phase
+                || prev.speaker != state.speaker
+                || prev.entry_state != state.entry_state
+                || prev.has_translation != state.translation.is_some()
+        })
+    }
+}
+
+pub(crate) struct TranslateResultInput {
+    pub(crate) job_id: u64,
+    pub(crate) sentence_id: SentenceId,
+    pub(crate) seq: u64,
+    pub(crate) kind: TranslateKind,
+    pub(crate) source_text: String,
+    pub(crate) attempt: u8,
+    pub(crate) outcome: Result<TranslateOutput, LlmError>,
+}
+
+pub(crate) struct TranslationSuccess {
+    pub(crate) sentence_id: SentenceId,
+    pub(crate) seq: u64,
+    pub(crate) kind: TranslateKind,
+    pub(crate) source_text: String,
+    pub(crate) source_lang: Option<Lang>,
+    pub(crate) target_lang: Lang,
+    pub(crate) output: TranslateOutput,
+}
+
 /// Single-threaded deterministic state machine for RTT's caption-to-translation-to-UI pipeline.
 pub struct PipelineEngine {
     config: Config,
@@ -614,13 +678,15 @@ impl PipelineEngine {
                 attempt,
                 outcome,
             } => self.on_translate_result(
-                job_id,
-                sentence_id,
-                seq,
-                kind,
-                source_text,
-                attempt,
-                outcome,
+                TranslateResultInput {
+                    job_id,
+                    sentence_id,
+                    seq,
+                    kind,
+                    source_text,
+                    attempt,
+                    outcome,
+                },
                 &mut actions,
             ),
             PipelineInput::ReplyDelta { job_id, text } => self.on_reply_delta(job_id, text),
@@ -753,15 +819,50 @@ impl PipelineEngine {
         }
         let translation_off = !llm_available || !translation_enabled || same_language;
 
+        let upsert =
+            self.upsert_sentence_state(update, seq, langs, llm_available, translation_enabled);
+
+        self.record_sentence_phase(id, phase, actions);
+
+        let current_speaker = self.sentences.get(&id).and_then(|s| s.speaker);
+        if self.should_skip_translation_for_speaker(current_speaker) {
+            self.handle_skipped_me_sentence(id, seq, phase, &upsert, actions);
+            return;
+        }
+
+        // P11 / G-1: When API key is missing or runtime translation is disabled,
+        // record captions without invoking any Translator call.
+        if translation_off {
+            self.handle_translation_off_sentence(id, seq, phase, &upsert);
+            return;
+        }
+
+        match phase {
+            Phase::Open => self.handle_open_sentence_translation(id, &upsert, actions),
+            Phase::Closed => self.handle_closed_sentence_translation(id, seq, &upsert, actions),
+        }
+    }
+
+    fn upsert_sentence_state(
+        &mut self,
+        update: SentenceUpdate,
+        seq: u64,
+        langs: LanguageSettings,
+        llm_available: bool,
+        translation_enabled: bool,
+    ) -> SentenceUpsertInfo {
+        let id = update.id;
+        let phase = update.phase;
+        let same_language = langs.same_language();
+        let translation_off = !llm_available || !translation_enabled || same_language;
+
         let is_new = !self.sentences.contains_key(&id);
-        let prev_snapshot = self.sentences.get(&id).map(|s| {
-            (
-                s.latest_text == update.text,
-                s.phase,
-                s.speaker,
-                s.entry_state,
-                s.translation.is_some(),
-            )
+        let prev = self.sentences.get(&id).map(|s| SentencePrevSnapshot {
+            same_text: s.latest_text == update.text,
+            phase: s.phase,
+            speaker: s.speaker,
+            entry_state: s.entry_state,
+            has_translation: s.translation.is_some(),
         });
         if is_new {
             self.sentence_order.push_back(id);
@@ -829,6 +930,15 @@ impl PipelineEngine {
             }
         }
 
+        SentenceUpsertInfo { is_new, prev }
+    }
+
+    fn record_sentence_phase(
+        &mut self,
+        id: SentenceId,
+        phase: Phase,
+        actions: &mut Vec<PipelineAction>,
+    ) {
         // SP-1..SP-5, SP-9: Evaluate speaker attribution on every sentence update when active.
         self.evaluate_speaker_for_sentence(id);
 
@@ -858,30 +968,153 @@ impl PipelineEngine {
                 }
             }
         }
+    }
 
-        let current_speaker = self.sentences.get(&id).and_then(|s| s.speaker);
-        let skip_for_me = self.should_skip_translation_for_speaker(current_speaker);
-        if skip_for_me {
-            // SP-6: Me with translate_me=false cancels/drops translations and marks Closed as Done(None).
-            let next_valid = self.next_job_id.saturating_add(1);
-            if self
-                .in_flight_closed
-                .as_ref()
-                .is_some_and(|c| c.sentence_id == id)
-            {
-                if let Some(c) = self.in_flight_closed.take() {
-                    c.cancel.cancel();
+    fn handle_skipped_me_sentence(
+        &mut self,
+        id: SentenceId,
+        seq: u64,
+        phase: Phase,
+        upsert: &SentenceUpsertInfo,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        // SP-6: Me with translate_me=false cancels/drops translations and marks Closed as Done(None).
+        let next_valid = self.next_job_id.saturating_add(1);
+        if self
+            .in_flight_closed
+            .as_ref()
+            .is_some_and(|c| c.sentence_id == id)
+        {
+            if let Some(c) = self.in_flight_closed.take() {
+                c.cancel.cancel();
+            }
+        }
+        if self
+            .in_flight_partial
+            .as_ref()
+            .is_some_and(|p| p.sentence_id == id)
+        {
+            if let Some(p) = self.in_flight_partial.take() {
+                p.cancel.cancel();
+            }
+        }
+        self.closed_queue.retain(|&queued_id| queued_id != id);
+        if self
+            .pending_closed_retry
+            .as_ref()
+            .is_some_and(|r| r.sentence_id == id)
+        {
+            self.pending_closed_retry = None;
+        }
+        self.update_backlog_guard();
+
+        let mut source_for_history = None;
+        if let Some(state) = self.sentences.get_mut(&id) {
+            if state.min_valid_translate_job_id < next_valid {
+                state.min_valid_translate_job_id = next_valid;
+            }
+            state.translation = None;
+            state.entry_state = if phase == Phase::Closed {
+                EntryState::Done
+            } else {
+                EntryState::Open
+            };
+            state.completed_without_translation = phase == Phase::Closed;
+            if upsert.should_emit_for_skipped_me(phase, state) {
+                self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+            }
+            source_for_history = Some(state.latest_text.clone());
+        }
+        if phase == Phase::Closed {
+            if let Some(source) = source_for_history {
+                self.persist_closed_sentence(id, seq, &source, "", "");
+            }
+        }
+        self.maybe_dispatch_closed(actions);
+        self.maybe_dispatch_partial(actions);
+        self.evict_old_sentences();
+    }
+
+    fn handle_translation_off_sentence(
+        &mut self,
+        id: SentenceId,
+        seq: u64,
+        phase: Phase,
+        upsert: &SentenceUpsertInfo,
+    ) {
+        let has_speaker_attribution = self.speaker_attribution.is_some();
+        let source_for_history = self.sentences.get(&id).map(|state| {
+            if upsert.should_emit_upsert(has_speaker_attribution, state) {
+                self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+            }
+            state.latest_text.clone()
+        });
+        if phase == Phase::Closed {
+            if let Some(source) = source_for_history {
+                self.persist_closed_sentence(id, seq, &source, "", "");
+            }
+        }
+        self.evict_old_sentences();
+    }
+
+    fn handle_open_sentence_translation(
+        &mut self,
+        id: SentenceId,
+        upsert: &SentenceUpsertInfo,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        let has_speaker_attribution = self.speaker_attribution.is_some();
+        // If a previously closed sentence reverted to Open (S4), remove from closed queue/retry.
+        self.closed_queue.retain(|&queued_id| queued_id != id);
+        if self
+            .pending_closed_retry
+            .as_ref()
+            .is_some_and(|r| r.sentence_id == id)
+        {
+            self.pending_closed_retry = None;
+        }
+        self.update_backlog_guard();
+
+        if let Some(state) = self.sentences.get(&id) {
+            if upsert.should_emit_upsert(has_speaker_attribution, state) {
+                self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+            }
+        }
+        self.maybe_dispatch_closed(actions);
+        self.maybe_dispatch_partial(actions);
+        self.evict_old_sentences();
+    }
+
+    fn handle_closed_sentence_translation(
+        &mut self,
+        id: SentenceId,
+        seq: u64,
+        upsert: &SentenceUpsertInfo,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        let has_speaker_attribution = self.speaker_attribution.is_some();
+        // P6: Cancel any in-flight partial translation for this sentence ID unless its
+        // source text already matches the closed text (ignoring trailing punct/space).
+        if let Some(ref partial) = self.in_flight_partial {
+            if partial.sentence_id == id {
+                let closed_stripped = self
+                    .sentences
+                    .get(&id)
+                    .map(|s| strip_trailing_punct_and_space(&s.latest_text))
+                    .unwrap_or("");
+                if strip_trailing_punct_and_space(&partial.source_text) != closed_stripped {
+                    partial.cancel.cancel();
                 }
             }
-            if self
-                .in_flight_partial
-                .as_ref()
-                .is_some_and(|p| p.sentence_id == id)
-            {
-                if let Some(p) = self.in_flight_partial.take() {
-                    p.cancel.cancel();
-                }
-            }
+        }
+
+        let already_up_to_date = self
+            .sentences
+            .get(&id)
+            .is_some_and(Self::is_closed_translation_up_to_date);
+
+        if already_up_to_date {
+            // Same text re-closed (ignoring surrounding whitespace): keep Done and do not re-translate.
             self.closed_queue.retain(|&queued_id| queued_id != id);
             if self
                 .pending_closed_retry
@@ -891,190 +1124,61 @@ impl PipelineEngine {
                 self.pending_closed_retry = None;
             }
             self.update_backlog_guard();
-
-            let mut source_for_history = None;
             if let Some(state) = self.sentences.get_mut(&id) {
-                if state.min_valid_translate_job_id < next_valid {
-                    state.min_valid_translate_job_id = next_valid;
-                }
-                state.translation = None;
-                state.entry_state = if phase == Phase::Closed {
-                    EntryState::Done
-                } else {
-                    EntryState::Open
-                };
-                state.completed_without_translation = phase == Phase::Closed;
-                let should_emit = is_new
-                    || prev_snapshot.is_none_or(
-                        |(same_text, prev_phase, prev_speaker, prev_state, prev_tr)| {
-                            !same_text
-                                || prev_phase != phase
-                                || prev_speaker != state.speaker
-                                || prev_state != state.entry_state
-                                || prev_tr
-                        },
-                    );
-                if should_emit {
+                state.entry_state = EntryState::Done;
+                if upsert.should_emit_upsert(has_speaker_attribution, state) {
                     self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
-                }
-                source_for_history = Some(state.latest_text.clone());
-            }
-            if phase == Phase::Closed {
-                if let Some(source) = source_for_history {
-                    self.persist_closed_sentence(id, seq, &source, "", "");
                 }
             }
             self.maybe_dispatch_closed(actions);
-            self.maybe_dispatch_partial(actions);
             self.evict_old_sentences();
             return;
         }
 
-        let has_speaker_attribution = self.speaker_attribution.is_some();
-        let should_emit_upsert = |state: &SentenceState| -> bool {
-            if !has_speaker_attribution || is_new {
-                return true;
-            }
-            prev_snapshot.is_none_or(
-                |(same_text, prev_phase, prev_speaker, prev_state, prev_tr)| {
-                    !same_text
-                        || prev_phase != state.phase
-                        || prev_speaker != state.speaker
-                        || prev_state != state.entry_state
-                        || prev_tr != state.translation.is_some()
-                },
-            )
-        };
+        let latest_trimmed = self
+            .sentences
+            .get(&id)
+            .map(|s| s.latest_text.trim().to_string())
+            .unwrap_or_default();
 
-        // P11 / G-1: When API key is missing or runtime translation is disabled,
-        // record captions without invoking any Translator call.
-        if translation_off {
-            let source_for_history = self.sentences.get(&id).map(|state| {
-                if should_emit_upsert(state) {
-                    self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
-                }
-                state.latest_text.clone()
-            });
-            if phase == Phase::Closed {
-                if let Some(source) = source_for_history {
-                    self.persist_closed_sentence(id, seq, &source, "", "");
+        let same_closed_in_flight = self.in_flight_closed.as_ref().is_some_and(|closed| {
+            closed.sentence_id == id && closed.source_text.trim() == latest_trimmed
+        });
+
+        if !same_closed_in_flight {
+            // If an older revision of this same ID with different text is already being
+            // closed-translated, cancel it and enqueue this ID so the revised text is
+            // translated next (P7).
+            if let Some(ref closed) = self.in_flight_closed {
+                if closed.sentence_id == id && closed.seq < seq {
+                    closed.cancel.cancel();
                 }
             }
-            self.evict_old_sentences();
-            return;
-        }
 
-        match phase {
-            Phase::Open => {
-                // If a previously closed sentence reverted to Open (S4), remove from closed queue/retry.
-                self.closed_queue.retain(|&queued_id| queued_id != id);
-                if self
-                    .pending_closed_retry
-                    .as_ref()
-                    .is_some_and(|r| r.sentence_id == id)
-                {
-                    self.pending_closed_retry = None;
-                }
-                self.update_backlog_guard();
-
-                if let Some(state) = self.sentences.get(&id) {
-                    if should_emit_upsert(state) {
-                        self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
-                    }
-                }
-                self.maybe_dispatch_closed(actions);
-                self.maybe_dispatch_partial(actions);
-                self.evict_old_sentences();
+            // If this ID was waiting for a retry with older text, drop the stale retry and enqueue fresh.
+            if self
+                .pending_closed_retry
+                .as_ref()
+                .is_some_and(|r| r.sentence_id == id && r.seq < seq)
+            {
+                self.pending_closed_retry = None;
             }
-            Phase::Closed => {
-                // P6: Cancel any in-flight partial translation for this sentence ID unless its
-                // source text already matches the closed text (ignoring trailing punct/space).
-                if let Some(ref partial) = self.in_flight_partial {
-                    if partial.sentence_id == id {
-                        let closed_stripped = self
-                            .sentences
-                            .get(&id)
-                            .map(|s| strip_trailing_punct_and_space(&s.latest_text))
-                            .unwrap_or("");
-                        if strip_trailing_punct_and_space(&partial.source_text) != closed_stripped {
-                            partial.cancel.cancel();
-                        }
-                    }
-                }
 
-                let already_up_to_date = self
-                    .sentences
-                    .get(&id)
-                    .is_some_and(Self::is_closed_translation_up_to_date);
-
-                if already_up_to_date {
-                    // Same text re-closed (ignoring surrounding whitespace): keep Done and do not re-translate.
-                    self.closed_queue.retain(|&queued_id| queued_id != id);
-                    if self
-                        .pending_closed_retry
-                        .as_ref()
-                        .is_some_and(|r| r.sentence_id == id)
-                    {
-                        self.pending_closed_retry = None;
-                    }
-                    self.update_backlog_guard();
-                    if let Some(state) = self.sentences.get_mut(&id) {
-                        state.entry_state = EntryState::Done;
-                        if should_emit_upsert(state) {
-                            self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
-                        }
-                    }
-                    self.maybe_dispatch_closed(actions);
-                    self.evict_old_sentences();
-                    return;
-                }
-
-                let latest_trimmed = self
-                    .sentences
-                    .get(&id)
-                    .map(|s| s.latest_text.trim().to_string())
-                    .unwrap_or_default();
-
-                let same_closed_in_flight = self.in_flight_closed.as_ref().is_some_and(|closed| {
-                    closed.sentence_id == id && closed.source_text.trim() == latest_trimmed
-                });
-
-                if !same_closed_in_flight {
-                    // If an older revision of this same ID with different text is already being
-                    // closed-translated, cancel it and enqueue this ID so the revised text is
-                    // translated next (P7).
-                    if let Some(ref closed) = self.in_flight_closed {
-                        if closed.sentence_id == id && closed.seq < seq {
-                            closed.cancel.cancel();
-                        }
-                    }
-
-                    // If this ID was waiting for a retry with older text, drop the stale retry and enqueue fresh.
-                    if self
-                        .pending_closed_retry
-                        .as_ref()
-                        .is_some_and(|r| r.sentence_id == id && r.seq < seq)
-                    {
-                        self.pending_closed_retry = None;
-                    }
-
-                    if !self.closed_queue.contains(&id) {
-                        self.closed_queue.push_back(id);
-                    }
-                }
-
-                self.update_backlog_guard();
-
-                if let Some(state) = self.sentences.get(&id) {
-                    if should_emit_upsert(state) {
-                        self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
-                    }
-                }
-
-                self.maybe_dispatch_closed(actions);
-                self.evict_old_sentences();
+            if !self.closed_queue.contains(&id) {
+                self.closed_queue.push_back(id);
             }
         }
+
+        self.update_backlog_guard();
+
+        if let Some(state) = self.sentences.get(&id) {
+            if upsert.should_emit_upsert(has_speaker_attribution, state) {
+                self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+            }
+        }
+
+        self.maybe_dispatch_closed(actions);
+        self.evict_old_sentences();
     }
 
     fn on_ui_command(&mut self, cmd: UiCommand, actions: &mut Vec<PipelineAction>) {
@@ -1116,14 +1220,14 @@ impl PipelineEngine {
             *next_job_id = next_job_id.saturating_add(1);
             *next_job_id
         };
-        self.notes.on_clear_live(
+        self.notes.on_clear_live(NotesDispatchCtx {
             now,
             llm_available,
             target,
-            &mut alloc,
-            self.ui.as_ref(),
+            alloc_job_id: &mut alloc,
+            ui: self.ui.as_ref(),
             actions,
-        );
+        });
     }
 
     fn on_request_summary(&mut self, actions: &mut Vec<PipelineAction>) {
@@ -1138,14 +1242,14 @@ impl PipelineEngine {
             *next_job_id = next_job_id.saturating_add(1);
             *next_job_id
         };
-        self.notes.on_request_summary(
+        self.notes.on_request_summary(NotesDispatchCtx {
             now,
             llm_available,
             target,
-            &mut alloc,
-            self.ui.as_ref(),
+            alloc_job_id: &mut alloc,
+            ui: self.ui.as_ref(),
             actions,
-        );
+        });
     }
 
     fn maybe_dispatch_notes_keynotes(&mut self, actions: &mut Vec<PipelineAction>) {
@@ -1159,13 +1263,15 @@ impl PipelineEngine {
             *next_job_id
         };
         self.notes.maybe_dispatch_keynotes(
-            now,
             translation_enabled,
-            llm_available,
-            target,
-            &mut alloc,
-            self.ui.as_ref(),
-            actions,
+            NotesDispatchCtx {
+                now,
+                llm_available,
+                target,
+                alloc_job_id: &mut alloc,
+                ui: self.ui.as_ref(),
+                actions,
+            },
         );
     }
 
@@ -1179,11 +1285,13 @@ impl PipelineEngine {
     ) {
         let now = self.clock.now();
         let effect = self.notes.on_keynotes_result(
-            job_id,
-            note_id,
-            batch_end_seq,
-            last_line_at,
-            outcome,
+            KeynotesResultInput {
+                job_id,
+                note_id,
+                batch_end_seq,
+                last_line_at,
+                outcome,
+            },
             now,
             self.ui.as_ref(),
         );
@@ -1214,17 +1322,21 @@ impl PipelineEngine {
             *next_job_id
         };
         let effect = self.notes.on_summary_result(
-            job_id,
-            note_id,
-            auto,
-            title,
-            outcome,
-            now,
-            llm_available,
-            target,
-            &mut alloc,
-            self.ui.as_ref(),
-            actions,
+            SummaryResultInput {
+                job_id,
+                note_id,
+                auto,
+                title,
+                outcome,
+            },
+            NotesDispatchCtx {
+                now,
+                llm_available,
+                target,
+                alloc_job_id: &mut alloc,
+                ui: self.ui.as_ref(),
+                actions,
+            },
         );
         self.apply_note_call_effect(effect, now);
     }
@@ -1243,13 +1355,17 @@ impl PipelineEngine {
             *next_job_id
         };
         let effect = self.notes.on_brief_result(
-            job_id,
-            note_id,
-            outcome,
-            now,
-            &mut alloc,
-            self.ui.as_ref(),
-            actions,
+            BriefResultInput {
+                job_id,
+                note_id,
+                outcome,
+            },
+            BriefDispatchCtx {
+                now,
+                alloc_job_id: &mut alloc,
+                ui: self.ui.as_ref(),
+                actions,
+            },
         );
         self.apply_note_call_effect(effect, now);
     }
@@ -1446,18 +1562,20 @@ impl PipelineEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn on_translate_result(
         &mut self,
-        job_id: u64,
-        sentence_id: SentenceId,
-        seq: u64,
-        kind: TranslateKind,
-        source_text: String,
-        attempt: u8,
-        outcome: Result<TranslateOutput, LlmError>,
+        result: TranslateResultInput,
         actions: &mut Vec<PipelineAction>,
     ) {
+        let TranslateResultInput {
+            job_id,
+            sentence_id,
+            seq,
+            kind,
+            source_text,
+            attempt,
+            outcome,
+        } = result;
         let now = self.clock.now();
 
         let mut finished_langs: Option<(Option<Lang>, Lang)> = None;
@@ -1526,7 +1644,7 @@ impl PipelineEngine {
                     let cur = self.languages.current();
                     (cur.heard, cur.target)
                 });
-                self.apply_translation_success(
+                self.apply_translation_success(TranslationSuccess {
                     sentence_id,
                     seq,
                     kind,
@@ -1534,7 +1652,7 @@ impl PipelineEngine {
                     source_lang,
                     target_lang,
                     output,
-                );
+                });
             }
             Err(LlmError::Cancelled) => {
                 log::debug!("translation cancelled id={sentence_id} kind={kind:?} seq={seq}");
@@ -1570,17 +1688,16 @@ impl PipelineEngine {
         self.evict_old_sentences();
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_translation_success(
-        &mut self,
-        sentence_id: SentenceId,
-        seq: u64,
-        kind: TranslateKind,
-        source_text: String,
-        source_lang: Option<Lang>,
-        target_lang: Lang,
-        output: TranslateOutput,
-    ) {
+    fn apply_translation_success(&mut self, success: TranslationSuccess) {
+        let TranslationSuccess {
+            sentence_id,
+            seq,
+            kind,
+            source_text,
+            source_lang,
+            target_lang,
+            output,
+        } = success;
         let Some(state) = self.sentences.get_mut(&sentence_id) else {
             return;
         };
@@ -2412,5 +2529,345 @@ impl PipelineEngine {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtt_core::Usage;
+    use rtt_testkit::{ManualClock, RecordingUiSink};
+
+    struct ToggleAvailability(AtomicBool);
+
+    impl ToggleAvailability {
+        fn new(initial: bool) -> Self {
+            Self(AtomicBool::new(initial))
+        }
+
+        fn set(&self, available: bool) {
+            self.0.store(available, Ordering::Release);
+        }
+    }
+
+    impl LlmAvailability for ToggleAvailability {
+        fn available(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+
+    fn base_ts() -> Timestamp {
+        Timestamp::from_millis(1_700_000_000_000)
+    }
+
+    fn make_engine(
+        clock: Arc<ManualClock>,
+        ui: Arc<RecordingUiSink>,
+        avail: Arc<ToggleAvailability>,
+        switch: TranslationSwitch,
+    ) -> PipelineEngine {
+        let cfg = Config {
+            partial_translation: true,
+            partial_min_chars: 5,
+            partial_interval_ms: 0,
+            history_enabled: false,
+            ..Config::default()
+        };
+        let mut engine = PipelineEngine::new(
+            cfg,
+            clock,
+            ui,
+            None,
+            UtcOffset::from_whole_seconds(9 * 3600).expect("kst"),
+            avail.available(),
+            Vec::new(),
+        )
+        .with_llm_available(avail)
+        .with_translation_switch(switch);
+        engine.start();
+        engine
+    }
+
+    fn feed_sentence(
+        engine: &mut PipelineEngine,
+        id: u64,
+        text: &str,
+        phase: Phase,
+        at: Timestamp,
+    ) -> Vec<PipelineAction> {
+        engine.handle(PipelineInput::Caption(CaptionEvent::Sentence(
+            SentenceUpdate {
+                id: SentenceId(id),
+                text: text.to_string(),
+                phase,
+                at,
+            },
+        )))
+    }
+
+    #[test]
+    fn pin_on_sentence_update_llm_unavailable_vs_disabled_existing_translation() {
+        let clock = Arc::new(ManualClock::new(base_ts()));
+        let ui = Arc::new(RecordingUiSink::new());
+        let avail = Arc::new(ToggleAvailability::new(true));
+        let switch = TranslationSwitch::enabled();
+        let mut engine = make_engine(clock.clone(), ui.clone(), avail.clone(), switch.clone());
+
+        // Sentence 1: receives a partial translation, then llm_available flips false before Close.
+        let actions = feed_sentence(&mut engine, 1, "Hello world", Phase::Open, clock.now());
+        let (job_id, seq) = actions
+            .iter()
+            .find_map(|a| match a {
+                PipelineAction::StartTranslate {
+                    job_id,
+                    kind: TranslateKind::Partial,
+                    seq,
+                    ..
+                } => Some((*job_id, *seq)),
+                _ => None,
+            })
+            .expect("partial dispatched");
+        let _ = engine.handle(PipelineInput::TranslateResult {
+            job_id,
+            sentence_id: SentenceId(1),
+            seq,
+            kind: TranslateKind::Partial,
+            source_text: "Hello world".to_string(),
+            attempt: 0,
+            outcome: Ok(TranslateOutput {
+                text: "partial-1".to_string(),
+                usage: Usage::default(),
+                latency_ms: 0,
+            }),
+        });
+
+        avail.set(false);
+        let actions = feed_sentence(&mut engine, 1, "Hello world.", Phase::Closed, clock.now());
+        assert!(actions.is_empty());
+        let s1 = engine.sentences.get(&SentenceId(1)).expect("s1");
+        assert_eq!(s1.entry_state, EntryState::Done);
+        assert!(s1.completed_without_translation);
+        assert_eq!(s1.translation.as_deref(), Some("partial-1"));
+
+        // Sentence 2: llm_available is true, receives a partial translation, then switch turns off before Close.
+        avail.set(true);
+        let actions = feed_sentence(&mut engine, 2, "Second line", Phase::Open, clock.now());
+        let (job_id, seq) = actions
+            .iter()
+            .find_map(|a| match a {
+                PipelineAction::StartTranslate {
+                    job_id,
+                    kind: TranslateKind::Partial,
+                    seq,
+                    ..
+                } => Some((*job_id, *seq)),
+                _ => None,
+            })
+            .expect("partial dispatched");
+        let _ = engine.handle(PipelineInput::TranslateResult {
+            job_id,
+            sentence_id: SentenceId(2),
+            seq,
+            kind: TranslateKind::Partial,
+            source_text: "Second line".to_string(),
+            attempt: 0,
+            outcome: Ok(TranslateOutput {
+                text: "partial-2".to_string(),
+                usage: Usage::default(),
+                latency_ms: 0,
+            }),
+        });
+
+        switch.set(false);
+        let actions = feed_sentence(&mut engine, 2, "Second line.", Phase::Closed, clock.now());
+        assert!(actions.is_empty());
+        let s2 = engine.sentences.get(&SentenceId(2)).expect("s2");
+        assert_eq!(s2.entry_state, EntryState::Done);
+        assert!(s2.completed_without_translation);
+        assert_eq!(s2.translation, None);
+    }
+
+    #[test]
+    fn pin_on_sentence_update_reopen_and_revised_close_clear_pending_retry() {
+        let clock = Arc::new(ManualClock::new(base_ts()));
+        let ui = Arc::new(RecordingUiSink::new());
+        let avail = Arc::new(ToggleAvailability::new(true));
+        let switch = TranslationSwitch::enabled();
+        let mut engine = make_engine(clock.clone(), ui, avail, switch);
+
+        // Case A: Closed fails attempt 0 -> pending_closed_retry set; reverting to Open clears it.
+        let actions = feed_sentence(
+            &mut engine,
+            10,
+            "Initial closed.",
+            Phase::Closed,
+            clock.now(),
+        );
+        let (job_id, seq) = actions
+            .iter()
+            .find_map(|a| match a {
+                PipelineAction::StartTranslate {
+                    job_id,
+                    kind: TranslateKind::Closed,
+                    seq,
+                    ..
+                } => Some((*job_id, *seq)),
+                _ => None,
+            })
+            .expect("closed dispatched");
+        let _ = engine.handle(PipelineInput::TranslateResult {
+            job_id,
+            sentence_id: SentenceId(10),
+            seq,
+            kind: TranslateKind::Closed,
+            source_text: "Initial closed.".to_string(),
+            attempt: 0,
+            outcome: Err(LlmError::Timeout),
+        });
+        assert!(engine
+            .pending_closed_retry
+            .as_ref()
+            .is_some_and(|r| r.sentence_id == SentenceId(10)));
+
+        let _ = feed_sentence(
+            &mut engine,
+            10,
+            "Initial closed and growing",
+            Phase::Open,
+            clock.now(),
+        );
+        assert!(engine.pending_closed_retry.is_none());
+        assert!(!engine.closed_queue.contains(&SentenceId(10)));
+
+        // Case B: Revised Closed drops stale pending_closed_retry and immediately dispatches fresh closed translation.
+        let actions = feed_sentence(&mut engine, 11, "First text.", Phase::Closed, clock.now());
+        let (job_id, seq) = actions
+            .iter()
+            .find_map(|a| match a {
+                PipelineAction::StartTranslate {
+                    job_id,
+                    kind: TranslateKind::Closed,
+                    seq,
+                    ..
+                } => Some((*job_id, *seq)),
+                _ => None,
+            })
+            .expect("closed dispatched");
+        let _ = engine.handle(PipelineInput::TranslateResult {
+            job_id,
+            sentence_id: SentenceId(11),
+            seq,
+            kind: TranslateKind::Closed,
+            source_text: "First text.".to_string(),
+            attempt: 0,
+            outcome: Err(LlmError::Timeout),
+        });
+        assert!(engine
+            .pending_closed_retry
+            .as_ref()
+            .is_some_and(|r| r.sentence_id == SentenceId(11)));
+
+        let actions = feed_sentence(
+            &mut engine,
+            11,
+            "First text revised.",
+            Phase::Closed,
+            clock.now(),
+        );
+        assert!(engine.pending_closed_retry.is_none());
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            PipelineAction::StartTranslate {
+                kind: TranslateKind::Closed,
+                attempt: 0,
+                request,
+                ..
+            } if request.id == SentenceId(11) && request.text == "First text revised."
+        )));
+    }
+
+    #[test]
+    fn pin_on_sentence_update_closed_cancels_partial_only_when_stripped_text_differs() {
+        let clock = Arc::new(ManualClock::new(base_ts()));
+        let ui = Arc::new(RecordingUiSink::new());
+        let avail = Arc::new(ToggleAvailability::new(true));
+        let switch = TranslationSwitch::enabled();
+        let mut engine = make_engine(clock.clone(), ui, avail, switch);
+
+        // Case A: Same text ignoring trailing punctuation -> partial is NOT cancelled.
+        let actions = feed_sentence(&mut engine, 20, "Hello world", Phase::Open, clock.now());
+        let cancel_keep = actions
+            .iter()
+            .find_map(|a| match a {
+                PipelineAction::StartTranslate {
+                    kind: TranslateKind::Partial,
+                    cancel,
+                    ..
+                } => Some(cancel.clone()),
+                _ => None,
+            })
+            .expect("partial dispatched");
+        let _ = feed_sentence(&mut engine, 20, "Hello world.", Phase::Closed, clock.now());
+        assert!(!cancel_keep.is_cancelled());
+
+        // Clear in-flight state by simulating partial cancellation/completion for clean Case B.
+        engine.in_flight_partial = None;
+        engine.in_flight_closed = None;
+
+        // Case B: Different text on Close -> partial IS cancelled.
+        let actions = feed_sentence(&mut engine, 21, "Hello world", Phase::Open, clock.now());
+        let cancel_drop = actions
+            .iter()
+            .find_map(|a| match a {
+                PipelineAction::StartTranslate {
+                    kind: TranslateKind::Partial,
+                    cancel,
+                    ..
+                } => Some(cancel.clone()),
+                _ => None,
+            })
+            .expect("partial dispatched");
+        let _ = feed_sentence(
+            &mut engine,
+            21,
+            "Hello world again.",
+            Phase::Closed,
+            clock.now(),
+        );
+        assert!(cancel_drop.is_cancelled());
+    }
+
+    #[test]
+    fn pin_on_sentence_update_same_closed_in_flight_does_not_cancel_or_requeue() {
+        let clock = Arc::new(ManualClock::new(base_ts()));
+        let ui = Arc::new(RecordingUiSink::new());
+        let avail = Arc::new(ToggleAvailability::new(true));
+        let switch = TranslationSwitch::enabled();
+        let mut engine = make_engine(clock.clone(), ui, avail, switch);
+
+        let actions = feed_sentence(&mut engine, 30, "Hello.", Phase::Closed, clock.now());
+        let cancel = actions
+            .iter()
+            .find_map(|a| match a {
+                PipelineAction::StartTranslate {
+                    kind: TranslateKind::Closed,
+                    cancel,
+                    ..
+                } => Some(cancel.clone()),
+                _ => None,
+            })
+            .expect("closed dispatched");
+
+        // Same trimmed text re-closed while in-flight: must NOT cancel or re-enqueue.
+        let actions = feed_sentence(&mut engine, 30, "  Hello.  ", Phase::Closed, clock.now());
+        assert!(actions.is_empty());
+        assert!(!cancel.is_cancelled());
+        assert!(engine.closed_queue.is_empty());
+
+        // Different text re-closed while in-flight: MUST cancel old and enqueue ID.
+        let actions = feed_sentence(&mut engine, 30, "Hello again.", Phase::Closed, clock.now());
+        assert!(actions.is_empty());
+        assert!(cancel.is_cancelled());
+        assert!(engine.closed_queue.contains(&SentenceId(30)));
     }
 }
