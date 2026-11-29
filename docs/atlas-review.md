@@ -149,3 +149,72 @@ atlas 수치는 그대로 믿지 않았다. 아래 "검수 결과"의 모든 항
 키 바꾸기 headless 확인(`RTT_DATA_DIR` 임시 폴더, 사용자 `tui.json` 무변경): 사용자 지정(`summary=F12`, `clear=Ctrl+K`, `notes=m`) 반영, 겹침(`summary="Tab"` → Next tab, `summary="F7"` → Sessions의 File), 모르는 동작, 지원하지 않는 키, 문자열이 아닌 값, 사용자 지정끼리 겹침(둘 다 무시)이 모두 알림과 함께 기본 키로 남는다. 릴리스 빌드·`check-imports`(DLL 15개)·`npm-smoke` 5/5 통과.
 
 남은 것: `rtt-captions` 큰 함수 3개(실기 확인 계획 필요), `rtt-audio` `run_writer_loop`, 설정 탭에서 키 바꾸기.
+
+## 12. 0.11.0 점검과 죽은 함수 정리 (2026-11-29, main `bb079a6` → `40fa2bc`)
+
+### 12.1 0.8.0 → 0.11.0
+
+기능을 몰아서 추가한 뒤 다시 쟀다. 늘어난 양은 대부분 `rtt-tui`에서 나왔다. audio, captions, session은 거의 그대로다.
+
+| 항목 | 0.8.0 (`5572a8d`) | 0.11.0 (`bb079a6`) | 확인 방법 |
+|---|---|---|---|
+| 제품 함수 / NLOC | 1,963 / 37.9k | 2,484 / 48.6k | lizard. `crates/*/src` 중 테스트 파일·`#[cfg(test)] mod`·example 제외 |
+| CCN 15 초과 / 20 초과 | 44 / 11 | 62 / 18 | lizard |
+| 100줄 넘는 함수 | 45 | 61 | lizard |
+| `rtt-tui` NLOC / CCN 15 초과 | 12.4k / 13 | 21.0k / 30 | lizard |
+| `LiveScreen` 필드 | 33 | 80 | 소스 |
+| `state/mod.rs` `handle_mouse` CCN | 7 | 28 | lizard |
+| atlas 함수 / 닿지 않는 함수 | 1,996 / 250 | 2,554 / 308 | `repo-atlas build` |
+| 테스트 NLOC / 제품 NLOC | 1.13 | 1.30 | lizard |
+
+### 12.2 atlas 결과 검증
+
+repo-atlas 0.1.0에서 정확했던 것:
+
+- 호출 edge 4,816개 중 거짓 edge는 0개였다.
+- 테스트 865개는 `cargo test -- --list`와 이름까지 같았다.
+
+도달성 판정에는 결함이 있다. 함수에 `#[cfg(any())]`를 붙여 제거한 뒤 `cargo check`로 되살리는 방식으로, "어디서도 닿지 않음" 308개를 컴파일러로 다시 판정했다.
+
+| 판정 | 개수 |
+|---|---|
+| 어떤 target에서도 참조 없음 (dead) | 87 |
+| 테스트·example에서만 사용 | 209 |
+| 제품에서 실제로 사용 | 4 |
+| trait method라 판정 불가 | 8 |
+
+- 제품에서 실제로 쓰는 4개는 클립보드 함수다. `runner.rs`의 const `SYSTEM_CLIPBOARD`에 함수 포인터로 들어가 있다.
+- 따라서 "닿지 않는 함수" 수는 dead code 지표로 쓰지 않는다.
+- 결함 7건(D1~D7)의 상세는 저장소 밖 보고서에 있다: `C:\Users\user\Downloads\repo-atlas-defect-report-2026-11-29.md`.
+
+### 12.3 죽은 함수 87개 삭제
+
+- 계획: `docs/deadcode-plan.md`.
+- 작업: W1(`rtt-tui`, 34개)과 W2(나머지 crate, 53개)가 병렬로 했다. 병합 커밋은 `017dc4b`, `40fa2bc`.
+- 오케스트레이터 검증:
+  - 지워진 함수 집합이 계획 목록과 정확히 같다.
+  - 추가된 줄은 모두 `use` 문 안에 있다.
+  - 지운 줄은 모두 목록의 함수, import, 필드 1개 중 하나다.
+
+| 항목 | 전 (`2573d3f`) | 후 (`40fa2bc`) | 확인 방법 |
+|---|---|---|---|
+| 함수 / NLOC (crates 전체) | 4,312 / 111,585 | 4,225 / 110,861 | lizard |
+| 제품 CCN 15 초과 | 56 | 54 | lizard. `render_destination_picker` 18, `render_review_db_picker` 16이 빠졌다 |
+| `too_many_arguments` (제품 코드) | 3 | 1 (`append_history_with_meta`) | `rg` |
+| 테스트 | 865개, 848 통과, 17 무시 | 같음. 이름 목록도 같다 | `cargo test --workspace` |
+
+`check.ps1`, 릴리스 빌드, `check-imports`(DLL 15개), `npm-smoke` 5/5가 모두 통과했다.
+
+### 12.4 남은 것
+
+- 중복:
+  - Markdown 줄 만들기가 3벌이다: `live/notes.rs`, `range_summary.rs`, `selection.rs`. 화면 줄과 선택 줄이 어긋날 위험이 있다.
+  - "자막 언어 = 번역 언어" 경고가 2벌이다: `live/mod.rs`, `state/mod.rs`.
+  - `PipelineEngine` 생성 체인이 2벌이다: `runtime.rs`.
+  - export 결과 처리가 3벌이다: `exporter.rs`.
+- 구조:
+  - `LiveScreen` 필드가 80개다.
+  - `handle_mouse`(CCN 28)와 `handle_live_context_key`(27)가 크다.
+- 작은 것:
+  - `#[allow(dead_code)]` 3곳: `keymap.rs`, `chrome/ctx.rs`, `mic_menu.rs`.
+  - 테스트에서만 쓰는 제품 함수가 159개다.
