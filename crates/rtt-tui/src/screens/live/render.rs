@@ -402,6 +402,34 @@ fn render_positioned_slice(
     }
 }
 
+fn render_translation_scrollbar(
+    sb_area: Rect,
+    total_lines: usize,
+    viewport_h: usize,
+    scroll_top: usize,
+    state: &mut TuiState,
+    buf: &mut Buffer,
+) {
+    if total_lines > viewport_h && sb_area.width > 0 && sb_area.height > 0 {
+        state.live.sb_translation = Some(sb_area);
+        state
+            .hit_map_mut()
+            .push(sb_area, HitTarget::Scrollbar(ScrollTarget::Translation));
+        if !state.is_following() {
+            render_scrollbar(
+                sb_area,
+                total_lines,
+                viewport_h,
+                scroll_top,
+                state.theme(),
+                buf,
+            );
+        }
+    } else {
+        state.live.sb_translation = None;
+    }
+}
+
 fn render_dialogue_history<R: CurrentSentenceRenderer>(
     text_area: Rect,
     sb_area: Rect,
@@ -510,17 +538,7 @@ fn render_dialogue_history<R: CurrentSentenceRenderer>(
         );
     }
 
-    if total_lines > viewport_h && sb_area.width > 0 && sb_area.height > 0 {
-        state.live.sb_translation = Some(sb_area);
-        state
-            .hit_map_mut()
-            .push(sb_area, HitTarget::Scrollbar(ScrollTarget::Translation));
-        if !state.is_following() {
-            render_scrollbar(sb_area, total_lines, viewport_h, scroll_top, theme, buf);
-        }
-    } else {
-        state.live.sb_translation = None;
-    }
+    render_translation_scrollbar(sb_area, total_lines, viewport_h, scroll_top, state, buf);
 
     let vp = PaneViewport {
         area: text_area,
@@ -663,17 +681,7 @@ fn render_history<R: CurrentSentenceRenderer>(
         current_renderer.render(current_input, slice_rect, skip_rows, buf);
     }
 
-    if total_lines > viewport_h && sb_area.width > 0 && sb_area.height > 0 {
-        state.live.sb_translation = Some(sb_area);
-        state
-            .hit_map_mut()
-            .push(sb_area, HitTarget::Scrollbar(ScrollTarget::Translation));
-        if !state.is_following() {
-            render_scrollbar(sb_area, total_lines, viewport_h, scroll_top, theme, buf);
-        }
-    } else {
-        state.live.sb_translation = None;
-    }
+    render_translation_scrollbar(sb_area, total_lines, viewport_h, scroll_top, state, buf);
 
     let vp = PaneViewport {
         area: text_area,
