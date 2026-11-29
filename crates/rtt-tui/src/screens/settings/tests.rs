@@ -11,7 +11,9 @@ use rtt_session_core::{
 };
 use time::UtcOffset;
 
+use crate::chrome::hints::expand_hint_items;
 use crate::hit::HitTarget;
+use crate::keymap::{self, HintItem, KeyContext, KeyMatch, ModMatch};
 use crate::screens::settings::{
     DestinationPickerState, KeyInputState, ModelPickerState, ReviewDbPickerState, ReviewMenuState,
     SettingsRow, SettingsSubView, KEY_REMOVE_CONFIRM_TEXT, REVIEW_DB_INVALID_REASON,
@@ -579,4 +581,77 @@ fn settings_overview_renders_notices_and_tight_viewport_scroll() {
     assert!(tight_text.contains("Review"));
     assert!(tight_text.contains("On · Meetings/Review"));
     assert!(tight_text.contains("rtt "));
+}
+
+#[test]
+fn settings_keymap_invariants_i1_i2_i3() {
+    let contexts = [
+        KeyContext::SettingsOverview,
+        KeyContext::SettingsKeyInput,
+        KeyContext::SettingsModelPicker,
+        KeyContext::SettingsDestinationPicker,
+        KeyContext::SettingsReviewMenu,
+        KeyContext::SettingsReviewDbPicker,
+        KeyContext::SettingsLangEdit,
+    ];
+
+    let sample_key_event = |km: KeyMatch| -> KeyEvent {
+        let mods = match km.mods {
+            ModMatch::CtrlNoAlt => KeyModifiers::CONTROL,
+            ModMatch::ShiftNoCtrlAlt => KeyModifiers::SHIFT,
+            ModMatch::None | ModMatch::NoCtrlAlt | ModMatch::NoCtrlAltNoShift | ModMatch::Any => {
+                KeyModifiers::NONE
+            }
+        };
+        KeyEvent::new(km.code, mods)
+    };
+
+    for ctx in contexts {
+        let table = keymap::bindings(ctx);
+        assert!(
+            !table.is_empty(),
+            "settings context {ctx:?} must define bindings"
+        );
+
+        // I-2: no duplicate KeyMatch within one context.
+        let mut seen: Vec<KeyMatch> = Vec::new();
+        for b in table {
+            for &km in b.keys {
+                assert!(
+                    !seen.contains(&km),
+                    "duplicate KeyMatch {km:?} in context {ctx:?}"
+                );
+                seen.push(km);
+            }
+        }
+
+        // I-1 & I-3: every HintItem binding resolves and clickable hint keys round-trip through lookup.
+        for width in [40usize, 80, 120] {
+            for &candidate in keymap::hint_candidates(ctx, width) {
+                for &item in candidate {
+                    if let HintItem::Full(id) | HintItem::KeyOnly(id) = item {
+                        let binding = keymap::find_binding(ctx, id).unwrap_or_else(|| {
+                            panic!("I-1 violation: missing binding {id:?} in {ctx:?}")
+                        });
+                        if binding.clickable {
+                            let km = binding.keys[0];
+                            let ev = sample_key_event(km);
+                            let resolved = keymap::lookup(ctx, &ev).or_else(|| {
+                                (ctx == KeyContext::SettingsOverview)
+                                    .then(|| keymap::lookup(KeyContext::Global, &ev))
+                                    .flatten()
+                            });
+                            assert_eq!(
+                                resolved.map(|b| b.id),
+                                Some(binding.id),
+                                "I-3 violation: key {ev:?} did not resolve back to {id:?} in {ctx:?}"
+                            );
+                        }
+                    }
+                }
+                let segments = expand_hint_items(ctx, candidate);
+                assert!(!segments.is_empty());
+            }
+        }
+    }
 }

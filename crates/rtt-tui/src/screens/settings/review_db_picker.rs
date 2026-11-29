@@ -252,7 +252,6 @@ pub fn render_review_db_picker(
     }
     let width = usize::from(area.width);
     let primary_bold = theme.primary_bold();
-    let body = theme.body();
     let muted = theme.muted();
 
     let header_y = area.y;
@@ -299,70 +298,14 @@ pub fn render_review_db_picker(
         .saturating_sub(note_spacer)
         .saturating_sub(note_rows);
     let list_y = header_y.saturating_add(1);
-    let list_h = usize::from(list_h_u16);
-    let scroll_top = picker.sync_scroll(list_h);
-    let selected = picker.selected();
-
-    let rendered_list_rows = if item_count == 0 {
-        if list_h > 0 {
-            let empty_msg = truncate_to_width("  No Notion databases found", width);
-            buf.set_stringn(area.x, list_y, &empty_msg, width, muted);
-            1u16
-        } else {
-            0u16
-        }
-    } else {
-        for (row_offset, db) in picker
-            .items()
-            .iter()
-            .skip(scroll_top)
-            .take(list_h)
-            .enumerate()
-        {
-            let idx = scroll_top + row_offset;
-            let y = list_y.saturating_add(row_offset as u16);
-            let style = if !db.valid {
-                muted
-            } else if selected == Some(idx) {
-                primary_bold
-            } else {
-                body
-            };
-            let label = if db.title.trim().is_empty() {
-                db.id.clone()
-            } else {
-                db.title.clone()
-            };
-            let spans: StyledSpanLine = vec![("  ".to_string(), muted), (label, style)];
-            render_span_line_clipped(area.x, y, width, &spans, buf);
-            hit_map.push(
-                Rect::new(area.x, y, area.width, 1),
-                HitTarget::PickerRow(idx),
-            );
-        }
-
-        if item_count > list_h {
-            if let Some(sb) = sb_area {
-                let max_scroll = item_count.saturating_sub(list_h);
-                let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
-                    .viewport_content_length(list_h)
-                    .position(scroll_top.min(max_scroll));
-                let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                    .begin_symbol(None)
-                    .end_symbol(None)
-                    .track_symbol(None)
-                    .thumb_symbol(SCROLLBAR_THUMB_SYMBOL)
-                    .thumb_style(theme.rule());
-                StatefulWidget::render(
-                    scrollbar,
-                    Rect::new(sb.x, list_y, 1, list_h_u16),
-                    buf,
-                    &mut sb_state,
-                );
-            }
-        }
-        (item_count.min(list_h)) as u16
-    };
+    let rendered_list_rows = render_review_db_rows(
+        Rect::new(area.x, list_y, area.width, list_h_u16),
+        sb_area,
+        picker,
+        theme,
+        hit_map,
+        buf,
+    );
 
     if note_rows > 0 {
         let mut py = list_y
@@ -394,4 +337,82 @@ pub fn render_review_db_picker(
             buf,
         );
     }
+}
+
+fn render_review_db_rows(
+    list_area: Rect,
+    sb_area: Option<Rect>,
+    picker: &mut ReviewDbPickerState,
+    theme: Theme,
+    hit_map: &mut HitMap,
+    buf: &mut Buffer,
+) -> u16 {
+    let width = usize::from(list_area.width);
+    let list_h = usize::from(list_area.height);
+    let primary_bold = theme.primary_bold();
+    let body = theme.body();
+    let muted = theme.muted();
+    let item_count = picker.items().len();
+    let scroll_top = picker.sync_scroll(list_h);
+    let selected = picker.selected();
+
+    if item_count == 0 {
+        if list_h > 0 {
+            let empty_msg = truncate_to_width("  No Notion databases found", width);
+            buf.set_stringn(list_area.x, list_area.y, &empty_msg, width, muted);
+            return 1;
+        }
+        return 0;
+    }
+
+    for (row_offset, db) in picker
+        .items()
+        .iter()
+        .skip(scroll_top)
+        .take(list_h)
+        .enumerate()
+    {
+        let idx = scroll_top + row_offset;
+        let y = list_area.y.saturating_add(row_offset as u16);
+        let style = if !db.valid {
+            muted
+        } else if selected == Some(idx) {
+            primary_bold
+        } else {
+            body
+        };
+        let label = if db.title.trim().is_empty() {
+            db.id.clone()
+        } else {
+            db.title.clone()
+        };
+        let spans: StyledSpanLine = vec![("  ".to_string(), muted), (label, style)];
+        render_span_line_clipped(list_area.x, y, width, &spans, buf);
+        hit_map.push(
+            Rect::new(list_area.x, y, list_area.width, 1),
+            HitTarget::PickerRow(idx),
+        );
+    }
+
+    if item_count > list_h {
+        if let Some(sb) = sb_area {
+            let max_scroll = item_count.saturating_sub(list_h);
+            let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
+                .viewport_content_length(list_h)
+                .position(scroll_top.min(max_scroll));
+            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(None)
+                .thumb_symbol(SCROLLBAR_THUMB_SYMBOL)
+                .thumb_style(theme.rule());
+            StatefulWidget::render(
+                scrollbar,
+                Rect::new(sb.x, list_area.y, 1, list_area.height),
+                buf,
+                &mut sb_state,
+            );
+        }
+    }
+    (item_count.min(list_h)) as u16
 }
