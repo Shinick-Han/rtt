@@ -347,14 +347,16 @@ pub fn run_tui_loop_with_backends(
     let live = LiveTerminal::enter()?;
     run_tui_loop_on_terminal(
         live,
-        options,
-        updates_rx,
-        on_command,
-        backend,
-        settings_backend,
-        true,
-        true,
-        None,
+        TuiLoopParams {
+            options,
+            updates_rx,
+            on_command,
+            backend,
+            settings_backend,
+            mouse_enabled: true,
+            notes_pane: true,
+            tui_config_dir: None,
+        },
     )
 }
 
@@ -409,136 +411,187 @@ fn apply_onboarding_action(
     }
 }
 
+struct OnboardingLoop<'a> {
+    first_run: &'a mut dyn FirstRunCaptions,
+    settings_backend: &'a mut dyn SettingsBackend,
+    state: &'a mut OnboardingState,
+    consent_session: Option<Box<dyn ConsentSession>>,
+    dirty: bool,
+}
+
+impl<'a> OnboardingLoop<'a> {
+    fn new(
+        first_run: &'a mut dyn FirstRunCaptions,
+        settings_backend: &'a mut dyn SettingsBackend,
+        state: &'a mut OnboardingState,
+    ) -> Self {
+        let mut consent_session: Option<Box<dyn ConsentSession>> = None;
+        if state.wants_initial_consent_start() {
+            match first_run.start_consent() {
+                Ok(session) => consent_session = Some(session),
+                Err(err) => state.on_consent_start_error(err),
+            }
+        }
+        Self {
+            first_run,
+            settings_backend,
+            state,
+            consent_session,
+            dirty: true,
+        }
+    }
+
+    fn take_outcome(&mut self) -> Option<FirstRunOutcome> {
+        let outcome = self.state.outcome().cloned()?;
+        if let Some(session) = self.consent_session.take() {
+            session.finish();
+        }
+        Some(outcome)
+    }
+
+    fn drain_settings_and_tick(&mut self, now: Instant) {
+        // 1. Drain async SettingsUpdates (listing, probing, applying).
+        for update in self.settings_backend.poll() {
+            let (changed, action) = self.state.apply_settings_update(&update, now);
+            if changed {
+                self.dirty = true;
+            }
+            if let OnboardingAction::Settings(cmd) = action {
+                self.settings_backend.send(cmd);
+            }
+        }
+
+        // 2. Advance spinner and 500ms ConsentHelper polling.
+        let (tick_changed, should_poll_consent) = self.state.tick(now);
+        if tick_changed {
+            self.dirty = true;
+        }
+        if should_poll_consent {
+            if let Some(ref mut session) = self.consent_session {
+                let progress = session.poll();
+                let (changed, action) = self.state.on_consent_progress(progress, now);
+                if changed {
+                    self.dirty = true;
+                }
+                if action == OnboardingAction::FinishConsent {
+                    if let Some(done_session) = self.consent_session.take() {
+                        done_session.finish();
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_if_dirty(&mut self, live: &mut LiveTerminal) -> Result<(), TuiError> {
+        if self.dirty {
+            self.state.hit_map_mut().clear();
+            live.terminal_mut()
+                .draw(|frame| render_onboarding(frame, self.state))?;
+            self.dirty = false;
+            live.set_mouse_capture(self.state.wants_mouse_capture())?;
+        }
+        Ok(())
+    }
+
+    fn next_poll_wait(&self) -> Duration {
+        match self.state.next_deadline() {
+            Some(deadline) => deadline
+                .saturating_duration_since(Instant::now())
+                .min(IDLE_POLL_INTERVAL),
+            None => IDLE_POLL_INTERVAL,
+        }
+    }
+
+    fn handle_event(&mut self, ev: Event) -> Option<FirstRunOutcome> {
+        match ev {
+            Event::Key(key) => {
+                let (changed, action) = self.state.handle_key(key, Instant::now());
+                if changed {
+                    self.dirty = true;
+                }
+                apply_onboarding_action(
+                    action,
+                    self.first_run,
+                    self.settings_backend,
+                    self.state,
+                    &mut self.consent_session,
+                )
+            }
+            Event::Mouse(mouse) => {
+                let (changed, action) = self.state.handle_mouse(mouse, Instant::now());
+                if changed {
+                    self.dirty = true;
+                }
+                apply_onboarding_action(
+                    action,
+                    self.first_run,
+                    self.settings_backend,
+                    self.state,
+                    &mut self.consent_session,
+                )
+            }
+            Event::Paste(text) => {
+                if self.state.handle_paste(&text) {
+                    self.dirty = true;
+                }
+                None
+            }
+            Event::Resize(_, _) => {
+                self.dirty = true;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn poll_and_handle_events(
+        &mut self,
+        wait: Duration,
+    ) -> Result<Option<FirstRunOutcome>, TuiError> {
+        if !event::poll(wait)? {
+            return Ok(None);
+        }
+        loop {
+            let ev = event::read()?;
+            if let Some(outcome) = self.handle_event(ev) {
+                return Ok(Some(outcome));
+            }
+            if self.state.outcome().is_some() {
+                break;
+            }
+            if !event::poll(Duration::ZERO)? {
+                break;
+            }
+        }
+        Ok(None)
+    }
+}
+
 fn run_onboarding_on_terminal(
     live: &mut LiveTerminal,
     first_run: &mut dyn FirstRunCaptions,
     settings_backend: &mut dyn SettingsBackend,
     state: &mut OnboardingState,
 ) -> Result<FirstRunOutcome, TuiError> {
-    let mut consent_session: Option<Box<dyn ConsentSession>> = None;
-    if state.wants_initial_consent_start() {
-        match first_run.start_consent() {
-            Ok(session) => consent_session = Some(session),
-            Err(err) => state.on_consent_start_error(err),
-        }
-    }
-
-    let mut dirty = true;
+    let mut runner = OnboardingLoop::new(first_run, settings_backend, state);
     loop {
-        if let Some(outcome) = state.outcome().cloned() {
-            if let Some(session) = consent_session.take() {
-                session.finish();
-            }
+        if let Some(outcome) = runner.take_outcome() {
             return Ok(outcome);
         }
 
-        // 1. Drain async SettingsUpdates (listing, probing, applying).
-        let now = Instant::now();
-        for update in settings_backend.poll() {
-            let (changed, action) = state.apply_settings_update(&update, now);
-            if changed {
-                dirty = true;
-            }
-            if let OnboardingAction::Settings(cmd) = action {
-                settings_backend.send(cmd);
-            }
-        }
+        runner.drain_settings_and_tick(Instant::now());
 
-        // 2. Advance spinner and 500ms ConsentHelper polling.
-        let (tick_changed, should_poll_consent) = state.tick(now);
-        if tick_changed {
-            dirty = true;
-        }
-        if should_poll_consent {
-            if let Some(ref mut session) = consent_session {
-                let progress = session.poll();
-                let (changed, action) = state.on_consent_progress(progress, now);
-                if changed {
-                    dirty = true;
-                }
-                if action == OnboardingAction::FinishConsent {
-                    if let Some(done_session) = consent_session.take() {
-                        done_session.finish();
-                    }
-                }
-            }
-        }
-
-        if let Some(outcome) = state.outcome().cloned() {
-            if let Some(session) = consent_session.take() {
-                session.finish();
-            }
+        if let Some(outcome) = runner.take_outcome() {
             return Ok(outcome);
         }
 
         // 3. Draw only when dirty.
-        if dirty {
-            state.hit_map_mut().clear();
-            live.terminal_mut()
-                .draw(|frame| render_onboarding(frame, state))?;
-            dirty = false;
-            live.set_mouse_capture(state.wants_mouse_capture())?;
-        }
+        runner.draw_if_dirty(live)?;
 
         // 4. Poll terminal events up to earliest deadline or IDLE_POLL_INTERVAL.
-        let wait = match state.next_deadline() {
-            Some(deadline) => deadline
-                .saturating_duration_since(Instant::now())
-                .min(IDLE_POLL_INTERVAL),
-            None => IDLE_POLL_INTERVAL,
-        };
-
-        if event::poll(wait)? {
-            loop {
-                match event::read()? {
-                    Event::Key(key) => {
-                        let (changed, action) = state.handle_key(key, Instant::now());
-                        if changed {
-                            dirty = true;
-                        }
-                        if let Some(outcome) = apply_onboarding_action(
-                            action,
-                            first_run,
-                            settings_backend,
-                            state,
-                            &mut consent_session,
-                        ) {
-                            return Ok(outcome);
-                        }
-                    }
-                    Event::Mouse(mouse) => {
-                        let (changed, action) = state.handle_mouse(mouse, Instant::now());
-                        if changed {
-                            dirty = true;
-                        }
-                        if let Some(outcome) = apply_onboarding_action(
-                            action,
-                            first_run,
-                            settings_backend,
-                            state,
-                            &mut consent_session,
-                        ) {
-                            return Ok(outcome);
-                        }
-                    }
-                    Event::Paste(text) => {
-                        if state.handle_paste(&text) {
-                            dirty = true;
-                        }
-                    }
-                    Event::Resize(_, _) => {
-                        dirty = true;
-                    }
-                    _ => {}
-                }
-
-                if state.outcome().is_some() {
-                    break;
-                }
-                if !event::poll(Duration::ZERO)? {
-                    break;
-                }
-            }
+        let wait = runner.next_poll_wait();
+        if let Some(outcome) = runner.poll_and_handle_events(wait)? {
+            return Ok(outcome);
         }
     }
 }
@@ -593,228 +646,292 @@ fn apply_tui_action(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_tui_loop_on_terminal(
-    mut live: LiveTerminal,
+struct TuiLoopParams {
     options: TuiOptions,
     updates_rx: Receiver<UiUpdate>,
     on_command: UiCommandSink,
-    mut backend: Box<dyn SessionBackend>,
-    mut settings_backend: Box<dyn SettingsBackend>,
+    backend: Box<dyn SessionBackend>,
+    settings_backend: Box<dyn SettingsBackend>,
     mouse_enabled: bool,
     notes_pane: bool,
     tui_config_dir: Option<PathBuf>,
-) -> Result<(), TuiError> {
-    let mut state = TuiState::with_theme(current_local_offset(), options.theme);
-    state.set_mouse_enabled(mouse_enabled);
-    state.set_notes_pane(notes_pane);
-    state.set_settings_status(settings_backend.status());
-    if let Ok(exe_path) = std::env::current_exe() {
-        state.set_exe_path_display(exe_path.to_string_lossy().into_owned());
-    }
-    if !options.sessions_dir_display.is_empty() {
-        state.set_sessions_dir_display(options.sessions_dir_display);
-    }
-    if options.last_open_dir.is_some() {
-        state.set_last_open_dir(options.last_open_dir);
-    }
-    let _ = state.apply_session_updates(backend.snapshot());
-    let _ = state.apply_session_updates(options.initial_session_updates);
-    let renderer = BoldCurrentRenderer;
+}
 
-    let (hk_tx, hk_rx) = mpsc::channel::<HotkeyEvent>();
-    let hotkey_stop = StopToken::new();
-    let hotkey_handle = if options.enable_hotkey {
-        let tx_trig = hk_tx.clone();
-        let tx_fail = hk_tx;
-        let handle = HotkeyHandle::start(
-            options.hotkey,
-            hotkey_stop,
-            Box::new(move || {
-                let _ = tx_trig.send(HotkeyEvent::Triggered);
-            }),
-            Box::new(move || {
-                let _ = tx_fail.send(HotkeyEvent::Failed);
-            }),
-        );
-        if !handle.is_registered() {
-            state.mark_hotkey_failed();
+struct TuiLoopRunner {
+    state: TuiState,
+    renderer: BoldCurrentRenderer,
+    stop_token: Option<StopToken>,
+    updates_rx: Receiver<UiUpdate>,
+    on_command: UiCommandSink,
+    backend: Box<dyn SessionBackend>,
+    settings_backend: Box<dyn SettingsBackend>,
+    tui_config_dir: Option<PathBuf>,
+    hk_rx: Receiver<HotkeyEvent>,
+    tick_scheduler: SessionTickScheduler,
+    dirty: bool,
+    should_quit: bool,
+    loop_err: Option<io::Error>,
+}
+
+impl TuiLoopRunner {
+    fn new(params: TuiLoopParams) -> (Self, Option<HotkeyHandle>) {
+        let TuiLoopParams {
+            options,
+            updates_rx,
+            on_command,
+            backend,
+            settings_backend,
+            mouse_enabled,
+            notes_pane,
+            tui_config_dir,
+        } = params;
+
+        let mut state = TuiState::with_theme(current_local_offset(), options.theme);
+        state.set_mouse_enabled(mouse_enabled);
+        state.set_notes_pane(notes_pane);
+        state.set_settings_status(settings_backend.status());
+        if let Ok(exe_path) = std::env::current_exe() {
+            state.set_exe_path_display(exe_path.to_string_lossy().into_owned());
         }
-        Some(handle)
-    } else {
-        None
-    };
-
-    let mut tick_scheduler = SessionTickScheduler::new();
-    let mut dirty = true;
-    let mut should_quit = false;
-    let mut loop_err: Option<io::Error> = None;
-
-    while !should_quit {
-        if options
-            .stop_token
-            .as_ref()
-            .is_some_and(StopToken::is_stopped)
-        {
-            break;
+        if !options.sessions_dir_display.is_empty() {
+            state.set_sessions_dir_display(options.sessions_dir_display);
         }
+        if options.last_open_dir.is_some() {
+            state.set_last_open_dir(options.last_open_dir);
+        }
+        let _ = state.apply_session_updates(backend.snapshot());
+        let _ = state.apply_session_updates(options.initial_session_updates);
 
+        let (hk_tx, hk_rx) = mpsc::channel::<HotkeyEvent>();
+        let hotkey_stop = StopToken::new();
+        let hotkey_handle = if options.enable_hotkey {
+            let tx_trig = hk_tx.clone();
+            let tx_fail = hk_tx;
+            let handle = HotkeyHandle::start(
+                options.hotkey,
+                hotkey_stop,
+                Box::new(move || {
+                    let _ = tx_trig.send(HotkeyEvent::Triggered);
+                }),
+                Box::new(move || {
+                    let _ = tx_fail.send(HotkeyEvent::Failed);
+                }),
+            );
+            if !handle.is_registered() {
+                state.mark_hotkey_failed();
+            }
+            Some(handle)
+        } else {
+            None
+        };
+
+        let runner = Self {
+            state,
+            renderer: BoldCurrentRenderer,
+            stop_token: options.stop_token,
+            updates_rx,
+            on_command,
+            backend,
+            settings_backend,
+            tui_config_dir,
+            hk_rx,
+            tick_scheduler: SessionTickScheduler::new(),
+            dirty: true,
+            should_quit: false,
+            loop_err: None,
+        };
+        (runner, hotkey_handle)
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop_token.as_ref().is_some_and(StopToken::is_stopped)
+    }
+
+    fn drain_sources(&mut self) {
         // 1. Drain all pending UiUpdates and tap them into SessionBackend (2.2).
-        while let Ok(update) = updates_rx.try_recv() {
-            let session_updates = backend.on_ui_update(&update);
-            state.apply_update(update);
-            let _ = state.apply_session_updates(session_updates);
-            dirty = true;
+        while let Ok(update) = self.updates_rx.try_recv() {
+            let session_updates = self.backend.on_ui_update(&update);
+            self.state.apply_update(update);
+            let _ = self.state.apply_session_updates(session_updates);
+            self.dirty = true;
         }
 
         // 1b. Drain async SettingsUpdates and forward any chained commands (Probed -> Apply).
-        for settings_update in settings_backend.poll() {
-            let (changed, follow_up) = state.apply_settings_update(settings_update);
+        for settings_update in self.settings_backend.poll() {
+            let (changed, follow_up) = self.state.apply_settings_update(settings_update);
             if changed {
-                dirty = true;
+                self.dirty = true;
             }
             if let Some(next_cmd) = follow_up {
-                settings_backend.send(next_cmd);
+                self.settings_backend.send(next_cmd);
             }
         }
 
         // 2. Drain global hotkey events.
-        while let Ok(hk_evt) = hk_rx.try_recv() {
+        while let Ok(hk_evt) = self.hk_rx.try_recv() {
             match hk_evt {
                 HotkeyEvent::Triggered => {
-                    if let Some(cmd) = state.trigger_reply_request() {
-                        on_command(cmd);
+                    if let Some(cmd) = self.state.trigger_reply_request() {
+                        (self.on_command)(cmd);
                     }
                 }
                 HotkeyEvent::Failed => {
-                    if !state.hotkey_failed() {
-                        state.mark_hotkey_failed();
-                        dirty = true;
+                    if !self.state.hotkey_failed() {
+                        self.state.mark_hotkey_failed();
+                        self.dirty = true;
                     }
                 }
             }
         }
+    }
 
+    fn advance_timers(&mut self, now: Instant) {
         // 3. Advance local UI timers and (only when wants_tick()) SessionBackend at <= 4 Hz.
-        let now = Instant::now();
-        if state.tick(now) {
-            dirty = true;
+        if self.state.tick(now) {
+            self.dirty = true;
         }
-        if tick_scheduler.poll(backend.as_mut(), &mut state, now) {
-            dirty = true;
+        if self
+            .tick_scheduler
+            .poll(self.backend.as_mut(), &mut self.state, now)
+        {
+            self.dirty = true;
         }
+    }
 
+    fn draw_if_dirty(&mut self, live: &mut LiveTerminal) -> bool {
         // 4. Redraw ONLY when state, size, or active timer changed (docs/session-plan.md 2.2).
-        if dirty {
-            state.hit_map_mut().clear();
-            if let Err(err) = live
-                .terminal_mut()
-                .draw(|frame| render_tui(frame, &mut state, &renderer))
-            {
-                loop_err = Some(err);
-                break;
-            }
-            dirty = false;
-            if let Err(err) = live.set_mouse_capture(state.wants_mouse_capture()) {
-                loop_err = Some(err);
-                break;
-            }
+        if !self.dirty {
+            return true;
         }
+        self.state.hit_map_mut().clear();
+        if let Err(err) = live
+            .terminal_mut()
+            .draw(|frame| render_tui(frame, &mut self.state, &self.renderer))
+        {
+            self.loop_err = Some(err);
+            return false;
+        }
+        self.dirty = false;
+        if let Err(err) = live.set_mouse_capture(self.state.wants_mouse_capture()) {
+            self.loop_err = Some(err);
+            return false;
+        }
+        true
+    }
 
-        // 5. Wait for keyboard/mouse/resize events up to IDLE_POLL_INTERVAL (or earlier deadline).
-        let earliest = match (state.next_timer_deadline(), tick_scheduler.next_deadline()) {
+    fn next_poll_wait(&self) -> Duration {
+        let earliest = match (
+            self.state.next_timer_deadline(),
+            self.tick_scheduler.next_deadline(),
+        ) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
-        let wait = match earliest {
+        match earliest {
             Some(deadline) => deadline
                 .saturating_duration_since(Instant::now())
                 .min(IDLE_POLL_INTERVAL),
             None => IDLE_POLL_INTERVAL,
-        };
+        }
+    }
 
+    fn handle_input_outcome(&mut self, changed: bool, action: TuiAction) {
+        if changed {
+            self.dirty = true;
+        }
+        if let Some(visible) = self.state.take_pending_notes_pane_save() {
+            if let Some(ref dir) = self.tui_config_dir {
+                persist_notes_pane_config(dir, visible);
+            }
+        }
+        apply_tui_action(
+            action,
+            &mut self.state,
+            self.backend.as_mut(),
+            self.settings_backend.as_mut(),
+            &self.on_command,
+            &mut self.dirty,
+            &mut self.should_quit,
+        );
+    }
+
+    fn handle_terminal_event(&mut self, ev: Event) {
+        match ev {
+            Event::Key(key) => {
+                let (changed, action) = self.state.handle_key(key, Instant::now());
+                self.handle_input_outcome(changed, action);
+            }
+            Event::Mouse(mouse) => {
+                let (changed, action) = self.state.handle_mouse(mouse, Instant::now());
+                self.handle_input_outcome(changed, action);
+            }
+            Event::Paste(text) => {
+                if self.state.handle_paste(&text) {
+                    self.dirty = true;
+                }
+            }
+            Event::Resize(_, _) => {
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn poll_and_handle_events(&mut self, wait: Duration) -> bool {
         match event::poll(wait) {
             Ok(true) => {
                 // Drain all immediately ready terminal events before next redraw.
                 loop {
                     match event::read() {
-                        Ok(Event::Key(key)) => {
-                            let (changed, action) = state.handle_key(key, Instant::now());
-                            if changed {
-                                dirty = true;
-                            }
-                            if let Some(visible) = state.take_pending_notes_pane_save() {
-                                if let Some(ref dir) = tui_config_dir {
-                                    persist_notes_pane_config(dir, visible);
-                                }
-                            }
-                            apply_tui_action(
-                                action,
-                                &mut state,
-                                backend.as_mut(),
-                                settings_backend.as_mut(),
-                                &on_command,
-                                &mut dirty,
-                                &mut should_quit,
-                            );
-                        }
-                        Ok(Event::Mouse(mouse)) => {
-                            let (changed, action) = state.handle_mouse(mouse, Instant::now());
-                            if changed {
-                                dirty = true;
-                            }
-                            if let Some(visible) = state.take_pending_notes_pane_save() {
-                                if let Some(ref dir) = tui_config_dir {
-                                    persist_notes_pane_config(dir, visible);
-                                }
-                            }
-                            apply_tui_action(
-                                action,
-                                &mut state,
-                                backend.as_mut(),
-                                settings_backend.as_mut(),
-                                &on_command,
-                                &mut dirty,
-                                &mut should_quit,
-                            );
-                        }
-                        Ok(Event::Paste(text)) => {
-                            if state.handle_paste(&text) {
-                                dirty = true;
-                            }
-                        }
-                        Ok(Event::Resize(_, _)) => {
-                            dirty = true;
-                        }
-                        Ok(_) => {}
+                        Ok(ev) => self.handle_terminal_event(ev),
                         Err(err) => {
-                            loop_err = Some(err);
-                            should_quit = true;
+                            self.loop_err = Some(err);
+                            self.should_quit = true;
                             break;
                         }
                     }
 
-                    if should_quit {
+                    if self.should_quit {
                         break;
                     }
                     match event::poll(Duration::ZERO) {
                         Ok(true) => continue,
                         Ok(false) => break,
                         Err(err) => {
-                            loop_err = Some(err);
-                            should_quit = true;
+                            self.loop_err = Some(err);
+                            self.should_quit = true;
                             break;
                         }
                     }
                 }
+                true
             }
-            Ok(false) => {}
+            Ok(false) => true,
             Err(err) => {
-                loop_err = Some(err);
-                break;
+                self.loop_err = Some(err);
+                false
             }
+        }
+    }
+}
+
+fn run_tui_loop_on_terminal(mut live: LiveTerminal, params: TuiLoopParams) -> Result<(), TuiError> {
+    let (mut runner, hotkey_handle) = TuiLoopRunner::new(params);
+
+    while !runner.should_quit {
+        if runner.is_stopped() {
+            break;
+        }
+        runner.drain_sources();
+        runner.advance_timers(Instant::now());
+        if !runner.draw_if_dirty(&mut live) {
+            break;
+        }
+        let wait = runner.next_poll_wait();
+        if !runner.poll_and_handle_events(wait) {
+            break;
         }
     }
 
@@ -823,17 +940,103 @@ fn run_tui_loop_on_terminal(
     }
 
     // Finalize session (stop recording, unload player, flush transcript) before engine shutdown.
-    let _ = backend.shutdown();
+    let _ = runner.backend.shutdown();
 
     // Ensure Quit is always emitted on exit (including external stop token or error).
-    on_command(UiCommand::Quit);
+    (runner.on_command)(UiCommand::Quit);
 
     let restore_res = live.restore();
-    if let Some(err) = loop_err {
+    if let Some(err) = runner.loop_err {
         return Err(TuiError::Io(err));
     }
     restore_res?;
     Ok(())
+}
+
+fn run_first_run_phase(
+    data_dir: &Path,
+    theme: Theme,
+    settings_controller: &mut dyn SettingsBackend,
+    effective_mode_override: &mut Option<WorkMode>,
+    startup_notices: &mut Vec<String>,
+) -> Result<Option<LiveTerminal>, TuiError> {
+    // 2.2 / U-1: run only needed first-run steps BEFORE starting AssembledRuntime so Live Captions
+    // consent runs visibly prior to hidden caption capture, and Ctrl+C exits cleanly.
+    let mut first_run = SystemFirstRunCaptions;
+    let availability = first_run.availability();
+    let has_key = settings_controller.status().key.is_some();
+    let initial_mouse = load_tui_config(data_dir).config.mouse;
+    let mut onboarding = OnboardingState::new(availability, has_key, theme, Instant::now());
+    onboarding.set_mouse_enabled(initial_mouse);
+
+    if !onboarding.needs_ui() {
+        return Ok(Some(LiveTerminal::enter()?));
+    }
+
+    let mut live = LiveTerminal::enter()?;
+    match run_onboarding_on_terminal(
+        &mut live,
+        &mut first_run,
+        settings_controller,
+        &mut onboarding,
+    ) {
+        Ok(FirstRunOutcome::Quit) => {
+            live.restore()?;
+            Ok(None)
+        }
+        Ok(FirstRunOutcome::Proceed {
+            record_only,
+            startup_notices: notices,
+        }) => {
+            if record_only {
+                // L-5: one-shot RecordOnly for this run; never persisted to tui.json.
+                *effective_mode_override = Some(WorkMode::RecordOnly);
+            }
+            startup_notices.extend(notices);
+            Ok(Some(live))
+        }
+        Err(err) => {
+            let _ = live.restore();
+            Err(err)
+        }
+    }
+}
+
+fn build_caption_source_factory(
+    caption_cfg: Config,
+    caption_clock: Arc<dyn Clock>,
+    mic_switch: Arc<MicCaptionsSwitch>,
+    locale_switch: Arc<CaptionLocaleSwitch>,
+    make_caption_source: impl Fn(
+            &Config,
+            Arc<dyn Clock>,
+            Arc<MicCaptionsSwitch>,
+            Arc<CaptionLocaleSwitch>,
+        ) -> Box<dyn CaptionSource>
+        + Send
+        + 'static,
+) -> Box<dyn Fn() -> Box<dyn CaptionSource> + Send> {
+    Box::new(move || {
+        make_caption_source(
+            &caption_cfg,
+            Arc::clone(&caption_clock),
+            Arc::clone(&mic_switch),
+            Arc::clone(&locale_switch),
+        )
+    })
+}
+
+fn build_command_forwarder() -> (Arc<Mutex<Option<UiCommandSink>>>, UiCommandSink) {
+    let cmd_slot: Arc<Mutex<Option<UiCommandSink>>> = Arc::new(Mutex::new(None));
+    let cmd_forwarder = Arc::clone(&cmd_slot);
+    let on_command: UiCommandSink = Box::new(move |cmd: UiCommand| {
+        if let Ok(guard) = cmd_forwarder.lock() {
+            if let Some(ref sink) = *guard {
+                sink(cmd);
+            }
+        }
+    });
+    (cmd_slot, on_command)
 }
 
 /// Runs the complete RTT terminal application on the main thread using `rtt-session`,
@@ -878,46 +1081,16 @@ pub fn run_tui_app(
     let mut assembly_cfg = prepared_asm.assembly;
     let shared_prices = prepared_asm.shared_prices;
 
-    // 2.2 / U-1: run only needed first-run steps BEFORE starting AssembledRuntime so Live Captions
-    // consent runs visibly prior to hidden caption capture, and Ctrl+C exits cleanly.
-    let mut first_run = SystemFirstRunCaptions;
-    let availability = first_run.availability();
-    let has_key = settings_controller.status().key.is_some();
-    let initial_mouse = load_tui_config(data_dir).config.mouse;
-    let mut onboarding = OnboardingState::new(availability, has_key, launch.theme, Instant::now());
-    onboarding.set_mouse_enabled(initial_mouse);
-
     let mut effective_mode_override = launch.mode_override;
-    let live_terminal = if onboarding.needs_ui() {
-        let mut live = LiveTerminal::enter()?;
-        match run_onboarding_on_terminal(
-            &mut live,
-            &mut first_run,
-            &mut settings_controller,
-            &mut onboarding,
-        ) {
-            Ok(FirstRunOutcome::Quit) => {
-                live.restore()?;
-                return Ok(());
-            }
-            Ok(FirstRunOutcome::Proceed {
-                record_only,
-                startup_notices,
-            }) => {
-                if record_only {
-                    // L-5: one-shot RecordOnly for this run; never persisted to tui.json.
-                    effective_mode_override = Some(WorkMode::RecordOnly);
-                }
-                assembly_cfg.startup_notices.extend(startup_notices);
-                live
-            }
-            Err(err) => {
-                let _ = live.restore();
-                return Err(err);
-            }
-        }
-    } else {
-        LiveTerminal::enter()?
+    let Some(live_terminal) = run_first_run_phase(
+        data_dir,
+        launch.theme,
+        &mut settings_controller,
+        &mut effective_mode_override,
+        &mut assembly_cfg.startup_notices,
+    )?
+    else {
+        return Ok(());
     };
 
     let prepared = prepare_tui_session_with_overrides(
@@ -933,18 +1106,13 @@ pub fn run_tui_app(
     );
     assembly_cfg.startup_notices.extend(prepared.config_notices);
 
-    let caption_cfg = assembly_cfg.config.clone();
-    let caption_clock = Arc::clone(&clock);
-    let mic_switch = prepared.gate.mic_switch();
-    let locale_switch = prepared.gate.locale_switch();
-    let source_factory: Box<dyn Fn() -> Box<dyn CaptionSource> + Send> = Box::new(move || {
-        make_caption_source(
-            &caption_cfg,
-            Arc::clone(&caption_clock),
-            Arc::clone(&mic_switch),
-            Arc::clone(&locale_switch),
-        )
-    });
+    let source_factory = build_caption_source_factory(
+        assembly_cfg.config.clone(),
+        Arc::clone(&clock),
+        prepared.gate.mic_switch(),
+        prepared.gate.locale_switch(),
+        make_caption_source,
+    );
 
     let tui_options = TuiOptions {
         hotkey: assembly_cfg.config.hotkey.clone(),
@@ -956,16 +1124,7 @@ pub fn run_tui_app(
         initial_session_updates: prepared.initial_session_updates,
     };
 
-    let cmd_slot: Arc<Mutex<Option<UiCommandSink>>> = Arc::new(Mutex::new(None));
-    let cmd_forwarder = Arc::clone(&cmd_slot);
-    let on_command: UiCommandSink = Box::new(move |cmd: UiCommand| {
-        if let Ok(guard) = cmd_forwarder.lock() {
-            if let Some(ref sink) = *guard {
-                sink(cmd);
-            }
-        }
-    });
-
+    let (cmd_slot, on_command) = build_command_forwarder();
     let (tui_sink, updates_rx) = TuiSink::channel();
     let shared_ui_sink: Arc<dyn UiSink> = Arc::new(tui_sink);
 
@@ -994,14 +1153,16 @@ pub fn run_tui_app(
     // and BEFORE we reach `runtime.shutdown()` below.
     let tui_result = run_tui_loop_on_terminal(
         live_terminal,
-        tui_options,
-        updates_rx,
-        on_command,
-        Box::new(prepared.controller),
-        Box::new(settings_controller),
-        prepared.mouse_enabled,
-        prepared.notes_pane,
-        Some(data_dir.to_path_buf()),
+        TuiLoopParams {
+            options: tui_options,
+            updates_rx,
+            on_command,
+            backend: Box::new(prepared.controller),
+            settings_backend: Box::new(settings_controller),
+            mouse_enabled: prepared.mouse_enabled,
+            notes_pane: prepared.notes_pane,
+            tui_config_dir: Some(data_dir.to_path_buf()),
+        },
     );
 
     if let Ok(mut guard) = cmd_slot.lock() {
