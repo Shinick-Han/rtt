@@ -1,0 +1,92 @@
+# RTT 구조 분석 (repo-atlas + 수동 검수)
+
+상태: 2026-11-29, main `7f9dcd3`(0.7.0). 도구: `repo-atlas 0.1.0`(rust-analyzer SCIP). 지도: `C:\Users\user\source\evidence\rtt\atlas\rtt-atlas-0.7.0.html`.
+
+atlas 수치는 그대로 믿지 않았다. 아래 "검수 결과"의 모든 항목은 실제 코드(`cargo metadata`, 소스 검색, 함수 본문 비교)로 다시 확인했고, atlas가 틀린 부분은 7장에 따로 적었다.
+
+## 1. 한눈에
+
+- 크레이트 12개(+`rtt-testkit`), 함수 1,762개, 호출 엣지 3,132개. 실제 크레이트 의존 그래프는 순환이 없고 방향이 깔끔하다(`rtt-core` ← 계약 크레이트 ← 기능 크레이트 ← `rtt-runtime` ← `rtt-tui`).
+- 제품 코드(테스트 제외) 약 52,000줄 중 `rtt-tui`가 16,900줄(33%)이다. 문제는 거의 전부 화면 쪽과 몇 개의 거대 함수에 몰려 있다.
+
+| 크레이트 | 제품 줄 | 통합 테스트 줄 |
+|---|---|---|
+| rtt-tui | 16,873 | 8,359 |
+| rtt-session | 6,501 | 6,268 |
+| rtt-pipeline | 4,827 | 7,742 |
+| rtt-captions | 4,783 | 669 |
+| rtt-notes | 4,693 | 3,218 |
+| rtt-audio | 3,683 | 461 |
+| rtt-llm | 3,455 | 3,416 |
+
+## 2. 우선순위 1 — 화면 크레이트(`rtt-tui`)가 세 파일에 몰려 있다
+
+- `state.rs` 3,436줄, `settings_ui.rs` 3,382줄, `render.rs` 3,376줄(테스트 빼고).
+- `TuiState` 하나에 필드 76개, 메서드 142개. Live·Sessions·Playback·Settings·첫 실행·언어 패널·파일 탐색기 상태가 전부 한 구조체에 있다.
+- 거대 함수(본문 줄 수):
+
+| 줄 | 함수 |
+|---|---|
+| 662 | `settings_ui::render_settings_tab_content` |
+| 515 | `render::render_bottom_border_hints` (인자 13개, `too_many_arguments` 허용) |
+| 421 | `state::TuiState::handle_settings_key` |
+| 397 | `render::render_status_bar` |
+| 286 | `render::render_framed` |
+| 269 | `onboarding::render_onboarding_in_buffer` |
+| 265 | `render::render_player_content` |
+| 260 | `state::TuiState::apply_session_update` |
+
+- **키 정의가 세 곳에 흩어져 있다.** 키 동작은 `state.rs`의 `handle_*_key`, 안내 줄 문구와 클릭 대상은 `render.rs`의 화면별 표(예: `F8`이 표 4곳에 따로 적힘), 마우스는 `mouse_*.rs`. 새 키 하나를 넣을 때 세 곳을 맞춰야 하고, 지금까지 작업자 병렬 작업 때마다 이 파일들이 충돌 지점이었다.
+
+**제안:** 화면별 모듈로 나눈다(`screens/{live,sessions,player,settings,onboarding}`). 각 모듈이 자기 상태·키 처리·그리기를 갖고, `TuiState`는 공통 상태(탭, 테마, 상태 줄)와 화면들만 가진다. 키는 화면별 **키맵 표 하나**(키 → 동작 → 안내 문구 → 클릭 대상)에서 처리·안내 줄·마우스를 모두 만든다. 그리기 함수의 긴 인자 목록은 `RenderCtx` 구조체로 묶는다(`too_many_arguments` 허용 20곳 중 7곳이 rtt-tui).
+
+## 3. 우선순위 2 — 조립 코드가 두 곳에 나뉘어 있다
+
+- `rtt-runtime`(`AssembledRuntime`)이 조립 담당인데, `rtt-tui`의 `main.rs`·`runner.rs`도 직접 `WasapiRecorder`, `RodioPlayer`, `WasapiActivityMeter`, `LiveCaptionsSource`, `ReviewQueue`, `load_config`를 만든다.
+- 그래서 `rtt-tui`가 크레이트 10개에 직접 의존한다(`rtt-audio`, `rtt-captions`, `rtt-notes`, `rtt-store`, `rtt-llm` 포함).
+
+**제안:** 실제 장치·저장소·노트 서비스 생성을 `rtt-runtime`으로 옮겨, `rtt-tui`는 `rtt-runtime`·`rtt-session-core`·`rtt-uicommon`·`rtt-core`만 보게 한다. 화면 코드가 장치나 CLI 구현을 몰라도 되고, 다른 OS용 화면/소스를 붙일 때(앞서 논의한 macOS·Linux) 바꿀 곳이 `rtt-runtime` 하나가 된다.
+
+## 4. 우선순위 3 — 엔진·세션의 거대 함수
+
+| 줄 | 함수 |
+|---|---|
+| 339 | `rtt_pipeline::engine::PipelineEngine::on_sentence_update` |
+| 295 | `rtt_session::controller::SessionController::handle` (명령 32갈래) |
+| 277 | `SessionController::start_recording_into` |
+| 252 | `rtt_session::settings::SettingsController::handle_apply` |
+| 195 | `rtt_captions::segmenter::Segmenter::apply_anchors` |
+| 193 | `rtt_session::storage::SessionStore::scan_sessions` |
+
+`engine.rs` 2,417줄, `controller.rs` 2,340줄, `review.rs` 2,080줄. 기능은 테스트로 잘 덮여 있으니(파이프라인 통합 테스트 7,742줄), 동작을 바꾸지 않고 단계별 함수로 쪼개는 리팩터링이 안전하다. `handle`은 명령 종류별로 `handle_recording`/`handle_playback`/`handle_session_files` 등으로 나누면 된다.
+
+## 5. 우선순위 4 — 작은 정리
+
+- **테스트용 가짜 구현이 제품 모듈로 공개되어 있다:** `rtt-tui/src/fake_backend.rs`(1,724줄), `rtt-session/src/testing.rs`(805줄), `rtt-tui/src/test_support.rs`(211줄)가 `pub mod`로 항상 컴파일된다. 배포 exe에는 링커가 빼서 들어가지 않지만(문자열 확인), 매 빌드에 컴파일되고 공개 API를 넓힌다. `#[cfg(any(test, feature = "testing"))]`로 묶는다.
+- **똑같은 함수 3쌍(본문 일치 확인):** `render_span_line_clipped`(render.rs, settings_ui.rs), `is_hwnd_alive`(captions mic_menu.rs, uia.rs), `sleep_with_stop`(captions source.rs, uia.rs). `ComGuard::init_mta`도 두 벌(서로 다름). 한 곳으로 모은다.
+- **아무도 쓰지 않는 함수 12개(정의 말고 참조 0):** `ActivityTimeline::latest_at`, `WasapiActivityMeter::with_frame_observer`, `WasapiActivityMeter::device_format`, `Segmenter::with_guidance_filter`, `UiaCaptionReader::read_ready_guidance`, `PriceTable::from_map`, `exporter::flush_pending_export`, `NoteRecord::has_exported_any`, `PipelineHandle::send_notice`(README에만 언급), `SessionManifest::next_part_index`, `OnboardingState::step_mut`, `TuiState::set_supported_extensions`. 지운다.
+- **테스트에서만 쓰는 제품 함수 25개**(`TuiState::set_active_tab` 등 설정자, `ManualSpawner::run_next_of` 등): 테스트 편의용이면 `#[cfg(test)]`나 위의 `testing` feature로 옮긴다.
+
+## 6. 문제가 아니었던 것
+
+- 크레이트 의존 방향: 순환 없음, 계약 크레이트(`rtt-core`, `rtt-session-core`) 중심 구조가 의도대로 지켜짐.
+- `rtt-core` 크기(2,020줄)와 `UiUpdate` 변형 10개: 기능이 늘어도 아직 적당함.
+- 테스트: 통합 테스트 약 32,000줄, `check.ps1` 565개 통과. 다만 `rtt-audio`(461줄), `rtt-captions`(669줄)는 Windows API에 묶여 통합 테스트가 얇다(단위 테스트는 파일 안에 있음).
+
+## 7. atlas가 틀렸거나 과장한 것 (수동으로 바로잡음)
+
+| atlas 결과 | 실제 |
+|---|---|
+| 거꾸로 된 의존: `rtt-pipeline → rtt-tui` 26, `rtt-notes → rtt-tui` 6, `rtt-session → rtt-audio` 44, `rtt-session → rtt-runtime`, `rtt-llm → rtt-runtime` 등 | 전부 `dyn` 엣지(trait 호출을 구현체에 연결한 것: `UiSink`, `EngineGate`, `KeyStore`, `Recorder`). 아래 층이 trait을 정의하고 위 층이 구현하는 의도된 의존 역전이다. `cargo metadata`의 실제 의존에는 없다 |
+| 어느 커맨드에서도 닿지 않는 함수 245개 | 71개는 테스트 도우미 파일, 137개는 실제 참조가 있음(클로저·콜백 경로를 atlas가 못 따라감, 일부는 이름이 흔해 확정 못 함), 25개는 테스트에서만 사용, **진짜 안 쓰는 것은 12개** |
+| 커맨드 3개(`rtt` 실행 파일 + 타이머 2개) | 이 앱의 진입점은 키 입력이라 atlas의 커맨드별 보기는 이 저장소에서 쓸모가 적다 |
+| 선언됐지만 안 쓰는 의존: `rtt-tui → rtt-llm` | 함수 호출이 없을 뿐 타입(`KeySource`, `KeyStore`)으로 쓴다. atlas는 호출만 센다 |
+| 해석 못 한 호출 223개 | 거의 전부 derive된 `clone`/`default`. 무해 |
+| 테스트가 닿는 함수 비율 74~96% | 호출 그래프상 도달 여부라 실제 커버리지가 아니다(가짜 구현 대신 실제 Win32 구현까지 `dyn`으로 닿은 것으로 셈). 근거로 쓰지 않음 |
+
+## 8. 권하는 순서
+
+1. 5장 작은 정리(죽은 코드 12개, 중복 3쌍, 테스트 가짜 구현 feature로 묶기) — 작업자 1명, 동작 변화 없음.
+2. 3장 조립 코드를 `rtt-runtime`으로 — 작업자 1명.
+3. 2장 화면 모듈 분리 + 키맵 표 — 가장 크고 효과도 가장 큼. 먼저 키맵 표와 `RenderCtx` 계약을 정하고(M0), 화면별로 작업자를 나눈다. 이후 화면 작업 병렬 충돌이 크게 줄어든다.
+4. 4장 엔진·세션 거대 함수 분할 — 기능 추가 때마다 조금씩.
