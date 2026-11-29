@@ -108,3 +108,25 @@ atlas 수치는 그대로 믿지 않았다. 아래 "검수 결과"의 모든 항
 동작 변화 없음: 옮긴 함수 본문을 전후로 비교(`prepare_session_with_overrides`는 이름과 같은 동작의 시각 함수 `rtt_store::local_utc_offset`만 다름), 릴리스 빌드·`check-imports`(DLL 15개)·`npm-smoke` 5/5 통과.
 
 남은 것: 2장(화면 모듈 분리 + 키맵 표), 4장(엔진·세션 거대 함수), 테스트에서만 쓰는 제품 함수 25개.
+
+## 10. 화면 구조 개편 뒤 (2026-11-29, main `16b6eff`)
+
+계획: `docs/screens-plan.md`. M0(W1) → M1(W1 Live·공통 틀, W2 Sessions·Playback·탐색기, W3 Settings 병렬) → M2(W1). 병합마다 `check.ps1`와 캡처·통합 테스트 무변경(`git diff main -- reports/*-captures.md crates/rtt-tui/tests` 0줄)을 오케스트레이터가 확인.
+
+| 항목 | 전 (`35aaf4c`) | 후 (`16b6eff`) | 확인 방법 |
+|---|---|---|---|
+| `render.rs` / `state.rs` / `settings_ui.rs` | 5,429 / 4,898 / 3,361줄 | 없음(`screens/{live,sessions,player,settings}`, `chrome/`, `state/`, `keymap.rs`로 나눔) | `ls` |
+| 테스트 제외 가장 큰 제품 파일 | `render.rs` 5,429줄 | `state/mod.rs` 1,252줄 | `wc -l`, W1 M2 보고서 |
+| `TuiState` 필드 | 76 | 30 (화면 상태는 `LiveScreen`·`SessionsScreen`·`PlayerScreen`·`SettingsTabState` 4개 필드로 묶음) | 구조체 정의 |
+| 개편 대상 모듈의 150줄 넘는 함수 | 설정 화면 그리기 662, 안내 줄 515 등 | 0 (범위 밖 `onboarding`·`runner` 3개 남음) | W1 M2 보고서, 표본 확인 |
+| `too_many_arguments` | 여럿 | 3 (`runner.rs` 1, 공개 시그니처 유지용 어댑터 2) | `rg` |
+| 안내 줄 문구 위치 | 화면·폭마다 직접 적은 표(`F8` 4곳) | 바인딩 한 곳(`keymap.rs:302` `" Summary"`) | `rg '" Summary"'` |
+| 키맵 불변식 | 없음 | I-1·I-2·I-3, 17개 컨텍스트 전수 | `state/tests.rs` `keymap_invariants` |
+| atlas 함수 수 / 닿지 않는 함수 | 1,756 / 238 | 재색인 통과, 닿지 않는 함수 247 | `repo-atlas build` |
+| 테스트 | 570 통과 | 589 통과, 0 실패, 17 무시 | `cargo test --workspace` |
+
+동작 변화 없음: 커밋된 화면 캡처와 통합 테스트가 한 글자도 바뀌지 않은 채 통과, M0 뒤 옮긴 함수 본문 표본 비교(필드 경로 외 차이 없음), 릴리스 빌드·`check-imports`(DLL 15개)·`npm-smoke` 5/5 통과. 이 PC 설치본을 이 빌드(SHA256 `BDD388CE…9954`)로 교체.
+
+닿지 않는 함수가 238 → 247로 는 것은 키맵 `perform`·바인딩 표를 거치는 호출을 atlas가 따라가지 못한 탓으로 보이며(7장과 같은 한계), 실제로 안 쓰는 함수가 늘었다는 뜻이 아니다.
+
+남은 것: 첫 실행 화면 키맵 전환, `runner.rs`·`onboarding.rs`의 큰 함수, 4장(엔진·세션 거대 함수).
