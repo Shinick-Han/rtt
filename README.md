@@ -119,9 +119,9 @@ It prints one line per merged, rejected, or failed brief followed by `pending <n
 
 On startup, RTT loads the last 300 saved translation lines above the current run so you can pick up where you left off. Older lines are separated from new lines by a muted `── Earlier ──` divider (or a date divider such as `── Nov 28 ──` when crossing midnight). When you scroll to the top of the `Live` translation pane (`↑`, `PgUp`, or mouse wheel), RTT loads older pages across days within `history_retention_days` until it reaches the beginning (`Start of saved history`). Up to 20,000 lines are kept in memory; when exceeded, the oldest lines are trimmed and loaded again if you scroll back up.
 
-Pressing `Ctrl+L` clears the `Live` screen, including older history, and stops loading older history for the rest of the current run. Relaunching `rtt` loads the last 300 saved lines again.
+Pressing `Ctrl+L` clears the `Live` screen, including older history, and stops loading older history for the rest of the current run. Relaunching `rtt` loads the last 300 saved lines again. Right after launch, reply suggestions (`Enter`) also draw context from the most recent saved lines until newer captions arrive (cleared by `Ctrl+L`).
 
-When the current run does not yet have any live key points or summary, the `Live` notes pane displays the most recent non-empty note from the last 7 days as read-only (`Previous note · Nov 29 14:36`). As soon as the current note receives its first key point or summary, the pane switches to the current note automatically.
+When the current run does not yet have any live key points or summary, the `Live` notes pane displays the most recent non-empty note from the last 7 days as read-only (`Previous note · Nov 29 14:36 · F8 continue`). Press `F8` while `Previous note` is shown to reopen that note, summarize it from its saved captions, and continue appending new captions to it; otherwise, as soon as the current note receives its first key point or summary, the pane switches to the new note automatically.
 
 ## Saving
 

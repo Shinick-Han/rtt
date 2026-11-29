@@ -50,9 +50,10 @@ pub use review::{
     REVIEWS_LOCK_FILE_NAME, STALE_LOCK_AGE,
 };
 pub use storage::{
-    load_note_from_path, load_previous_note, note_json_path, note_md_path, notes_dir,
-    safe_note_stem, save_note, save_note_json, scan_recent_note_json_files, NotesStorageError,
-    PREVIOUS_NOTE_MAX_AGE_MS, STARTUP_RETRY_MAX_AGE,
+    load_note_from_path, load_previous_note, load_previous_note_record, note_json_path,
+    note_md_path, notes_dir, safe_note_stem, save_note, save_note_json,
+    scan_recent_note_json_files, NotesStorageError, PREVIOUS_NOTE_MAX_AGE_MS,
+    STARTUP_RETRY_MAX_AGE,
 };
 
 use exporter::{flush_pending_export_with_cache, CliCache, ExportOutcome};
@@ -543,6 +544,25 @@ impl WorkerContext {
                 }
             }
             QueuedItem::Other(NoteEvent::Started { .. }) => {}
+            QueuedItem::Other(NoteEvent::Resumed { id }) => {
+                if !self.ensure_note_loaded(&id) {
+                    log::warn!("received Resumed for unknown note id");
+                    return;
+                }
+                let is_local = if let Some(rec) = self.notes.get_mut(&id) {
+                    rec.ended = false;
+                    if let Err(err) = save_note_json(&self.data_dir, rec) {
+                        log::warn!("failed to persist resumed note state: {err}");
+                    }
+                    rec.export.target == NotesExport::Off
+                } else {
+                    false
+                };
+                self.current_note_id = Some(id);
+                if is_local {
+                    self.ui.send(UiUpdate::NotesExport(ExportState::Local));
+                }
+            }
             QueuedItem::Other(NoteEvent::Keynotes { id, items }) => {
                 if items.is_empty() {
                     return;

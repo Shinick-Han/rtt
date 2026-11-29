@@ -39,10 +39,14 @@ fn parse_note_id_mdhm(id: &str) -> Option<String> {
     Some(format!("{m_name} {day} {hour:02}:{min:02}"))
 }
 
-fn format_previous_note_header(notes: &NotesView, local_offset: UtcOffset) -> String {
+fn format_previous_note_header(
+    notes: &NotesView,
+    local_offset: UtcOffset,
+    summary_key: &str,
+) -> String {
     if let Some(id) = notes.id.as_ref() {
         if let Some(mdhm) = parse_note_id_mdhm(&id.0) {
-            return format!("Previous note · {mdhm}");
+            return format!("Previous note · {mdhm} · {summary_key} continue");
         }
     }
     let fallback_ts = notes
@@ -55,10 +59,10 @@ fn format_previous_note_header(notes: &NotesView, local_offset: UtcOffset) -> St
         });
     if let Some(ts) = fallback_ts {
         if let Some(mdhm) = format_month_day_hm(ts, local_offset) {
-            return format!("Previous note · {mdhm}");
+            return format!("Previous note · {mdhm} · {summary_key} continue");
         }
     }
-    "Previous note".to_string()
+    format!("Previous note · {summary_key} continue")
 }
 
 /// Renders the embedded Live notes pane (`notes-plan` N-U2/N-U3/N-C1/N-C2/N-C7/N-C8,
@@ -91,9 +95,10 @@ pub(crate) fn render_notes_content(
         state.notes_view().clone()
     };
     let export_state = state.notes_export().clone();
+    let summary_key = state.keymap().active_key_label(RebindableAction::Summary);
 
     let (cur_y, rem_h) = if showing_previous {
-        render_previous_note_header(text_area, &notes, local_offset, theme, buf)
+        render_previous_note_header(text_area, &notes, local_offset, summary_key, theme, buf)
     } else {
         render_notes_header(
             text_area,
@@ -113,7 +118,6 @@ pub(crate) fn render_notes_content(
         return;
     }
 
-    let summary_key = state.keymap().active_key_label(RebindableAction::Summary);
     let mut lines = build_notes_keynotes_lines(
         &notes,
         notes_enabled,
@@ -173,11 +177,15 @@ fn render_previous_note_header(
     text_area: Rect,
     notes: &NotesView,
     local_offset: UtcOffset,
+    summary_key: &str,
     theme: Theme,
     buf: &mut Buffer,
 ) -> (u16, u16) {
     let width = usize::from(text_area.width);
-    let header = truncate_to_width(&format_previous_note_header(notes, local_offset), width);
+    let header = truncate_to_width(
+        &format_previous_note_header(notes, local_offset, summary_key),
+        width,
+    );
     buf.set_stringn(text_area.x, text_area.y, &header, width, theme.muted());
 
     let mut cur_y = text_area.y.saturating_add(1);
@@ -482,4 +490,327 @@ fn build_notes_markdown_lines(markdown: &str, width: usize, theme: Theme) -> Vec
         out.pop();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::style::Modifier;
+    use rtt_core::{
+        CaptionLocale, EntryState, ExportState, Keynote, Lang, LogEntry, NoteId, NotesView,
+        ReviewState, SentenceId, SummaryState, Timestamp, UiUpdate,
+    };
+    use rtt_session_core::{CaptionLocaleState, LanguageStatus};
+    use time::{Date, Month, PrimitiveDateTime, Time, UtcOffset};
+
+    use super::*;
+    use crate::key_config::RuntimeKeymap;
+    use crate::state::tests::render_to_buffer;
+    use crate::state::TuiState;
+    use crate::theme::Theme;
+
+    fn ts_utc(year: i32, month: Month, day: u8, h: u8, m: u8, s: u8) -> Timestamp {
+        let dt = PrimitiveDateTime::new(
+            Date::from_calendar_date(year, month, day).unwrap(),
+            Time::from_hms(h, m, s).unwrap(),
+        )
+        .assume_utc();
+        Timestamp::from_millis((dt.unix_timestamp_nanos() / 1_000_000) as i64)
+    }
+
+    fn render_full(st: &mut TuiState, w: u16, h: u16) -> Buffer {
+        render_to_buffer(st, w, h)
+    }
+
+    fn buf_text(buf: &Buffer) -> String {
+        let area = buf.area;
+        let mut out = String::new();
+        for y in 0..area.height {
+            let mut row = String::new();
+            for x in 0..area.width {
+                row.push_str(buf[(x, y)].symbol());
+            }
+            out.push_str(row.trim_end());
+            if y + 1 < area.height {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    fn find_sub(buf: &Buffer, needle: &str) -> Option<(u16, u16)> {
+        let area = buf.area;
+        for y in 0..area.height {
+            let mut row = String::new();
+            for x in 0..area.width {
+                row.push_str(buf[(x, y)].symbol());
+            }
+            if let Some(byte_idx) = row.find(needle) {
+                let col = display_width(&row[..byte_idx]) as u16;
+                return Some((col, y));
+            }
+        }
+        None
+    }
+
+    fn sample_prev_note() -> NotesView {
+        NotesView {
+            id: Some(NoteId("20261128-143605".to_string())),
+            title: "RTT 2026-11-28 14:36".to_string(),
+            lines: 24,
+            keynotes: vec![
+                Keynote {
+                    at: ts_utc(2026, Month::November, 28, 14, 38, 0),
+                    text: "Agreed on v0.10.0 release checklist.".to_string(),
+                },
+                Keynote {
+                    at: ts_utc(2026, Month::November, 28, 14, 42, 0),
+                    text: "Resume continues persisted notes on F8.".to_string(),
+                },
+            ],
+            updating: false,
+            summary: SummaryState::Done {
+                at: ts_utc(2026, Month::November, 28, 14, 45, 0),
+                markdown: "## Decisions\n- Ship resume support in 0.10.0.".to_string(),
+            },
+            review: ReviewState::Idle,
+        }
+    }
+
+    #[test]
+    fn w1_previous_note_header_shows_f8_continue_and_respects_rebound_summary_key() {
+        let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Plain);
+        st.set_say_pane_enabled(false);
+        st.apply_update(UiUpdate::PreviousNote(sample_prev_note()));
+
+        let buf = render_full(&mut st, 120, 30);
+        let text = buf_text(&buf);
+        assert!(
+            text.contains("Previous note · Nov 28 14:36 · F8 continue"),
+            "missing default F8 continue header:\n{text}"
+        );
+        let (hx, hy) =
+            find_sub(&buf, "Previous note · Nov 28 14:36 · F8 continue").expect("header position");
+        assert!(buf[(hx, hy)].modifier.contains(Modifier::DIM));
+
+        // Rebinding `summary` to F12 updates the previous-note header key label.
+        let mut overrides = BTreeMap::new();
+        overrides.insert("summary".to_string(), "F12".to_string());
+        let resolved = RuntimeKeymap::from_overrides(&overrides);
+        assert!(resolved.notices.is_empty());
+        st.set_keymap(resolved.keymap);
+
+        let buf_rebound = render_full(&mut st, 120, 30);
+        let text_rebound = buf_text(&buf_rebound);
+        assert!(
+            text_rebound.contains("Previous note · Nov 28 14:36 · F12 continue"),
+            "missing rebound F12 continue header:\n{text_rebound}"
+        );
+        assert!(
+            !text_rebound.contains("F8 continue"),
+            "stale default key label remained:\n{text_rebound}"
+        );
+
+        // Fallback timestamp and no-timestamp formatting also append `{key} continue`.
+        let mut no_id = sample_prev_note();
+        no_id.id = None;
+        assert_eq!(
+            format_previous_note_header(&no_id, UtcOffset::UTC, "F12"),
+            "Previous note · Nov 28 14:38 · F12 continue"
+        );
+        let no_ts = NotesView::default();
+        assert_eq!(
+            format_previous_note_header(&no_ts, UtcOffset::UTC, "F12"),
+            "Previous note · F12 continue"
+        );
+    }
+
+    #[test]
+    fn w1_previous_note_header_truncates_after_timestamp_in_narrow_pane() {
+        let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Plain);
+        st.apply_update(UiUpdate::PreviousNote(sample_prev_note()));
+
+        // Width 32 fits "Previous note · Nov 28 14:36" (28 cols) and clips the trailing "F8 continue" first.
+        let area = Rect::new(0, 0, 32, 6);
+        let mut buf = Buffer::empty(area);
+        render_notes_content(
+            Rect::new(0, 0, 31, 6),
+            Rect::new(31, 0, 1, 6),
+            true,
+            &mut st,
+            &mut buf,
+        );
+        let first_line = buf_text(&buf).lines().next().unwrap_or("").to_string();
+        assert!(
+            first_line.starts_with("Previous note · Nov 28 14:36"),
+            "timestamp should survive before trailing hint is clipped: {first_line:?}"
+        );
+        assert!(
+            !first_line.contains("F8 continue"),
+            "trailing continue hint should be clipped in 31-col pane: {first_line:?}"
+        );
+        assert!(display_width(&first_line) <= 31);
+
+        // Even narrower (20 cols) truncates cleanly within width without panicking.
+        let narrow = Rect::new(0, 0, 20, 6);
+        let mut narrow_buf = Buffer::empty(narrow);
+        render_notes_content(
+            Rect::new(0, 0, 19, 6),
+            Rect::new(19, 0, 1, 6),
+            true,
+            &mut st,
+            &mut narrow_buf,
+        );
+        let narrow_line = buf_text(&narrow_buf)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        assert!(narrow_line.starts_with("Previous note"), "{narrow_line:?}");
+        assert!(display_width(&narrow_line) <= 19);
+    }
+
+    #[test]
+    fn w1_previous_note_is_discarded_after_current_content_and_stays_gone_after_clear() {
+        // 1. Current note receives a keynote -> previous_note dropped permanently, even after empty NotesView (Ctrl+L).
+        let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Plain);
+        st.set_say_pane_enabled(false);
+        st.apply_update(UiUpdate::PreviousNote(sample_prev_note()));
+        assert!(st.is_showing_previous_note());
+        assert!(st.previous_note().is_some());
+
+        // Empty current note does NOT discard previous_note yet.
+        st.apply_update(UiUpdate::Notes(NotesView {
+            id: Some(NoteId("20261129-100000".to_string())),
+            title: "RTT 2026-11-29 10:00".to_string(),
+            lines: 2,
+            keynotes: Vec::new(),
+            updating: false,
+            summary: SummaryState::Idle,
+            review: ReviewState::Idle,
+        }));
+        assert!(st.is_showing_previous_note());
+        assert!(st.previous_note().is_some());
+
+        // Current note receives a keynote -> previous_note is discarded.
+        st.apply_update(UiUpdate::Notes(NotesView {
+            id: Some(NoteId("20261129-100000".to_string())),
+            title: "RTT 2026-11-29 10:00".to_string(),
+            lines: 6,
+            keynotes: vec![Keynote {
+                at: ts_utc(2026, Month::November, 29, 10, 2, 0),
+                text: "Current run key point.".to_string(),
+            }],
+            updating: false,
+            summary: SummaryState::Idle,
+            review: ReviewState::Idle,
+        }));
+        assert!(!st.is_showing_previous_note());
+        assert!(st.previous_note().is_none());
+
+        // Simulated Ctrl+L pushes an empty NotesView -> previous_note MUST NOT reappear.
+        st.apply_update(UiUpdate::Notes(NotesView::default()));
+        assert!(!st.is_showing_previous_note());
+        assert!(st.previous_note().is_none());
+        let after_clear = buf_text(&render_full(&mut st, 120, 30));
+        assert!(
+            !after_clear.contains("Previous note"),
+            "stale previous note reappeared after clear:\n{after_clear}"
+        );
+
+        // 2. Current note gets non-Idle summary (e.g. F8 resume Generating) -> discarded and stays gone after clear.
+        let mut st2 = TuiState::with_theme(UtcOffset::UTC, Theme::Plain);
+        st2.apply_update(UiUpdate::PreviousNote(sample_prev_note()));
+        st2.apply_update(UiUpdate::Notes(NotesView {
+            id: Some(NoteId("20261128-143605".to_string())),
+            title: "RTT 2026-11-28 14:36".to_string(),
+            lines: 10,
+            keynotes: Vec::new(),
+            updating: false,
+            summary: SummaryState::Generating {
+                text: String::new(),
+            },
+            review: ReviewState::Idle,
+        }));
+        assert!(!st2.is_showing_previous_note());
+        assert!(st2.previous_note().is_none());
+        st2.apply_update(UiUpdate::Notes(NotesView::default()));
+        assert!(!st2.is_showing_previous_note());
+        assert!(st2.previous_note().is_none());
+
+        // 3. Current note gets non-Idle review state via NotesReview -> discarded and stays gone after clear.
+        let mut st3 = TuiState::with_theme(UtcOffset::UTC, Theme::Plain);
+        st3.apply_update(UiUpdate::PreviousNote(sample_prev_note()));
+        let cur_id = NoteId("20261129-110000".to_string());
+        st3.apply_update(UiUpdate::Notes(NotesView {
+            id: Some(cur_id.clone()),
+            title: "RTT 2026-11-29 11:00".to_string(),
+            lines: 1,
+            keynotes: Vec::new(),
+            updating: false,
+            summary: SummaryState::Idle,
+            review: ReviewState::Idle,
+        }));
+        assert!(st3.is_showing_previous_note());
+        st3.apply_update(UiUpdate::NotesReview {
+            id: cur_id,
+            state: ReviewState::Drafting,
+        });
+        assert!(!st3.is_showing_previous_note());
+        assert!(st3.previous_note().is_none());
+        st3.apply_update(UiUpdate::Notes(NotesView::default()));
+        assert!(!st3.is_showing_previous_note());
+        assert!(st3.previous_note().is_none());
+    }
+
+    #[test]
+    fn w1_resume_previous_note_header_captures_120x30_and_80x24() {
+        let make_state = || {
+            let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+            st.set_language_status(LanguageStatus {
+                caption: CaptionLocaleState::Set(CaptionLocale::EnUs),
+                installed: vec![CaptionLocale::EnUs, CaptionLocale::KoKr],
+                target: Lang::Ko,
+            });
+            st.apply_update(UiUpdate::Stats(rtt_core::StatsSnapshot {
+                today_usd: 0.04,
+                partial_translation_on: true,
+                ..Default::default()
+            }));
+            st.apply_update(UiUpdate::NotesExport(ExportState::Local));
+            st.apply_update(UiUpdate::HistoryLoaded(Vec::new()));
+            st.apply_update(UiUpdate::HistoryOlder {
+                entries: vec![LogEntry {
+                    id: SentenceId(1),
+                    at: ts_utc(2026, Month::November, 28, 14, 44, 0),
+                    state: EntryState::Done,
+                    source: "Let us pick this up again tomorrow afternoon.".to_string(),
+                    translation: Some("We will revisit this topic tomorrow.".to_string()),
+                    lang: Some(Lang::Ko),
+                    speaker: None,
+                }],
+                reached_start: true,
+            });
+            st.apply_update(UiUpdate::PreviousNote(sample_prev_note()));
+            st
+        };
+
+        let print = std::env::var_os("RTT_PRINT_RESUME_CAPTURES").is_some();
+        for (w, h) in [(120u16, 30u16), (80, 24)] {
+            let mut st = make_state();
+            let buf = render_full(&mut st, w, h);
+            let text = buf_text(&buf);
+            assert!(
+                text.contains("Previous note · Nov 28 14:36 · F8 continue"),
+                "{w}x{h} missing continue header:\n{text}"
+            );
+            if print {
+                println!("=== RESUME_HEADER_{w}x{h} ===");
+                println!("{text}");
+            }
+        }
+    }
 }
