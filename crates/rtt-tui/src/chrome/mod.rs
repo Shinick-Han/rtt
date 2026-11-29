@@ -144,6 +144,7 @@ fn render_framed<R: CurrentSentenceRenderer>(
     } else {
         0
     };
+    let copied_notice = state.is_selection_copied();
     let (hit_map, keymap) = state.hit_map_and_keymap_mut();
     let status_bar = StatusBarState {
         recording: recording.as_ref(),
@@ -153,6 +154,7 @@ fn render_framed<R: CurrentSentenceRenderer>(
         mic_captions: &mic_captions,
         pending_reviews,
         cost_text: &cost_text,
+        copied_notice,
         keymap,
     };
     let status_hit_map = if active_tab == ActiveTab::Live {

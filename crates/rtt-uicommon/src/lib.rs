@@ -7,3 +7,5 @@ pub mod clipboard;
 pub mod format;
 pub mod history;
 pub mod hotkey;
+
+pub use clipboard::{copy_text_to_clipboard, read_text_from_clipboard};

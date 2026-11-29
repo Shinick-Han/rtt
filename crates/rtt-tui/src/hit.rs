@@ -156,21 +156,55 @@ pub enum MouseInput {
     },
     /// Left-button release ending an active splitter drag.
     DragEnd,
+    /// Left-button drag started inside a selectable pane after moving at least one cell
+    /// (`keep-plan` 3.5).
+    SelectStart {
+        /// Selectable pane target under the initial press.
+        target: HitTarget,
+        /// Column coordinate where the left button was originally pressed.
+        anchor_x: u16,
+        /// Row coordinate where the left button was originally pressed.
+        anchor_y: u16,
+        /// Current column coordinate (at least one cell away from anchor).
+        x: u16,
+        /// Current row coordinate.
+        y: u16,
+    },
+    /// Pointer movement while dragging a pane text selection (continues outside the pane rect).
+    SelectMove {
+        /// Current column coordinate.
+        x: u16,
+        /// Current row coordinate.
+        y: u16,
+    },
+    /// Left-button release ending an active pane text selection drag.
+    SelectEnd,
 }
 
 impl MouseInput {
     /// Returns the [`HitTarget`] associated with this mouse gesture, or `None` for
-    /// drag continuation/completion gestures (`DragMove`, `DragEnd`).
+    /// drag/selection continuation and completion gestures (`DragMove`, `DragEnd`,
+    /// `SelectMove`, `SelectEnd`).
     #[must_use]
     pub const fn target(self) -> Option<HitTarget> {
         match self {
             Self::Click { target, .. }
             | Self::DoubleClick { target, .. }
-            | Self::Wheel { target, .. } => Some(target),
+            | Self::Wheel { target, .. }
+            | Self::SelectStart { target, .. } => Some(target),
             Self::DragStart { splitter, .. } => Some(HitTarget::Splitter(splitter)),
-            Self::DragMove { .. } | Self::DragEnd => None,
+            Self::DragMove { .. } | Self::DragEnd | Self::SelectMove { .. } | Self::SelectEnd => {
+                None
+            }
         }
     }
+}
+
+const fn is_selectable_target(target: HitTarget) -> bool {
+    matches!(
+        target,
+        HitTarget::LivePane | HitTarget::NotesPane | HitTarget::SayPane | HitTarget::SayEntry(_)
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -181,12 +215,21 @@ struct LastClick {
     at: Instant,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingSelect {
+    target: HitTarget,
+    anchor_x: u16,
+    anchor_y: u16,
+    active: bool,
+}
+
 /// Turns raw crossterm [`MouseEvent`]s into [`MouseInput`] gestures (M-2, double-click timing,
-/// splitter drag tracking).
+/// splitter drag tracking, pane drag-selection tracking).
 #[derive(Debug, Default)]
 pub struct MouseTracker {
     last_click: Option<LastClick>,
     active_drag: Option<Splitter>,
+    pending_select: Option<PendingSelect>,
 }
 
 impl MouseTracker {
@@ -196,10 +239,11 @@ impl MouseTracker {
         Self::default()
     }
 
-    /// Clears recorded double-click history and any in-progress splitter drag.
+    /// Clears recorded double-click history and any in-progress splitter drag or text selection.
     pub fn reset(&mut self) {
         self.last_click = None;
         self.active_drag = None;
+        self.pending_select = None;
     }
 
     /// Returns the splitter currently being dragged, if any.
@@ -208,12 +252,23 @@ impl MouseTracker {
         self.active_drag
     }
 
-    /// Classifies `ev` against `map` at timestamp `now` according to M-2 and `say-plan` 3.5 rules:
+    /// Returns `true` while a pane text-selection drag is actively in progress.
+    #[must_use]
+    pub const fn active_select(&self) -> bool {
+        matches!(self.pending_select, Some(sel) if sel.active)
+    }
+
+    /// Classifies `ev` against `map` at timestamp `now` according to M-2, `say-plan` 3.5, and
+    /// `keep-plan` 3.5 rules:
     /// - Ignores any event with `Shift`, `Ctrl`, or `Alt` modifiers held.
     /// - Ignores right/middle buttons, hover moves, horizontal scroll, and non-drag release/drag.
     /// - Pressing left button on [`HitTarget::Splitter`] emits [`MouseInput::DragStart`] and
     ///   tracks subsequent left-button drags (even outside the splitter rect) as
     ///   [`MouseInput::DragMove`] until left-button release emits [`MouseInput::DragEnd`].
+    /// - Pressing left button inside a selectable Live pane (`LivePane`, `NotesPane`, `SayPane`,
+    ///   `SayEntry`) still emits [`MouseInput::Click`] (or [`MouseInput::DoubleClick`]) immediately,
+    ///   and starts a text selection ([`MouseInput::SelectStart`]) only if dragged by at least one
+    ///   cell before release.
     /// - Promotes a second left-click on the same target (including splitters when not dragged)
     ///   within [`DOUBLE_CLICK_MS`] and ±1 cell (in both x and y) to [`MouseInput::DoubleClick`].
     pub fn classify(&mut self, ev: MouseEvent, map: &HitMap, now: Instant) -> Option<MouseInput> {
@@ -227,10 +282,20 @@ impl MouseTracker {
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.active_drag = None;
+                self.pending_select = None;
                 let Some(target) = map.hit(ev.column, ev.row) else {
                     self.last_click = None;
                     return None;
                 };
+
+                if is_selectable_target(target) {
+                    self.pending_select = Some(PendingSelect {
+                        target,
+                        anchor_x: ev.column,
+                        anchor_y: ev.row,
+                        active: false,
+                    });
+                }
 
                 if let Some(prev) = self.last_click {
                     let within_window = now
@@ -275,6 +340,27 @@ impl MouseTracker {
                         x: ev.column,
                         y: ev.row,
                     })
+                } else if let Some(ref mut sel) = self.pending_select {
+                    if !sel.active {
+                        if ev.column != sel.anchor_x || ev.row != sel.anchor_y {
+                            sel.active = true;
+                            self.last_click = None;
+                            Some(MouseInput::SelectStart {
+                                target: sel.target,
+                                anchor_x: sel.anchor_x,
+                                anchor_y: sel.anchor_y,
+                                x: ev.column,
+                                y: ev.row,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some(MouseInput::SelectMove {
+                            x: ev.column,
+                            y: ev.row,
+                        })
+                    }
                 } else {
                     None
                 }
@@ -282,12 +368,18 @@ impl MouseTracker {
             MouseEventKind::Up(MouseButton::Left) => {
                 if self.active_drag.take().is_some() {
                     Some(MouseInput::DragEnd)
+                } else if let Some(sel) = self.pending_select.take() {
+                    if sel.active {
+                        Some(MouseInput::SelectEnd)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
             }
             MouseEventKind::ScrollUp => {
-                if self.active_drag.is_some() {
+                if self.active_drag.is_some() || self.active_select() {
                     return None;
                 }
                 map.hit(ev.column, ev.row).map(|target| MouseInput::Wheel {
@@ -296,7 +388,7 @@ impl MouseTracker {
                 })
             }
             MouseEventKind::ScrollDown => {
-                if self.active_drag.is_some() {
+                if self.active_drag.is_some() || self.active_select() {
                     return None;
                 }
                 map.hit(ev.column, ev.row)

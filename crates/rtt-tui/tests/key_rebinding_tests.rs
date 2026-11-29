@@ -217,7 +217,7 @@ fn m2_collision_checks_fixed_bindings_pairwise_swaps_and_chains() {
     );
     assert!(
         fixed.notices.contains(
-            &"Key setting ignored: clear = \"Ctrl+C\" (already used by Quit)".to_string()
+            &"Key setting ignored: clear = \"Ctrl+C\" (already used by Copy)".to_string()
         ),
         "notices: {:?}",
         fixed.notices

@@ -7,12 +7,16 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::hit::{HitTarget, MouseInput, WHEEL_STEP};
 use crate::layout::drag_splitter_pct;
 use crate::screens::live::ActiveSplitterDrag;
+use crate::selection::{SelectablePane, Selection};
 use crate::state::{ActiveTab, LangPanelRow, LiveFocus, TuiAction, TuiState};
 
 impl TuiState {
     pub(crate) fn mouse_live(&mut self, input: MouseInput, now: Instant) -> (bool, TuiAction) {
         if is_splitter_mouse_input(input) {
             return self.mouse_live_splitter(input);
+        }
+        if is_selection_mouse_input(input) {
+            return self.mouse_live_selection(input);
         }
 
         match input {
@@ -209,6 +213,121 @@ impl TuiState {
             _ => (false, TuiAction::None),
         }
     }
+
+    fn mouse_live_selection(&mut self, input: MouseInput) -> (bool, TuiAction) {
+        match input {
+            MouseInput::SelectStart {
+                target,
+                anchor_x,
+                anchor_y,
+                x,
+                y,
+            } => {
+                if self.active_tab != ActiveTab::Live {
+                    return (false, TuiAction::None);
+                }
+                let Some(pane) = selectable_pane_for_target(target) else {
+                    return (false, TuiAction::None);
+                };
+                let vp = self.live.selection.pane_cache(pane).viewport;
+                if !vp.contains(anchor_x, anchor_y) {
+                    return (false, TuiAction::None);
+                }
+                let total_lines = self.pane_selectable_lines(pane).len();
+                let Some(anchor) = vp.map_point(total_lines, anchor_x, anchor_y) else {
+                    return (false, TuiAction::None);
+                };
+                if pane == SelectablePane::Say {
+                    self.live.say.copied_id = None;
+                    self.live.say.copied_until = None;
+                }
+                let (_, head) = self.scroll_and_map_selection_point(pane, x, y);
+                let head = head.unwrap_or(anchor);
+                self.live.selection.selection = Some(Selection { pane, anchor, head });
+                self.live.selection.dragging = true;
+                (true, TuiAction::None)
+            }
+            MouseInput::SelectMove { x, y } => {
+                if self.active_tab != ActiveTab::Live || !self.live.selection.dragging {
+                    return (false, TuiAction::None);
+                }
+                let Some(mut sel) = self.live.selection.selection else {
+                    self.live.selection.dragging = false;
+                    return (false, TuiAction::None);
+                };
+                let (scrolled, next_head) = self.scroll_and_map_selection_point(sel.pane, x, y);
+                let Some(head) = next_head else {
+                    return (scrolled, TuiAction::None);
+                };
+                let changed = scrolled || sel.head != head;
+                sel.head = head;
+                self.live.selection.selection = Some(sel);
+                (changed, TuiAction::None)
+            }
+            MouseInput::SelectEnd => {
+                self.live.selection.dragging = false;
+                (false, TuiAction::None)
+            }
+            _ => (false, TuiAction::None),
+        }
+    }
+
+    fn scroll_and_map_selection_point(
+        &mut self,
+        pane: SelectablePane,
+        x: u16,
+        y: u16,
+    ) -> (bool, Option<(usize, usize)>) {
+        let mut vp = self.live.selection.pane_cache(pane).viewport;
+        let total_lines = self.pane_selectable_lines(pane).len();
+        if vp.area.width == 0 || vp.area.height == 0 || total_lines == 0 {
+            return (false, None);
+        }
+
+        let mut scrolled = false;
+        let area_bottom = vp.area.y.saturating_add(vp.area.height);
+        if y < vp.area.y {
+            scrolled = match pane {
+                SelectablePane::Translation => self.scroll_up(1),
+                SelectablePane::Notes => self.notes_scroll_up(1),
+                SelectablePane::Say => self.say_scroll_up(1),
+            };
+        } else if y >= area_bottom {
+            scrolled = match pane {
+                SelectablePane::Translation => self.scroll_down(1),
+                SelectablePane::Notes => self.notes_scroll_down(1),
+                SelectablePane::Say => self.say_scroll_down(1),
+            };
+        }
+
+        if scrolled {
+            let new_top = match pane {
+                SelectablePane::Translation => self.scroll_top(),
+                SelectablePane::Notes => self.notes_scroll_top(),
+                SelectablePane::Say => self.say_scroll_top(),
+            };
+            vp.scroll_top = new_top;
+            self.live.selection.pane_cache_mut(pane).viewport.scroll_top = new_top;
+        }
+
+        (scrolled, vp.map_point(total_lines, x, y))
+    }
+}
+
+const fn selectable_pane_for_target(target: HitTarget) -> Option<SelectablePane> {
+    match target {
+        HitTarget::LivePane => Some(SelectablePane::Translation),
+        HitTarget::NotesPane => Some(SelectablePane::Notes),
+        HitTarget::SayPane | HitTarget::SayEntry(_) => Some(SelectablePane::Say),
+        _ => None,
+    }
+}
+
+const fn is_selection_mouse_input(input: MouseInput) -> bool {
+    matches!(
+        input,
+        MouseInput::SelectStart { .. } | MouseInput::SelectMove { .. } | MouseInput::SelectEnd
+    )
 }
 
 const fn is_splitter_mouse_input(input: MouseInput) -> bool {

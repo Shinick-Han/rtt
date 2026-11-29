@@ -106,7 +106,7 @@ fn handles_all_3_5_keys_including_korean_and_release_filtering() {
         (false, TuiAction::None)
     );
 
-    // q / Q / ㅂ / Ctrl+C -> Quit
+    // q / Q / ㅂ -> Quit; Ctrl+C without a selection is copy-only (no quit on LiveIdle, keep-plan 3.5).
     for ch in ['q', 'Q', 'ㅂ'] {
         assert_eq!(
             st.handle_key(press(KeyCode::Char(ch)), now),
@@ -118,7 +118,7 @@ fn handles_all_3_5_keys_including_korean_and_release_filtering() {
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
             now
         ),
-        (false, TuiAction::Command(UiCommand::Quit))
+        (false, TuiAction::None)
     );
 }
 
@@ -722,10 +722,15 @@ fn lang_t3_panel_ignores_other_keys_and_allows_ctrl_c_quit() {
         assert_eq!(st.active_tab(), ActiveTab::Live);
     }
 
-    // Ctrl+C still quits even while F10 panel is open (T-3).
+    // Ctrl+C is copy-only in LangPanel (no quit without selection, keep-plan 3.5);
+    // closing the panel with Esc restores Live where `q` quits as before.
     let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(st.handle_key(ctrl_c, t0), (false, TuiAction::None));
+    assert!(st.is_lang_panel_open());
+    let _ = st.handle_key(press(KeyCode::Esc), t0);
+    assert!(!st.is_lang_panel_open());
     assert_eq!(
-        st.handle_key(ctrl_c, t0),
+        st.handle_key(press(KeyCode::Char('q')), t0),
         (false, TuiAction::Command(UiCommand::Quit))
     );
 }

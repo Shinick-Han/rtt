@@ -23,7 +23,7 @@ use rtt_session_core::{
     PlayerStatus, RecordingStatus, SessionBackend, SessionCommand, SessionUpdate, SettingsBackend,
     SettingsCommand, SettingsStatus, SettingsUpdate, WorkMode,
 };
-use rtt_uicommon::clipboard::copy_text_to_clipboard;
+use rtt_uicommon::clipboard::{copy_text_to_clipboard, read_text_from_clipboard};
 use rtt_uicommon::format::current_local_offset;
 use rtt_uicommon::hotkey::HotkeyHandle;
 
@@ -613,6 +613,25 @@ fn run_onboarding_on_terminal(
     }
 }
 
+struct ClipboardFns {
+    copy: fn(&str) -> bool,
+    read: fn() -> Option<String>,
+}
+
+const SYSTEM_CLIPBOARD: ClipboardFns = ClipboardFns {
+    copy: copy_text_to_clipboard,
+    read: read_text_from_clipboard,
+};
+
+struct ActionRuntime<'a> {
+    state: &'a mut TuiState,
+    backend: &'a mut dyn SessionBackend,
+    settings_backend: &'a mut dyn SettingsBackend,
+    on_command: &'a UiCommandSink,
+    dirty: &'a mut bool,
+    should_quit: &'a mut bool,
+}
+
 fn apply_tui_action(
     action: TuiAction,
     state: &mut TuiState,
@@ -622,43 +641,66 @@ fn apply_tui_action(
     dirty: &mut bool,
     should_quit: &mut bool,
 ) {
+    let mut rt = ActionRuntime {
+        state,
+        backend,
+        settings_backend,
+        on_command,
+        dirty,
+        should_quit,
+    };
+    apply_tui_action_with_clipboard(action, &mut rt, SYSTEM_CLIPBOARD);
+}
+
+fn apply_tui_action_with_clipboard(
+    action: TuiAction,
+    rt: &mut ActionRuntime<'_>,
+    clipboard: ClipboardFns,
+) {
     match action {
         TuiAction::None => {}
         TuiAction::CopyToClipboard(text) => {
-            let _ = copy_text_to_clipboard(&text);
+            let _ = (clipboard.copy)(&text);
+        }
+        TuiAction::PasteFromClipboard => {
+            if let Some(text) = (clipboard.read)() {
+                if rt.state.handle_paste(&text) {
+                    *rt.dirty = true;
+                }
+            }
         }
         TuiAction::Command(cmd) => {
             if cmd == UiCommand::Quit {
-                *should_quit = true;
+                *rt.should_quit = true;
             }
-            on_command(cmd);
+            (rt.on_command)(cmd);
         }
         TuiAction::Session(cmd) => {
-            let updates = backend.handle(cmd);
-            if state.apply_session_updates(updates) {
-                *dirty = true;
+            let updates = rt.backend.handle(cmd);
+            if rt.state.apply_session_updates(updates) {
+                *rt.dirty = true;
             }
         }
         TuiAction::Sessions(cmds) => {
             for cmd in cmds {
-                let updates = backend.handle(cmd);
-                if state.apply_session_updates(updates) {
-                    *dirty = true;
+                let updates = rt.backend.handle(cmd);
+                if rt.state.apply_session_updates(updates) {
+                    *rt.dirty = true;
                 }
             }
         }
         TuiAction::CommandAndSession(cmd, session_cmd) => {
             if cmd == UiCommand::Quit {
-                *should_quit = true;
+                *rt.should_quit = true;
             }
-            on_command(cmd);
-            let updates = backend.handle(session_cmd);
-            if state.apply_session_updates(updates) {
-                *dirty = true;
+            (rt.on_command)(cmd);
+            let updates = rt.backend.handle(session_cmd);
+            if rt.state.apply_session_updates(updates) {
+                *rt.dirty = true;
             }
         }
         TuiAction::Settings(cmd) => {
-            settings_backend.send(cmd);
+            rt.settings_backend.send(cmd);
         }
     }
 }
@@ -902,6 +944,7 @@ impl TuiLoopRunner {
             }
             Event::Resize(_, _) => {
                 self.state.cancel_splitter_drag();
+                self.state.cancel_selection_drag();
                 self.dirty = true;
             }
             _ => {}
@@ -1485,5 +1528,75 @@ mod tests {
         assert_eq!(after, corrupt, "corrupt tui.json must never be overwritten");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_tui_action_paste_from_clipboard_reads_and_pastes_into_say() {
+        use crate::fake_backend::FakeSettingsBackend;
+
+        let mut backend = FakeSessionBackend::new_demo();
+        let mut settings = FakeSettingsBackend::with_stored_key();
+        let mut state = TuiState::new(UtcOffset::UTC);
+        let _ = state.apply_session_updates(backend.snapshot());
+        assert_eq!(state.live_focus(), crate::state::LiveFocus::Translation);
+
+        let on_command: UiCommandSink = Box::new(|_| {});
+        let mut dirty = false;
+        let mut should_quit = false;
+
+        fn fake_copy(_: &str) -> bool {
+            true
+        }
+        fn fake_read() -> Option<String> {
+            Some("Line 1\r\nLine 2\nLine 3".to_string())
+        }
+        fn fake_read_none() -> Option<String> {
+            None
+        }
+
+        {
+            let mut rt = ActionRuntime {
+                state: &mut state,
+                backend: &mut backend,
+                settings_backend: &mut settings,
+                on_command: &on_command,
+                dirty: &mut dirty,
+                should_quit: &mut should_quit,
+            };
+            apply_tui_action_with_clipboard(
+                TuiAction::PasteFromClipboard,
+                &mut rt,
+                ClipboardFns {
+                    copy: fake_copy,
+                    read: fake_read_none,
+                },
+            );
+        }
+        assert!(!dirty);
+        assert_eq!(state.say_input(), "");
+        assert_eq!(state.live_focus(), crate::state::LiveFocus::Translation);
+
+        {
+            let mut rt = ActionRuntime {
+                state: &mut state,
+                backend: &mut backend,
+                settings_backend: &mut settings,
+                on_command: &on_command,
+                dirty: &mut dirty,
+                should_quit: &mut should_quit,
+            };
+            apply_tui_action_with_clipboard(
+                TuiAction::PasteFromClipboard,
+                &mut rt,
+                ClipboardFns {
+                    copy: fake_copy,
+                    read: fake_read,
+                },
+            );
+        }
+        assert!(dirty);
+        assert!(!should_quit);
+        assert_eq!(state.live_focus(), crate::state::LiveFocus::Say);
+        assert_eq!(state.say_input(), "Line 1 Line 2 Line 3");
     }
 }

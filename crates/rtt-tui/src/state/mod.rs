@@ -4,7 +4,9 @@
 
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use rtt_core::{
     CaptionLocale, Config, Lang, Provider, ReviewState, StatsSnapshot, Timestamp, UiCommand,
 };
@@ -17,7 +19,7 @@ use throbber_widgets_tui::ThrobberState;
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::hit::{HitMap, HitTarget, MouseInput, MouseTracker};
-use crate::key_config::RuntimeKeymap;
+use crate::key_config::{korean_jamo_for_ascii_letter, RuntimeKeymap};
 use crate::keymap::{self, Action, KeyContext};
 use crate::screens::live::LiveScreen;
 use crate::screens::player::PlayerScreen;
@@ -317,8 +319,11 @@ pub enum TuiAction {
     None,
     /// Send a [`UiCommand`] to the runtime pipeline.
     Command(UiCommand),
-    /// Copy the selected reply's text (`ReplyPair::text`) to the system clipboard.
+    /// Copy the selected reply's or pane selection's text to the system clipboard.
     CopyToClipboard(String),
+    /// Read text from the system clipboard and paste it into the active Live Say input
+    /// (`Ctrl+V` fallback when the terminal does not emit `Event::Paste`, `keep-plan` 3.5).
+    PasteFromClipboard,
     /// Dispatch a [`SessionCommand`] to the single-threaded [`rtt_session_core::SessionBackend`].
     Session(SessionCommand),
     /// Dispatch multiple [`SessionCommand`]s in order (e.g. F10 panel applying both caption and target).
@@ -491,6 +496,7 @@ impl TuiState {
         if tab != self.active_tab {
             self.active_tab = tab;
             self.live.active_drag = None;
+            self.live.selection.clear();
             self.sessions.pending_trash = None;
             self.settings.pending_key_remove = None;
             true
@@ -561,6 +567,7 @@ impl TuiState {
             self.hit_map.clear();
             self.mouse_tracker.reset();
             self.live.active_drag = None;
+            self.live.selection.dragging = false;
         }
     }
 
@@ -604,9 +611,23 @@ impl TuiState {
             return (false, TuiAction::None);
         }
         let Some(input) = self.mouse_tracker.classify(ev, &self.hit_map, now) else {
+            if !ev
+                .modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
+                && self.clear_selection()
+            {
+                return (true, TuiAction::None);
+            }
             return (false, TuiAction::None);
         };
-        if matches!(input, MouseInput::DragMove { .. } | MouseInput::DragEnd) {
+        if matches!(
+            input,
+            MouseInput::DragMove { .. }
+                | MouseInput::DragEnd
+                | MouseInput::SelectMove { .. }
+                | MouseInput::SelectEnd
+        ) {
             return self.mouse_live(input, now);
         }
         let Some(target) = input.target() else {
@@ -617,7 +638,16 @@ impl TuiState {
             return (false, TuiAction::None);
         }
 
-        match target {
+        let cleared_selection = if matches!(
+            input,
+            MouseInput::Click { .. } | MouseInput::DoubleClick { .. }
+        ) {
+            self.clear_selection()
+        } else {
+            false
+        };
+
+        let (changed, action) = match target {
             HitTarget::Key(code) => match input {
                 MouseInput::Click { .. } | MouseInput::DoubleClick { .. } => {
                     self.handle_key(KeyEvent::new(code, KeyModifiers::NONE), now)
@@ -648,7 +678,8 @@ impl TuiState {
             }
             HitTarget::SettingsRow(_) | HitTarget::PickerRow(_) => self.mouse_settings(input, now),
             HitTarget::Splitter(_) => self.mouse_live(input, now),
-        }
+        };
+        (changed || cleared_selection, action)
     }
 
     /// Returns the current work mode label for the status bar.
@@ -722,6 +753,7 @@ impl TuiState {
         for candidate in [
             self.live.copied_until,
             self.live.say.copied_until,
+            self.live.selection.copied_until,
             self.next_spinner_tick,
             self.sessions.pending_trash.as_ref().map(|p| p.expires_at),
             self.settings.pending_key_remove,
@@ -1043,6 +1075,12 @@ impl TuiState {
         if self.live.say.expire_copied(now) {
             changed = true;
         }
+        if let Some(deadline) = self.live.selection.copied_until {
+            if now >= deadline {
+                self.live.selection.copied_until = None;
+                changed = true;
+            }
+        }
         if let Some(ref pending) = self.sessions.pending_trash {
             if now >= pending.expires_at {
                 self.sessions.pending_trash = None;
@@ -1209,11 +1247,8 @@ impl TuiState {
             return (false, TuiAction::None);
         }
 
-        // Ctrl+C -> Quit (always global, even in rename/explorer).
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('c' | 'C'))
-        {
-            return (false, TuiAction::Command(UiCommand::Quit));
+        if let Some(result) = self.handle_selection_or_clipboard_key(primary, key, now) {
+            return result;
         }
 
         match primary {
@@ -1298,6 +1333,9 @@ impl TuiState {
             | KeyContext::LiveReplyGenerating => {
                 if let Some(binding) = self.keymap.lookup(primary, &key) {
                     let action = binding.action;
+                    if action == Action::OpenLangPanel {
+                        self.clear_selection();
+                    }
                     crate::screens::live::keys::perform(self, action, now)
                 } else {
                     (false, TuiAction::None)
@@ -1322,5 +1360,69 @@ impl TuiState {
             Some(loc) if self.language_status.installed.is_empty() => Some(loc),
             _ => self.language_status.installed.first().copied(),
         }
+    }
+
+    fn handle_selection_or_clipboard_key(
+        &mut self,
+        primary: KeyContext,
+        key: KeyEvent,
+        now: Instant,
+    ) -> Option<(bool, TuiAction)> {
+        let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT);
+
+        // Ctrl+C (`keep-plan` 3.5):
+        // - If a pane selection exists, always copy it first (even in LiveSay).
+        // - Without a selection, only free-text input contexts (SettingsKeyInput, LiveSay,
+        //   SessionsRename; plus first-run Onboarding in OnboardingState) keep Ctrl+C -> Quit.
+        // - All main tabs and non-text overlays/pickers treat Ctrl+C as copy-only.
+        if ctrl_only && is_ascii_or_jamo_key(key.code, 'c') {
+            if self.live.selection.selection.is_some() {
+                return Some(self.copy_active_selection(now));
+            }
+            if matches!(
+                primary,
+                KeyContext::SettingsKeyInput | KeyContext::LiveSay | KeyContext::SessionsRename
+            ) {
+                return Some((false, TuiAction::Command(UiCommand::Quit)));
+            }
+            return Some((false, TuiAction::None));
+        }
+
+        // Ctrl+V on Live tab: fallback clipboard paste into Say input when terminal does not
+        // translate paste to `Event::Paste` (`keep-plan` 3.5).
+        if ctrl_only
+            && is_ascii_or_jamo_key(key.code, 'v')
+            && matches!(
+                primary,
+                KeyContext::LiveIdle
+                    | KeyContext::LiveRecordOnly
+                    | KeyContext::LiveReplyOpen
+                    | KeyContext::LiveReplyGenerating
+                    | KeyContext::LiveSay
+            )
+            && self.is_say_pane_visible()
+        {
+            return Some((false, TuiAction::PasteFromClipboard));
+        }
+
+        // Esc clears an active pane selection without triggering any other Esc behavior
+        // (`keep-plan` 3.5).
+        if key.code == KeyCode::Esc && self.live.selection.selection.is_some() {
+            self.clear_selection();
+            return Some((true, TuiAction::None));
+        }
+
+        None
+    }
+}
+
+fn is_ascii_or_jamo_key(code: KeyCode, lower_ascii: char) -> bool {
+    match code {
+        KeyCode::Char(ch) => {
+            ch.eq_ignore_ascii_case(&lower_ascii)
+                || korean_jamo_for_ascii_letter(lower_ascii) == Some(ch)
+        }
+        _ => false,
     }
 }

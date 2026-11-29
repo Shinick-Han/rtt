@@ -19,6 +19,7 @@ pub mod layout;
 pub mod onboarding;
 pub mod runner;
 pub(crate) mod screens;
+pub mod selection;
 pub mod state;
 pub mod terminal;
 #[cfg(any(test, feature = "testing"))]
@@ -78,6 +79,11 @@ pub use screens::settings::{
     ReviewMenuAction, ReviewMenuItem, ReviewMenuState, SettingsRow, SettingsSubView,
     SettingsTabState, ALL_PROVIDERS, KEY_REMOVE_CONFIRM_TEXT, NON_ASCII_KEY_HINT,
     REVIEW_CHECK_NOW_LABEL, REVIEW_DB_INVALID_REASON, SAME_AS_TRANSLATION_LABEL,
+};
+pub use selection::{
+    annotate_wrapped_lines, extract_selected_text, selected_cell_range_for_line,
+    selection_time_range, PaneViewport, SelectableLine, SelectableLines, SelectablePane, Selection,
+    SELECTION_COPY_FEEDBACK_DURATION,
 };
 pub use state::{
     format_duration_compact, format_elapsed_hms, format_level_meter, format_note_hm,

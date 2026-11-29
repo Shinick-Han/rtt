@@ -10,7 +10,9 @@ use crate::hit::{HitMap, HitTarget};
 use crate::key_config::RuntimeKeymap;
 use crate::keymap::{BindingId, GlobalBinding, KeyContext};
 use crate::screens::live::keys::LiveBinding;
-use crate::state::{format_elapsed_hms, format_level_meter, DisplayMode, RecordingBadge};
+use crate::state::{
+    format_elapsed_hms, format_level_meter, DisplayMode, RecordingBadge, COPIED_LABEL,
+};
 use crate::theme::Theme;
 use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width};
 
@@ -146,6 +148,7 @@ pub(crate) struct StatusBarState<'a> {
     pub(crate) mic_captions: &'a MicCaptionsState,
     pub(crate) pending_reviews: usize,
     pub(crate) cost_text: &'a str,
+    pub(crate) copied_notice: bool,
     pub(crate) keymap: &'a RuntimeKeymap,
 }
 
@@ -484,16 +487,30 @@ pub(crate) fn render_status_bar(
 
     let right = build_right_candidates(bar, theme);
     let Some(badge) = bar.recording else {
-        // Not recording: left side is empty; shrink right: lang FIRST -> review count -> cost -> mic -> mode.
+        // Not recording: left side is empty unless selection copy feedback is active;
+        // shrink right: lang FIRST -> review count -> cost -> mic -> mode.
         let (right_spans, right_w) = select_idle_right(&right, width);
         let rx = area.x.saturating_add(width.saturating_sub(right_w) as u16);
+        if bar.copied_notice {
+            let copied_w = display_width(COPIED_LABEL);
+            if copied_w.saturating_add(1).saturating_add(right_w) <= width {
+                buf.set_stringn(area.x, area.y, COPIED_LABEL, copied_w, theme.muted());
+            }
+        }
         render_hit_span_line_clipped(rx, area.y, right_w, right_spans, hit_map, buf);
         return;
     };
 
-    let (left_spans, chosen_right, chosen_right_w) =
+    let (mut left_spans, chosen_right, chosen_right_w) =
         layout_recording_status(badge, &right, width, theme);
     let left_budget = width.saturating_sub(chosen_right_w.saturating_add(1));
+    if bar.copied_notice && left_budget > 0 {
+        let left_w: usize = left_spans.iter().map(|(s, _)| display_width(s)).sum();
+        let suffix = format!(" · {COPIED_LABEL}");
+        if left_w.saturating_add(display_width(&suffix)) <= left_budget {
+            left_spans.push((suffix, theme.muted()));
+        }
+    }
     if left_budget > 0 {
         render_span_line_clipped(area.x, area.y, left_budget, &left_spans, buf);
     }

@@ -16,7 +16,7 @@ use std::time::Instant;
 use ratatui::layout::Rect;
 use rtt_core::{
     ComposeId, EntryState, ExportState, NotesView, ReplyState, ReviewState, ReviewStatus,
-    SentenceId, SummaryState, UiCommand, UiUpdate,
+    SentenceId, SummaryState, Timestamp, UiCommand, UiUpdate,
 };
 use rtt_session_core::{CaptionLocaleState, LanguageStatus};
 use rtt_uicommon::format::{
@@ -27,6 +27,7 @@ use throbber_widgets_tui::ThrobberState;
 
 use crate::layout::{LiveLayoutFlags, PaneSizes, Splitter};
 use crate::screens::live::say::{SayEntry, SayState};
+use crate::selection::{LiveSelectionState, SelectablePane};
 use crate::state::{AlertLine, LangPanelState, LiveFocus, TuiState, SPINNER_TICK_INTERVAL};
 
 /// In-progress splitter drag state inside the Live tab (`say-plan` 3.5).
@@ -44,6 +45,8 @@ pub(crate) struct LiveScreen {
     pub(crate) history_index: HistoryIndex,
     pub(crate) rows: Vec<FormattedRow>,
     pub(crate) row_meta: Vec<(SentenceId, EntryState)>,
+    pub(crate) row_timestamps: Vec<Timestamp>,
+    pub(crate) rows_version: u64,
     pub(crate) max_seen_id: Option<SentenceId>,
     pub(crate) live_floor: SentenceId,
 
@@ -84,6 +87,7 @@ pub(crate) struct LiveScreen {
     pub(crate) pending_layout_save: Option<PaneSizes>,
     pub(crate) live_focus: LiveFocus,
     pub(crate) say: SayState,
+    pub(crate) selection: LiveSelectionState,
 }
 
 impl Default for LiveScreen {
@@ -101,6 +105,8 @@ impl LiveScreen {
             history_index: HistoryIndex::new(),
             rows: Vec::new(),
             row_meta: Vec::new(),
+            row_timestamps: Vec::new(),
+            rows_version: 0,
             max_seen_id: None,
             live_floor: SentenceId(0),
             reply_open: false,
@@ -136,6 +142,7 @@ impl LiveScreen {
             pending_layout_save: None,
             live_focus: LiveFocus::Translation,
             say: SayState::new(),
+            selection: LiveSelectionState::default(),
         }
     }
 }
@@ -213,6 +220,7 @@ impl TuiState {
         self.live.notes_pane = visible;
         if !visible {
             self.live.notes_pane_temp_shown = false;
+            self.live.selection.clear_if_pane(SelectablePane::Notes);
             if self.live.live_focus == LiveFocus::Notes {
                 self.live.live_focus = LiveFocus::Translation;
             }
@@ -255,6 +263,9 @@ impl TuiState {
     /// Resets [`LiveFocus::Notes`] to [`LiveFocus::Translation`] whenever the notes pane is hidden.
     pub(crate) fn set_notes_pane_rendered(&mut self, rendered: bool) {
         self.live.notes_pane_rendered = Some(rendered);
+        if !rendered {
+            self.live.selection.clear_if_pane(SelectablePane::Notes);
+        }
         if !rendered && self.live.live_focus == LiveFocus::Notes {
             self.live.live_focus = LiveFocus::Translation;
         }
@@ -272,6 +283,9 @@ impl TuiState {
     /// Resets [`LiveFocus::Say`] to [`LiveFocus::Translation`] when disabled.
     pub fn set_say_pane_enabled(&mut self, enabled: bool) {
         self.live.say_pane_enabled = enabled;
+        if !enabled {
+            self.live.selection.clear_if_pane(SelectablePane::Say);
+        }
         if !enabled && self.live.live_focus == LiveFocus::Say {
             self.live.live_focus = LiveFocus::Translation;
         }
@@ -288,6 +302,9 @@ impl TuiState {
     /// Resets [`LiveFocus::Say`] to [`LiveFocus::Translation`] whenever the Say pane is hidden.
     pub(crate) fn set_say_pane_rendered(&mut self, rendered: bool) {
         self.live.say_pane_rendered = Some(rendered);
+        if !rendered {
+            self.live.selection.clear_if_pane(SelectablePane::Say);
+        }
         if !rendered && self.live.live_focus == LiveFocus::Say {
             self.live.live_focus = LiveFocus::Translation;
         }
@@ -555,20 +572,28 @@ impl TuiState {
                 let start = self.live.history_index.load(&entries);
                 let mut rows = Vec::with_capacity(entries.len().saturating_sub(start));
                 let mut row_meta = Vec::with_capacity(entries.len().saturating_sub(start));
+                let mut row_timestamps = Vec::with_capacity(entries.len().saturating_sub(start));
                 let mut seen: HashMap<SentenceId, usize> = HashMap::new();
                 for entry in &entries[start..] {
                     let row = format_entry(entry, self.local_offset);
                     if let Some(&pos) = seen.get(&entry.id) {
                         rows[pos] = row;
                         row_meta[pos] = (entry.id, entry.state);
+                        row_timestamps[pos] = entry.at;
                     } else {
                         seen.insert(entry.id, rows.len());
                         rows.push(row);
                         row_meta.push((entry.id, entry.state));
+                        row_timestamps.push(entry.at);
                     }
                 }
                 self.live.rows = rows;
                 self.live.row_meta = row_meta;
+                self.live.row_timestamps = row_timestamps;
+                self.live.rows_version = self.live.rows_version.wrapping_add(1);
+                self.live
+                    .selection
+                    .clear_if_pane(SelectablePane::Translation);
                 if self.live.live_floor > SentenceId(0) {
                     self.retain_rows_from_floor();
                 }
@@ -589,6 +614,10 @@ impl TuiState {
                         if index < self.live.rows.len() {
                             self.live.rows[index] = row;
                             self.live.row_meta[index] = (entry.id, entry.state);
+                            if index < self.live.row_timestamps.len() {
+                                self.live.row_timestamps[index] = entry.at;
+                            }
+                            self.live.rows_version = self.live.rows_version.wrapping_add(1);
                         }
                     }
                     UpsertAction::Appended { evicted } => {
@@ -596,6 +625,9 @@ impl TuiState {
                             let drop_n = evicted.min(self.live.rows.len());
                             self.live.rows.drain(0..drop_n);
                             self.live.row_meta.drain(0..drop_n);
+                            let drop_ts = drop_n.min(self.live.row_timestamps.len());
+                            self.live.row_timestamps.drain(0..drop_ts);
+                            self.live.selection.on_translation_rows_evicted(drop_n);
                             if !self.live.follow {
                                 self.live.pending_evicted_rows =
                                     self.live.pending_evicted_rows.saturating_add(drop_n);
@@ -603,6 +635,8 @@ impl TuiState {
                         }
                         self.live.rows.push(row);
                         self.live.row_meta.push((entry.id, entry.state));
+                        self.live.row_timestamps.push(entry.at);
+                        self.live.rows_version = self.live.rows_version.wrapping_add(1);
                     }
                 }
             }
@@ -791,6 +825,9 @@ impl TuiState {
         self.live.copied_index = None;
         self.live.copied_until = None;
         self.live.lang_panel = None;
+        self.live
+            .selection
+            .clear_if_pane(SelectablePane::Translation);
 
         self.live.live_floor
     }
@@ -799,14 +836,29 @@ impl TuiState {
         self.live.history_index.retain_from(self.live.live_floor);
         let mut next_rows = Vec::with_capacity(self.live.rows.len());
         let mut next_meta = Vec::with_capacity(self.live.row_meta.len());
-        for (row, meta) in self.live.rows.drain(..).zip(self.live.row_meta.drain(..)) {
+        let mut next_ts = Vec::with_capacity(self.live.row_timestamps.len());
+        let ts_iter = self
+            .live
+            .row_timestamps
+            .drain(..)
+            .chain(std::iter::repeat(Timestamp::from_millis(0)));
+        for ((row, meta), ts) in self
+            .live
+            .rows
+            .drain(..)
+            .zip(self.live.row_meta.drain(..))
+            .zip(ts_iter)
+        {
             if meta.0 >= self.live.live_floor {
                 next_rows.push(row);
                 next_meta.push(meta);
+                next_ts.push(ts);
             }
         }
         self.live.rows = next_rows;
         self.live.row_meta = next_meta;
+        self.live.row_timestamps = next_ts;
+        self.live.rows_version = self.live.rows_version.wrapping_add(1);
     }
 
     /// Requests a reply suggestion (used by keyboard `r`/`R`/Korean IME alias and global hotkey).
