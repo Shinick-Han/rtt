@@ -1271,3 +1271,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod pin_tests;
