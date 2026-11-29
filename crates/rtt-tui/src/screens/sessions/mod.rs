@@ -9,6 +9,7 @@ mod tests;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use ratatui::layout::Rect;
 use rtt_session_core::{SessionId, SessionSummary};
 
 use crate::explorer::{AudioFileExplorer, DEFAULT_SUPPORTED_EXTENSIONS};
@@ -37,6 +38,8 @@ pub(crate) struct SessionsScreen {
     pub(crate) selected: usize,
     pub(crate) scroll_top: usize,
     pub(crate) viewport_height: usize,
+    pub(crate) scrollbar_rect: Rect,
+    pub(crate) scrollbar_dragging: bool,
     pub(crate) rename_input: Option<RenameInput>,
     pub(crate) pending_trash: Option<PendingTrash>,
     pub(crate) explorer: Option<AudioFileExplorer>,
@@ -62,6 +65,8 @@ impl SessionsScreen {
             selected: 0,
             scroll_top: 0,
             viewport_height: 0,
+            scrollbar_rect: Rect::default(),
+            scrollbar_dragging: false,
             rename_input: None,
             pending_trash: None,
             explorer: None,
@@ -120,6 +125,16 @@ impl TuiState {
     #[must_use]
     pub fn session_selected(&self) -> usize {
         self.sessions.selected
+    }
+
+    /// Returns the topmost visible row index in the Sessions list.
+    #[must_use]
+    pub fn session_scroll_top(&self) -> usize {
+        self.sessions.scroll_top
+    }
+
+    pub(crate) fn set_sessions_scrollbar_rect(&mut self, rect: Rect) {
+        self.sessions.scrollbar_rect = rect;
     }
 
     /// Returns the current inline rename input buffer if rename mode (`F6`) is active.

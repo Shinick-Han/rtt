@@ -14,9 +14,11 @@ mod tests;
 
 use std::time::Instant;
 
+use ratatui::layout::Rect;
 use rtt_core::{Destination, ModelInfo, ModelPurpose, NotesExport, Provider, ReviewDatabase};
 use rtt_session_core::{SettingsCommand, SettingsTask, SettingsUpdate};
 
+use crate::hit::ScrollTarget;
 use crate::state::{ActiveTab, AlertLine, TuiState, SPINNER_TICK_INTERVAL, TRASH_CONFIRM_DURATION};
 
 pub use destination_picker::{
@@ -201,6 +203,14 @@ pub enum SettingsSubView {
     ReviewDbPicker(ReviewDbPickerState),
 }
 
+/// Geometry captured during rendering for a Settings scrollbar (`sbdrag-plan` SB-1, SB-2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ScrollbarMetrics {
+    pub(crate) rect: Rect,
+    pub(crate) total: usize,
+    pub(crate) viewport_h: usize,
+}
+
 /// State owned by [`crate::TuiState`] for the Settings tab (`onboard-plan` U-4, `notes-plan` N-U5/N-U6,
 /// `review-plan` R-19).
 #[derive(Debug, Clone)]
@@ -225,6 +235,10 @@ pub struct SettingsTabState {
     pub alert: Option<AlertLine>,
     /// Follow-up flag set when selecting a Notion review database while turning review On (R-19).
     pub pending_enable_review: bool,
+    pub(crate) overview_scroll_pinned: bool,
+    pub(crate) overview_scrollbar: ScrollbarMetrics,
+    pub(crate) list_scrollbar: ScrollbarMetrics,
+    pub(crate) active_scrollbar_drag: Option<ScrollTarget>,
 }
 
 impl Default for SettingsTabState {
@@ -247,6 +261,10 @@ impl SettingsTabState {
             overview_scroll_top: 0,
             alert: None,
             pending_enable_review: false,
+            overview_scroll_pinned: false,
+            overview_scrollbar: ScrollbarMetrics::default(),
+            list_scrollbar: ScrollbarMetrics::default(),
+            active_scrollbar_drag: None,
         }
     }
 

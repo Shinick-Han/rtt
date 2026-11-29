@@ -10,7 +10,7 @@ use rtt_session_core::LanguageStatus;
 
 use crate::chrome::ctx::RenderCtx;
 use crate::chrome::SCROLLBAR_THUMB_SYMBOL;
-use crate::hit::{HitMap, HitTarget};
+use crate::hit::{HitMap, HitTarget, ScrollTarget};
 use crate::screens::settings::keys::SettingsAction;
 use crate::screens::settings::render::render_spinner_line;
 use crate::screens::settings::ALL_PROVIDERS;
@@ -99,6 +99,8 @@ pub struct DropdownPlacement {
     pub visible_item_rows: usize,
     /// Number of footer lines visible inside `rect`.
     pub visible_footer_rows: usize,
+    /// Vertical scrollbar column rectangle when items overflow `visible_item_rows`, or empty.
+    pub scrollbar_rect: Rect,
 }
 
 /// Computes the dropdown rectangle inside `bounds`, preferring below `anchor_row_y` and flipping
@@ -117,6 +119,7 @@ pub fn compute_dropdown_rect(
             opened_below: true,
             visible_item_rows: 0,
             visible_footer_rows: 0,
+            scrollbar_rect: Rect::default(),
         };
     }
 
@@ -146,6 +149,7 @@ pub fn compute_dropdown_rect(
         opened_below,
         visible_item_rows: 0,
         visible_footer_rows: 0,
+        scrollbar_rect: Rect::default(),
     }
 }
 
@@ -261,6 +265,9 @@ pub fn render_dropdown(
     placement.visible_footer_rows = usize::from(visible_footer_rows);
 
     let item_area = Rect::new(inner_x, cur_y, text_w_u16, visible_item_rows as u16);
+    if view.items.len() > visible_item_rows && visible_item_rows > 0 && text_w_u16 > 0 {
+        placement.scrollbar_rect = Rect::new(sb_x, item_area.y, 1, item_area.height);
+    }
     let rendered_items = render_dropdown_items(item_area, sb_x, view, theme, hit_map, buf);
 
     let mut fy = cur_y.saturating_add(rendered_items);
@@ -496,6 +503,7 @@ fn render_dropdown_items(
     }
 
     if total > list_h {
+        let sb_rect = Rect::new(sb_x, item_area.y, 1, item_area.height);
         let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
             .viewport_content_length(list_h)
             .position(scroll_top);
@@ -505,12 +513,8 @@ fn render_dropdown_items(
             .track_symbol(None)
             .thumb_symbol(SCROLLBAR_THUMB_SYMBOL)
             .thumb_style(theme.rule());
-        StatefulWidget::render(
-            scrollbar,
-            Rect::new(sb_x, item_area.y, 1, item_area.height),
-            buf,
-            &mut sb_state,
-        );
+        StatefulWidget::render(scrollbar, sb_rect, buf, &mut sb_state);
+        hit_map.push(sb_rect, HitTarget::Scrollbar(ScrollTarget::SettingsList));
     }
 
     visible.len() as u16
@@ -571,6 +575,7 @@ pub struct SettingsDropdownState {
     selected: Option<usize>,
     scroll_top: usize,
     viewport_height: usize,
+    scroll_pinned: bool,
 }
 
 impl SettingsDropdownState {
@@ -589,6 +594,7 @@ impl SettingsDropdownState {
             selected,
             scroll_top: 0,
             viewport_height: 0,
+            scroll_pinned: false,
         }
     }
 
@@ -623,6 +629,7 @@ impl SettingsDropdownState {
             selected,
             scroll_top: 0,
             viewport_height: 0,
+            scroll_pinned: false,
         }
     }
 
@@ -641,6 +648,7 @@ impl SettingsDropdownState {
             selected,
             scroll_top: 0,
             viewport_height: 0,
+            scroll_pinned: false,
         }
     }
 
@@ -656,6 +664,7 @@ impl SettingsDropdownState {
             selected,
             scroll_top: 0,
             viewport_height: 0,
+            scroll_pinned: false,
         }
     }
 
@@ -689,11 +698,54 @@ impl SettingsDropdownState {
         self.scroll_top
     }
 
+    /// Returns `true` when the last scrollbar drag landed on a page with no enabled option.
+    pub(crate) fn is_scroll_pinned(&self) -> bool {
+        self.scroll_pinned
+    }
+
+    /// Moves `scroll_top` to `target_top` from a scrollbar drag and keeps `selected` on an enabled
+    /// row inside the visible window when possible (`sbdrag-plan` SB-2, SB-7).
+    pub(crate) fn scroll_to_top(&mut self, target_top: usize, viewport_height: usize) -> bool {
+        let total = self.items.len();
+        if viewport_height == 0 || total <= viewport_height {
+            return false;
+        }
+        let max_scroll = total.saturating_sub(viewport_height);
+        let next_top = target_top.min(max_scroll);
+        let prev_top = self.scroll_top;
+        let prev_sel = self.selected;
+        self.scroll_top = next_top;
+        let win_end = next_top.saturating_add(viewport_height).min(total);
+        if let Some(sel) = self.selected {
+            if sel < next_top {
+                if let Some(idx) = (next_top..win_end).find(|&i| self.items[i].enabled) {
+                    self.selected = Some(idx);
+                    self.scroll_pinned = false;
+                } else {
+                    self.scroll_pinned = true;
+                }
+            } else if sel >= win_end {
+                if let Some(idx) = (next_top..win_end).rev().find(|&i| self.items[i].enabled) {
+                    self.selected = Some(idx);
+                    self.scroll_pinned = false;
+                } else {
+                    self.scroll_pinned = true;
+                }
+            } else {
+                self.scroll_pinned = false;
+            }
+        } else {
+            self.scroll_pinned = false;
+        }
+        self.scroll_top != prev_top || self.selected != prev_sel
+    }
+
     /// Selects row `index` if within bounds and enabled.
     pub fn select_row(&mut self, index: usize) -> bool {
         if !self.items.get(index).is_some_and(|it| it.enabled) {
             return false;
         }
+        self.scroll_pinned = false;
         if self.selected == Some(index) {
             return false;
         }
@@ -710,11 +762,13 @@ impl SettingsDropdownState {
             return 0;
         }
         let max_scroll = total.saturating_sub(viewport_height);
-        if let Some(sel) = self.selected {
-            if sel < self.scroll_top {
-                self.scroll_top = sel;
-            } else if sel >= self.scroll_top.saturating_add(viewport_height) {
-                self.scroll_top = sel.saturating_add(1).saturating_sub(viewport_height);
+        if !self.scroll_pinned {
+            if let Some(sel) = self.selected {
+                if sel < self.scroll_top {
+                    self.scroll_top = sel;
+                } else if sel >= self.scroll_top.saturating_add(viewport_height) {
+                    self.scroll_top = sel.saturating_add(1).saturating_sub(viewport_height);
+                }
             }
         }
         self.scroll_top = self.scroll_top.min(max_scroll);
@@ -729,6 +783,7 @@ impl SettingsDropdownState {
         if action == SettingsAction::Cancel {
             return (true, SettingsDropdownAction::Cancel);
         }
+        self.scroll_pinned = false;
 
         let enabled: Vec<usize> = self
             .items

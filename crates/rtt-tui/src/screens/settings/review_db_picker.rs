@@ -7,7 +7,7 @@ use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, Stateful
 use rtt_core::ReviewDatabase;
 
 use crate::chrome::SCROLLBAR_THUMB_SYMBOL;
-use crate::hit::{HitMap, HitTarget};
+use crate::hit::{HitMap, HitTarget, ScrollTarget};
 use crate::keymap::{self, Action, KeyContext};
 use crate::screens::settings::dropdown::DropdownItem;
 use crate::screens::settings::keys::SettingsAction;
@@ -46,6 +46,7 @@ pub struct ReviewDbPickerState {
     selected: Option<usize>,
     scroll_top: usize,
     viewport_height: usize,
+    scroll_pinned: bool,
     enable_after_select: bool,
 }
 
@@ -88,6 +89,7 @@ impl ReviewDbPickerState {
             selected,
             scroll_top: 0,
             viewport_height: 0,
+            scroll_pinned: false,
             enable_after_select,
         }
     }
@@ -105,8 +107,9 @@ impl ReviewDbPickerState {
     }
 
     /// Returns the current vertical scroll offset.
+    /// Returns the topmost visible row index in the review database picker list.
     #[must_use]
-    pub(crate) fn scroll_top(&self) -> usize {
+    pub fn scroll_top(&self) -> usize {
         self.scroll_top
     }
 
@@ -140,11 +143,54 @@ impl ReviewDbPickerState {
         self.enable_after_select
     }
 
+    /// Returns `true` when the last scrollbar drag landed on a page with no valid database.
+    pub(crate) fn is_scroll_pinned(&self) -> bool {
+        self.scroll_pinned
+    }
+
+    /// Moves `scroll_top` to `target_top` from a scrollbar drag and keeps `selected` on a valid
+    /// database inside the visible window when possible (`sbdrag-plan` SB-2, SB-7).
+    pub(crate) fn scroll_to_top(&mut self, target_top: usize, viewport_height: usize) -> bool {
+        let total = self.items.len();
+        if viewport_height == 0 || total <= viewport_height {
+            return false;
+        }
+        let max_scroll = total.saturating_sub(viewport_height);
+        let next_top = target_top.min(max_scroll);
+        let prev_top = self.scroll_top;
+        let prev_sel = self.selected;
+        self.scroll_top = next_top;
+        let win_end = next_top.saturating_add(viewport_height).min(total);
+        if let Some(sel) = self.selected {
+            if sel < next_top {
+                if let Some(idx) = (next_top..win_end).find(|&i| self.items[i].valid) {
+                    self.selected = Some(idx);
+                    self.scroll_pinned = false;
+                } else {
+                    self.scroll_pinned = true;
+                }
+            } else if sel >= win_end {
+                if let Some(idx) = (next_top..win_end).rev().find(|&i| self.items[i].valid) {
+                    self.selected = Some(idx);
+                    self.scroll_pinned = false;
+                } else {
+                    self.scroll_pinned = true;
+                }
+            } else {
+                self.scroll_pinned = false;
+            }
+        } else {
+            self.scroll_pinned = false;
+        }
+        self.scroll_top != prev_top || self.selected != prev_sel
+    }
+
     /// Selects database row `index` only if it is within bounds and `valid == true`.
     pub fn select_row(&mut self, index: usize) -> bool {
         if !self.items.get(index).is_some_and(|db| db.valid) {
             return false;
         }
+        self.scroll_pinned = false;
         if self.selected == Some(index) {
             return false;
         }
@@ -161,11 +207,13 @@ impl ReviewDbPickerState {
             return 0;
         }
         let max_scroll = total.saturating_sub(viewport_height);
-        if let Some(sel) = self.selected {
-            if sel < self.scroll_top {
-                self.scroll_top = sel;
-            } else if sel >= self.scroll_top.saturating_add(viewport_height) {
-                self.scroll_top = sel.saturating_add(1).saturating_sub(viewport_height);
+        if !self.scroll_pinned {
+            if let Some(sel) = self.selected {
+                if sel < self.scroll_top {
+                    self.scroll_top = sel;
+                } else if sel >= self.scroll_top.saturating_add(viewport_height) {
+                    self.scroll_top = sel.saturating_add(1).saturating_sub(viewport_height);
+                }
             }
         }
         self.scroll_top = self.scroll_top.min(max_scroll);
@@ -198,6 +246,7 @@ impl ReviewDbPickerState {
         if action == SettingsAction::Cancel {
             return (true, ReviewDbPickerAction::Cancel);
         }
+        self.scroll_pinned = false;
 
         let valid = self.valid_indices();
         if valid.is_empty() {
@@ -437,6 +486,7 @@ fn render_review_db_rows(
 
     if item_count > list_h {
         if let Some(sb) = sb_area {
+            let sb_rect = Rect::new(sb.x, list_area.y, 1, list_area.height);
             let max_scroll = item_count.saturating_sub(list_h);
             let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
                 .viewport_content_length(list_h)
@@ -447,12 +497,8 @@ fn render_review_db_rows(
                 .track_symbol(None)
                 .thumb_symbol(SCROLLBAR_THUMB_SYMBOL)
                 .thumb_style(theme.rule());
-            StatefulWidget::render(
-                scrollbar,
-                Rect::new(sb.x, list_area.y, 1, list_area.height),
-                buf,
-                &mut sb_state,
-            );
+            StatefulWidget::render(scrollbar, sb_rect, buf, &mut sb_state);
+            hit_map.push(sb_rect, HitTarget::Scrollbar(ScrollTarget::SettingsList));
         }
     }
     (item_count.min(list_h)) as u16

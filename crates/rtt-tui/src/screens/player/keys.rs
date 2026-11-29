@@ -175,16 +175,20 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, _now: Instant) -> (b
             }
             let prev_follow = state.player.follow;
             let prev_sel = state.player.selected;
+            let last = state.player.transcript.len() - 1;
             if state.player.follow {
                 if let PlayerStatus::Open {
                     current_line: Some(cur),
                     ..
                 } = &state.player.status
                 {
-                    state.player.selected = (*cur).min(state.player.transcript.len() - 1);
+                    state.player.selected = (*cur).min(last);
                 }
                 state.player.follow = false;
+            } else if state.player.scroll_pinned {
+                state.player.selected = state.player.top_visible_item.min(last);
             }
+            state.player.scroll_pinned = false;
             state.player.selected = state.player.selected.saturating_sub(1);
             (
                 state.player.follow != prev_follow || state.player.selected != prev_sel,
@@ -207,7 +211,10 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, _now: Instant) -> (b
                     state.player.selected = (*cur).min(last);
                 }
                 state.player.follow = false;
+            } else if state.player.scroll_pinned {
+                state.player.selected = state.player.top_visible_item.min(last);
             }
+            state.player.scroll_pinned = false;
             state.player.selected = state.player.selected.saturating_add(1).min(last);
             (
                 state.player.follow != prev_follow || state.player.selected != prev_sel,
@@ -227,7 +234,9 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, _now: Instant) -> (b
         Action::End => {
             let prev_follow = state.player.follow;
             let prev_sel = state.player.selected;
+            let was_pinned = state.player.scroll_pinned;
             state.player.follow = true;
+            state.player.scroll_pinned = false;
             if let PlayerStatus::Open {
                 current_line: Some(cur),
                 ..
@@ -238,7 +247,9 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, _now: Instant) -> (b
                 }
             }
             (
-                state.player.follow != prev_follow || state.player.selected != prev_sel,
+                state.player.follow != prev_follow
+                    || state.player.selected != prev_sel
+                    || was_pinned,
                 TuiAction::None,
             )
         }
@@ -271,6 +282,7 @@ impl TuiState {
         let prev_follow = self.player.follow;
         let prev_sel = self.player.selected;
         self.player.follow = false;
+        self.player.scroll_pinned = false;
         self.player.selected = idx;
         prev_follow != self.player.follow || prev_sel != self.player.selected
     }

@@ -7,7 +7,7 @@ use rtt_core::Speaker;
 use rtt_session_core::{PlayerStatus, TranscriptLine};
 
 use crate::chrome::{render_scrollbar, StyledSpanLine};
-use crate::hit::{HitMap, HitTarget};
+use crate::hit::{HitMap, HitTarget, ScrollTarget};
 use crate::state::{format_duration_compact, TuiState};
 use crate::theme::Theme;
 use crate::wrap::{
@@ -42,6 +42,7 @@ pub(crate) fn render_player_content(
     buf: &mut Buffer,
 ) {
     let theme = state.theme();
+    state.set_player_scrollbar_metrics(Rect::default(), 0);
     if text_area.width == 0 || text_area.height == 0 {
         return;
     }
@@ -326,8 +327,20 @@ fn draw_player_transcript_lines(
         }
     }
 
+    let top_visible_item = lines
+        .iter()
+        .skip(scroll_top)
+        .take(list_h)
+        .find_map(|l| l.item_idx)
+        .unwrap_or(0);
     if total_lines > list_h {
         render_scrollbar(sb_area, total_lines, list_h, scroll_top, theme, buf);
+        state
+            .hit_map_mut()
+            .push(sb_area, HitTarget::Scrollbar(ScrollTarget::Player));
+        state.set_player_scrollbar_metrics(sb_area, top_visible_item);
+    } else {
+        state.set_player_scrollbar_metrics(Rect::default(), top_visible_item);
     }
 }
 

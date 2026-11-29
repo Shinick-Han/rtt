@@ -18,7 +18,7 @@ use crate::chrome::hints::{
     register_hint_segment_hits, select_hint_candidate_with,
 };
 use crate::chrome::{MIN_FRAMED_HEIGHT, MIN_FRAMED_WIDTH, SCROLLBAR_THUMB_SYMBOL};
-use crate::hit::{HitMap, HitTarget};
+use crate::hit::{HitMap, HitTarget, ScrollTarget};
 use crate::key_config::DEFAULT_KEYMAP;
 use crate::keymap::{self, KeyContext};
 use crate::screens::settings::dropdown::{
@@ -28,7 +28,7 @@ use crate::screens::settings::dropdown::{
 use crate::screens::settings::key_input::render_key_input_rows;
 use crate::screens::settings::model_picker::{format_probe_seconds, render_model_picker_with_ctx};
 use crate::screens::settings::{
-    format_review_setting_value, SettingsRow, SettingsSubView, SettingsTabState,
+    format_review_setting_value, ScrollbarMetrics, SettingsRow, SettingsSubView, SettingsTabState,
     KEY_REMOVE_CONFIRM_TEXT, SAME_AS_TRANSLATION_LABEL,
 };
 use crate::state::TuiState;
@@ -194,6 +194,8 @@ pub(crate) fn render_settings_popup(area: Rect, state: &mut TuiState, buf: &mut 
     let languages = state.language_status().clone();
     let exe_path = state.exe_path_display().to_string();
     let mut settings_tab = state.settings_tab().clone();
+    settings_tab.overview_scrollbar = ScrollbarMetrics::default();
+    settings_tab.list_scrollbar = ScrollbarMetrics::default();
     let active_ctx = state.active_key_context();
     let dropdown_open = settings_tab.is_dropdown_open();
 
@@ -257,13 +259,7 @@ pub(crate) fn render_settings_popup(area: Rect, state: &mut TuiState, buf: &mut 
         exe_path_display: &exe_path,
     };
 
-    if render_full_popup_subview(
-        text_area,
-        sb_area,
-        &mut settings_tab.sub_view,
-        &mut ctx,
-        buf,
-    ) {
+    if render_full_popup_subview(text_area, sb_area, &mut settings_tab, &mut ctx, buf) {
         *state.settings_tab_mut() = settings_tab;
         return;
     }
@@ -282,7 +278,7 @@ pub(crate) fn render_settings_popup(area: Rect, state: &mut TuiState, buf: &mut 
             dropdown_bounds,
             anchor_row_y,
             preferred_x,
-            &mut settings_tab.sub_view,
+            &mut settings_tab,
             &mut ctx,
             buf,
         );
@@ -380,16 +376,12 @@ pub fn render_settings_tab_content(
         throbber: throbber_state,
         now: Instant::now(),
     };
+    settings_tab.overview_scrollbar = ScrollbarMetrics::default();
+    settings_tab.list_scrollbar = ScrollbarMetrics::default();
     if text_area.width == 0 || text_area.height == 0 {
         return;
     }
-    if render_full_popup_subview(
-        text_area,
-        sb_area,
-        &mut settings_tab.sub_view,
-        &mut ctx,
-        buf,
-    ) {
+    if render_full_popup_subview(text_area, sb_area, settings_tab, &mut ctx, buf) {
         return;
     }
     let anchor_row_y = render_overview_body(text_area, sb_area, settings_tab, &view, &mut ctx, buf);
@@ -399,7 +391,7 @@ pub fn render_settings_tab_content(
             text_area,
             anchor_row_y,
             preferred_x,
-            &mut settings_tab.sub_view,
+            settings_tab,
             &mut ctx,
             buf,
         );
@@ -409,20 +401,42 @@ pub fn render_settings_tab_content(
 fn render_full_popup_subview(
     text_area: Rect,
     sb_area: Rect,
-    sub_view: &mut SettingsSubView,
+    settings_tab: &mut SettingsTabState,
     ctx: &mut RenderCtx<'_>,
     buf: &mut Buffer,
 ) -> bool {
-    match sub_view {
+    match &mut settings_tab.sub_view {
         SettingsSubView::KeyInput(input) => {
             render_key_input_subview(text_area, input, ctx, buf);
             true
         }
         SettingsSubView::ModelPicker(picker) if picker.probe_both_then_apply() => {
             render_model_picker_with_ctx(text_area, Some(sb_area), picker, true, ctx, buf);
+            let sb_rect = picker.scrollbar_rect();
+            if sb_rect.height > 0 {
+                settings_tab.list_scrollbar = ScrollbarMetrics {
+                    rect: sb_rect,
+                    total: picker.total_filtered_rows(),
+                    viewport_h: usize::from(sb_rect.height),
+                };
+            }
             true
         }
         _ => false,
+    }
+}
+
+fn record_dropdown_scrollbar(
+    dst: &mut ScrollbarMetrics,
+    placement: crate::screens::settings::dropdown::DropdownPlacement,
+    total: usize,
+) {
+    if placement.scrollbar_rect.height > 0 {
+        *dst = ScrollbarMetrics {
+            rect: placement.scrollbar_rect,
+            total,
+            viewport_h: placement.visible_item_rows,
+        };
     }
 }
 
@@ -430,16 +444,20 @@ fn render_active_dropdown(
     bounds: Rect,
     anchor_row_y: u16,
     preferred_x: u16,
-    sub_view: &mut SettingsSubView,
+    settings_tab: &mut SettingsTabState,
     ctx: &mut RenderCtx<'_>,
     buf: &mut Buffer,
 ) {
-    match sub_view {
+    match &mut settings_tab.sub_view {
         SettingsSubView::Dropdown(dropdown) => {
+            let total = dropdown.items().len();
+            let selected = (!dropdown.is_scroll_pinned())
+                .then(|| dropdown.selected())
+                .flatten();
             let view = DropdownView {
                 anchor_row_y,
                 items: dropdown.items(),
-                selected: dropdown.selected(),
+                selected,
                 scroll_top: dropdown.scroll_top(),
                 header: None,
                 footer_lines: dropdown.footer_lines(),
@@ -448,6 +466,7 @@ fn render_active_dropdown(
             let placement =
                 render_dropdown(bounds, preferred_x, &view, ctx.theme, ctx.hit_map, buf);
             let _ = dropdown.sync_scroll(placement.visible_item_rows);
+            record_dropdown_scrollbar(&mut settings_tab.list_scrollbar, placement, total);
         }
         SettingsSubView::ModelPicker(picker) => {
             let total = picker.dropdown_items().len();
@@ -467,6 +486,7 @@ fn render_active_dropdown(
             let placement =
                 render_dropdown(bounds, preferred_x, &view, ctx.theme, ctx.hit_map, buf);
             let _ = picker.sync_scroll(placement.visible_item_rows, total);
+            record_dropdown_scrollbar(&mut settings_tab.list_scrollbar, placement, total);
         }
         SettingsSubView::DestinationPicker(picker) => {
             let total = picker.dropdown_items().len();
@@ -482,6 +502,7 @@ fn render_active_dropdown(
             let placement =
                 render_dropdown(bounds, preferred_x, &view, ctx.theme, ctx.hit_map, buf);
             let _ = picker.sync_scroll(placement.visible_item_rows);
+            record_dropdown_scrollbar(&mut settings_tab.list_scrollbar, placement, total);
         }
         SettingsSubView::ReviewMenu(menu) => {
             let total = menu.dropdown_items().len();
@@ -497,10 +518,14 @@ fn render_active_dropdown(
             let _ = render_dropdown(bounds, preferred_x, &view, ctx.theme, ctx.hit_map, buf);
         }
         SettingsSubView::ReviewDbPicker(picker) => {
+            let total = picker.dropdown_items().len();
+            let selected = (!picker.is_scroll_pinned())
+                .then(|| picker.selected())
+                .flatten();
             let view = DropdownView {
                 anchor_row_y,
                 items: picker.dropdown_items(),
-                selected: picker.selected(),
+                selected,
                 scroll_top: picker.scroll_top(),
                 header: None,
                 footer_lines: picker.dropdown_footer(),
@@ -509,6 +534,7 @@ fn render_active_dropdown(
             let placement =
                 render_dropdown(bounds, preferred_x, &view, ctx.theme, ctx.hit_map, buf);
             let _ = picker.sync_scroll(placement.visible_item_rows);
+            record_dropdown_scrollbar(&mut settings_tab.list_scrollbar, placement, total);
         }
         SettingsSubView::LoadingModels { .. } => {
             let _ = render_loading_dropdown(
@@ -944,16 +970,18 @@ fn render_overview_viewport(
     let total = overview.lines.len();
     let max_scroll = total.saturating_sub(viewport_h);
     let mut scroll_top = settings_tab.overview_scroll_top.min(max_scroll);
-    if overview.selected_section_idx < scroll_top {
-        scroll_top = overview.selected_section_idx;
-    }
-    if overview.selected_line_idx < scroll_top {
-        scroll_top = overview.selected_line_idx;
-    } else if overview.selected_line_idx >= scroll_top.saturating_add(viewport_h) {
-        scroll_top = overview
-            .selected_line_idx
-            .saturating_add(1)
-            .saturating_sub(viewport_h);
+    if !settings_tab.overview_scroll_pinned {
+        if overview.selected_section_idx < scroll_top {
+            scroll_top = overview.selected_section_idx;
+        }
+        if overview.selected_line_idx < scroll_top {
+            scroll_top = overview.selected_line_idx;
+        } else if overview.selected_line_idx >= scroll_top.saturating_add(viewport_h) {
+            scroll_top = overview
+                .selected_line_idx
+                .saturating_add(1)
+                .saturating_sub(viewport_h);
+        }
     }
     scroll_top = scroll_top.min(max_scroll);
     settings_tab.overview_scroll_top = scroll_top;
@@ -991,6 +1019,7 @@ fn render_overview_viewport(
     }
 
     if total > viewport_h {
+        let sb_rect = Rect::new(sb_area.x, text_area.y, 1, viewport_h as u16);
         let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
             .viewport_content_length(viewport_h)
             .position(scroll_top);
@@ -1000,12 +1029,16 @@ fn render_overview_viewport(
             .track_symbol(None)
             .thumb_symbol(SCROLLBAR_THUMB_SYMBOL)
             .thumb_style(ctx.theme.rule());
-        StatefulWidget::render(
-            scrollbar,
-            Rect::new(sb_area.x, text_area.y, 1, viewport_h as u16),
-            buf,
-            &mut sb_state,
-        );
+        StatefulWidget::render(scrollbar, sb_rect, buf, &mut sb_state);
+        if is_overview {
+            ctx.hit_map
+                .push(sb_rect, HitTarget::Scrollbar(ScrollTarget::SettingsPopup));
+            settings_tab.overview_scrollbar = ScrollbarMetrics {
+                rect: sb_rect,
+                total,
+                viewport_h,
+            };
+        }
     }
 
     anchor_row_y

@@ -1042,11 +1042,13 @@ fn step_overview_row(state: &mut TuiState, delta: isize) -> (bool, TuiAction) {
     let next = state.settings.selected_row.step(delta);
     let cleared = state.settings.pending_key_remove.take().is_some();
     let moved = next != state.settings.selected_row;
+    let was_pinned = state.settings.overview_scroll_pinned;
+    state.settings.overview_scroll_pinned = false;
     state.settings.selected_row = next;
     if moved {
         state.settings.alert = None;
     }
-    (moved || cleared, TuiAction::None)
+    (moved || cleared || was_pinned, TuiAction::None)
 }
 
 fn cycle_overview_language(state: &mut TuiState, forward: bool) -> (bool, TuiAction) {
