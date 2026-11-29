@@ -174,6 +174,37 @@ pub enum SaveOutcome {
     },
 }
 
+/// Lifecycle state of an ad-hoc range summary (`timeline-plan` R-6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RangeSummaryState {
+    /// Loading saved captions in the requested range.
+    Loading,
+    /// Streaming summary text received so far.
+    Writing(String),
+    /// Completed summary markdown and completion timestamp.
+    Done {
+        /// Completed summary markdown body.
+        text: String,
+        /// UTC timestamp when generation finished.
+        at: Timestamp,
+    },
+    /// Range summary failed or could not run.
+    Failed(String),
+}
+
+/// Snapshot of an ad-hoc range summary displayed in the Live popup (`timeline-plan` R-6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RangeSummaryView {
+    /// Inclusive lower timestamp bound of the summarized range.
+    pub from: Timestamp,
+    /// Inclusive upper timestamp bound of the summarized range.
+    pub to: Timestamp,
+    /// Formatted range title (e.g. `"Range 14:02\u{2013}14:35"`).
+    pub title: String,
+    /// Current lifecycle state of the range summary.
+    pub state: RangeSummaryState,
+}
+
 /// Update message pushed from the pipeline to the UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum UiUpdate {
@@ -220,6 +251,8 @@ pub enum UiUpdate {
     PreviousNote(NotesView),
     /// Result of saving live transcript entries to Markdown.
     SaveResult(SaveOutcome),
+    /// Ad-hoc range summary snapshot (`timeline-plan` R-6).
+    RangeSummary(RangeSummaryView),
 }
 
 /// User-initiated command sent from the UI to the pipeline.
@@ -256,6 +289,15 @@ pub enum UiCommand {
         /// Range of entries to save.
         range: SaveRange,
     },
+    /// Request an ad-hoc summary for saved captions in `[from, to]` inclusive (`timeline-plan` R-1).
+    RequestRangeSummary {
+        /// Inclusive lower timestamp bound.
+        from: Timestamp,
+        /// Inclusive upper timestamp bound.
+        to: Timestamp,
+    },
+    /// Save the last completed range summary to Markdown (`timeline-plan` R-7).
+    SaveRangeSummary,
 }
 
 /// Non-blocking sink for pushing [`UiUpdate`] values to the UI thread.

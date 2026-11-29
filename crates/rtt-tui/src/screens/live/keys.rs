@@ -20,6 +20,7 @@ pub(crate) enum LiveBinding {
     Clear,
     LangPanel,
     SavePanel,
+    RangeSummary,
     Reply,
     RetryReply,
     ReplyCopy1,
@@ -66,6 +67,7 @@ const B_CLOSE_REPLY: BindingId = BindingId::Live(LiveBinding::CloseReply);
 const B_F10_LANG: BindingId = BindingId::Live(LiveBinding::LangPanel);
 const B_CTRL_L_CLEAR: BindingId = BindingId::Live(LiveBinding::Clear);
 const B_CTRL_S_SAVE: BindingId = BindingId::Live(LiveBinding::SavePanel);
+const B_RANGE_SUMMARY: BindingId = BindingId::Live(LiveBinding::RangeSummary);
 const B_N_NOTES: BindingId = BindingId::Live(LiveBinding::NotesPane);
 const B_I_SAY: BindingId = BindingId::Live(LiveBinding::Say);
 const B_SAY_SUBMIT: BindingId = BindingId::Live(LiveBinding::SaySubmit);
@@ -128,6 +130,15 @@ const BINDING_SAVE_PANEL: Binding = Binding {
     hint_label: " Save",
     clickable: true,
     action: Action::OpenSavePanel,
+};
+
+const BINDING_RANGE_SUMMARY: Binding = Binding {
+    id: B_RANGE_SUMMARY,
+    keys: &[KeyMatch::new(KeyCode::F(8), ModMatch::ShiftNoCtrlAlt)],
+    hint_key: "Shift+F8",
+    hint_label: " Summarize",
+    clickable: true,
+    action: Action::RangeSummary,
 };
 
 const REPLY_TRIGGER_KEYS: &[KeyMatch] = &[
@@ -247,6 +258,7 @@ const LIVE_IDLE_BINDINGS: &[Binding] = &[
     BINDING_CLEAR,
     BINDING_LANG_PANEL,
     BINDING_SAVE_PANEL,
+    BINDING_RANGE_SUMMARY,
     Binding {
         id: B_ENTER_REPLY,
         keys: REPLY_TRIGGER_KEYS,
@@ -272,6 +284,7 @@ const LIVE_REPLY_OPEN_BINDINGS: &[Binding] = &[
     BINDING_CLEAR,
     BINDING_LANG_PANEL,
     BINDING_SAVE_PANEL,
+    BINDING_RANGE_SUMMARY,
     Binding {
         id: B_RETRY_REPLY,
         keys: REPLY_TRIGGER_KEYS,
@@ -327,6 +340,7 @@ const LIVE_REPLY_GENERATING_BINDINGS: &[Binding] = &[
     BINDING_CLEAR,
     BINDING_LANG_PANEL,
     BINDING_SAVE_PANEL,
+    BINDING_RANGE_SUMMARY,
     BINDING_NOTES_PANE,
     BINDING_SAY,
     BINDING_FOCUS_TRANSLATION,
@@ -915,6 +929,7 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
             (true, TuiAction::None)
         }
         Action::OpenSavePanel => (state.open_save_panel(), TuiAction::None),
+        Action::RangeSummary => (false, TuiAction::None),
         Action::Reply => {
             if let Some(cmd) = state.trigger_reply_request() {
                 (false, TuiAction::Command(cmd))

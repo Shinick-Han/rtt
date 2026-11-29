@@ -1426,6 +1426,7 @@ impl PipelineEngine {
                 self.on_load_older_history(before, limit, actions);
             }
             UiCommand::SaveLive { range } => self.on_save_live(range, actions),
+            UiCommand::RequestRangeSummary { .. } | UiCommand::SaveRangeSummary => {}
         }
     }
 

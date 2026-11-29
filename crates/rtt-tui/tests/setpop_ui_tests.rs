@@ -239,7 +239,7 @@ fn setpop_open_close_rebind_conflicts_and_key_isolation() {
     assert_eq!(st.settings_tab().sub_view, SettingsSubView::Overview);
 
     // Rebinding `settings` action, conflict detection, and `--keys` report.
-    assert_eq!(RebindableAction::COUNT, 12);
+    assert_eq!(RebindableAction::COUNT, 13);
     assert_eq!(RebindableAction::Settings.name(), "settings");
     assert_eq!(RebindableAction::Settings.default_key(), "F1");
     assert_eq!(

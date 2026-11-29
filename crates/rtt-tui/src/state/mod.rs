@@ -8,7 +8,8 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use rtt_core::{
-    CaptionLocale, Config, Lang, Provider, ReviewState, StatsSnapshot, Timestamp, UiCommand,
+    CaptionLocale, Config, Lang, Provider, RangeSummaryView, ReviewState, StatsSnapshot, Timestamp,
+    UiCommand,
 };
 use rtt_session_core::{
     CaptionLocaleState, LanguageStatus, Level, MicCaptionsState, MicMode, RecordingStatus,
@@ -373,6 +374,7 @@ pub struct TuiState {
     pub(crate) player: PlayerScreen,
     pub(crate) settings_open: bool,
     pub(crate) settings: SettingsTabState,
+    pub(crate) range_summary: Option<RangeSummaryView>,
 }
 
 impl TuiState {
@@ -438,7 +440,20 @@ impl TuiState {
             player: PlayerScreen::new(),
             settings_open: false,
             settings: SettingsTabState::new(),
+            range_summary: None,
         }
+    }
+
+    /// Returns the latest ad-hoc range summary snapshot received from the pipeline (`timeline-plan` C0-3).
+    #[must_use]
+    pub fn range_summary(&self) -> Option<&RangeSummaryView> {
+        self.range_summary.as_ref()
+    }
+
+    /// Returns the currently selected range on the bottom Live timeline bar, if any (`timeline-plan` C0-3).
+    #[must_use]
+    pub const fn timeline_range(&self) -> Option<(Timestamp, Timestamp)> {
+        self.live.timeline_range()
     }
 
     /// Returns the local UTC offset used for formatting session and caption timestamps.
@@ -792,6 +807,9 @@ impl TuiState {
             HitTarget::Scrollbar(ScrollTarget::Player) => self.mouse_player(input, now),
             HitTarget::Scrollbar(ScrollTarget::SettingsPopup | ScrollTarget::SettingsList) => {
                 self.mouse_settings(input, now)
+            }
+            HitTarget::Scrollbar(ScrollTarget::RangeSummary) | HitTarget::Timeline => {
+                (false, TuiAction::None)
             }
         };
         (changed || cleared_selection, action)
