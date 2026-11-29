@@ -109,10 +109,7 @@ fn render_framed<R: CurrentSentenceRenderer>(
     let hint_state = BorderHintState {
         context: state.active_key_context(),
         active_tab,
-        display_mode: mode,
         lang_panel_open: state.is_lang_panel_open(),
-        reply_open: state.is_reply_open(),
-        reply_generating: state.is_reply_generating(),
         rename_active: state.rename_buffer().is_some(),
         explorer_open: state.is_explorer_open(),
         settings_subview_open: state.settings_tab().captures_all_keys(),
@@ -385,19 +382,19 @@ fn render_frameless_live<R: CurrentSentenceRenderer>(
     let footer_h: u16 = 1;
     let footer_y = area.y.saturating_add(area.height.saturating_sub(footer_h));
     let cost_text = state.status_bar_cost_text();
-    let mode = state.display_mode();
-    let lang_panel_open = state.is_lang_panel_open();
-    let reply_open = state.is_reply_open();
-    let reply_generating = state.is_reply_generating();
+    let key_ctx = state.frameless_live_key_context();
+    let (throbber_state, hit_map) = state.throbber_and_hit_map_mut();
+    let mut render_ctx = RenderCtx {
+        theme,
+        hit_map,
+        throbber: throbber_state,
+        now: Instant::now(),
+    };
     render_frameless_footer(
         Rect::new(inner_x, footer_y, inner_w, footer_h),
         &cost_text,
-        mode,
-        lang_panel_open,
-        reply_open,
-        reply_generating,
-        theme,
-        state.throbber_state_mut(),
+        key_ctx,
+        &mut render_ctx,
         buf,
     );
 

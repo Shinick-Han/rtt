@@ -99,7 +99,7 @@ pub(crate) fn render_live_content<R: CurrentSentenceRenderer>(
                     text_area.x,
                     hint_y,
                     usize::from(text_area.width),
-                    hint_segments,
+                    &hint_segments,
                     hit_map,
                 );
             }
