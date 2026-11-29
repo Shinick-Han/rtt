@@ -440,3 +440,53 @@ fn h1_load_annotations_requests_once_per_range_and_re_requests_when_widened() {
     );
     assert_eq!(st.take_annotations_request(), None);
 }
+
+#[test]
+fn h2_h3_captures_render_markers_and_popover_at_120x30_and_80x24() {
+    let capture_for = |w: u16, h: u16| -> String {
+        let mut st = make_state_with_markers();
+        st.apply_update(UiUpdate::Annotations(vec![Annotation {
+            at: Timestamp::from_millis(dt_ts(29, 9, 26).as_millis() + 30_000),
+            kind: KeynoteKind::Memo,
+            text: "Check staging deploy".to_string(),
+            note: NoteId("20261129-090000".to_string()),
+        }]));
+
+        let _ = render_to_buffer(&mut st, w, h);
+        let markers = marker_rects(&st);
+        assert!(
+            markers.len() >= 3,
+            "expected at least 3 markers at {w}x{h}, got {}",
+            markers.len()
+        );
+        // Hover over the middle marker (09:26 Pinned + 09:27 Memo).
+        let mid = markers[1];
+        let (changed, action) = st.handle_mouse(
+            mouse_ev(MouseEventKind::Moved, mid.x, mid.y),
+            Instant::now(),
+        );
+        assert_eq!((changed, action), (true, TuiAction::None));
+        let buf = render_to_buffer(&mut st, w, h);
+        let text = buffer_to_text(&buf);
+        assert!(
+            text.contains(TIMELINE_MARKER_PINNED_SYMBOL),
+            "{w}x{h} missing pinned marker:\n{text}"
+        );
+        assert!(
+            text.contains(TIMELINE_MARKER_AUTO_SYMBOL),
+            "{w}x{h} missing auto marker:\n{text}"
+        );
+        assert!(
+            text.contains("09:26 ★ Pinned launch date"),
+            "{w}x{h} missing pinned popover item:\n{text}"
+        );
+        assert!(
+            text.contains("09:26 Memo Check staging deploy"),
+            "{w}x{h} missing memo popover item:\n{text}"
+        );
+        text
+    };
+
+    let _cap_120 = capture_for(120, 30);
+    let _cap_80 = capture_for(80, 24);
+}
