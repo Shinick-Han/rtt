@@ -519,3 +519,6 @@ pub(crate) fn render_status_bar(
         .saturating_add(width.saturating_sub(chosen_right_w) as u16);
     render_hit_span_line_clipped(rx, area.y, chosen_right_w, chosen_right, hit_map, buf);
 }
+
+#[cfg(test)]
+mod pin_tests;
