@@ -23,7 +23,7 @@ pub use notes::{
     format_note_id_and_title, format_notes_error, format_notes_update_error_notice,
     format_summary_saved_notice, AUTO_SUMMARY_MIN_LINES, KEYNOTE_EXISTING_LIMIT,
     KEYNOTE_FAILURE_NOTICE_THRESHOLD, KEYNOTE_FAST_NEW_LINES, KEYNOTE_MIN_NEW_LINES,
-    MAX_NOTES_ERROR_CHARS, NO_CAPTIONS_TO_SUMMARIZE_MESSAGE,
+    MAX_NOTES_ERROR_CHARS, NO_CAPTIONS_TO_SUMMARIZE_MESSAGE, NO_SAVED_CAPTIONS_FOR_NOTE_MESSAGE,
 };
 pub use runtime::{
     spawn_pipeline, spawn_pipeline_gated, spawn_pipeline_with_prices, spawn_pipeline_with_speaker,

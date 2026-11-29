@@ -7,16 +7,21 @@ use std::sync::Arc;
 use rtt_core::config::MIN_NOTES_INTERVAL_S;
 use rtt_core::{
     BriefOutput, BriefRequest, CancelToken, Keynote, KeynoteOutput, KeynoteRequest, Lang, LlmError,
-    NoteEvent, NoteId, NoteLine, NoteSink, NotesExport, NotesSettings, NotesView, NullNoteSink,
-    ReviewState, SentenceId, SharedNotesSettings, Speaker, SummaryOutput, SummaryRequest,
-    SummaryState, Timestamp, UiSink, UiUpdate, Usage, NOTES_MAX_TRANSCRIPT_CHARS,
+    LogEntry, NoteEvent, NoteId, NoteLine, NoteSink, NotesExport, NotesSettings, NotesView,
+    NullNoteSink, ReviewState, SentenceId, SharedNotesSettings, Speaker, SummaryOutput,
+    SummaryRequest, SummaryState, Timestamp, UiSink, UiUpdate, Usage, NOTES_MAX_TRANSCRIPT_CHARS,
 };
-use rtt_store::{format_rfc3339_millis, UtcOffset};
+use rtt_notes::{NoteBlock, NoteRecord};
+use rtt_store::{format_rfc3339_millis, DataStore, UtcOffset, HISTORY_ID_BASE};
 
 use crate::engine::{PipelineAction, MISSING_KEY_REPLY_MESSAGE};
 
 /// User-facing summary failure message when no captions exist in the current note (N-C3).
 pub const NO_CAPTIONS_TO_SUMMARIZE_MESSAGE: &str = "No captions to summarize yet.";
+
+/// User-facing summary failure message when continuing a previous note finds neither saved
+/// historical captions nor current-run captions (`resume-plan` 3.3).
+pub const NO_SAVED_CAPTIONS_FOR_NOTE_MESSAGE: &str = "No saved captions for this note.";
 
 /// Minimum number of new closed sentences before an automatic keynote request runs (3.2).
 pub const KEYNOTE_MIN_NEW_LINES: usize = 5;
@@ -139,6 +144,7 @@ struct ActiveNote {
     in_flight_summary: Option<InFlightSummary>,
     in_flight_brief: Option<InFlightBrief>,
     pending_brief: Option<BriefRequest>,
+    loading_lines: bool,
 }
 
 impl ActiveNote {
@@ -167,6 +173,129 @@ impl ActiveNote {
             in_flight_summary: None,
             in_flight_brief: None,
             pending_brief: None,
+            loading_lines: false,
+        }
+    }
+
+    fn from_resumed_record(record: NoteRecord, now: Timestamp) -> Self {
+        let mut keynotes = Vec::new();
+        let mut last_done_summary: Option<(Timestamp, String)> = None;
+        for block in record.blocks {
+            match block {
+                NoteBlock::Keynotes { items } => keynotes.extend(items),
+                NoteBlock::Summary { at, markdown } => {
+                    if !markdown.trim().is_empty() {
+                        last_done_summary = Some((at, markdown));
+                    }
+                }
+            }
+        }
+        let has_summary = last_done_summary.is_some();
+        Self {
+            id: record.id,
+            title: record.title,
+            started_at: record.started_at,
+            started_emitted: true,
+            ended_emitted: false,
+            lines: VecDeque::new(),
+            total_lines: 0,
+            total_chars: 0,
+            truncated: false,
+            next_line_seq: 1,
+            sent_up_to_seq: 0,
+            keynotes,
+            has_summary,
+            summary: SummaryState::Generating {
+                text: String::new(),
+            },
+            review: ReviewState::Idle,
+            last_done_summary,
+            last_keynote_ref_at: now,
+            consecutive_keynote_failures: 0,
+            in_flight_keynotes: None,
+            in_flight_summary: None,
+            in_flight_brief: None,
+            pending_brief: None,
+            loading_lines: false,
+        }
+    }
+
+    fn absorb_lines_from(&mut self, other: ActiveNote) {
+        if other.truncated {
+            self.truncated = true;
+        }
+        for mut stored in other.lines {
+            let seq = self.next_line_seq;
+            self.next_line_seq = self.next_line_seq.saturating_add(1);
+            stored.seq = seq;
+            self.total_chars = self.total_chars.saturating_add(stored.char_len);
+            self.lines.push_back(stored);
+        }
+        self.total_lines = self.total_lines.saturating_add(other.total_lines);
+        self.enforce_char_limit();
+    }
+
+    fn prepend_historical_lines(&mut self, entries: Vec<LogEntry>) {
+        let mut historical: VecDeque<StoredNoteLine> = VecDeque::new();
+        let mut hist_chars: usize = 0;
+
+        for entry in entries {
+            let trimmed = entry.source.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let idx = historical.len() as u64;
+            let seq = idx.saturating_add(1);
+            let text = trimmed.to_string();
+            let char_len = text.chars().count();
+            let translation = entry
+                .translation
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string);
+            hist_chars = hist_chars.saturating_add(char_len);
+            historical.push_back(StoredNoteLine {
+                sentence_id: SentenceId(HISTORY_ID_BASE.saturating_add(idx)),
+                seq,
+                line: NoteLine {
+                    at: entry.at,
+                    speaker: entry.speaker,
+                    text,
+                },
+                translation,
+                char_len,
+            });
+        }
+
+        let added = historical.len();
+        if added == 0 {
+            return;
+        }
+
+        let offset = added as u64;
+        let existing = std::mem::take(&mut self.lines);
+        for mut live in existing {
+            live.seq = live.seq.saturating_add(offset);
+            historical.push_back(live);
+        }
+
+        self.lines = historical;
+        self.total_lines = self.total_lines.saturating_add(added);
+        self.total_chars = self.total_chars.saturating_add(hist_chars);
+        self.next_line_seq = self.next_line_seq.saturating_add(offset);
+        self.sent_up_to_seq = self.sent_up_to_seq.saturating_add(offset);
+        self.enforce_char_limit();
+    }
+
+    fn enforce_char_limit(&mut self) {
+        // N-E1 / 3.3: Keep total retained characters bounded by NOTES_MAX_TRANSCRIPT_CHARS
+        // by dropping the oldest lines and marking `truncated = true`.
+        while self.total_chars > NOTES_MAX_TRANSCRIPT_CHARS && self.lines.len() > 1 {
+            if let Some(dropped) = self.lines.pop_front() {
+                self.total_chars = self.total_chars.saturating_sub(dropped.char_len);
+                self.truncated = true;
+            }
         }
     }
 
@@ -209,14 +338,7 @@ impl ActiveNote {
             self.total_chars = self.total_chars.saturating_add(new_len);
         }
 
-        // N-E1 / 3.3: Keep total retained characters bounded by NOTES_MAX_TRANSCRIPT_CHARS
-        // by dropping the oldest lines and marking `truncated = true`.
-        while self.total_chars > NOTES_MAX_TRANSCRIPT_CHARS && self.lines.len() > 1 {
-            if let Some(dropped) = self.lines.pop_front() {
-                self.total_chars = self.total_chars.saturating_sub(dropped.char_len);
-                self.truncated = true;
-            }
-        }
+        self.enforce_char_limit();
     }
 
     fn set_translation(&mut self, sentence_id: SentenceId, translation: &str) {
@@ -526,6 +648,12 @@ fn dispatch_pending_brief(
     false
 }
 
+fn notes_view_has_content(view: &NotesView) -> bool {
+    !view.keynotes.is_empty()
+        || !matches!(view.summary, SummaryState::Idle)
+        || !matches!(view.review, ReviewState::Idle)
+}
+
 /// Encapsulated notes state machine driven by [`crate::PipelineEngine`] (N-E1).
 pub(crate) struct NotesManager {
     note_sink: Arc<dyn NoteSink>,
@@ -535,6 +663,7 @@ pub(crate) struct NotesManager {
 
     current: Option<ActiveNote>,
     ending: Vec<EndingNote>,
+    resume_candidate: Option<NoteRecord>,
 
     last_lines_ui_sent_at: Option<Timestamp>,
     lines_ui_dirty: bool,
@@ -555,6 +684,7 @@ impl NotesManager {
             interval_ms: clamped_s.saturating_mul(1_000),
             current: None,
             ending: Vec::new(),
+            resume_candidate: None,
             last_lines_ui_sent_at: None,
             lines_ui_dirty: false,
         }
@@ -566,6 +696,10 @@ impl NotesManager {
 
     pub(crate) fn set_settings(&mut self, settings: SharedNotesSettings) {
         self.settings = settings;
+    }
+
+    pub(crate) fn set_resume_candidate(&mut self, record: NoteRecord) {
+        self.resume_candidate = Some(record);
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -619,7 +753,7 @@ impl NotesManager {
         let Some(ref mut note) = self.current else {
             return;
         };
-        if note.in_flight_keynotes.is_some() {
+        if note.in_flight_keynotes.is_some() || note.loading_lines {
             return;
         }
 
@@ -663,12 +797,23 @@ impl NotesManager {
     }
 
     /// Handles `UiCommand::RequestSummary` (F8, 3.3).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn on_request_summary(&mut self, ctx: NotesDispatchCtx<'_>) {
-        // Ignore F8 while a summary for the current note is already in flight.
+        self.on_request_summary_with_resume(None, ctx);
+    }
+
+    /// Handles `UiCommand::RequestSummary` (F8, 3.3), optionally continuing `resume_candidate`
+    /// (`resume-plan` 3.3).
+    pub(crate) fn on_request_summary_with_resume(
+        &mut self,
+        resume_source: Option<(DataStore, Timestamp)>,
+        ctx: NotesDispatchCtx<'_>,
+    ) {
+        // Ignore F8 while a summary or previous-note line load is already in flight.
         if self
             .current
             .as_ref()
-            .is_some_and(|n| n.in_flight_summary.is_some())
+            .is_some_and(|n| n.in_flight_summary.is_some() || n.loading_lines)
         {
             return;
         }
@@ -681,11 +826,20 @@ impl NotesManager {
                 note.summary = failed;
                 self.push_current_view_now(ctx.now, ctx.ui);
             } else {
-                ctx.ui.send(UiUpdate::Notes(NotesView {
+                let view = NotesView {
                     summary: failed,
                     ..NotesView::default()
-                }));
+                };
+                if notes_view_has_content(&view) {
+                    self.resume_candidate = None;
+                }
+                ctx.ui.send(UiUpdate::Notes(view));
             }
+            return;
+        }
+
+        if let Some(record) = self.resume_candidate.take() {
+            self.start_resumed_note(record, resume_source, ctx);
             return;
         }
 
@@ -706,6 +860,110 @@ impl NotesManager {
             self.push_current_view_now(ctx.now, ctx.ui);
             return;
         }
+
+        self.dispatch_current_summary(ctx);
+    }
+
+    fn start_resumed_note(
+        &mut self,
+        record: NoteRecord,
+        resume_source: Option<(DataStore, Timestamp)>,
+        ctx: NotesDispatchCtx<'_>,
+    ) {
+        let mut resumed = ActiveNote::from_resumed_record(record, ctx.now);
+        if let Some(prev_current) = self.current.take() {
+            if let Some(ref k) = prev_current.in_flight_keynotes {
+                k.cancel.cancel();
+            }
+            resumed.absorb_lines_from(prev_current);
+        }
+
+        let note_id = resumed.id.clone();
+        let from = resumed.started_at;
+        self.note_sink.send(NoteEvent::Resumed {
+            id: note_id.clone(),
+        });
+
+        if let Some((store, run_started_at)) = resume_source {
+            resumed.loading_lines = true;
+            self.current = Some(resumed);
+            self.push_current_view_now(ctx.now, ctx.ui);
+            ctx.actions.push(PipelineAction::LoadNoteLines {
+                store,
+                note_id,
+                from,
+                to: run_started_at,
+            });
+        } else {
+            self.current = Some(resumed);
+            self.finish_resumed_note_lines(note_id, Ok(Vec::new()), ctx);
+        }
+    }
+
+    /// Handles `PipelineInput::NoteLinesLoaded` for a resumed previous note (`resume-plan` 3.3).
+    pub(crate) fn on_note_lines_loaded(
+        &mut self,
+        note_id: NoteId,
+        result: Result<Vec<LogEntry>, String>,
+        ctx: NotesDispatchCtx<'_>,
+    ) {
+        let matches = self
+            .current
+            .as_ref()
+            .is_some_and(|n| n.id == note_id && n.loading_lines);
+        if !matches {
+            return;
+        }
+        if let Some(ref mut note) = self.current {
+            note.loading_lines = false;
+        }
+        self.finish_resumed_note_lines(note_id, result, ctx);
+    }
+
+    fn finish_resumed_note_lines(
+        &mut self,
+        note_id: NoteId,
+        result: Result<Vec<LogEntry>, String>,
+        ctx: NotesDispatchCtx<'_>,
+    ) {
+        match result {
+            Ok(entries) => {
+                if let Some(ref mut note) = self.current {
+                    note.prepend_historical_lines(entries);
+                }
+            }
+            Err(err) => {
+                log::warn!("failed to load saved captions for note {note_id}: {err}");
+            }
+        }
+
+        if !ctx.llm_available {
+            if let Some(ref mut note) = self.current {
+                note.summary = SummaryState::Failed {
+                    message: MISSING_KEY_REPLY_MESSAGE.to_string(),
+                };
+            }
+            self.push_current_view_now(ctx.now, ctx.ui);
+            return;
+        }
+
+        if self.current.as_ref().is_none_or(|n| n.total_lines == 0) {
+            if let Some(ref mut note) = self.current {
+                note.summary = SummaryState::Failed {
+                    message: NO_SAVED_CAPTIONS_FOR_NOTE_MESSAGE.to_string(),
+                };
+            }
+            self.push_current_view_now(ctx.now, ctx.ui);
+            return;
+        }
+
+        self.dispatch_current_summary(ctx);
+    }
+
+    fn dispatch_current_summary(&mut self, ctx: NotesDispatchCtx<'_>) {
+        let Some(ref mut note) = self.current else {
+            return;
+        };
 
         let job_id = (ctx.alloc_job_id)();
         let cancel = CancelToken::new();
@@ -1371,6 +1629,9 @@ impl NotesManager {
             Some(note) => note.to_view(),
             None => NotesView::default(),
         };
+        if notes_view_has_content(&view) {
+            self.resume_candidate = None;
+        }
         ui.send(UiUpdate::Notes(view));
     }
 }

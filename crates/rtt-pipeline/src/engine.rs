@@ -243,6 +243,13 @@ pub enum PipelineInput {
         /// True when no older matching entries remain on disk.
         reached_start: bool,
     },
+    /// Completed history range load for continuing a previous note (`resume-plan` 3.3).
+    NoteLinesLoaded {
+        /// Identifier of the resumed note waiting for its historical lines.
+        note_id: NoteId,
+        /// Loaded entries ordered oldest first, or a formatted storage error message.
+        result: Result<Vec<LogEntry>, String>,
+    },
     /// Completed live Markdown save operation finished off the pipeline thread (`keep-plan` 3.2).
     SaveLiveFinished(SaveOutcome),
     /// Periodic timer tick driving retries, stats snapshots, usage persistence, and budget rechecks.
@@ -338,6 +345,17 @@ pub enum PipelineAction {
         before: Timestamp,
         /// Clamped entry limit (`<= MAX_OLDER_HISTORY_LIMIT`).
         limit: usize,
+    },
+    /// Launch an off-thread history range read for continuing a previous note (`resume-plan` 3.3).
+    LoadNoteLines {
+        /// Data store handle targeting the history directory.
+        store: DataStore,
+        /// Identifier of the resumed note waiting for its historical lines.
+        note_id: NoteId,
+        /// Inclusive lower timestamp bound (previous note's `started_at`).
+        from: Timestamp,
+        /// Inclusive upper timestamp bound (current run's start timestamp).
+        to: Timestamp,
     },
     /// Launch an off-thread live transcript Markdown export (`keep-plan` 3.2).
     SaveLive {
@@ -819,12 +837,14 @@ impl PipelineEngine {
 
         if self.notes.is_enabled() {
             if let Some(ref store) = self.store {
-                if let Some(prev) = rtt_notes::load_previous_note(
+                if let Some(rec) = rtt_notes::load_previous_note_record(
                     store.data_dir(),
                     now,
                     rtt_notes::PREVIOUS_NOTE_MAX_AGE_MS,
                     self.notes.current_id(),
                 ) {
+                    let prev = rtt_notes::note_record_to_view(&rec);
+                    self.notes.set_resume_candidate(rec);
                     self.ui.send(UiUpdate::PreviousNote(prev));
                 }
             }
@@ -907,6 +927,9 @@ impl PipelineEngine {
                 entries,
                 reached_start,
             }),
+            PipelineInput::NoteLinesLoaded { note_id, result } => {
+                self.on_note_lines_loaded(note_id, result, &mut actions);
+            }
             PipelineInput::SaveLiveFinished(outcome) => {
                 self.ui.send(UiUpdate::SaveResult(outcome));
             }
@@ -1761,19 +1784,60 @@ impl PipelineEngine {
             self.notify_missing_key_once();
         }
         let target = self.languages.current().target;
+        let resume_source = if self.config.history_enabled {
+            self.store
+                .as_ref()
+                .map(|store| (store.clone(), self.started_at.unwrap_or(now)))
+        } else {
+            None
+        };
         let next_job_id = &mut self.next_job_id;
         let mut alloc = || {
             *next_job_id = next_job_id.saturating_add(1);
             *next_job_id
         };
-        self.notes.on_request_summary(NotesDispatchCtx {
-            now,
-            llm_available,
-            target,
-            alloc_job_id: &mut alloc,
-            ui: self.ui.as_ref(),
-            actions,
-        });
+        self.notes.on_request_summary_with_resume(
+            resume_source,
+            NotesDispatchCtx {
+                now,
+                llm_available,
+                target,
+                alloc_job_id: &mut alloc,
+                ui: self.ui.as_ref(),
+                actions,
+            },
+        );
+    }
+
+    fn on_note_lines_loaded(
+        &mut self,
+        note_id: NoteId,
+        result: Result<Vec<LogEntry>, String>,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        let now = self.clock.now();
+        let llm_available = self.sync_llm_availability();
+        if !llm_available {
+            self.notify_missing_key_once();
+        }
+        let target = self.languages.current().target;
+        let next_job_id = &mut self.next_job_id;
+        let mut alloc = || {
+            *next_job_id = next_job_id.saturating_add(1);
+            *next_job_id
+        };
+        self.notes.on_note_lines_loaded(
+            note_id,
+            result,
+            NotesDispatchCtx {
+                now,
+                llm_available,
+                target,
+                alloc_job_id: &mut alloc,
+                ui: self.ui.as_ref(),
+                actions,
+            },
+        );
     }
 
     fn maybe_dispatch_notes_keynotes(&mut self, actions: &mut Vec<PipelineAction>) {
