@@ -130,6 +130,19 @@ pub enum LlmError {
     BadResponse(String),
 }
 
+/// Request to translate what the user wants to say (`Say` pane).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposeRequest {
+    /// Sentence written by the user in their own language.
+    pub text: String,
+    /// Recent closed source caption lines, oldest first (up to 4 lines), for tone and terminology.
+    pub context: Vec<String>,
+    /// User's language (`languages.target`).
+    pub source: Lang,
+    /// Conversation language to translate into.
+    pub target: Lang,
+}
+
 /// Synchronous translator interface.
 pub trait Translator: Send + Sync {
     /// Translates `req`, aborting promptly with [`LlmError::Cancelled`] when `cancel` is triggered.
@@ -138,6 +151,25 @@ pub trait Translator: Send + Sync {
         req: &TranslateRequest,
         cancel: &CancelToken,
     ) -> Result<TranslateOutput, LlmError>;
+
+    /// Translates what the user wants to say (`Say` pane).
+    ///
+    /// Default implementation delegates to [`Translator::translate`] with
+    /// `SentenceId(0)`, empty context, `source: Some(req.source)`, and `target: req.target`.
+    fn compose(
+        &self,
+        req: &ComposeRequest,
+        cancel: &CancelToken,
+    ) -> Result<TranslateOutput, LlmError> {
+        let fallback = TranslateRequest {
+            id: SentenceId(0),
+            text: req.text.clone(),
+            context: Vec::new(),
+            source: Some(req.source),
+            target: req.target,
+        };
+        self.translate(&fallback, cancel)
+    }
 }
 
 /// Synchronous streaming reply suggester interface.

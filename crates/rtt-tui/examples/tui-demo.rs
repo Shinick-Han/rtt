@@ -357,7 +357,11 @@ fn main() -> ExitCode {
                                 cancelled = true;
                                 break;
                             }
-                            Ok(UiCommand::RequestReply | UiCommand::RequestSummary)
+                            Ok(
+                                UiCommand::RequestReply
+                                | UiCommand::RequestSummary
+                                | UiCommand::Compose { .. },
+                            )
                             | Err(mpsc::RecvTimeoutError::Timeout) => {
                                 elapsed = elapsed.saturating_add(50);
                             }
@@ -368,6 +372,7 @@ fn main() -> ExitCode {
                     }
                 }
                 Ok(UiCommand::RequestSummary) => {}
+                Ok(UiCommand::Compose { .. }) => {}
                 Ok(UiCommand::ClearLive { .. }) => {
                     reply_sink.send(UiUpdate::Reply(ReplyState::Idle));
                 }
