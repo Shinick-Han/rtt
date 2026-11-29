@@ -983,6 +983,7 @@ fn notes_fingerprint(params: &NotesSelectableParams<'_>, width: usize) -> u64 {
     params.notes.keynotes.len().hash(&mut h);
     for kn in &params.notes.keynotes {
         kn.at.as_millis().hash(&mut h);
+        kn.kind.hash(&mut h);
         kn.text.hash(&mut h);
     }
     hash_summary_and_review(params.notes, &mut h);
@@ -1133,7 +1134,7 @@ fn fill_notes_keynotes_selectable_lines(
 
     for kn in &notes.keynotes {
         let hm = format_note_hm(kn.at, local_offset);
-        let prefix = format!("{hm}  ");
+        let prefix = crate::screens::live::notes::keynote_prefix_text(&hm, kn.kind);
         let prefix_w = display_width(&prefix);
         let indent_w = if width > prefix_w + 4 { prefix_w } else { 0 };
         let text_w = width.saturating_sub(indent_w).max(1);

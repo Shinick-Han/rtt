@@ -176,6 +176,9 @@ Inside the range summary popup, scroll with `↑` / `↓` / `PgUp` / `PgDn` / `H
 | `F9` | Switch mic mode (`Mic off` / `Mic record` / `Mic transcribe`) |
 | `F10` | Open the language panel (`Caption language` and `Translate to`) |
 | `n` | Show or hide the `Live` notes pane |
+| `m` | Open the `Live` inline memo input anchored to the selected lines or latest caption (rebindable via `memo`) |
+| `k` | Pin the selected `Live` translation lines as a key point (rebindable via `pin`) |
+| `e` / `Del` | Edit a picked memo or pinned key point (`e`), or delete any picked note item (`Del` then `Enter`) |
 | `i` | Focus the `Live` Say pane to type and translate what you want to say |
 | `←` / `→` | Switch scroll focus between the `Live` translation and notes panes |
 | `Ctrl+L` | Clear the `Live` screen |
@@ -184,7 +187,7 @@ Inside the range summary popup, scroll with `↑` / `↓` / `PgUp` / `PgDn` / `H
 
 ## Keys
 
-You can rebind 13 live and global actions in `%LOCALAPPDATA%\RTT\tui.json` under `"keys"`:
+You can rebind 15 live and global actions in `%LOCALAPPDATA%\RTT\tui.json` under `"keys"`:
 
 | Action | Description | Default |
 |---|---|---|
@@ -201,6 +204,8 @@ You can rebind 13 live and global actions in `%LOCALAPPDATA%\RTT\tui.json` under
 | `save` | Open the `Live` save panel | `Ctrl+S` |
 | `settings` | Open or close the `Settings` popup | `F1` |
 | `range_summary` | Summarize the selected range or reopen the range summary popup | `Shift+F8` |
+| `memo` | Open the `Live` inline memo input | `m` |
+| `pin` | Pin selected `Live` translation lines as a key point | `k` |
 
 Supported key names (case-insensitive): `F1`–`F12`, `Shift+F1`–`Shift+F12`, `Ctrl+<letter>`, and a single ASCII letter or digit (`m`, `7`). Rebinding to a letter automatically adds the matching Korean 2-beolsik IME key on the same physical key, and the previous default key (along with its IME alias) is unbound. Entries with an unknown action name, an unsupported key, or a key that collides with another binding in any active context (including two custom entries that collide with each other) are ignored and reported as a startup notice.
 

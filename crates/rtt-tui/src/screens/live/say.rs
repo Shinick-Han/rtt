@@ -12,6 +12,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::chrome::{render_scrollbar, StyledSpanLine};
 use crate::hit::{HitTarget, ScrollTarget};
 use crate::key_config::RebindableAction;
+use crate::screens::live::memo_input::render_memo_input_row;
 use crate::selection::{
     apply_selection_highlight, build_say_selectable_lines, PaneViewport, SelectableLines,
     SelectablePane,
@@ -618,7 +619,20 @@ pub(crate) fn render_say_content(text: Rect, sb: Rect, state: &mut TuiState, buf
         state.live.selection.say.viewport = PaneViewport::default();
     }
 
-    // 2. Bottom input row (`› ` + editable text, or muted placeholder when empty & unfocused).
+    // 2. Bottom input row: inline Memo input when open (A-1/D-3), otherwise Say input (`› `).
+    if state.active_tab() == crate::state::ActiveTab::Live
+        && !state.is_lang_panel_open()
+        && !state.is_save_panel_open()
+        && state.live.memo_input.is_some()
+    {
+        let local_offset = state.local_offset();
+        if let Some(ref mut memo) = state.live.memo_input {
+            state.live.memo_cursor_pos =
+                render_memo_input_row(text.x, input_y, width, memo, local_offset, theme, buf);
+        }
+        return;
+    }
+
     if state.live.say.input.is_empty() && !focused {
         let say_key = state.keymap().active_key_label(RebindableAction::Say);
         let (source, _) = resolve_say_languages(state.language_status());

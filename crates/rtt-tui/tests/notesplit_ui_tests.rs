@@ -512,7 +512,7 @@ fn w2_mouse_wheel_and_click_target_keynotes_and_summary_independently() {
 
         let (kn_x, kn_y) = find_text(&buf, "Keypoint 18").expect("keynotes body");
         let (sum_x, sum_y) = find_text(&buf, "Overview").expect("summary body");
-        assert_eq!(st.hit_map().hit(kn_x, kn_y), Some(HitTarget::NotesPane));
+        assert_eq!(st.hit_map().hit(kn_x, kn_y), Some(HitTarget::NoteItem(17)));
         assert_eq!(st.hit_map().hit(sum_x, sum_y), Some(HitTarget::SummaryPane));
 
         // Wheel down over Summary scrolls ONLY Summary, keeps focus on Translation & keynotes following.

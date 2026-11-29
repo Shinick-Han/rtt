@@ -51,8 +51,19 @@ impl TuiState {
                 } else {
                     LiveFocus::Notes
                 };
-                (self.set_live_focus(focus), TuiAction::None)
+                let cleared = self.clear_note_item_selection();
+                let focused = self.set_live_focus(focus);
+                (cleared || focused, TuiAction::None)
             }
+
+            MouseInput::Click {
+                target: HitTarget::NoteItem(idx),
+                ..
+            }
+            | MouseInput::DoubleClick {
+                target: HitTarget::NoteItem(idx),
+                ..
+            } => (self.select_note_item(idx), TuiAction::None),
 
             MouseInput::Click {
                 target: HitTarget::SummaryPane,
@@ -158,7 +169,9 @@ impl TuiState {
                     self.scroll_up_live(WHEEL_STEP)
                 }
             }
-            HitTarget::NotesPane | HitTarget::Scrollbar(ScrollTarget::Keynotes) => {
+            HitTarget::NotesPane
+            | HitTarget::NoteItem(_)
+            | HitTarget::Scrollbar(ScrollTarget::Keynotes) => {
                 let changed = if down {
                     self.notes_scroll_down(WHEEL_STEP)
                 } else {
@@ -412,6 +425,7 @@ impl TuiState {
                     self.live.say.copied_id = None;
                     self.live.say.copied_until = None;
                 }
+                self.clear_note_item_selection();
                 let (_, head) = self.scroll_and_map_selection_point(pane, x, y);
                 let head = head.unwrap_or(anchor);
                 self.live.selection.selection = Some(Selection { pane, anchor, head });
@@ -477,6 +491,7 @@ impl TuiState {
                 self.live.say.copied_id = None;
                 self.live.say.copied_until = None;
             }
+            self.clear_note_item_selection();
             let (_, head) = self.wheel_scroll_and_map_selection_point(pane, down, x, y);
             let head = head.unwrap_or(anchor);
             self.live.selection.selection = Some(Selection { pane, anchor, head });
@@ -743,6 +758,7 @@ impl TuiState {
                     Some(SelectablePane::Notes)
                 }
             }
+            HitTarget::NoteItem(_) => Some(SelectablePane::Notes),
             HitTarget::SummaryPane => Some(SelectablePane::Summary),
             HitTarget::SayPane | HitTarget::SayEntry(_) => Some(SelectablePane::Say),
             _ => None,
