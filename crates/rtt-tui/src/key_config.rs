@@ -37,13 +37,15 @@ pub enum RebindableAction {
     Reply,
     /// Focus the Live Say pane (`i`).
     Say,
+    /// Open the Live save panel (`Ctrl+S`).
+    Save,
 }
 
 impl RebindableAction {
     /// Total number of configurable actions.
-    pub const COUNT: usize = 10;
+    pub const COUNT: usize = 11;
 
-    /// All configurable actions in display order (`split-plan` 5.1, `say-plan` 3.4).
+    /// All configurable actions in display order (`split-plan` 5.1, `say-plan` 3.4, `keep-plan` 3.4).
     pub const ALL: [Self; Self::COUNT] = [
         Self::Record,
         Self::Mode,
@@ -55,6 +57,7 @@ impl RebindableAction {
         Self::Notes,
         Self::Reply,
         Self::Say,
+        Self::Save,
     ];
 
     /// Canonical action name used in `tui.json`'s `"keys"` object.
@@ -71,6 +74,7 @@ impl RebindableAction {
             Self::Notes => "notes",
             Self::Reply => "reply",
             Self::Say => "say",
+            Self::Save => "save",
         }
     }
 
@@ -88,6 +92,7 @@ impl RebindableAction {
             Self::Notes => "n",
             Self::Reply => "Enter",
             Self::Say => "i",
+            Self::Save => "Ctrl+S",
         }
     }
 
@@ -105,6 +110,7 @@ impl RebindableAction {
             "notes" => Some(Self::Notes),
             "reply" => Some(Self::Reply),
             "say" => Some(Self::Say),
+            "save" => Some(Self::Save),
             _ => None,
         }
     }
@@ -121,6 +127,7 @@ impl RebindableAction {
             Self::Notes => 7,
             Self::Reply => 8,
             Self::Say => 9,
+            Self::Save => 10,
         }
     }
 
@@ -143,6 +150,7 @@ impl RebindableAction {
             BindingId::Live(LiveBinding::NotesPane) => Some(Self::Notes),
             BindingId::Live(LiveBinding::Reply | LiveBinding::RetryReply) => Some(Self::Reply),
             BindingId::Live(LiveBinding::Say) => Some(Self::Say),
+            BindingId::Live(LiveBinding::SavePanel) => Some(Self::Save),
             _ => None,
         }
     }
@@ -170,7 +178,7 @@ impl RebindableAction {
             Self::Record | Self::Mode | Self::NewSession | Self::Summary | Self::Mic => {
                 GLOBAL_INHERITORS
             }
-            Self::Language | Self::Clear | Self::Notes | Self::Say => LIVE_ALL,
+            Self::Language | Self::Clear | Self::Notes | Self::Say | Self::Save => LIVE_ALL,
             Self::Reply => LIVE_REPLY,
         }
     }
@@ -205,6 +213,10 @@ impl RebindableAction {
             ),
             Self::Reply => (KeyContext::LiveIdle, BindingId::Live(LiveBinding::Reply)),
             Self::Say => (KeyContext::LiveIdle, BindingId::Live(LiveBinding::Say)),
+            Self::Save => (
+                KeyContext::LiveIdle,
+                BindingId::Live(LiveBinding::SavePanel),
+            ),
         };
         keymap::find_binding(ctx, id).map_or(&[], |b| b.keys)
     }
@@ -221,6 +233,7 @@ impl RebindableAction {
             Self::Notes => "Notes",
             Self::Reply => "Reply",
             Self::Say => "Say",
+            Self::Save => "Save",
         }
     }
 }

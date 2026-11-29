@@ -6,6 +6,7 @@ pub(crate) mod mouse;
 pub(crate) mod notes;
 pub(crate) mod render;
 pub(crate) mod reply;
+pub(crate) mod save;
 pub(crate) mod say;
 #[cfg(test)]
 mod tests;
@@ -15,19 +16,84 @@ use std::time::Instant;
 
 use ratatui::layout::Rect;
 use rtt_core::{
-    ComposeId, EntryState, ExportState, NotesView, ReplyState, ReviewState, ReviewStatus,
-    SentenceId, SummaryState, UiCommand, UiUpdate,
+    ComposeId, EntryState, ExportState, LogEntry, NotesView, ReplyState, ReviewState, ReviewStatus,
+    SentenceId, SummaryState, Timestamp, UiCommand, UiUpdate,
 };
 use rtt_session_core::{CaptionLocaleState, LanguageStatus};
 use rtt_uicommon::format::{
     format_entry, format_reply_state, format_source_banner, FormattedReply, FormattedRow,
 };
-use rtt_uicommon::history::{HistoryIndex, UpsertAction};
+use rtt_uicommon::history::{HistoryIndex, UpsertAction, MAX_HISTORY_ENTRIES};
 use throbber_widgets_tui::ThrobberState;
+use time::{OffsetDateTime, UtcOffset};
 
+use crate::hit::{HitTarget, MouseInput};
 use crate::layout::{LiveLayoutFlags, PaneSizes, Splitter};
+use crate::screens::live::save::{format_save_outcome, SavePanelState};
 use crate::screens::live::say::{SayEntry, SayState};
-use crate::state::{AlertLine, LangPanelState, LiveFocus, TuiState, SPINNER_TICK_INTERVAL};
+use crate::state::{
+    AlertLine, LangPanelState, LiveFocus, TuiAction, TuiState, SPINNER_TICK_INTERVAL,
+};
+
+/// Number of older history entries requested per scroll-top page (`keep-plan` 3.3).
+pub const OLDER_HISTORY_PAGE_LIMIT: u32 = 300;
+
+/// Muted top banner shown while an older history page is loading (`keep-plan` 3.3).
+pub const HISTORY_LOADING_TEXT: &str = "Loading earlier…";
+
+/// Muted top banner shown once the oldest persisted history entry is loaded (`keep-plan` 3.3).
+pub const HISTORY_START_TEXT: &str = "Start of saved history";
+
+/// Muted divider separating same-day loaded older history from current-run entries (`keep-plan` 9 K-2).
+pub const HISTORY_EARLIER_DIVIDER: &str = "── Earlier ──";
+
+const SHORT_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Returns the local `(year, month, day)` tuple for UTC timestamp `ts` at `offset`.
+pub(crate) fn local_ymd(ts: Timestamp, offset: UtcOffset) -> Option<(i32, u8, u8)> {
+    let nanos = i128::from(ts.as_millis()).checked_mul(1_000_000)?;
+    let dt = OffsetDateTime::from_unix_timestamp_nanos(nanos)
+        .ok()?
+        .to_offset(offset);
+    Some((dt.year(), u8::from(dt.month()), dt.day()))
+}
+
+/// Formats a local `(year, month, day)` date as `"── Nov 28 ──"` (`keep-plan` 3.3).
+pub(crate) fn format_date_divider_ymd((_, month, day): (i32, u8, u8)) -> String {
+    let m = SHORT_MONTHS
+        .get(usize::from(month.saturating_sub(1)))
+        .copied()
+        .unwrap_or("???");
+    format!("── {m} {day} ──")
+}
+
+/// Formats a UTC timestamp at `offset` as `"Nov 29 14:36"` for the previous-note header.
+pub(crate) fn format_month_day_hm(ts: Timestamp, offset: UtcOffset) -> Option<String> {
+    let nanos = i128::from(ts.as_millis()).checked_mul(1_000_000)?;
+    let dt = OffsetDateTime::from_unix_timestamp_nanos(nanos)
+        .ok()?
+        .to_offset(offset);
+    let m = SHORT_MONTHS
+        .get(usize::from(u8::from(dt.month()).saturating_sub(1)))
+        .copied()?;
+    Some(format!(
+        "{m} {} {:02}:{:02}",
+        dt.day(),
+        dt.hour(),
+        dt.minute()
+    ))
+}
+
+/// Per-row metadata aligned 1:1 with [`LiveScreen::rows`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RowMeta {
+    pub(crate) id: SentenceId,
+    pub(crate) at: Timestamp,
+    pub(crate) state: EntryState,
+    pub(crate) is_older: bool,
+}
 
 /// In-progress splitter drag state inside the Live tab (`say-plan` 3.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,11 +107,22 @@ pub(crate) struct ActiveSplitterDrag {
 pub(crate) struct LiveScreen {
     pub(crate) lang_panel: Option<LangPanelState>,
     pub(crate) lang_panel_value_x: u16,
+    pub(crate) save_panel: Option<SavePanelState>,
+    pub(crate) save_in_flight: bool,
+    pub(crate) save_alert: Option<AlertLine>,
     pub(crate) history_index: HistoryIndex,
     pub(crate) rows: Vec<FormattedRow>,
-    pub(crate) row_meta: Vec<(SentenceId, EntryState)>,
+    pub(crate) row_meta: Vec<RowMeta>,
     pub(crate) max_seen_id: Option<SentenceId>,
     pub(crate) live_floor: SentenceId,
+    pub(crate) history_loading_older: bool,
+    pub(crate) show_loading_banner: bool,
+    pub(crate) history_reached_start: bool,
+    pub(crate) history_load_disabled: bool,
+    pub(crate) startup_history_pending: bool,
+    pub(crate) startup_history_requested: bool,
+    pub(crate) row_line_starts: Vec<usize>,
+    pub(crate) pending_scroll_anchor: Option<(usize, usize)>,
 
     pub(crate) reply_open: bool,
     pub(crate) reply_generating: bool,
@@ -64,6 +141,7 @@ pub(crate) struct LiveScreen {
     pub(crate) pending_evicted_rows: usize,
 
     pub(crate) notes_view: NotesView,
+    pub(crate) previous_note: Option<NotesView>,
     pub(crate) notes_export: ExportState,
     pub(crate) last_pipeline_review: ReviewState,
     pub(crate) review_status: ReviewStatus,
@@ -98,11 +176,22 @@ impl LiveScreen {
         Self {
             lang_panel: None,
             lang_panel_value_x: 0,
+            save_panel: None,
+            save_in_flight: false,
+            save_alert: None,
             history_index: HistoryIndex::new(),
             rows: Vec::new(),
             row_meta: Vec::new(),
             max_seen_id: None,
             live_floor: SentenceId(0),
+            history_loading_older: false,
+            show_loading_banner: false,
+            history_reached_start: false,
+            history_load_disabled: false,
+            startup_history_pending: false,
+            startup_history_requested: false,
+            row_line_starts: Vec::new(),
+            pending_scroll_anchor: None,
             reply_open: false,
             reply_generating: false,
             reply_options: Vec::new(),
@@ -117,6 +206,7 @@ impl LiveScreen {
             last_total_lines: 0,
             pending_evicted_rows: 0,
             notes_view: NotesView::default(),
+            previous_note: None,
             notes_export: ExportState::Local,
             last_pipeline_review: ReviewState::Idle,
             review_status: ReviewStatus::default(),
@@ -241,7 +331,22 @@ impl TuiState {
         if !self.live.notes_pane {
             return false;
         }
-        self.settings_status.notes_enabled || self.has_notes_content()
+        self.settings_status.notes_enabled
+            || self.has_notes_content()
+            || self.is_showing_previous_note()
+    }
+
+    /// Returns the previous-run read-only [`NotesView`], if received at startup (`keep-plan` 3.3).
+    #[must_use]
+    pub fn previous_note(&self) -> Option<&NotesView> {
+        self.live.previous_note.as_ref()
+    }
+
+    /// Returns `true` when the Notes pane is currently displaying the read-only previous note
+    /// because the current note has neither key points nor a summary (`keep-plan` 3.3).
+    #[must_use]
+    pub fn is_showing_previous_note(&self) -> bool {
+        self.live.previous_note.is_some() && !self.has_notes_content()
     }
 
     /// Returns `true` when the Live notes pane is currently visible on screen (L-7).
@@ -427,7 +532,7 @@ impl TuiState {
         LiveLayoutFlags {
             show_notes: self.should_show_notes_pane(),
             show_say: self.live.say_pane_enabled,
-            lang_panel_open: self.is_lang_panel_open(),
+            lang_panel_open: self.is_lang_panel_open() || self.is_save_panel_open(),
             reply_open: self.is_reply_open(),
         }
     }
@@ -462,6 +567,180 @@ impl TuiState {
     #[must_use]
     pub fn lang_panel(&self) -> Option<&LangPanelState> {
         self.live.lang_panel.as_ref()
+    }
+
+    /// Returns `true` when the `Ctrl+S` Live save panel is currently open (`keep-plan` 3.4).
+    #[must_use]
+    pub fn is_save_panel_open(&self) -> bool {
+        self.live.save_panel.is_some()
+    }
+
+    /// Returns the open `Ctrl+S` Live save panel state, if open (`keep-plan` 3.4).
+    #[must_use]
+    pub fn save_panel(&self) -> Option<&SavePanelState> {
+        self.live.save_panel.as_ref()
+    }
+
+    /// Returns `true` while a `SaveLive` request is awaiting `UiUpdate::SaveResult` (`keep-plan` 3.4).
+    #[must_use]
+    pub fn is_save_in_flight(&self) -> bool {
+        self.live.save_in_flight
+    }
+
+    /// Returns `true` while an older history page request is in flight (`keep-plan` 3.3).
+    #[must_use]
+    pub fn is_loading_older_history(&self) -> bool {
+        self.live.history_loading_older
+    }
+
+    /// Returns `true` once the oldest persisted history entry has been loaded (`keep-plan` 3.3).
+    #[must_use]
+    pub fn has_reached_history_start(&self) -> bool {
+        self.live.history_reached_start
+    }
+
+    /// Opens the `Ctrl+S` Live save panel unless a save request is already in flight (`keep-plan` 3.4).
+    pub(crate) fn open_save_panel(&mut self) -> bool {
+        if self.live.save_in_flight {
+            return false;
+        }
+        self.live.reply_open = false;
+        self.live.copied_index = None;
+        self.live.copied_until = None;
+        self.live.lang_panel = None;
+        self.live.save_alert = None;
+        self.live.save_panel = Some(SavePanelState::new());
+        true
+    }
+
+    /// Confirms the highlighted save option, closing the save panel and emitting `UiCommand::SaveLive`.
+    pub(crate) fn confirm_save_panel(&mut self) -> (bool, TuiAction) {
+        if self.live.save_in_flight {
+            self.live.save_panel = None;
+            return (true, TuiAction::None);
+        }
+        let Some(panel) = self.live.save_panel.take() else {
+            return (false, TuiAction::None);
+        };
+        let Some(range) = panel.selected_range() else {
+            return (true, TuiAction::None);
+        };
+        self.live.save_in_flight = true;
+        self.live.save_alert = None;
+        (true, TuiAction::Command(UiCommand::SaveLive { range }))
+    }
+
+    /// Handles mouse clicks, double-clicks, and wheel events on `Ctrl+S` save panel options.
+    pub(crate) fn mouse_live_save(&mut self, input: MouseInput) -> (bool, TuiAction) {
+        match input {
+            MouseInput::Click {
+                target: HitTarget::PickerRow(idx),
+                ..
+            } => {
+                if let Some(ref mut panel) = self.live.save_panel {
+                    (panel.select(idx), TuiAction::None)
+                } else {
+                    (false, TuiAction::None)
+                }
+            }
+            MouseInput::DoubleClick {
+                target: HitTarget::PickerRow(idx),
+                ..
+            } => {
+                if let Some(ref mut panel) = self.live.save_panel {
+                    let _ = panel.select(idx);
+                    self.confirm_save_panel()
+                } else {
+                    (false, TuiAction::None)
+                }
+            }
+            MouseInput::Wheel {
+                target: HitTarget::PickerRow(_),
+                down,
+            } => {
+                if let Some(ref mut panel) = self.live.save_panel {
+                    (panel.move_selection(down), TuiAction::None)
+                } else {
+                    (false, TuiAction::None)
+                }
+            }
+            _ => (false, TuiAction::None),
+        }
+    }
+
+    /// Returns the muted top banner for the Live history pane, if any (`keep-plan` 3.3).
+    #[must_use]
+    pub(crate) fn history_top_banner(&self) -> Option<&'static str> {
+        if self.live.rows.is_empty() {
+            return None;
+        }
+        if self.live.history_loading_older && self.live.show_loading_banner {
+            Some(HISTORY_LOADING_TEXT)
+        } else if self.live.history_reached_start {
+            Some(HISTORY_START_TEXT)
+        } else {
+            None
+        }
+    }
+
+    /// Takes the one-shot startup [`UiCommand::LoadOlderHistory`] command queued after
+    /// `HistoryLoaded` (`keep-plan` 9 K-1), with `before = min(now, first_live_row.at)`.
+    pub fn take_startup_history_request(&mut self, now: Timestamp) -> Option<UiCommand> {
+        if !self.live.startup_history_pending
+            || self.live.startup_history_requested
+            || self.live.history_load_disabled
+            || self.live.history_loading_older
+        {
+            return None;
+        }
+        self.live.startup_history_pending = false;
+        self.live.startup_history_requested = true;
+        let before = self
+            .live
+            .row_meta
+            .first()
+            .map_or(now, |first| first.at.min(now));
+        self.live.history_loading_older = true;
+        self.live.show_loading_banner = false;
+        Some(UiCommand::LoadOlderHistory {
+            before,
+            limit: OLDER_HISTORY_PAGE_LIMIT,
+        })
+    }
+
+    /// Returns a muted date divider (`"── Nov 28 ──"`) or same-day boundary divider
+    /// (`"── Earlier ──"`) to draw before row `idx`, or `None` (`keep-plan` 3.3, 9 K-2).
+    ///
+    /// Dividers appear only when older history has been loaded (`is_older == true`). Across date
+    /// changes a date divider is shown; at a same-day boundary between older history and the
+    /// current run, `"── Earlier ──"` is shown instead. Current-run entries alone never get dividers.
+    #[must_use]
+    pub(crate) fn date_divider_before_row(&self, idx: usize) -> Option<String> {
+        let meta = self.live.row_meta.get(idx)?;
+        let has_older = self.live.row_meta.first().is_some_and(|m| m.is_older);
+        if !has_older {
+            return None;
+        }
+        let cur_date = local_ymd(meta.at, self.local_offset)?;
+        if idx == 0 {
+            let newest_date = local_ymd(self.live.row_meta.last()?.at, self.local_offset)?;
+            if meta.is_older && cur_date != newest_date {
+                return Some(format_date_divider_ymd(cur_date));
+            }
+            return None;
+        }
+        let prev = self.live.row_meta.get(idx - 1)?;
+        if !prev.is_older && !meta.is_older {
+            return None;
+        }
+        let prev_date = local_ymd(prev.at, self.local_offset)?;
+        if cur_date != prev_date {
+            Some(format_date_divider_ymd(cur_date))
+        } else if prev.is_older && !meta.is_older {
+            Some(HISTORY_EARLIER_DIVIDER.to_string())
+        } else {
+            None
+        }
     }
 
     /// Returns the formatted history rows in chronological order (oldest first).
@@ -545,70 +824,9 @@ impl TuiState {
     /// Applies one [`UiUpdate`] to the live screen state.
     pub fn apply_update(&mut self, update: UiUpdate) {
         match update {
-            UiUpdate::HistoryLoaded(entries) => {
-                for entry in &entries {
-                    self.live.max_seen_id = Some(match self.live.max_seen_id {
-                        Some(prev) => prev.max(entry.id),
-                        None => entry.id,
-                    });
-                }
-                let start = self.live.history_index.load(&entries);
-                let mut rows = Vec::with_capacity(entries.len().saturating_sub(start));
-                let mut row_meta = Vec::with_capacity(entries.len().saturating_sub(start));
-                let mut seen: HashMap<SentenceId, usize> = HashMap::new();
-                for entry in &entries[start..] {
-                    let row = format_entry(entry, self.local_offset);
-                    if let Some(&pos) = seen.get(&entry.id) {
-                        rows[pos] = row;
-                        row_meta[pos] = (entry.id, entry.state);
-                    } else {
-                        seen.insert(entry.id, rows.len());
-                        rows.push(row);
-                        row_meta.push((entry.id, entry.state));
-                    }
-                }
-                self.live.rows = rows;
-                self.live.row_meta = row_meta;
-                if self.live.live_floor > SentenceId(0) {
-                    self.retain_rows_from_floor();
-                }
-                self.live.follow = true;
-                self.live.pending_evicted_rows = 0;
-            }
-            UiUpdate::EntryUpsert(entry) => {
-                self.live.max_seen_id = Some(match self.live.max_seen_id {
-                    Some(prev) => prev.max(entry.id),
-                    None => entry.id,
-                });
-                if entry.id < self.live.live_floor {
-                    return;
-                }
-                let row = format_entry(&entry, self.local_offset);
-                match self.live.history_index.upsert(entry.id) {
-                    UpsertAction::Replaced { index } => {
-                        if index < self.live.rows.len() {
-                            self.live.rows[index] = row;
-                            self.live.row_meta[index] = (entry.id, entry.state);
-                        }
-                    }
-                    UpsertAction::Appended { evicted } => {
-                        if evicted > 0 {
-                            let drop_n = evicted.min(self.live.rows.len());
-                            self.live.rows.drain(0..drop_n);
-                            self.live.row_meta.drain(0..drop_n);
-                            if !self.live.follow {
-                                self.live.pending_evicted_rows =
-                                    self.live.pending_evicted_rows.saturating_add(drop_n);
-                            }
-                        }
-                        self.live.rows.push(row);
-                        self.live.row_meta.push((entry.id, entry.state));
-                    }
-                }
-            }
-            UiUpdate::Reply(reply_state) => {
-                self.apply_reply(&reply_state);
-            }
+            UiUpdate::HistoryLoaded(entries) => self.apply_history_loaded(entries),
+            UiUpdate::EntryUpsert(entry) => self.apply_entry_upsert(entry),
+            UiUpdate::Reply(reply_state) => self.apply_reply(&reply_state),
             UiUpdate::Stats(stats) => {
                 self.last_stats = stats;
             }
@@ -620,23 +838,7 @@ impl TuiState {
             UiUpdate::Notice(text) => {
                 self.notice_text = text;
             }
-            UiUpdate::Notes(mut view) => {
-                if view.id != self.live.notes_view.id {
-                    self.live.notes_follow = true;
-                    self.live.notes_scroll_top = 0;
-                    if view.id.is_none() {
-                        self.live.notes_export = ExportState::Local;
-                    }
-                    self.live.last_pipeline_review = view.review.clone();
-                } else if view.review != self.live.last_pipeline_review {
-                    self.live.last_pipeline_review = view.review.clone();
-                } else {
-                    // Preserve any asynchronous NotesReview state pushed by NotesService
-                    // when pipeline refreshes lines/keynotes without changing review state.
-                    view.review = self.live.notes_view.review.clone();
-                }
-                self.live.notes_view = view;
-            }
+            UiUpdate::Notes(view) => self.apply_notes_update(view),
             UiUpdate::NotesExport(export) => {
                 self.live.notes_export = export;
             }
@@ -651,8 +853,201 @@ impl TuiState {
             UiUpdate::Compose { id, state } => {
                 let _ = self.live.say.apply_compose(id, state);
             }
-            UiUpdate::HistoryOlder { .. } | UiUpdate::PreviousNote(_) | UiUpdate::SaveResult(_) => {
+            UiUpdate::HistoryOlder {
+                entries,
+                reached_start,
+            } => self.apply_history_older(entries, reached_start),
+            UiUpdate::PreviousNote(view) => {
+                if !view.keynotes.is_empty() || !matches!(view.summary, SummaryState::Idle) {
+                    self.live.previous_note = Some(view);
+                }
             }
+            UiUpdate::SaveResult(outcome) => {
+                self.live.save_in_flight = false;
+                let (text, is_error) = format_save_outcome(&outcome);
+                self.live.save_alert = Some(AlertLine {
+                    text,
+                    is_error,
+                    is_raw: false,
+                });
+            }
+        }
+    }
+
+    fn apply_history_loaded(&mut self, entries: Vec<LogEntry>) {
+        for entry in &entries {
+            self.live.max_seen_id = Some(match self.live.max_seen_id {
+                Some(prev) => prev.max(entry.id),
+                None => entry.id,
+            });
+        }
+        let start = self.live.history_index.load(&entries);
+        let mut rows = Vec::with_capacity(entries.len().saturating_sub(start));
+        let mut row_meta = Vec::with_capacity(entries.len().saturating_sub(start));
+        let mut seen: HashMap<SentenceId, usize> = HashMap::new();
+        for entry in &entries[start..] {
+            let row = format_entry(entry, self.local_offset);
+            let meta = RowMeta {
+                id: entry.id,
+                at: entry.at,
+                state: entry.state,
+                is_older: false,
+            };
+            if let Some(&pos) = seen.get(&entry.id) {
+                rows[pos] = row;
+                row_meta[pos] = meta;
+            } else {
+                seen.insert(entry.id, rows.len());
+                rows.push(row);
+                row_meta.push(meta);
+            }
+        }
+        self.live.rows = rows;
+        self.live.row_meta = row_meta;
+        if self.live.live_floor > SentenceId(0) {
+            self.retain_rows_from_floor();
+        }
+        self.live.follow = true;
+        self.live.pending_evicted_rows = 0;
+        self.live.history_loading_older = false;
+        self.live.show_loading_banner = false;
+        self.live.history_reached_start = false;
+        self.live.pending_scroll_anchor = None;
+        self.live.row_line_starts.clear();
+        if !self.live.startup_history_requested && !self.live.history_load_disabled {
+            self.live.startup_history_pending = true;
+        }
+    }
+
+    fn apply_entry_upsert(&mut self, entry: LogEntry) {
+        self.live.max_seen_id = Some(match self.live.max_seen_id {
+            Some(prev) => prev.max(entry.id),
+            None => entry.id,
+        });
+        if entry.id < self.live.live_floor {
+            return;
+        }
+        let row = format_entry(&entry, self.local_offset);
+        let meta = RowMeta {
+            id: entry.id,
+            at: entry.at,
+            state: entry.state,
+            is_older: false,
+        };
+        match self.live.history_index.upsert(entry.id) {
+            UpsertAction::Replaced { index } => {
+                if index < self.live.rows.len() {
+                    self.live.rows[index] = row;
+                    self.live.row_meta[index] = meta;
+                }
+            }
+            UpsertAction::Appended { evicted } => {
+                if evicted > 0 {
+                    let drop_n = evicted.min(self.live.rows.len());
+                    self.live.rows.drain(0..drop_n);
+                    self.live.row_meta.drain(0..drop_n);
+                    self.live.history_reached_start = false;
+                    if let Some((anchor_row, anchor_offset)) = self.live.pending_scroll_anchor {
+                        self.live.pending_scroll_anchor =
+                            Some((anchor_row.saturating_sub(drop_n), anchor_offset));
+                    } else if !self.live.follow {
+                        self.live.pending_evicted_rows =
+                            self.live.pending_evicted_rows.saturating_add(drop_n);
+                    }
+                }
+                self.live.rows.push(row);
+                self.live.row_meta.push(meta);
+            }
+        }
+    }
+
+    fn apply_history_older(&mut self, entries: Vec<LogEntry>, reached_start: bool) {
+        self.live.history_loading_older = false;
+        self.live.show_loading_banner = false;
+        if self.live.history_load_disabled {
+            return;
+        }
+        let was_empty = self.live.rows.is_empty();
+        let anchor = self.capture_scroll_anchor();
+        let kept = self.live.history_index.prepend_older(entries.len());
+        let capped = kept < entries.len();
+        self.live.history_reached_start = reached_start && !capped;
+
+        if kept == 0 {
+            return;
+        }
+
+        let slice = &entries[entries.len().saturating_sub(kept)..];
+        let mut new_rows = Vec::with_capacity(kept);
+        let mut new_meta = Vec::with_capacity(kept);
+        for entry in slice {
+            new_rows.push(format_entry(entry, self.local_offset));
+            new_meta.push(RowMeta {
+                id: entry.id,
+                at: entry.at,
+                state: entry.state,
+                is_older: true,
+            });
+        }
+        self.live.rows.splice(0..0, new_rows);
+        self.live.row_meta.splice(0..0, new_meta);
+        self.live.row_line_starts.clear();
+        if !was_empty {
+            self.live.pending_scroll_anchor = Some((anchor.0.saturating_add(kept), anchor.1));
+        }
+    }
+
+    fn capture_scroll_anchor(&self) -> (usize, usize) {
+        if let Some(pending) = self.live.pending_scroll_anchor {
+            return pending;
+        }
+        if self.live.row_line_starts.len() != self.live.rows.len()
+            || self.live.row_line_starts.is_empty()
+        {
+            return (0, 0);
+        }
+        let max_scroll = self
+            .live
+            .last_total_lines
+            .saturating_sub(self.live.last_viewport_height);
+        let cur_top = if self.live.follow {
+            max_scroll
+        } else {
+            self.live.scroll_top.min(max_scroll)
+        };
+        let idx = self
+            .live
+            .row_line_starts
+            .partition_point(|&start| start <= cur_top);
+        if idx == 0 {
+            (0, 0)
+        } else {
+            let row = idx - 1;
+            let offset = cur_top.saturating_sub(self.live.row_line_starts[row]);
+            (row, offset)
+        }
+    }
+
+    fn apply_notes_update(&mut self, mut view: NotesView) {
+        let was_showing_prev = self.is_showing_previous_note();
+        if view.id != self.live.notes_view.id {
+            self.live.notes_follow = true;
+            self.live.notes_scroll_top = 0;
+            if view.id.is_none() {
+                self.live.notes_export = ExportState::Local;
+            }
+            self.live.last_pipeline_review = view.review.clone();
+        } else if view.review != self.live.last_pipeline_review {
+            self.live.last_pipeline_review = view.review.clone();
+        } else {
+            // Preserve any asynchronous NotesReview state pushed by NotesService
+            // when pipeline refreshes lines/keynotes without changing review state.
+            view.review = self.live.notes_view.review.clone();
+        }
+        self.live.notes_view = view;
+        if was_showing_prev && !self.is_showing_previous_note() {
+            self.live.notes_follow = true;
+            self.live.notes_scroll_top = 0;
         }
     }
 
@@ -718,7 +1113,16 @@ impl TuiState {
         self.live.last_viewport_height = viewport_height;
         let max_scroll = total_lines.saturating_sub(viewport_height);
 
-        if self.live.pending_evicted_rows > 0 {
+        if let Some((anchor_row, anchor_offset)) = self.live.pending_scroll_anchor.take() {
+            if let Some(&row_start) = self.live.row_line_starts.get(anchor_row) {
+                let target = row_start.saturating_add(anchor_offset);
+                self.live.scroll_top = target.min(max_scroll);
+                if self.live.scroll_top < max_scroll {
+                    self.live.follow = false;
+                }
+            }
+            self.live.pending_evicted_rows = 0;
+        } else if self.live.pending_evicted_rows > 0 {
             let approx_evicted_lines = self.live.pending_evicted_rows.saturating_mul(3);
             self.live.scroll_top = self.live.scroll_top.saturating_sub(approx_evicted_lines);
             self.live.pending_evicted_rows = 0;
@@ -759,7 +1163,9 @@ impl TuiState {
     pub fn clear_live(&mut self) -> SentenceId {
         let mut trailing_open_start: Option<usize> = None;
         for idx in (0..self.live.row_meta.len()).rev() {
-            if self.live.row_meta[idx].1 == EntryState::Open {
+            if !self.live.row_meta[idx].is_older
+                && self.live.row_meta[idx].state == EntryState::Open
+            {
                 trailing_open_start = Some(idx);
             } else {
                 break;
@@ -767,7 +1173,7 @@ impl TuiState {
         }
 
         let keep_from = match trailing_open_start {
-            Some(idx) => self.live.row_meta[idx].0,
+            Some(idx) => self.live.row_meta[idx].id,
             None => match self.live.max_seen_id {
                 Some(max_id) => max_id.next(),
                 None => SentenceId(0),
@@ -782,6 +1188,13 @@ impl TuiState {
         self.live.follow = true;
         self.live.scroll_top = 0;
         self.live.pending_evicted_rows = 0;
+        self.live.history_load_disabled = true;
+        self.live.startup_history_pending = false;
+        self.live.history_loading_older = false;
+        self.live.show_loading_banner = false;
+        self.live.history_reached_start = false;
+        self.live.pending_scroll_anchor = None;
+        self.live.row_line_starts.clear();
 
         self.live.reply_open = false;
         self.live.reply_generating = false;
@@ -793,6 +1206,8 @@ impl TuiState {
         self.live.copied_index = None;
         self.live.copied_until = None;
         self.live.lang_panel = None;
+        self.live.save_panel = None;
+        self.live.save_alert = None;
 
         self.live.live_floor
     }
@@ -802,7 +1217,7 @@ impl TuiState {
         let mut next_rows = Vec::with_capacity(self.live.rows.len());
         let mut next_meta = Vec::with_capacity(self.live.row_meta.len());
         for (row, meta) in self.live.rows.drain(..).zip(self.live.row_meta.drain(..)) {
-            if meta.0 >= self.live.live_floor {
+            if !meta.is_older && meta.id >= self.live.live_floor {
                 next_rows.push(row);
                 next_meta.push(meta);
             }
@@ -907,6 +1322,44 @@ impl TuiState {
             self.live.follow = false;
         }
         next_top != prev_top || self.live.follow != was_follow
+    }
+
+    /// Scrolls the Live translation pane upward by `delta` lines; when already at the top,
+    /// triggers [`UiCommand::LoadOlderHistory`] if older history may exist (`keep-plan` 3.3).
+    pub(crate) fn scroll_up_live(&mut self, delta: usize) -> (bool, TuiAction) {
+        let max_scroll = self
+            .live
+            .last_total_lines
+            .saturating_sub(self.live.last_viewport_height);
+        let prev_top = if self.live.follow {
+            max_scroll
+        } else {
+            self.live.scroll_top.min(max_scroll)
+        };
+        if prev_top == 0 && delta > 0 {
+            if let Some(cmd) = self.maybe_request_older_history() {
+                return (true, TuiAction::Command(cmd));
+            }
+            return (false, TuiAction::None);
+        }
+        (self.scroll_up(delta), TuiAction::None)
+    }
+
+    fn maybe_request_older_history(&mut self) -> Option<UiCommand> {
+        if self.live.history_load_disabled
+            || self.live.history_loading_older
+            || self.live.history_reached_start
+            || self.live.rows.len() >= MAX_HISTORY_ENTRIES
+        {
+            return None;
+        }
+        let before = self.live.row_meta.first()?.at;
+        self.live.history_loading_older = true;
+        self.live.show_loading_banner = true;
+        Some(UiCommand::LoadOlderHistory {
+            before,
+            limit: OLDER_HISTORY_PAGE_LIMIT,
+        })
     }
 
     pub(crate) fn scroll_down(&mut self, delta: usize) -> bool {

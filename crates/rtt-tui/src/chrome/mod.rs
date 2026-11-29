@@ -110,7 +110,7 @@ fn render_framed<R: CurrentSentenceRenderer>(
     // 3. Bottom border with right-aligned key hints (U-1, R4-4, U-L3, onboard U-4, M-5).
     let mode = state.display_mode();
     let active_ctx = state.active_key_context();
-    let lang_panel_open = state.is_lang_panel_open();
+    let lang_panel_open = state.is_lang_panel_open() || state.is_save_panel_open();
     let settings_subview_open = state.settings_tab().captures_all_keys();
     let (throbber_state, hit_map, keymap) = state.render_parts_mut();
     let hint_state = BorderHintState {

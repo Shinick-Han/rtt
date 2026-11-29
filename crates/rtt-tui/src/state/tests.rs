@@ -1422,7 +1422,7 @@ mod keymap_invariants {
     use rtt_runtime::app::{ConsentProgress, LiveCaptionsAvailability};
     use rtt_session_core::SettingsUpdate;
 
-    const ALL_CONTEXTS: [KeyContext; 23] = [
+    const ALL_CONTEXTS: [KeyContext; 24] = [
         KeyContext::Global,
         KeyContext::LiveIdle,
         KeyContext::LiveRecordOnly,
@@ -1430,6 +1430,7 @@ mod keymap_invariants {
         KeyContext::LiveReplyGenerating,
         KeyContext::LiveSay,
         KeyContext::LangPanel,
+        KeyContext::LiveSave,
         KeyContext::Sessions,
         KeyContext::SessionsRename,
         KeyContext::Explorer,
@@ -1448,12 +1449,13 @@ mod keymap_invariants {
         KeyContext::OnboardingModel,
     ];
 
-    const LIVE_FRAMELESS_CONTEXTS: [KeyContext; 5] = [
+    const LIVE_FRAMELESS_CONTEXTS: [KeyContext; 6] = [
         KeyContext::LiveIdle,
         KeyContext::LiveRecordOnly,
         KeyContext::LiveReplyOpen,
         KeyContext::LiveReplyGenerating,
         KeyContext::LangPanel,
+        KeyContext::LiveSave,
     ];
 
     /// Compile-time exhaustiveness guard ensuring every [`KeyContext`] variant is listed in
@@ -1467,6 +1469,7 @@ mod keymap_invariants {
             | KeyContext::LiveReplyGenerating
             | KeyContext::LiveSay
             | KeyContext::LangPanel
+            | KeyContext::LiveSave
             | KeyContext::Sessions
             | KeyContext::SessionsRename
             | KeyContext::Explorer
@@ -1597,6 +1600,9 @@ mod keymap_invariants {
                     selected_target: Lang::Ko,
                     original_target: Lang::Ko,
                 });
+            }
+            KeyContext::LiveSave => {
+                st.live.save_panel = Some(crate::screens::live::save::SavePanelState::new());
             }
             KeyContext::Sessions => {
                 st.set_active_tab(ActiveTab::Sessions);
