@@ -132,30 +132,6 @@ impl WasapiActivityMeter {
             runtime: Mutex::new(None),
         }
     }
-
-    /// Attaches an optional observer called for every completed 20ms frame (`probes/mic-drill`).
-    #[must_use]
-    pub fn with_frame_observer(self, observer: FrameObserver) -> Self {
-        let mut guard = self
-            .shared
-            .observer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some(observer);
-        drop(guard);
-        self
-    }
-
-    /// Returns `(sample_rate, device_channels)` of `source` if opened during the latest start.
-    #[must_use]
-    pub fn device_format(&self, source: CaptureSource) -> Option<(u32, u16)> {
-        *self
-            .shared
-            .slot(source)
-            .format
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
 }
 
 impl Drop for WasapiActivityMeter {

@@ -56,7 +56,6 @@ pub struct StreamingFlacWriter<W: Write + Seek> {
     byte_sink: ByteSink,
     pending: Vec<i32>,
     channels: usize,
-    sample_rate: u32,
     frames_written: u64,
     encoded_blocks: u64,
     flushed_blocks: u64,
@@ -159,7 +158,6 @@ impl<W: Write + Seek> StreamingFlacWriter<W> {
             byte_sink,
             pending: Vec::with_capacity(FLAC_BLOCK_SIZE * ch),
             channels: ch,
-            sample_rate,
             frames_written: 0,
             encoded_blocks: 0,
             flushed_blocks: 0,
@@ -312,19 +310,6 @@ impl<W: Write + Seek> StreamingFlacWriter<W> {
         self.writer.flush().map_err(|e| InternalError::io(&e))?;
 
         Ok(self.frames_written)
-    }
-
-    /// Returns total PCM frames written (including buffered pending samples).
-    #[must_use]
-    pub fn frames_written(&self) -> u64 {
-        self.frames_written
-            .saturating_add((self.pending.len() / self.channels) as u64)
-    }
-
-    /// Returns sample rate in Hz.
-    #[must_use]
-    pub const fn sample_rate(&self) -> u32 {
-        self.sample_rate
     }
 }
 

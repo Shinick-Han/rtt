@@ -29,10 +29,9 @@ pub use first_run::{
     HAS_USER_CONSENTED_VALUE, LIVE_CAPTIONS_MISSING_NOTICE, MIN_LIVE_CAPTIONS_BUILD,
 };
 pub use locale_reg::{
-    current_caption_locale, current_caption_locale_with, installed_caption_locales,
-    installed_caption_locales_with, parse_speech_package_locale, CaptionRegistry,
-    Win32CaptionRegistry, CAPTION_LANGUAGE_VALUE, LIVE_CAPTIONS_UI_SUBKEY, SPEECH_PACKAGES_SUBKEY,
-    SPEECH_PACKAGE_PREFIX,
+    current_caption_locale_with, installed_caption_locales, installed_caption_locales_with,
+    parse_speech_package_locale, CaptionRegistry, Win32CaptionRegistry, CAPTION_LANGUAGE_VALUE,
+    LIVE_CAPTIONS_UI_SUBKEY, SPEECH_PACKAGES_SUBKEY, SPEECH_PACKAGE_PREFIX,
 };
 pub use preprocess::{
     is_cj_char, is_idle_guidance_text, is_same_sentence, levenshtein_distance, preprocess_caption,

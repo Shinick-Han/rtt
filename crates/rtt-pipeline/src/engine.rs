@@ -755,13 +755,6 @@ impl PipelineEngine {
         self
     }
 
-    /// Overrides the destination directory used when exporting live Markdown (`SaveLive`).
-    #[must_use]
-    pub fn with_saved_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.saved_dir = Some(dir.into());
-        self
-    }
-
     /// Attaches a dynamic [`LlmAvailability`] probe queried before every translation/reply
     /// request (`onboard-plan` 3.4, 4.7 E-1).
     #[must_use]

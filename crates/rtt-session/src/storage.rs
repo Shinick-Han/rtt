@@ -49,18 +49,6 @@ impl SessionManifest {
             .any(|p| matches!(p.origin, PartOrigin::External { .. }))
     }
 
-    /// Computes cumulative milliseconds from the start of the session for `pos`.
-    #[must_use]
-    pub fn cumulative_ms(&self, pos: AudioPos) -> u64 {
-        let prior_ms: u64 = self
-            .parts
-            .iter()
-            .filter(|p| p.index < pos.part)
-            .map(|p| p.duration_ms)
-            .fold(0u64, u64::saturating_add);
-        prior_ms.saturating_add(pos.offset_ms)
-    }
-
     /// Computes cumulative milliseconds using `effective_part_durations` (aligned with `self.parts`)
     /// so zero-duration parts never cause later parts to move backwards (R1-7).
     #[must_use]
@@ -248,18 +236,6 @@ impl SessionStore {
         }
     }
 
-    /// Returns the root sessions directory path.
-    #[must_use]
-    pub fn sessions_dir(&self) -> &Path {
-        &self.sessions_dir
-    }
-
-    /// Returns the local UTC offset used when formatting new session folder names.
-    #[must_use]
-    pub fn utc_offset(&self) -> UtcOffset {
-        self.utc_offset
-    }
-
     /// Returns the directory path for a given session ID.
     ///
     /// Callers performing filesystem writes should prefer validated store methods.
@@ -303,15 +279,6 @@ impl SessionStore {
             return None;
         }
         Some(dir.join(&mic.file))
-    }
-
-    /// Resolves the on-disk audio file path for `part` inside session `id`.
-    #[must_use]
-    pub fn part_path(&self, id: &SessionId, part: &PartRecord) -> PathBuf {
-        match &part.origin {
-            PartOrigin::Recorded => self.session_dir(id).join(&part.file),
-            PartOrigin::External { path } => path.clone(),
-        }
     }
 
     /// Computes the next safe 1-based part number as

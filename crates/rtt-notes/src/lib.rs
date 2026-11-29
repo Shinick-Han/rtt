@@ -207,23 +207,6 @@ impl NotesService {
         cvar.notify_all();
     }
 
-    /// Returns the configured periodic review polling interval in seconds.
-    #[must_use]
-    pub fn review_poll_s(&self) -> u64 {
-        self.review_poll_s.load(Ordering::Relaxed)
-    }
-
-    /// Constructs a [`ReviewQueue`] bound to this service's data directory, settings, and CLI runner.
-    #[must_use]
-    pub fn review_queue(&self) -> ReviewQueue {
-        ReviewQueue::with_runner(
-            Arc::clone(&self.runner),
-            ReviewStore::new(self.data_dir.clone()),
-            self.settings.clone(),
-            self.path_override.clone(),
-        )
-    }
-
     /// Waits up to `timeout` for startup retries and all currently queued events to finish
     /// processing. Returns `true` if the worker became idle before `timeout`.
     #[must_use]

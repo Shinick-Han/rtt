@@ -344,12 +344,6 @@ impl AssembledRuntime {
         ))
     }
 
-    /// Returns a handle to the running [`NotesService`] started for this runtime.
-    #[must_use]
-    pub fn notes_service(&self) -> Arc<NotesService> {
-        Arc::clone(&self.notes_service)
-    }
-
     /// Returns the [`DestinationLister`] backed by this runtime's [`NotesService`].
     #[must_use]
     pub fn destination_lister(&self) -> Arc<dyn DestinationLister> {
@@ -366,19 +360,6 @@ impl AssembledRuntime {
     #[must_use]
     pub fn review_trigger(&self) -> Arc<dyn ReviewTrigger> {
         Arc::clone(&self.notes_service) as Arc<dyn ReviewTrigger>
-    }
-
-    /// Returns a clone of the shared cooperative [`StopToken`].
-    #[must_use]
-    pub fn stop_token(&self) -> StopToken {
-        self.stop.clone()
-    }
-
-    /// Triggers shutdown without blocking.
-    pub fn request_stop(&self) {
-        self.stop.stop();
-        self.gate.wake();
-        self.pipeline.stop();
     }
 
     /// Shuts down and joins threads in order: captions first, then pipeline (flushing storage),

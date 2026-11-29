@@ -75,12 +75,6 @@ impl CostMeter {
         }
     }
 
-    /// Returns a reference to the underlying [`SharedPriceTable`].
-    #[must_use]
-    pub fn shared_prices(&self) -> &SharedPriceTable {
-        &self.prices
-    }
-
     /// Checks whether the local date has crossed midnight relative to `now`.
     ///
     /// If the day changed, returns `Some((previous_day, previous_today_usd))` when there were

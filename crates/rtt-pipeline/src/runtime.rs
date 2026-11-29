@@ -799,22 +799,10 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
         }
     }
 
-    /// Returns a reference to the injected spawner (e.g., to step a [`ManualSpawner`]).
-    #[must_use]
-    pub fn spawner(&self) -> &Arc<S> {
-        &self.spawner
-    }
-
     /// Returns a read-only reference to the inner [`PipelineEngine`].
     #[must_use]
     pub fn engine(&self) -> &PipelineEngine {
         &self.engine
-    }
-
-    /// Returns `true` if `UiCommand::Quit` triggered [`PipelineAction::Shutdown`].
-    #[must_use]
-    pub fn shutdown_requested(&self) -> bool {
-        self.shutdown_requested
     }
 
     /// Shuts down the engine and flushes `usage.json`.

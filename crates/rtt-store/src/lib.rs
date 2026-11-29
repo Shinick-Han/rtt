@@ -10,7 +10,6 @@ pub mod history;
 pub mod saved;
 pub mod usage;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rtt_core::{Lang, LogEntry, SaveOutcome, SentenceId, Speaker, Timestamp};
@@ -208,18 +207,6 @@ impl DataStore {
         self.utc_offset
     }
 
-    /// Returns the session identifier stamped into written history lines.
-    #[must_use]
-    pub fn session_id(&self) -> &str {
-        &self.session_id
-    }
-
-    /// Loads `config.json` with resilient per-field fallback.
-    #[must_use]
-    pub fn load_config(&self) -> ConfigLoadResult {
-        load_config(&self.data_dir)
-    }
-
     /// Loads `usage.json` with resilient parsing.
     #[must_use]
     pub fn load_usage(&self) -> UsageLoadResult {
@@ -229,11 +216,6 @@ impl DataStore {
     /// Persists the accumulated cost for `day` (`YYYY-MM-DD`) into `usage.json` atomically.
     pub fn save_day_cost(&self, day: &str, usd: f64) -> Result<(), StoreError> {
         save_day_cost(&self.data_dir, day, usd)
-    }
-
-    /// Persists the entire usage map into `usage.json` atomically.
-    pub fn save_usage_map(&self, data: &BTreeMap<String, f64>) -> Result<(), StoreError> {
-        save_usage_map(&self.data_dir, data)
     }
 
     /// Appends one closed sentence record to `history/YYYY-MM-DD.jsonl` without speaker attribution.
@@ -354,13 +336,6 @@ impl DataStore {
             }
         };
         save_live_entries(saved_dir, &entries, self.utc_offset)
-    }
-
-    /// Loads history entries in `[from, to]` inclusive and writes them to [`Self::saved_dir`] as Markdown.
-    #[must_use]
-    pub fn save_live_range(&self, from: Timestamp, to: Timestamp) -> SaveOutcome {
-        let dir = self.saved_dir();
-        self.save_live_range_to(&dir, from, to)
     }
 
     /// Deletes daily history files older than `retention_days` relative to `now`.

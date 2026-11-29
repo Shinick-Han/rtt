@@ -108,11 +108,6 @@ impl AppRuntime {
         self.stop.clone()
     }
 
-    /// Signals all worker threads to stop without blocking.
-    pub fn request_stop(&self) {
-        self.stop.stop();
-    }
-
     /// Requests stop and joins workers in deterministic order: captions first, then pipeline.
     #[must_use]
     pub fn shutdown(mut self) -> ShutdownReport {

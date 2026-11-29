@@ -76,12 +76,6 @@ pub fn resolve_data_dir_from(
     store_default.unwrap_or_else(|| std::env::temp_dir().join("RTT"))
 }
 
-/// Alias for [`resolve_data_dir`] kept for callers expecting the default data path.
-#[must_use]
-pub fn default_data_dir() -> PathBuf {
-    resolve_data_dir()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
