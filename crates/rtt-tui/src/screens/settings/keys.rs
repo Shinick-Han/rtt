@@ -18,7 +18,7 @@ impl TuiState {
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
 
-        match &mut self.settings_tab.sub_view {
+        match &mut self.settings.sub_view {
             SettingsSubView::KeyInput(input) => {
                 let was_busy = input.is_busy();
                 let (changed, action) = input.handle_key(key);
@@ -29,8 +29,8 @@ impl TuiState {
                         (true, TuiAction::Settings(cmd))
                     }
                     KeyInputAction::Cancel => {
-                        self.settings_tab.sub_view = SettingsSubView::Overview;
-                        if !self.reply_generating {
+                        self.settings.sub_view = SettingsSubView::Overview;
+                        if !self.live.reply_generating {
                             self.next_spinner_tick = None;
                         }
                         let act = if was_busy {
@@ -44,8 +44,8 @@ impl TuiState {
             }
             SettingsSubView::LoadingModels { .. } => {
                 if key.code == KeyCode::Esc {
-                    self.settings_tab.sub_view = SettingsSubView::Overview;
-                    if !self.reply_generating {
+                    self.settings.sub_view = SettingsSubView::Overview;
+                    if !self.live.reply_generating {
                         self.next_spinner_tick = None;
                     }
                     return (true, TuiAction::Settings(SettingsCommand::Cancel));
@@ -54,8 +54,8 @@ impl TuiState {
             }
             SettingsSubView::LoadingDestinations => {
                 if key.code == KeyCode::Esc {
-                    self.settings_tab.sub_view = SettingsSubView::Overview;
-                    if !self.reply_generating {
+                    self.settings.sub_view = SettingsSubView::Overview;
+                    if !self.live.reply_generating {
                         self.next_spinner_tick = None;
                     }
                     return (true, TuiAction::Settings(SettingsCommand::Cancel));
@@ -67,11 +67,11 @@ impl TuiState {
                 match action {
                     DestinationPickerAction::None => (changed, TuiAction::None),
                     DestinationPickerAction::Cancel => {
-                        self.settings_tab.sub_view = SettingsSubView::Overview;
+                        self.settings.sub_view = SettingsSubView::Overview;
                         (true, TuiAction::None)
                     }
                     DestinationPickerAction::Select(export) => {
-                        self.settings_tab.sub_view = SettingsSubView::Overview;
+                        self.settings.sub_view = SettingsSubView::Overview;
                         (
                             true,
                             TuiAction::Settings(SettingsCommand::SetExport(export)),
@@ -84,15 +84,15 @@ impl TuiState {
                 match action {
                     ReviewMenuAction::None => (changed, TuiAction::None),
                     ReviewMenuAction::Cancel => {
-                        self.settings_tab.sub_view = SettingsSubView::Overview;
+                        self.settings.sub_view = SettingsSubView::Overview;
                         (true, TuiAction::None)
                     }
                     ReviewMenuAction::CheckNow => {
-                        self.settings_tab.sub_view = SettingsSubView::Overview;
+                        self.settings.sub_view = SettingsSubView::Overview;
                         (true, TuiAction::Settings(SettingsCommand::CheckReviews))
                     }
                     ReviewMenuAction::SelectDatabase => {
-                        self.settings_tab.sub_view = SettingsSubView::LoadingReviewDatabases {
+                        self.settings.sub_view = SettingsSubView::LoadingReviewDatabases {
                             enable_after_select: false,
                         };
                         self.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
@@ -102,15 +102,15 @@ impl TuiState {
                         )
                     }
                     ReviewMenuAction::TurnOff => {
-                        self.settings_tab.sub_view = SettingsSubView::Overview;
+                        self.settings.sub_view = SettingsSubView::Overview;
                         (true, TuiAction::Settings(SettingsCommand::SetReview(false)))
                     }
                 }
             }
             SettingsSubView::LoadingReviewDatabases { .. } => {
                 if key.code == KeyCode::Esc {
-                    self.settings_tab.sub_view = SettingsSubView::Overview;
-                    if !self.reply_generating {
+                    self.settings.sub_view = SettingsSubView::Overview;
+                    if !self.live.reply_generating {
                         self.next_spinner_tick = None;
                     }
                     return (true, TuiAction::Settings(SettingsCommand::Cancel));
@@ -122,7 +122,7 @@ impl TuiState {
                 match action {
                     ReviewDbPickerAction::None => (changed, TuiAction::None),
                     ReviewDbPickerAction::Cancel => {
-                        self.settings_tab.sub_view = SettingsSubView::Overview;
+                        self.settings.sub_view = SettingsSubView::Overview;
                         (true, TuiAction::None)
                     }
                     ReviewDbPickerAction::Select {
@@ -130,8 +130,8 @@ impl TuiState {
                         title,
                         enable_after_select,
                     } => {
-                        self.settings_tab.sub_view = SettingsSubView::Overview;
-                        self.settings_tab.pending_enable_review = enable_after_select;
+                        self.settings.sub_view = SettingsSubView::Overview;
+                        self.settings.pending_enable_review = enable_after_select;
                         (
                             true,
                             TuiAction::Settings(SettingsCommand::SetReviewDatabase { id, title }),
@@ -148,8 +148,8 @@ impl TuiState {
                         (true, TuiAction::Settings(cmd))
                     }
                     ModelPickerAction::Cancel => {
-                        self.settings_tab.sub_view = SettingsSubView::Overview;
-                        if !self.reply_generating {
+                        self.settings.sub_view = SettingsSubView::Overview;
+                        if !self.live.reply_generating {
                             self.next_spinner_tick = None;
                         }
                         (true, TuiAction::Settings(SettingsCommand::Cancel))
@@ -164,7 +164,7 @@ impl TuiState {
                 original_target,
             } => match key.code {
                 KeyCode::Esc => {
-                    self.settings_tab.sub_view = SettingsSubView::Overview;
+                    self.settings.sub_view = SettingsSubView::Overview;
                     (true, TuiAction::None)
                 }
                 KeyCode::Left if no_ctrl_alt => match *row {
@@ -237,7 +237,7 @@ impl TuiState {
                             }
                         }
                     };
-                    self.settings_tab.sub_view = SettingsSubView::Overview;
+                    self.settings.sub_view = SettingsSubView::Overview;
                     (true, action)
                 }
                 _ => (false, TuiAction::None),
@@ -248,33 +248,33 @@ impl TuiState {
                 }
                 match key.code {
                     KeyCode::Up => {
-                        let next = self.settings_tab.selected_row.step(-1);
-                        let cleared = self.settings_tab.pending_key_remove.take().is_some();
-                        let moved = next != self.settings_tab.selected_row;
-                        self.settings_tab.selected_row = next;
+                        let next = self.settings.selected_row.step(-1);
+                        let cleared = self.settings.pending_key_remove.take().is_some();
+                        let moved = next != self.settings.selected_row;
+                        self.settings.selected_row = next;
                         if moved {
-                            self.settings_tab.alert = None;
+                            self.settings.alert = None;
                         }
                         (moved || cleared, TuiAction::None)
                     }
                     KeyCode::Down => {
-                        let next = self.settings_tab.selected_row.step(1);
-                        let cleared = self.settings_tab.pending_key_remove.take().is_some();
-                        let moved = next != self.settings_tab.selected_row;
-                        self.settings_tab.selected_row = next;
+                        let next = self.settings.selected_row.step(1);
+                        let cleared = self.settings.pending_key_remove.take().is_some();
+                        let moved = next != self.settings.selected_row;
+                        self.settings.selected_row = next;
                         if moved {
-                            self.settings_tab.alert = None;
+                            self.settings.alert = None;
                         }
                         (moved || cleared, TuiAction::None)
                     }
                     KeyCode::Esc => {
-                        let c1 = self.settings_tab.pending_key_remove.take().is_some();
-                        let c2 = self.settings_tab.alert.take().is_some();
+                        let c1 = self.settings.pending_key_remove.take().is_some();
+                        let c2 = self.settings.alert.take().is_some();
                         (c1 || c2, TuiAction::None)
                     }
                     KeyCode::Delete => {
                         let has_key = self.settings_status.key.is_some();
-                        let (changed, cmd) = self.settings_tab.press_delete_key(has_key, now);
+                        let (changed, cmd) = self.settings.press_delete_key(has_key, now);
                         match cmd {
                             Some(c) => (changed, TuiAction::Settings(c)),
                             None => (changed, TuiAction::None),
@@ -282,12 +282,12 @@ impl TuiState {
                     }
                     KeyCode::Left | KeyCode::Right
                         if matches!(
-                            self.settings_tab.selected_row,
+                            self.settings.selected_row,
                             SettingsRow::CaptionLocale | SettingsRow::TargetLang
                         ) =>
                     {
                         let forward = key.code == KeyCode::Right;
-                        match self.settings_tab.selected_row {
+                        match self.settings.selected_row {
                             SettingsRow::CaptionLocale => {
                                 let installed = &self.language_status.installed;
                                 if installed.len() <= 1 {
@@ -328,11 +328,11 @@ impl TuiState {
                         }
                     }
                     KeyCode::Enter => {
-                        self.settings_tab.pending_key_remove = None;
-                        self.settings_tab.alert = None;
-                        match self.settings_tab.selected_row {
+                        self.settings.pending_key_remove = None;
+                        self.settings.alert = None;
+                        match self.settings.selected_row {
                             SettingsRow::Provider | SettingsRow::Key => {
-                                self.settings_tab.sub_view =
+                                self.settings.sub_view =
                                     SettingsSubView::KeyInput(KeyInputState::new());
                                 (true, TuiAction::None)
                             }
@@ -340,26 +340,25 @@ impl TuiState {
                             | SettingsRow::ReplyModel
                             | SettingsRow::NotesModel => {
                                 if self.settings_status.key.is_none() {
-                                    self.settings_tab.alert = Some(AlertLine {
+                                    self.settings.alert = Some(AlertLine {
                                         text: "Set an API key first.".to_string(),
                                         is_error: false,
                                         is_raw: false,
                                     });
                                     return (true, TuiAction::None);
                                 }
-                                let purpose = match self.settings_tab.selected_row {
+                                let purpose = match self.settings.selected_row {
                                     SettingsRow::TranslateModel => ModelPurpose::Translate,
                                     SettingsRow::ReplyModel => ModelPurpose::Reply,
                                     _ => ModelPurpose::Notes,
                                 };
-                                self.settings_tab.sub_view =
-                                    SettingsSubView::LoadingModels { purpose };
+                                self.settings.sub_view = SettingsSubView::LoadingModels { purpose };
                                 self.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
                                 (true, TuiAction::Settings(SettingsCommand::Refresh))
                             }
                             SettingsRow::CaptionLocale => {
                                 let cur = self.current_caption_locale();
-                                self.settings_tab.sub_view = SettingsSubView::LangEdit {
+                                self.settings.sub_view = SettingsSubView::LangEdit {
                                     row: LangPanelRow::Caption,
                                     selected_caption: cur,
                                     original_caption: cur,
@@ -370,7 +369,7 @@ impl TuiState {
                             }
                             SettingsRow::TargetLang => {
                                 let cur = self.current_caption_locale();
-                                self.settings_tab.sub_view = SettingsSubView::LangEdit {
+                                self.settings.sub_view = SettingsSubView::LangEdit {
                                     row: LangPanelRow::Target,
                                     selected_caption: cur,
                                     original_caption: cur,
@@ -387,7 +386,7 @@ impl TuiState {
                                 )
                             }
                             SettingsRow::NotesExport => {
-                                self.settings_tab.sub_view = SettingsSubView::LoadingDestinations;
+                                self.settings.sub_view = SettingsSubView::LoadingDestinations;
                                 self.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
                                 (true, TuiAction::Settings(SettingsCommand::ListDestinations))
                             }
@@ -396,7 +395,7 @@ impl TuiState {
                                     let menu = ReviewMenuState::for_export(
                                         &self.settings_status.notes_export,
                                     );
-                                    self.settings_tab.sub_view = SettingsSubView::ReviewMenu(menu);
+                                    self.settings.sub_view = SettingsSubView::ReviewMenu(menu);
                                     (true, TuiAction::None)
                                 } else {
                                     let needs_notion_db = matches!(
@@ -408,7 +407,7 @@ impl TuiState {
                                                 .is_none_or(str::is_empty)
                                     );
                                     if needs_notion_db {
-                                        self.settings_tab.sub_view =
+                                        self.settings.sub_view =
                                             SettingsSubView::LoadingReviewDatabases {
                                                 enable_after_select: true,
                                             };

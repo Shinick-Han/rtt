@@ -37,75 +37,75 @@ impl TuiState {
                 (false, TuiAction::Session(SessionCommand::SeekBy(delta)))
             }
             KeyCode::Up => {
-                if self.player_transcript.is_empty() {
+                if self.player.transcript.is_empty() {
                     return (false, TuiAction::None);
                 }
-                let prev_follow = self.player_follow;
-                let prev_sel = self.player_selected;
-                if self.player_follow {
+                let prev_follow = self.player.follow;
+                let prev_sel = self.player.selected;
+                if self.player.follow {
                     if let PlayerStatus::Open {
                         current_line: Some(cur),
                         ..
-                    } = &self.player_status
+                    } = &self.player.status
                     {
-                        self.player_selected = (*cur).min(self.player_transcript.len() - 1);
+                        self.player.selected = (*cur).min(self.player.transcript.len() - 1);
                     }
-                    self.player_follow = false;
+                    self.player.follow = false;
                 }
-                self.player_selected = self.player_selected.saturating_sub(1);
+                self.player.selected = self.player.selected.saturating_sub(1);
                 (
-                    self.player_follow != prev_follow || self.player_selected != prev_sel,
+                    self.player.follow != prev_follow || self.player.selected != prev_sel,
                     TuiAction::None,
                 )
             }
             KeyCode::Down => {
-                if self.player_transcript.is_empty() {
+                if self.player.transcript.is_empty() {
                     return (false, TuiAction::None);
                 }
-                let prev_follow = self.player_follow;
-                let prev_sel = self.player_selected;
-                let last = self.player_transcript.len() - 1;
-                if self.player_follow {
+                let prev_follow = self.player.follow;
+                let prev_sel = self.player.selected;
+                let last = self.player.transcript.len() - 1;
+                if self.player.follow {
                     if let PlayerStatus::Open {
                         current_line: Some(cur),
                         ..
-                    } = &self.player_status
+                    } = &self.player.status
                     {
-                        self.player_selected = (*cur).min(last);
+                        self.player.selected = (*cur).min(last);
                     }
-                    self.player_follow = false;
+                    self.player.follow = false;
                 }
-                self.player_selected = self.player_selected.saturating_add(1).min(last);
+                self.player.selected = self.player.selected.saturating_add(1).min(last);
                 (
-                    self.player_follow != prev_follow || self.player_selected != prev_sel,
+                    self.player.follow != prev_follow || self.player.selected != prev_sel,
                     TuiAction::None,
                 )
             }
             KeyCode::Enter => {
-                if self.player_selected < self.player_transcript.len() {
+                if self.player.selected < self.player.transcript.len() {
                     (
                         false,
-                        TuiAction::Session(SessionCommand::SeekToLine(self.player_selected)),
+                        TuiAction::Session(SessionCommand::SeekToLine(self.player.selected)),
                     )
                 } else {
                     (false, TuiAction::None)
                 }
             }
             KeyCode::End => {
-                let prev_follow = self.player_follow;
-                let prev_sel = self.player_selected;
-                self.player_follow = true;
+                let prev_follow = self.player.follow;
+                let prev_sel = self.player.selected;
+                self.player.follow = true;
                 if let PlayerStatus::Open {
                     current_line: Some(cur),
                     ..
-                } = &self.player_status
+                } = &self.player.status
                 {
-                    if !self.player_transcript.is_empty() {
-                        self.player_selected = (*cur).min(self.player_transcript.len() - 1);
+                    if !self.player.transcript.is_empty() {
+                        self.player.selected = (*cur).min(self.player.transcript.len() - 1);
                     }
                 }
                 (
-                    self.player_follow != prev_follow || self.player_selected != prev_sel,
+                    self.player.follow != prev_follow || self.player.selected != prev_sel,
                     TuiAction::None,
                 )
             }
@@ -119,13 +119,13 @@ impl TuiState {
 
     /// Selects Playback transcript line `idx` if in bounds and disengages auto-follow.
     pub(crate) fn select_player_line(&mut self, idx: usize) -> bool {
-        if idx >= self.player_transcript.len() {
+        if idx >= self.player.transcript.len() {
             return false;
         }
-        let prev_follow = self.player_follow;
-        let prev_sel = self.player_selected;
-        self.player_follow = false;
-        self.player_selected = idx;
-        prev_follow != self.player_follow || prev_sel != self.player_selected
+        let prev_follow = self.player.follow;
+        let prev_sel = self.player.selected;
+        self.player.follow = false;
+        self.player.selected = idx;
+        prev_follow != self.player.follow || prev_sel != self.player.selected
     }
 }

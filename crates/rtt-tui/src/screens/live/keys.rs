@@ -13,9 +13,9 @@ use crate::state::{
 impl TuiState {
     pub(crate) fn open_lang_panel(&mut self) {
         // Opening the language panel closes the reply dock if it is open (U-L1, T-1).
-        self.reply_open = false;
-        self.copied_index = None;
-        self.copied_until = None;
+        self.live.reply_open = false;
+        self.live.copied_index = None;
+        self.live.copied_until = None;
 
         let current_caption = match &self.language_status.caption {
             CaptionLocaleState::Set(loc) => Some(*loc),
@@ -31,7 +31,7 @@ impl TuiState {
         };
         let original_caption = current_caption.or(selected_caption);
 
-        self.lang_panel = Some(LangPanelState {
+        self.live.lang_panel = Some(LangPanelState {
             selected_row: LangPanelRow::Caption,
             selected_caption,
             original_caption,
@@ -41,7 +41,7 @@ impl TuiState {
     }
 
     fn cycle_lang_panel_value(&mut self, forward: bool) -> bool {
-        let Some(ref mut panel) = self.lang_panel else {
+        let Some(ref mut panel) = self.live.lang_panel else {
             return false;
         };
         match panel.selected_row {
@@ -89,11 +89,11 @@ impl TuiState {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc => {
-                self.lang_panel = None;
+                self.live.lang_panel = None;
                 (true, TuiAction::None)
             }
             KeyCode::Up if no_ctrl_alt => {
-                if let Some(ref mut panel) = self.lang_panel {
+                if let Some(ref mut panel) = self.live.lang_panel {
                     let changed = panel.selected_row != LangPanelRow::Caption;
                     panel.selected_row = LangPanelRow::Caption;
                     return (changed, TuiAction::None);
@@ -101,7 +101,7 @@ impl TuiState {
                 (false, TuiAction::None)
             }
             KeyCode::Down if no_ctrl_alt => {
-                if let Some(ref mut panel) = self.lang_panel {
+                if let Some(ref mut panel) = self.live.lang_panel {
                     let changed = panel.selected_row != LangPanelRow::Target;
                     panel.selected_row = LangPanelRow::Target;
                     return (changed, TuiAction::None);
@@ -111,7 +111,7 @@ impl TuiState {
             KeyCode::Left if no_ctrl_alt => (self.cycle_lang_panel_value(false), TuiAction::None),
             KeyCode::Right if no_ctrl_alt => (self.cycle_lang_panel_value(true), TuiAction::None),
             KeyCode::Enter if no_ctrl_alt => {
-                let Some(panel) = self.lang_panel.take() else {
+                let Some(panel) = self.live.lang_panel.take() else {
                     return (false, TuiAction::None);
                 };
                 let mut cmds = Vec::new();
@@ -168,9 +168,9 @@ impl TuiState {
             KeyCode::Char(c @ ('1' | '2' | '3')) if no_ctrl_alt => {
                 if self.is_reply_open() {
                     let idx = usize::from((c as u8) - b'1');
-                    if let Some((en, _)) = self.reply_options.get(idx) {
-                        self.copied_index = Some(idx);
-                        self.copied_until = Some(now + COPY_FEEDBACK_DURATION);
+                    if let Some((en, _)) = self.live.reply_options.get(idx) {
+                        self.live.copied_index = Some(idx);
+                        self.live.copied_until = Some(now + COPY_FEEDBACK_DURATION);
                         return (true, TuiAction::CopyToClipboard(en.clone()));
                     }
                 }
@@ -189,9 +189,9 @@ impl TuiState {
             }
             KeyCode::Esc => {
                 if self.is_reply_open() {
-                    self.reply_open = false;
-                    self.copied_index = None;
-                    self.copied_until = None;
+                    self.live.reply_open = false;
+                    self.live.copied_index = None;
+                    self.live.copied_until = None;
                     (true, TuiAction::None)
                 } else {
                     (false, TuiAction::None)
@@ -206,10 +206,10 @@ impl TuiState {
             }
             KeyCode::PageUp => {
                 if self.live_focus() == LiveFocus::Notes {
-                    let page = self.notes_viewport_height.saturating_sub(1).max(1);
+                    let page = self.live.notes_viewport_height.saturating_sub(1).max(1);
                     (self.notes_scroll_up(page), TuiAction::None)
                 } else {
-                    let page = self.last_viewport_height.saturating_sub(1).max(1);
+                    let page = self.live.last_viewport_height.saturating_sub(1).max(1);
                     (self.scroll_up(page), TuiAction::None)
                 }
             }
@@ -222,10 +222,10 @@ impl TuiState {
             }
             KeyCode::PageDown => {
                 if self.live_focus() == LiveFocus::Notes {
-                    let page = self.notes_viewport_height.saturating_sub(1).max(1);
+                    let page = self.live.notes_viewport_height.saturating_sub(1).max(1);
                     (self.notes_scroll_down(page), TuiAction::None)
                 } else {
-                    let page = self.last_viewport_height.saturating_sub(1).max(1);
+                    let page = self.live.last_viewport_height.saturating_sub(1).max(1);
                     (self.scroll_down(page), TuiAction::None)
                 }
             }
@@ -242,11 +242,12 @@ impl TuiState {
                     (self.notes_scroll_end(), TuiAction::None)
                 } else {
                     let max_scroll = self
+                        .live
                         .last_total_lines
-                        .saturating_sub(self.last_viewport_height);
-                    let changed = !self.follow || self.scroll_top != max_scroll;
-                    self.follow = true;
-                    self.scroll_top = max_scroll;
+                        .saturating_sub(self.live.last_viewport_height);
+                    let changed = !self.live.follow || self.live.scroll_top != max_scroll;
+                    self.live.follow = true;
+                    self.live.scroll_top = max_scroll;
                     (changed, TuiAction::None)
                 }
             }

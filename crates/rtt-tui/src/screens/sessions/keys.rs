@@ -6,7 +6,8 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rtt_session_core::SessionCommand;
 
 use crate::explorer::{AudioFileExplorer, ExplorerAction};
-use crate::state::{PendingTrash, RenameInput, TuiAction, TuiState, TRASH_CONFIRM_DURATION};
+use crate::screens::sessions::{PendingTrash, RenameInput};
+use crate::state::{TuiAction, TuiState, TRASH_CONFIRM_DURATION};
 
 impl TuiState {
     pub(crate) fn handle_rename_key(&mut self, key: KeyEvent) -> (bool, TuiAction) {
@@ -15,11 +16,11 @@ impl TuiState {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc => {
-                self.rename_input = None;
+                self.sessions.rename_input = None;
                 (true, TuiAction::None)
             }
             KeyCode::Enter => {
-                if let Some(rename) = self.rename_input.take() {
+                if let Some(rename) = self.sessions.rename_input.take() {
                     let trimmed = rename.buffer.trim().to_string();
                     if !trimmed.is_empty() {
                         self.session_alert = None;
@@ -35,14 +36,14 @@ impl TuiState {
                 (true, TuiAction::None)
             }
             KeyCode::Backspace => {
-                if let Some(ref mut rename) = self.rename_input {
+                if let Some(ref mut rename) = self.sessions.rename_input {
                     let popped = rename.buffer.pop().is_some();
                     return (popped, TuiAction::None);
                 }
                 (false, TuiAction::None)
             }
             KeyCode::Char(ch) if no_ctrl_alt && !ch.is_control() => {
-                if let Some(ref mut rename) = self.rename_input {
+                if let Some(ref mut rename) = self.sessions.rename_input {
                     rename.buffer.push(ch);
                     return (true, TuiAction::None);
                 }
@@ -53,21 +54,21 @@ impl TuiState {
     }
 
     pub(crate) fn handle_explorer_key(&mut self, key: KeyEvent) -> (bool, TuiAction) {
-        let Some(ref mut exp) = self.explorer else {
+        let Some(ref mut exp) = self.sessions.explorer else {
             return (false, TuiAction::None);
         };
         let (changed, action) = exp.handle_key(key);
         match action {
             ExplorerAction::None => (changed, TuiAction::None),
             ExplorerAction::Closed => {
-                self.explorer = None;
+                self.sessions.explorer = None;
                 (true, TuiAction::None)
             }
             ExplorerAction::Selected(path) => {
                 if let Some(parent) = path.parent() {
-                    self.last_open_dir = Some(parent.to_path_buf());
+                    self.sessions.last_open_dir = Some(parent.to_path_buf());
                 }
-                self.explorer = None;
+                self.sessions.explorer = None;
                 self.session_alert = None;
                 (true, TuiAction::Session(SessionCommand::OpenFile(path)))
             }
@@ -86,21 +87,22 @@ impl TuiState {
 
         match key.code {
             KeyCode::F(7) => {
-                self.pending_trash = None;
+                self.sessions.pending_trash = None;
                 self.session_alert = None;
                 let ext_refs: Vec<&str> = self
+                    .sessions
                     .supported_extensions
                     .iter()
                     .map(String::as_str)
                     .collect();
-                self.explorer = Some(AudioFileExplorer::open(
-                    self.last_open_dir.as_deref(),
+                self.sessions.explorer = Some(AudioFileExplorer::open(
+                    self.sessions.last_open_dir.as_deref(),
                     &ext_refs,
                 ));
                 (true, TuiAction::None)
             }
             KeyCode::Esc => {
-                if self.pending_trash.take().is_some() {
+                if self.sessions.pending_trash.take().is_some() {
                     (true, TuiAction::None)
                 } else {
                     (false, TuiAction::None)
@@ -109,23 +111,23 @@ impl TuiState {
             KeyCode::Up => (self.move_session_selection(-1), TuiAction::None),
             KeyCode::Down => (self.move_session_selection(1), TuiAction::None),
             KeyCode::PageUp => {
-                let page = self.session_viewport_height.saturating_sub(1).max(1) as isize;
+                let page = self.sessions.viewport_height.saturating_sub(1).max(1) as isize;
                 (self.move_session_selection(-page), TuiAction::None)
             }
             KeyCode::PageDown => {
-                let page = self.session_viewport_height.saturating_sub(1).max(1) as isize;
+                let page = self.sessions.viewport_height.saturating_sub(1).max(1) as isize;
                 (self.move_session_selection(page), TuiAction::None)
             }
             KeyCode::Home => (self.select_session_index(0), TuiAction::None),
             KeyCode::End => {
-                let last = self.sessions.len().saturating_sub(1);
+                let last = self.sessions.items.len().saturating_sub(1);
                 (self.select_session_index(last), TuiAction::None)
             }
             KeyCode::Enter => {
-                let Some(session) = self.sessions.get(self.session_selected) else {
+                let Some(session) = self.sessions.items.get(self.sessions.selected) else {
                     return (false, TuiAction::None);
                 };
-                self.pending_trash = None;
+                self.sessions.pending_trash = None;
                 self.session_alert = None;
                 (
                     false,
@@ -133,10 +135,10 @@ impl TuiState {
                 )
             }
             KeyCode::F(5) => {
-                let Some(session) = self.sessions.get(self.session_selected) else {
+                let Some(session) = self.sessions.items.get(self.sessions.selected) else {
                     return (false, TuiAction::None);
                 };
-                self.pending_trash = None;
+                self.sessions.pending_trash = None;
                 self.session_alert = None;
                 (
                     false,
@@ -144,31 +146,32 @@ impl TuiState {
                 )
             }
             KeyCode::F(6) => {
-                let Some(session) = self.sessions.get(self.session_selected) else {
+                let Some(session) = self.sessions.items.get(self.sessions.selected) else {
                     return (false, TuiAction::None);
                 };
-                self.pending_trash = None;
-                self.rename_input = Some(RenameInput {
+                self.sessions.pending_trash = None;
+                self.sessions.rename_input = Some(RenameInput {
                     id: session.id.clone(),
                     buffer: session.name.clone(),
                 });
                 (true, TuiAction::None)
             }
             KeyCode::Delete => {
-                let Some(session) = self.sessions.get(self.session_selected) else {
+                let Some(session) = self.sessions.items.get(self.sessions.selected) else {
                     return (false, TuiAction::None);
                 };
                 let target_id = session.id.clone();
                 let confirmed = self
+                    .sessions
                     .pending_trash
                     .as_ref()
                     .is_some_and(|p| p.id == target_id && now < p.expires_at);
                 if confirmed {
-                    self.pending_trash = None;
+                    self.sessions.pending_trash = None;
                     self.session_alert = None;
                     (true, TuiAction::Session(SessionCommand::Trash(target_id)))
                 } else {
-                    self.pending_trash = Some(PendingTrash {
+                    self.sessions.pending_trash = Some(PendingTrash {
                         id: target_id,
                         expires_at: now + TRASH_CONFIRM_DURATION,
                     });
@@ -180,34 +183,35 @@ impl TuiState {
     }
 
     fn move_session_selection(&mut self, delta: isize) -> bool {
-        if self.sessions.is_empty() {
+        if self.sessions.items.is_empty() {
             return false;
         }
-        let max_idx = self.sessions.len() - 1;
+        let max_idx = self.sessions.items.len() - 1;
         let next = if delta >= 0 {
-            self.session_selected
+            self.sessions
+                .selected
                 .saturating_add(delta as usize)
                 .min(max_idx)
         } else {
-            self.session_selected.saturating_sub(delta.unsigned_abs())
+            self.sessions.selected.saturating_sub(delta.unsigned_abs())
         };
         self.select_session_index(next)
     }
 
     fn select_session_index(&mut self, target: usize) -> bool {
-        if self.sessions.is_empty() {
+        if self.sessions.items.is_empty() {
             return false;
         }
-        let clamped = target.min(self.sessions.len() - 1);
-        let cleared_trash = self.pending_trash.take().is_some();
-        let moved = clamped != self.session_selected;
-        self.session_selected = clamped;
+        let clamped = target.min(self.sessions.items.len() - 1);
+        let cleared_trash = self.sessions.pending_trash.take().is_some();
+        let moved = clamped != self.sessions.selected;
+        self.sessions.selected = clamped;
         moved || cleared_trash
     }
 
     /// Selects Sessions row `idx` if in bounds, clearing any pending trash confirmation.
     pub(crate) fn select_session_row(&mut self, idx: usize) -> bool {
-        if idx >= self.sessions.len() {
+        if idx >= self.sessions.items.len() {
             return false;
         }
         self.select_session_index(idx)

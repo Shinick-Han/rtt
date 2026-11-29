@@ -21,12 +21,15 @@ use rtt_uicommon::format::{
     format_cost_line, format_entry, format_reply_state, format_source_banner, format_status_line,
     FormattedReply, FormattedRow,
 };
-use rtt_uicommon::history::{HistoryIndex, UpsertAction};
+use rtt_uicommon::history::UpsertAction;
 use throbber_widgets_tui::ThrobberState;
 use time::{OffsetDateTime, UtcOffset};
 
-use crate::explorer::{AudioFileExplorer, DEFAULT_SUPPORTED_EXTENSIONS};
+use crate::explorer::AudioFileExplorer;
 use crate::hit::{HitMap, HitTarget, MouseInput, MouseTracker};
+use crate::screens::live::LiveScreen;
+use crate::screens::player::PlayerScreen;
+use crate::screens::sessions::SessionsScreen;
 use crate::screens::settings::{
     DestinationPickerState, ModelPickerState, ModelPickerUpdateResult, ReviewDbPickerState,
     SettingsSubView, SettingsTabState,
@@ -335,111 +338,44 @@ pub enum TuiAction {
     Settings(SettingsCommand),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RenameInput {
-    pub(crate) id: SessionId,
-    pub(crate) buffer: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PendingTrash {
-    pub(crate) id: SessionId,
-    pub(crate) expires_at: Instant,
-}
-
 /// In-memory view state for the RTT terminal UI.
 #[derive(Debug)]
 pub struct TuiState {
     pub(crate) local_offset: UtcOffset,
     pub(crate) theme: Theme,
     pub(crate) active_tab: ActiveTab,
-    pub(crate) player_open: bool,
     pub(crate) display_mode: DisplayMode,
     pub(crate) mic_mode: MicMode,
     pub(crate) mic_captions_state: MicCaptionsState,
     pub(crate) language_status: LanguageStatus,
-    pub(crate) lang_panel: Option<LangPanelState>,
     pub(crate) lang_alert_active: bool,
     pub(crate) recording_badge: Option<RecordingBadge>,
     pub(crate) recording_session_id: Option<SessionId>,
     pub(crate) level_history: [f32; 3],
     pub(crate) mic_level_history: [f32; 3],
-    pub(crate) history_index: HistoryIndex,
-    pub(crate) rows: Vec<FormattedRow>,
-    pub(crate) row_meta: Vec<(SentenceId, EntryState)>,
-    pub(crate) max_seen_id: Option<SentenceId>,
-    pub(crate) live_floor: SentenceId,
 
     pub(crate) source_banner: String,
     pub(crate) source_banner_error: bool,
     pub(crate) notice_text: String,
     pub(crate) last_stats: StatsSnapshot,
     pub(crate) hotkey_failed: bool,
+    pub(crate) session_alert: Option<AlertLine>,
 
-    pub(crate) reply_open: bool,
-    pub(crate) reply_generating: bool,
-    pub(crate) reply_options: Vec<(String, Option<String>)>,
-    pub(crate) reply_plain_text: String,
-    pub(crate) reply_plain_is_error: bool,
-    pub(crate) reply_plain_is_raw: bool,
-
-    pub(crate) copied_index: Option<usize>,
-    pub(crate) copied_until: Option<Instant>,
     pub(crate) throbber_state: ThrobberState,
     pub(crate) next_spinner_tick: Option<Instant>,
 
-    pub(crate) follow: bool,
-    pub(crate) scroll_top: usize,
-    pub(crate) last_viewport_height: usize,
-    pub(crate) last_total_lines: usize,
-    pub(crate) pending_evicted_rows: usize,
-
-    // ---- S3b session, explorer, and player state (driven by SessionUpdate)
-    pub(crate) sessions_dir_display: String,
-    pub(crate) last_open_dir: Option<PathBuf>,
-    pub(crate) supported_extensions: Vec<String>,
-    pub(crate) sessions: Vec<SessionSummary>,
-    pub(crate) session_selected: usize,
-    pub(crate) session_scroll_top: usize,
-    pub(crate) session_viewport_height: usize,
-    pub(crate) rename_input: Option<RenameInput>,
-    pub(crate) pending_trash: Option<PendingTrash>,
-    pub(crate) explorer: Option<AudioFileExplorer>,
-
-    pub(crate) player_status: PlayerStatus,
-    pub(crate) player_transcript: Vec<TranscriptLine>,
-    pub(crate) player_follow: bool,
-    pub(crate) player_selected: usize,
-    pub(crate) player_scroll_top: usize,
-
-    pub(crate) session_alert: Option<AlertLine>,
-
-    // ---- ONBOARD M1 settings tab and status-bar key state (U-4, U-5)
     pub(crate) settings_status: SettingsStatus,
     pub(crate) key_state_known: bool,
-    pub(crate) settings_tab: SettingsTabState,
     pub(crate) exe_path_display: String,
 
-    // ---- NOTES M1 live notes and summary view state (N-U2, N-U3)
-    pub(crate) notes_view: NotesView,
-    pub(crate) notes_export: ExportState,
-    pub(crate) last_pipeline_review: ReviewState,
-    pub(crate) review_status: ReviewStatus,
-    pub(crate) notes_follow: bool,
-    pub(crate) notes_scroll_top: usize,
-    pub(crate) notes_viewport_height: usize,
-    pub(crate) notes_total_lines: usize,
-
-    // ---- LIVEUI M0/M1 mouse hit-testing and Live notes pane state (M-2..M-10, L-2..L-11)
     pub(crate) mouse_enabled: bool,
-    pub(crate) notes_pane: bool,
-    pub(crate) notes_pane_temp_shown: bool,
-    pub(crate) notes_pane_rendered: Option<bool>,
-    pub(crate) pending_notes_pane_save: Option<bool>,
-    pub(crate) live_focus: LiveFocus,
-    pub(crate) lang_panel_value_x: u16,
     pub(crate) hit_map: HitMap,
     pub(crate) mouse_tracker: MouseTracker,
+
+    pub(crate) live: LiveScreen,
+    pub(crate) sessions: SessionsScreen,
+    pub(crate) player: PlayerScreen,
+    pub(crate) settings: SettingsTabState,
 }
 
 impl TuiState {
@@ -456,7 +392,6 @@ impl TuiState {
             local_offset,
             theme,
             active_tab: ActiveTab::Live,
-            player_open: false,
             display_mode: DisplayMode::Translate,
             mic_mode: MicMode::Off,
             mic_captions_state: MicCaptionsState::Off,
@@ -465,17 +400,11 @@ impl TuiState {
                 installed: Vec::new(),
                 target: Lang::Ko,
             },
-            lang_panel: None,
             lang_alert_active: false,
             recording_badge: None,
             recording_session_id: None,
             level_history: [0.0; 3],
             mic_level_history: [0.0; 3],
-            history_index: HistoryIndex::new(),
-            rows: Vec::new(),
-            row_meta: Vec::new(),
-            max_seen_id: None,
-            live_floor: SentenceId(0),
             source_banner: String::new(),
             source_banner_error: false,
             notice_text: String::new(),
@@ -484,40 +413,9 @@ impl TuiState {
                 ..StatsSnapshot::default()
             },
             hotkey_failed: false,
-            reply_open: false,
-            reply_generating: false,
-            reply_options: Vec::new(),
-            reply_plain_text: String::new(),
-            reply_plain_is_error: false,
-            reply_plain_is_raw: false,
-            copied_index: None,
-            copied_until: None,
+            session_alert: None,
             throbber_state: ThrobberState::default(),
             next_spinner_tick: None,
-            follow: true,
-            scroll_top: 0,
-            last_viewport_height: 0,
-            last_total_lines: 0,
-            pending_evicted_rows: 0,
-            sessions_dir_display: String::new(),
-            last_open_dir: None,
-            supported_extensions: DEFAULT_SUPPORTED_EXTENSIONS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            sessions: Vec::new(),
-            session_selected: 0,
-            session_scroll_top: 0,
-            session_viewport_height: 0,
-            rename_input: None,
-            pending_trash: None,
-            explorer: None,
-            player_status: PlayerStatus::Closed,
-            player_transcript: Vec::new(),
-            player_follow: true,
-            player_selected: 0,
-            player_scroll_top: 0,
-            session_alert: None,
             settings_status: {
                 let cfg = Config::default();
                 SettingsStatus {
@@ -533,25 +431,14 @@ impl TuiState {
                 }
             },
             key_state_known: false,
-            settings_tab: SettingsTabState::new(),
             exe_path_display: String::new(),
-            notes_view: NotesView::default(),
-            notes_export: ExportState::Local,
-            last_pipeline_review: ReviewState::Idle,
-            review_status: ReviewStatus::default(),
-            notes_follow: true,
-            notes_scroll_top: 0,
-            notes_viewport_height: 0,
-            notes_total_lines: 0,
             mouse_enabled: true,
-            notes_pane: true,
-            notes_pane_temp_shown: false,
-            notes_pane_rendered: None,
-            pending_notes_pane_save: None,
-            live_focus: LiveFocus::Translation,
-            lang_panel_value_x: 0,
             hit_map: HitMap::new(),
             mouse_tracker: MouseTracker::new(),
+            live: LiveScreen::new(),
+            sessions: SessionsScreen::new(),
+            player: PlayerScreen::new(),
+            settings: SettingsTabState::new(),
         }
     }
 
@@ -575,23 +462,23 @@ impl TuiState {
     /// Returns the display path shown on line 0 of the Sessions screen (U-7).
     #[must_use]
     pub fn sessions_dir_display(&self) -> &str {
-        &self.sessions_dir_display
+        &self.sessions.dir_display
     }
 
     /// Sets the display path shown on line 0 of the Sessions screen (U-7).
     pub fn set_sessions_dir_display(&mut self, path: impl Into<String>) {
-        self.sessions_dir_display = path.into();
+        self.sessions.dir_display = path.into();
     }
 
     /// Returns the starting directory used when opening the audio file explorer (U-9).
     #[must_use]
     pub fn last_open_dir(&self) -> Option<&Path> {
-        self.last_open_dir.as_deref()
+        self.sessions.last_open_dir.as_deref()
     }
 
     /// Sets the starting directory used when opening the audio file explorer (U-9).
     pub fn set_last_open_dir(&mut self, dir: Option<PathBuf>) {
-        self.last_open_dir = dir;
+        self.sessions.last_open_dir = dir;
     }
 
     /// Returns the currently selected screen tab.
@@ -602,7 +489,7 @@ impl TuiState {
 
     /// Sets the active screen tab (ignores `ActiveTab::Player` if the player is closed).
     pub fn set_active_tab(&mut self, tab: ActiveTab) {
-        if tab == ActiveTab::Player && !self.player_open {
+        if tab == ActiveTab::Player && !self.player.open {
             return;
         }
         self.active_tab = tab;
@@ -611,12 +498,12 @@ impl TuiState {
     /// Returns whether the audio player tab is open and visible in the top border (U-2).
     #[must_use]
     pub fn is_player_open(&self) -> bool {
-        self.player_open
+        self.player.open
     }
 
     /// Sets whether the audio player is open. Closing while on the Player tab switches to Sessions.
     pub fn set_player_open(&mut self, open: bool) {
-        self.player_open = open;
+        self.player.open = open;
         if !open && self.active_tab == ActiveTab::Player {
             self.active_tab = ActiveTab::Sessions;
         }
@@ -626,7 +513,7 @@ impl TuiState {
     /// `session-plan` U-2, `onboard-plan` U-4, `liveui-plan` L-1).
     #[must_use]
     pub fn visible_tabs(&self) -> &'static [ActiveTab] {
-        if self.player_open {
+        if self.player.open {
             &[
                 ActiveTab::Live,
                 ActiveTab::Sessions,
@@ -646,8 +533,8 @@ impl TuiState {
         }
         if tab != self.active_tab {
             self.active_tab = tab;
-            self.pending_trash = None;
-            self.settings_tab.pending_key_remove = None;
+            self.sessions.pending_trash = None;
+            self.settings.pending_key_remove = None;
             true
         } else {
             false
@@ -700,15 +587,15 @@ impl TuiState {
     /// Returns whether the Live notes pane preference is enabled (`tui.json` `notes_pane`, L-6).
     #[must_use]
     pub fn notes_pane(&self) -> bool {
-        self.notes_pane
+        self.live.notes_pane
     }
 
     /// Sets whether the Live notes pane preference is enabled (`tui.json` `notes_pane`, L-6).
     pub fn set_notes_pane(&mut self, visible: bool) {
-        self.notes_pane = visible;
+        self.live.notes_pane = visible;
         if !visible {
-            self.notes_pane_temp_shown = false;
-            self.live_focus = LiveFocus::Translation;
+            self.live.notes_pane_temp_shown = false;
+            self.live.live_focus = LiveFocus::Translation;
         }
     }
 
@@ -716,9 +603,9 @@ impl TuiState {
     /// or a non-idle brief review status.
     #[must_use]
     pub fn has_notes_content(&self) -> bool {
-        !self.notes_view.keynotes.is_empty()
-            || !matches!(self.notes_view.summary, SummaryState::Idle)
-            || !matches!(self.notes_view.review, ReviewState::Idle)
+        !self.live.notes_view.keynotes.is_empty()
+            || !matches!(self.live.notes_view.summary, SummaryState::Idle)
+            || !matches!(self.live.notes_view.review, ReviewState::Idle)
     }
 
     /// Returns `true` when the Live notes pane should be shown if terminal space permits (L-6, L-8).
@@ -728,10 +615,10 @@ impl TuiState {
     /// explicitly via `n` or `F8`.
     #[must_use]
     pub fn should_show_notes_pane(&self) -> bool {
-        if self.notes_pane_temp_shown {
+        if self.live.notes_pane_temp_shown {
             return true;
         }
-        if !self.notes_pane {
+        if !self.live.notes_pane {
             return false;
         }
         self.settings_status.notes_enabled || self.has_notes_content()
@@ -740,16 +627,16 @@ impl TuiState {
     /// Returns `true` when the Live notes pane is currently visible on screen (L-7).
     #[must_use]
     pub fn is_notes_pane_visible(&self) -> bool {
-        self.should_show_notes_pane() && self.notes_pane_rendered.unwrap_or(true)
+        self.should_show_notes_pane() && self.live.notes_pane_rendered.unwrap_or(true)
     }
 
     /// Records whether the latest frame actually rendered the Live notes pane (L-3, L-4, L-7, L-10).
     ///
     /// Resets [`LiveFocus`] to [`LiveFocus::Translation`] whenever the pane is hidden.
     pub(crate) fn set_notes_pane_rendered(&mut self, rendered: bool) {
-        self.notes_pane_rendered = Some(rendered);
+        self.live.notes_pane_rendered = Some(rendered);
         if !rendered {
-            self.live_focus = LiveFocus::Translation;
+            self.live.live_focus = LiveFocus::Translation;
         }
     }
 
@@ -757,7 +644,7 @@ impl TuiState {
     #[must_use]
     pub fn live_focus(&self) -> LiveFocus {
         if self.is_notes_pane_visible() {
-            self.live_focus
+            self.live.live_focus
         } else {
             LiveFocus::Translation
         }
@@ -770,8 +657,8 @@ impl TuiState {
         } else {
             focus
         };
-        let changed = self.live_focus != target;
-        self.live_focus = target;
+        let changed = self.live.live_focus != target;
+        self.live.live_focus = target;
         changed
     }
 
@@ -779,32 +666,32 @@ impl TuiState {
     /// `notes_pane` to `tui.json` (L-6).
     pub fn toggle_notes_pane(&mut self) -> bool {
         if self.should_show_notes_pane() {
-            self.notes_pane = false;
-            self.notes_pane_temp_shown = false;
-            self.live_focus = LiveFocus::Translation;
+            self.live.notes_pane = false;
+            self.live.notes_pane_temp_shown = false;
+            self.live.live_focus = LiveFocus::Translation;
         } else {
-            self.notes_pane = true;
+            self.live.notes_pane = true;
             // When Live notes is Off and empty, temp_shown reveals the N-C2 notice (L-6).
-            self.notes_pane_temp_shown =
+            self.live.notes_pane_temp_shown =
                 !self.settings_status.notes_enabled && !self.has_notes_content();
         }
-        self.pending_notes_pane_save = Some(self.notes_pane);
+        self.live.pending_notes_pane_save = Some(self.live.notes_pane);
         true
     }
 
     /// Takes a pending `notes_pane` value to persist into `tui.json`, if toggled via `n` (L-6).
     pub fn take_pending_notes_pane_save(&mut self) -> Option<bool> {
-        self.pending_notes_pane_save.take()
+        self.live.pending_notes_pane_save.take()
     }
 
     /// Records the starting column of the value text inside the F10 language panel.
     pub(crate) fn set_lang_panel_value_x(&mut self, x: u16) {
-        self.lang_panel_value_x = x;
+        self.live.lang_panel_value_x = x;
     }
 
     /// Returns the starting column of the value text inside the F10 language panel.
     pub(crate) fn lang_panel_value_x(&self) -> u16 {
-        self.lang_panel_value_x
+        self.live.lang_panel_value_x
     }
 
     /// Returns `true` when terminal mouse capture should be active (M-9, M-10).
@@ -817,7 +704,7 @@ impl TuiState {
             return false;
         }
         !(self.active_tab == ActiveTab::Settings
-            && matches!(self.settings_tab.sub_view, SettingsSubView::KeyInput(_)))
+            && matches!(self.settings.sub_view, SettingsSubView::KeyInput(_)))
     }
 
     /// Evaluates whether the active modal (if any) permits a mouse interaction on `target` (M-8).
@@ -825,16 +712,16 @@ impl TuiState {
         if matches!(target, HitTarget::Key(_) | HitTarget::KeyWith(_, _)) {
             return true;
         }
-        if self.rename_input.is_some() {
+        if self.sessions.rename_input.is_some() {
             return false;
         }
-        if self.explorer.is_some() {
+        if self.sessions.explorer.is_some() {
             return matches!(target, HitTarget::ExplorerRow(_));
         }
-        if self.lang_panel.is_some() {
+        if self.live.lang_panel.is_some() {
             return matches!(target, HitTarget::LangPanelRow(_));
         }
-        if self.active_tab == ActiveTab::Settings && self.settings_tab.captures_all_keys() {
+        if self.active_tab == ActiveTab::Settings && self.settings.captures_all_keys() {
             return matches!(target, HitTarget::PickerRow(_));
         }
         true
@@ -929,13 +816,13 @@ impl TuiState {
     /// Returns `true` when the F10 language selection panel is currently open (U-L1).
     #[must_use]
     pub fn is_lang_panel_open(&self) -> bool {
-        self.lang_panel.is_some()
+        self.live.lang_panel.is_some()
     }
 
     /// Returns the open F10 language selection panel state, if open (U-L1).
     #[must_use]
     pub fn lang_panel(&self) -> Option<&LangPanelState> {
-        self.lang_panel.as_ref()
+        self.live.lang_panel.as_ref()
     }
 
     /// Returns the active recording badge for the status bar, or `None` when idle.
@@ -958,66 +845,69 @@ impl TuiState {
     /// Returns the current session summaries (newest first, driven by `SessionUpdate::List`).
     #[must_use]
     pub fn sessions(&self) -> &[SessionSummary] {
-        &self.sessions
+        &self.sessions.items
     }
 
     /// Returns the highlighted row index in the Sessions list.
     #[must_use]
     pub fn session_selected(&self) -> usize {
-        self.session_selected
+        self.sessions.selected
     }
 
     /// Returns the current inline rename input buffer if rename mode (`F6`) is active.
     #[must_use]
     pub fn rename_buffer(&self) -> Option<&str> {
-        self.rename_input.as_ref().map(|r| r.buffer.as_str())
+        self.sessions
+            .rename_input
+            .as_ref()
+            .map(|r| r.buffer.as_str())
     }
 
     /// Returns the session ID awaiting a second `Delete` confirmation, if any.
     #[must_use]
     pub fn pending_trash_id(&self) -> Option<&SessionId> {
-        self.pending_trash.as_ref().map(|p| &p.id)
+        self.sessions.pending_trash.as_ref().map(|p| &p.id)
     }
 
     /// Returns `true` when the file explorer overlay (`F7`) is open.
     #[must_use]
     pub fn is_explorer_open(&self) -> bool {
-        self.explorer.is_some()
+        self.sessions.explorer.is_some()
     }
 
     /// Returns an immutable reference to the active file explorer overlay, if open.
     #[must_use]
     pub fn explorer(&self) -> Option<&AudioFileExplorer> {
-        self.explorer.as_ref()
+        self.sessions.explorer.as_ref()
     }
 
     /// Returns a mutable reference to the active file explorer overlay, if open.
     pub fn explorer_mut(&mut self) -> Option<&mut AudioFileExplorer> {
-        self.explorer.as_mut()
+        self.sessions.explorer.as_mut()
     }
 
     /// Returns the current [`PlayerStatus`] pushed by `SessionUpdate::Player`.
     #[must_use]
     pub fn player_status(&self) -> &PlayerStatus {
-        &self.player_status
+        &self.player.status
     }
 
     /// Returns the transcript lines loaded for the open player session.
     #[must_use]
     pub fn player_transcript(&self) -> &[TranscriptLine] {
-        &self.player_transcript
+        &self.player.transcript
     }
 
     /// Returns whether the player transcript view is currently following `current_line`.
     #[must_use]
     pub fn is_player_following(&self) -> bool {
-        self.player_follow
+        self.player.follow
     }
 
     /// Returns the currently selected transcript line index in the Player screen.
     #[must_use]
     pub fn player_selected(&self) -> usize {
-        self.player_selected
+        self.player.selected
     }
 
     /// Returns the latest notice/error emitted by [`SessionBackend`], if any.
@@ -1029,49 +919,49 @@ impl TuiState {
     /// Returns the formatted history rows in chronological order (oldest first).
     #[must_use]
     pub fn rows(&self) -> &[FormattedRow] {
-        &self.rows
+        &self.live.rows
     }
 
     /// Returns whether the history viewport is currently following the newest entry.
     #[must_use]
     pub fn is_following(&self) -> bool {
-        self.follow
+        self.live.follow
     }
 
     /// Returns the current top scroll line offset inside the virtual history buffer.
     #[must_use]
     pub fn scroll_top(&self) -> usize {
-        self.scroll_top
+        self.live.scroll_top
     }
 
     /// Returns `true` when the structured reply area is visible.
     #[must_use]
     pub fn is_reply_open(&self) -> bool {
-        self.reply_open && !self.reply_generating
+        self.live.reply_open && !self.live.reply_generating
     }
 
     /// Returns `true` while a reply suggestion is being generated.
     #[must_use]
     pub fn is_reply_generating(&self) -> bool {
-        self.reply_generating
+        self.live.reply_generating
     }
 
     /// Returns the currently loaded structured reply `(text, optional_gloss)` pairs.
     #[must_use]
     pub fn reply_options(&self) -> &[(String, Option<String>)] {
-        &self.reply_options
+        &self.live.reply_options
     }
 
     /// Returns the index of the reply option currently showing `"Copied"`, if any.
     #[must_use]
     pub fn copied_index(&self) -> Option<usize> {
-        self.copied_index
+        self.live.copied_index
     }
 
     /// Returns the deadline when the `"Copied"` indicator expires, if active.
     #[must_use]
     pub fn copied_until(&self) -> Option<Instant> {
-        self.copied_until
+        self.live.copied_until
     }
 
     /// Returns the earliest active timer deadline (copy feedback expiry, reply/settings spinner tick,
@@ -1080,10 +970,10 @@ impl TuiState {
     pub fn next_timer_deadline(&self) -> Option<Instant> {
         let mut earliest: Option<Instant> = None;
         for candidate in [
-            self.copied_until,
+            self.live.copied_until,
             self.next_spinner_tick,
-            self.pending_trash.as_ref().map(|p| p.expires_at),
-            self.settings_tab.pending_key_remove,
+            self.sessions.pending_trash.as_ref().map(|p| p.expires_at),
+            self.settings.pending_key_remove,
         ]
         .into_iter()
         .flatten()
@@ -1148,12 +1038,12 @@ impl TuiState {
     /// Returns the Settings tab UI state (U-4).
     #[must_use]
     pub fn settings_tab(&self) -> &SettingsTabState {
-        &self.settings_tab
+        &self.settings
     }
 
     /// Returns a mutable reference to the Settings tab UI state (U-4).
     pub fn settings_tab_mut(&mut self) -> &mut SettingsTabState {
-        &mut self.settings_tab
+        &mut self.settings
     }
 
     /// Returns the executable path string displayed at the bottom of the Settings tab (U-4).
@@ -1170,31 +1060,31 @@ impl TuiState {
     /// Returns the latest [`NotesView`] snapshot pushed by the pipeline (`notes-plan` N-U2).
     #[must_use]
     pub fn notes_view(&self) -> &NotesView {
-        &self.notes_view
+        &self.live.notes_view
     }
 
     /// Returns the latest [`ExportState`] for the current note (`notes-plan` N-C7).
     #[must_use]
     pub fn notes_export(&self) -> &ExportState {
-        &self.notes_export
+        &self.live.notes_export
     }
 
     /// Returns the latest pending-review count pushed to the UI (`review-plan` 4.1, R-18).
     #[must_use]
     pub fn review_status(&self) -> ReviewStatus {
-        self.review_status
+        self.live.review_status
     }
 
     /// Returns whether the Notes tab viewport is currently following the bottom (`notes-plan` N-U3).
     #[must_use]
     pub fn is_notes_following(&self) -> bool {
-        self.notes_follow
+        self.live.notes_follow
     }
 
     /// Returns the current top scroll line offset on the Notes tab (`notes-plan` N-U3).
     #[must_use]
     pub fn notes_scroll_top(&self) -> usize {
-        self.notes_scroll_top
+        self.live.notes_scroll_top
     }
 
     /// Returns whether global hotkey registration failed.
@@ -1221,9 +1111,9 @@ impl TuiState {
                 is_raw: false,
             });
         }
-        if self.reply_plain_is_error && !self.reply_plain_text.is_empty() {
+        if self.live.reply_plain_is_error && !self.live.reply_plain_text.is_empty() {
             return Some(AlertLine {
-                text: self.reply_plain_text.clone(),
+                text: self.live.reply_plain_text.clone(),
                 is_error: true,
                 is_raw: false,
             });
@@ -1252,13 +1142,13 @@ impl TuiState {
                 return Some(alert.clone());
             }
         }
-        if !self.reply_open
-            && !self.reply_generating
-            && self.reply_plain_is_raw
-            && !self.reply_plain_text.is_empty()
+        if !self.live.reply_open
+            && !self.live.reply_generating
+            && self.live.reply_plain_is_raw
+            && !self.live.reply_plain_text.is_empty()
         {
             return Some(AlertLine {
-                text: self.reply_plain_text.clone(),
+                text: self.live.reply_plain_text.clone(),
                 is_error: false,
                 is_raw: true,
             });
@@ -1282,7 +1172,7 @@ impl TuiState {
         None
     }
 
-    fn is_same_language_in_translate(&self) -> bool {
+    pub(crate) fn is_same_language_in_translate(&self) -> bool {
         self.display_mode == DisplayMode::Translate
             && matches!(
                 self.language_status.caption,
@@ -1294,263 +1184,108 @@ impl TuiState {
     /// `true` if any visible UI state changed.
     pub fn apply_session_update(&mut self, update: SessionUpdate) -> bool {
         match update {
-            SessionUpdate::Mode(mode) => {
-                let prev_same = self.is_same_language_in_translate();
-                let next = DisplayMode::from(mode);
-                let mut changed = self.display_mode != next;
-                self.display_mode = next;
-                let now_same = self.is_same_language_in_translate();
-                if now_same && !prev_same {
-                    self.session_alert = Some(AlertLine {
-                        text: "Caption language and target language are the same, so nothing is translated"
-                            .to_string(),
-                        is_error: false,
-                        is_raw: false,
-                    });
-                    self.lang_alert_active = true;
-                    changed = true;
-                } else if !now_same && self.lang_alert_active {
-                    self.session_alert = None;
-                    self.lang_alert_active = false;
-                    changed = true;
-                }
-                changed
-            }
-            SessionUpdate::Recording(status) => match status {
-                RecordingStatus::Idle => {
-                    let changed =
-                        self.recording_badge.is_some() || self.recording_session_id.is_some();
-                    self.recording_badge = None;
-                    self.recording_session_id = None;
-                    self.level_history = [0.0; 3];
-                    self.mic_level_history = [0.0; 3];
-                    changed
-                }
-                RecordingStatus::Active {
-                    session,
-                    name,
-                    part: _,
-                    elapsed_ms,
-                    level,
-                    mic_level,
-                } => {
-                    let sample = normalize_level(level);
-                    self.level_history = [self.level_history[1], self.level_history[2], sample];
-                    let mic_level_bars = match mic_level {
-                        Some(ml) => {
-                            let ms = normalize_level(ml);
-                            self.mic_level_history =
-                                [self.mic_level_history[1], self.mic_level_history[2], ms];
-                            Some(self.mic_level_history)
-                        }
-                        None => {
-                            self.mic_level_history = [0.0; 3];
-                            None
-                        }
-                    };
-                    let next_badge = RecordingBadge {
-                        name,
-                        elapsed_ms,
-                        level_bars: self.level_history,
-                        mic_level_bars,
-                    };
-                    let changed = self.recording_badge.as_ref() != Some(&next_badge)
-                        || self.recording_session_id.as_ref() != Some(&session);
-                    self.recording_session_id = Some(session);
-                    self.recording_badge = Some(next_badge);
-                    changed
-                }
-            },
-            SessionUpdate::List(list) => {
-                let changed = self.sessions != list;
-                self.sessions = list;
-                if self.sessions.is_empty() {
-                    self.session_selected = 0;
-                    self.session_scroll_top = 0;
-                } else if self.session_selected >= self.sessions.len() {
-                    self.session_selected = self.sessions.len() - 1;
-                }
-                if let Some(ref pending) = self.pending_trash {
-                    if !self.sessions.iter().any(|s| s.id == pending.id) {
-                        self.pending_trash = None;
-                    }
-                }
-                changed
-            }
-            SessionUpdate::Player(status) => {
-                let was_open = matches!(self.player_status, PlayerStatus::Open { .. });
-                let changed = self.player_status != status;
-                match &status {
-                    PlayerStatus::Closed => {
-                        self.player_open = false;
-                        self.player_transcript.clear();
-                        self.player_selected = 0;
-                        self.player_scroll_top = 0;
-                        self.player_follow = true;
-                        if self.active_tab == ActiveTab::Player {
-                            self.active_tab = ActiveTab::Sessions;
-                        }
-                    }
-                    PlayerStatus::Open { current_line, .. } => {
-                        self.player_open = true;
-                        if !was_open {
-                            self.active_tab = ActiveTab::Player;
-                            self.player_follow = true;
-                            self.player_scroll_top = 0;
-                            self.explorer = None;
-                            self.rename_input = None;
-                            self.pending_trash = None;
-                        }
-                        if self.player_follow {
-                            if let Some(idx) = current_line {
-                                self.player_selected = *idx;
-                            }
-                        }
-                    }
-                }
-                self.player_status = status;
-                changed || !was_open
-            }
-            SessionUpdate::Transcript(lines) => {
-                let changed = self.player_transcript != lines;
-                self.player_transcript = lines;
-                if self.player_transcript.is_empty() {
-                    self.player_selected = 0;
-                    self.player_scroll_top = 0;
-                } else if self.player_follow {
-                    if let PlayerStatus::Open {
-                        current_line: Some(idx),
-                        ..
-                    } = &self.player_status
-                    {
-                        self.player_selected = (*idx).min(self.player_transcript.len() - 1);
-                    } else {
-                        self.player_selected =
-                            self.player_selected.min(self.player_transcript.len() - 1);
-                    }
-                } else {
-                    self.player_selected =
-                        self.player_selected.min(self.player_transcript.len() - 1);
-                }
-                changed
-            }
-            SessionUpdate::TranscriptUpsert(line) => {
-                if let Some(existing) = self
-                    .player_transcript
-                    .iter_mut()
-                    .find(|t| t.sentence == line.sentence)
-                {
-                    if *existing == line {
-                        return false;
-                    }
-                    *existing = line;
-                } else {
-                    self.player_transcript.push(line);
-                }
-                self.player_transcript
-                    .sort_by_key(|t| (t.pos.part, t.pos.offset_ms, t.sentence));
-                if self.player_selected >= self.player_transcript.len()
-                    && !self.player_transcript.is_empty()
-                {
-                    self.player_selected = self.player_transcript.len() - 1;
-                }
-                true
-            }
-            SessionUpdate::Notice(text) => {
-                let next = if text.is_empty() {
-                    None
-                } else {
-                    Some(AlertLine {
-                        text,
-                        is_error: false,
-                        is_raw: false,
-                    })
-                };
-                let changed = self.session_alert != next;
-                self.session_alert = next;
-                self.lang_alert_active = false;
-                changed
-            }
+            SessionUpdate::Mode(mode) => self.apply_mode_update(mode),
+            SessionUpdate::Recording(status) => self.apply_recording_update(status),
+            SessionUpdate::List(list) => self.sessions.apply_list(list),
+            SessionUpdate::Player(status) => self.apply_player_status(status),
+            SessionUpdate::Transcript(lines) => self.player.apply_transcript(lines),
+            SessionUpdate::TranscriptUpsert(line) => self.player.apply_transcript_upsert(line),
+            SessionUpdate::Notice(text) => self.apply_alert_update(text, false),
             SessionUpdate::Mic { mode, captions } => {
                 let changed = self.mic_mode != mode || self.mic_captions_state != captions;
                 self.mic_mode = mode;
                 self.mic_captions_state = captions;
                 changed
             }
-            SessionUpdate::Languages(status) => {
-                let prev_same = self.is_same_language_in_translate();
-                let prev_caption = self.language_status.caption.clone();
-                let mut changed = self.language_status != status;
-                self.language_status = status;
+            SessionUpdate::Languages(status) => self.apply_languages_update(status),
+            SessionUpdate::Error(text) => self.apply_alert_update(text, true),
+        }
+    }
 
-                match self.language_status.caption.clone() {
-                    CaptionLocaleState::NeedsRestart { to } => {
-                        if prev_caption != self.language_status.caption {
-                            let name = to.lang().label();
-                            self.session_alert = Some(AlertLine {
-                                text: format!("Restart Live Captions to switch to {name}"),
-                                is_error: false,
-                                is_raw: false,
-                            });
-                            self.lang_alert_active = true;
-                            changed = true;
-                        }
-                    }
-                    CaptionLocaleState::Failed { to, reason } => {
-                        if prev_caption != self.language_status.caption {
-                            let name = to.lang().label();
-                            self.session_alert = Some(AlertLine {
-                                text: format!("Could not switch to {name}: {reason}"),
-                                is_error: true,
-                                is_raw: false,
-                            });
-                            self.lang_alert_active = true;
-                            changed = true;
-                        }
-                    }
-                    CaptionLocaleState::Set(_) => {
-                        let now_same = self.is_same_language_in_translate();
-                        if now_same && !prev_same {
-                            self.session_alert = Some(AlertLine {
-                                text: "Caption language and target language are the same, so nothing is translated"
-                                    .to_string(),
-                                is_error: false,
-                                is_raw: false,
-                            });
-                            self.lang_alert_active = true;
-                            changed = true;
-                        } else if !now_same && self.lang_alert_active {
-                            self.session_alert = None;
-                            self.lang_alert_active = false;
-                            changed = true;
-                        }
-                    }
-                    CaptionLocaleState::Applying { .. } | CaptionLocaleState::Unknown => {
-                        if self.lang_alert_active {
-                            self.session_alert = None;
-                            self.lang_alert_active = false;
-                            changed = true;
-                        }
-                    }
-                }
+    fn apply_mode_update(&mut self, mode: WorkMode) -> bool {
+        let prev_same = self.is_same_language_in_translate();
+        let next = DisplayMode::from(mode);
+        let mut changed = self.display_mode != next;
+        self.display_mode = next;
+        let now_same = self.is_same_language_in_translate();
+        if now_same && !prev_same {
+            self.session_alert = Some(AlertLine {
+                text: "Caption language and target language are the same, so nothing is translated"
+                    .to_string(),
+                is_error: false,
+                is_raw: false,
+            });
+            self.lang_alert_active = true;
+            changed = true;
+        } else if !now_same && self.lang_alert_active {
+            self.session_alert = None;
+            self.lang_alert_active = false;
+            changed = true;
+        }
+        changed
+    }
+
+    fn apply_recording_update(&mut self, status: RecordingStatus) -> bool {
+        match status {
+            RecordingStatus::Idle => {
+                let changed = self.recording_badge.is_some() || self.recording_session_id.is_some();
+                self.recording_badge = None;
+                self.recording_session_id = None;
+                self.level_history = [0.0; 3];
+                self.mic_level_history = [0.0; 3];
                 changed
             }
-            SessionUpdate::Error(text) => {
-                let next = if text.is_empty() {
-                    None
-                } else {
-                    Some(AlertLine {
-                        text,
-                        is_error: true,
-                        is_raw: false,
-                    })
+            RecordingStatus::Active {
+                session,
+                name,
+                part: _,
+                elapsed_ms,
+                level,
+                mic_level,
+            } => {
+                let sample = normalize_level(level);
+                self.level_history = [self.level_history[1], self.level_history[2], sample];
+                let mic_level_bars = match mic_level {
+                    Some(ml) => {
+                        let ms = normalize_level(ml);
+                        self.mic_level_history =
+                            [self.mic_level_history[1], self.mic_level_history[2], ms];
+                        Some(self.mic_level_history)
+                    }
+                    None => {
+                        self.mic_level_history = [0.0; 3];
+                        None
+                    }
                 };
-                let changed = self.session_alert != next;
-                self.session_alert = next;
-                self.lang_alert_active = false;
+                let next_badge = RecordingBadge {
+                    name,
+                    elapsed_ms,
+                    level_bars: self.level_history,
+                    mic_level_bars,
+                };
+                let changed = self.recording_badge.as_ref() != Some(&next_badge)
+                    || self.recording_session_id.as_ref() != Some(&session);
+                self.recording_session_id = Some(session);
+                self.recording_badge = Some(next_badge);
                 changed
             }
         }
+    }
+
+    fn apply_alert_update(&mut self, text: String, is_error: bool) -> bool {
+        let next = if text.is_empty() {
+            None
+        } else {
+            Some(AlertLine {
+                text,
+                is_error,
+                is_raw: false,
+            })
+        };
+        let changed = self.session_alert != next;
+        self.session_alert = next;
+        self.lang_alert_active = false;
+        changed
     }
 
     /// Applies a batch of [`SessionUpdate`]s and returns `true` if any update changed UI state.
@@ -1572,12 +1307,12 @@ impl TuiState {
         match update {
             UiUpdate::HistoryLoaded(entries) => {
                 for entry in &entries {
-                    self.max_seen_id = Some(match self.max_seen_id {
+                    self.live.max_seen_id = Some(match self.live.max_seen_id {
                         Some(prev) => prev.max(entry.id),
                         None => entry.id,
                     });
                 }
-                let start = self.history_index.load(&entries);
+                let start = self.live.history_index.load(&entries);
                 let mut rows = Vec::with_capacity(entries.len().saturating_sub(start));
                 let mut row_meta = Vec::with_capacity(entries.len().saturating_sub(start));
                 let mut seen: HashMap<SentenceId, usize> = HashMap::new();
@@ -1592,42 +1327,42 @@ impl TuiState {
                         row_meta.push((entry.id, entry.state));
                     }
                 }
-                self.rows = rows;
-                self.row_meta = row_meta;
-                if self.live_floor > SentenceId(0) {
+                self.live.rows = rows;
+                self.live.row_meta = row_meta;
+                if self.live.live_floor > SentenceId(0) {
                     self.retain_rows_from_floor();
                 }
-                self.follow = true;
-                self.pending_evicted_rows = 0;
+                self.live.follow = true;
+                self.live.pending_evicted_rows = 0;
             }
             UiUpdate::EntryUpsert(entry) => {
-                self.max_seen_id = Some(match self.max_seen_id {
+                self.live.max_seen_id = Some(match self.live.max_seen_id {
                     Some(prev) => prev.max(entry.id),
                     None => entry.id,
                 });
-                if entry.id < self.live_floor {
+                if entry.id < self.live.live_floor {
                     return;
                 }
                 let row = format_entry(&entry, self.local_offset);
-                match self.history_index.upsert(entry.id) {
+                match self.live.history_index.upsert(entry.id) {
                     UpsertAction::Replaced { index } => {
-                        if index < self.rows.len() {
-                            self.rows[index] = row;
-                            self.row_meta[index] = (entry.id, entry.state);
+                        if index < self.live.rows.len() {
+                            self.live.rows[index] = row;
+                            self.live.row_meta[index] = (entry.id, entry.state);
                         }
                     }
                     UpsertAction::Appended { evicted } => {
                         if evicted > 0 {
-                            let drop_n = evicted.min(self.rows.len());
-                            self.rows.drain(0..drop_n);
-                            self.row_meta.drain(0..drop_n);
-                            if !self.follow {
-                                self.pending_evicted_rows =
-                                    self.pending_evicted_rows.saturating_add(drop_n);
+                            let drop_n = evicted.min(self.live.rows.len());
+                            self.live.rows.drain(0..drop_n);
+                            self.live.row_meta.drain(0..drop_n);
+                            if !self.live.follow {
+                                self.live.pending_evicted_rows =
+                                    self.live.pending_evicted_rows.saturating_add(drop_n);
                             }
                         }
-                        self.rows.push(row);
-                        self.row_meta.push((entry.id, entry.state));
+                        self.live.rows.push(row);
+                        self.live.row_meta.push((entry.id, entry.state));
                     }
                 }
             }
@@ -1646,83 +1381,83 @@ impl TuiState {
                 self.notice_text = text;
             }
             UiUpdate::Notes(mut view) => {
-                if view.id != self.notes_view.id {
-                    self.notes_follow = true;
-                    self.notes_scroll_top = 0;
+                if view.id != self.live.notes_view.id {
+                    self.live.notes_follow = true;
+                    self.live.notes_scroll_top = 0;
                     if view.id.is_none() {
-                        self.notes_export = ExportState::Local;
+                        self.live.notes_export = ExportState::Local;
                     }
-                    self.last_pipeline_review = view.review.clone();
-                } else if view.review != self.last_pipeline_review {
-                    self.last_pipeline_review = view.review.clone();
+                    self.live.last_pipeline_review = view.review.clone();
+                } else if view.review != self.live.last_pipeline_review {
+                    self.live.last_pipeline_review = view.review.clone();
                 } else {
                     // Preserve any asynchronous NotesReview state pushed by NotesService
                     // when pipeline refreshes lines/keynotes without changing review state.
-                    view.review = self.notes_view.review.clone();
+                    view.review = self.live.notes_view.review.clone();
                 }
-                self.notes_view = view;
+                self.live.notes_view = view;
             }
             UiUpdate::NotesExport(export) => {
-                self.notes_export = export;
+                self.live.notes_export = export;
             }
             UiUpdate::NotesReview { id, state } => {
-                if self.notes_view.id.as_ref() == Some(&id) {
-                    self.notes_view.review = state;
+                if self.live.notes_view.id.as_ref() == Some(&id) {
+                    self.live.notes_view.review = state;
                 }
             }
             UiUpdate::ReviewStatus(status) => {
-                self.review_status = status;
+                self.live.review_status = status;
             }
         }
     }
 
     fn apply_reply(&mut self, state: &ReplyState) {
-        self.copied_index = None;
-        self.copied_until = None;
+        self.live.copied_index = None;
+        self.live.copied_until = None;
         match format_reply_state(state) {
             FormattedReply::Idle => {
-                self.reply_open = false;
-                self.reply_generating = false;
+                self.live.reply_open = false;
+                self.live.reply_generating = false;
                 self.next_spinner_tick = None;
-                self.reply_plain_text.clear();
-                self.reply_plain_is_error = false;
-                self.reply_plain_is_raw = false;
+                self.live.reply_plain_text.clear();
+                self.live.reply_plain_is_error = false;
+                self.live.reply_plain_is_raw = false;
             }
             FormattedReply::Generating => {
-                self.reply_open = false;
-                if !self.reply_generating {
+                self.live.reply_open = false;
+                if !self.live.reply_generating {
                     self.throbber_state = ThrobberState::default();
                     self.next_spinner_tick = Some(Instant::now() + SPINNER_TICK_INTERVAL);
                 }
-                self.reply_generating = true;
-                self.reply_plain_text.clear();
-                self.reply_plain_is_error = false;
-                self.reply_plain_is_raw = false;
+                self.live.reply_generating = true;
+                self.live.reply_plain_text.clear();
+                self.live.reply_plain_is_error = false;
+                self.live.reply_plain_is_raw = false;
             }
             FormattedReply::Structured { replies } => {
-                self.reply_generating = false;
+                self.live.reply_generating = false;
                 self.next_spinner_tick = None;
-                self.reply_plain_text.clear();
-                self.reply_plain_is_error = false;
-                self.reply_plain_is_raw = false;
-                self.reply_options = replies;
-                self.reply_open = true;
+                self.live.reply_plain_text.clear();
+                self.live.reply_plain_is_error = false;
+                self.live.reply_plain_is_raw = false;
+                self.live.reply_options = replies;
+                self.live.reply_open = true;
             }
             FormattedReply::Raw { text } => {
-                self.reply_open = false;
-                self.reply_generating = false;
+                self.live.reply_open = false;
+                self.live.reply_generating = false;
                 self.next_spinner_tick = None;
-                self.reply_plain_text = text;
-                self.reply_plain_is_error = false;
-                self.reply_plain_is_raw = true;
+                self.live.reply_plain_text = text;
+                self.live.reply_plain_is_error = false;
+                self.live.reply_plain_is_raw = true;
             }
             FormattedReply::Failed { message } => {
-                self.reply_open = false;
-                self.reply_generating = false;
+                self.live.reply_open = false;
+                self.live.reply_generating = false;
                 self.next_spinner_tick = None;
-                self.reply_plain_text = message;
-                self.reply_plain_is_error = true;
-                self.reply_plain_is_raw = false;
+                self.live.reply_plain_text = message;
+                self.live.reply_plain_is_error = true;
+                self.live.reply_plain_is_raw = false;
             }
         }
     }
@@ -1734,41 +1469,43 @@ impl TuiState {
         total_lines: usize,
         viewport_height: usize,
     ) -> usize {
-        self.last_total_lines = total_lines;
-        self.last_viewport_height = viewport_height;
+        self.live.last_total_lines = total_lines;
+        self.live.last_viewport_height = viewport_height;
         let max_scroll = total_lines.saturating_sub(viewport_height);
 
-        if self.pending_evicted_rows > 0 {
-            let approx_evicted_lines = self.pending_evicted_rows.saturating_mul(3);
-            self.scroll_top = self.scroll_top.saturating_sub(approx_evicted_lines);
-            self.pending_evicted_rows = 0;
+        if self.live.pending_evicted_rows > 0 {
+            let approx_evicted_lines = self.live.pending_evicted_rows.saturating_mul(3);
+            self.live.scroll_top = self.live.scroll_top.saturating_sub(approx_evicted_lines);
+            self.live.pending_evicted_rows = 0;
         }
 
-        if self.follow || self.scroll_top > max_scroll {
-            self.scroll_top = max_scroll;
+        if self.live.follow || self.live.scroll_top > max_scroll {
+            self.live.scroll_top = max_scroll;
         }
-        self.scroll_top
+        self.live.scroll_top
     }
 
     /// Updates Sessions list scroll geometry so `session_selected` stays inside the viewport.
     pub(crate) fn sync_session_list_scroll(&mut self, viewport_height: usize) -> usize {
-        self.session_viewport_height = viewport_height;
-        let total = self.sessions.len();
+        self.sessions.viewport_height = viewport_height;
+        let total = self.sessions.items.len();
         if viewport_height == 0 || total == 0 {
-            self.session_scroll_top = 0;
+            self.sessions.scroll_top = 0;
             return 0;
         }
         let max_scroll = total.saturating_sub(viewport_height);
-        if self.session_selected < self.session_scroll_top {
-            self.session_scroll_top = self.session_selected;
-        } else if self.session_selected >= self.session_scroll_top.saturating_add(viewport_height) {
-            self.session_scroll_top = self
-                .session_selected
+        if self.sessions.selected < self.sessions.scroll_top {
+            self.sessions.scroll_top = self.sessions.selected;
+        } else if self.sessions.selected >= self.sessions.scroll_top.saturating_add(viewport_height)
+        {
+            self.sessions.scroll_top = self
+                .sessions
+                .selected
                 .saturating_add(1)
                 .saturating_sub(viewport_height);
         }
-        self.session_scroll_top = self.session_scroll_top.min(max_scroll);
-        self.session_scroll_top
+        self.sessions.scroll_top = self.sessions.scroll_top.min(max_scroll);
+        self.sessions.scroll_top
     }
 
     /// Updates Player transcript scroll geometry so the focused line range stays inside the viewport.
@@ -1779,19 +1516,19 @@ impl TuiState {
         focus_range: Option<(usize, usize)>,
     ) -> usize {
         if viewport_height == 0 || total_lines == 0 {
-            self.player_scroll_top = 0;
+            self.player.scroll_top = 0;
             return 0;
         }
         let max_scroll = total_lines.saturating_sub(viewport_height);
         if let Some((start, end)) = focus_range {
-            if start < self.player_scroll_top {
-                self.player_scroll_top = start;
-            } else if end > self.player_scroll_top.saturating_add(viewport_height) {
-                self.player_scroll_top = end.saturating_sub(viewport_height);
+            if start < self.player.scroll_top {
+                self.player.scroll_top = start;
+            } else if end > self.player.scroll_top.saturating_add(viewport_height) {
+                self.player.scroll_top = end.saturating_sub(viewport_height);
             }
         }
-        self.player_scroll_top = self.player_scroll_top.min(max_scroll);
-        self.player_scroll_top
+        self.player.scroll_top = self.player.scroll_top.min(max_scroll);
+        self.player.scroll_top
     }
 
     /// Updates Notes tab scroll geometry computed by the renderer and returns the effective
@@ -1801,13 +1538,13 @@ impl TuiState {
         total_lines: usize,
         viewport_height: usize,
     ) -> usize {
-        self.notes_total_lines = total_lines;
-        self.notes_viewport_height = viewport_height;
+        self.live.notes_total_lines = total_lines;
+        self.live.notes_viewport_height = viewport_height;
         let max_scroll = total_lines.saturating_sub(viewport_height);
-        if self.notes_follow || self.notes_scroll_top > max_scroll {
-            self.notes_scroll_top = max_scroll;
+        if self.live.notes_follow || self.live.notes_scroll_top > max_scroll {
+            self.live.notes_scroll_top = max_scroll;
         }
-        self.notes_scroll_top
+        self.live.notes_scroll_top
     }
 
     /// Advances active timers:
@@ -1820,23 +1557,23 @@ impl TuiState {
     /// Returns `true` if state changed and a redraw is required.
     pub fn tick(&mut self, now: Instant) -> bool {
         let mut changed = false;
-        if let Some(deadline) = self.copied_until {
+        if let Some(deadline) = self.live.copied_until {
             if now >= deadline {
-                self.copied_index = None;
-                self.copied_until = None;
+                self.live.copied_index = None;
+                self.live.copied_until = None;
                 changed = true;
             }
         }
-        if let Some(ref pending) = self.pending_trash {
+        if let Some(ref pending) = self.sessions.pending_trash {
             if now >= pending.expires_at {
-                self.pending_trash = None;
+                self.sessions.pending_trash = None;
                 changed = true;
             }
         }
-        if self.settings_tab.expire_timers(now) {
+        if self.settings.expire_timers(now) {
             changed = true;
         }
-        if self.reply_generating || self.settings_tab.is_busy() {
+        if self.live.reply_generating || self.settings.is_busy() {
             if let Some(deadline) = self.next_spinner_tick {
                 if now >= deadline {
                     self.throbber_state.calc_next();
@@ -1865,8 +1602,8 @@ impl TuiState {
                 let changed = !self.key_state_known || self.settings_status != status;
                 self.settings_status = status;
                 self.key_state_known = true;
-                if self.settings_tab.pending_enable_review {
-                    self.settings_tab.pending_enable_review = false;
+                if self.settings.pending_enable_review {
+                    self.settings.pending_enable_review = false;
                     if !self.settings_status.notes_review {
                         return (true, Some(SettingsCommand::SetReview(true)));
                     }
@@ -1876,21 +1613,20 @@ impl TuiState {
             SettingsUpdate::Applied(status) => {
                 self.settings_status = status;
                 self.key_state_known = true;
-                self.settings_tab.sub_view = SettingsSubView::Overview;
-                self.settings_tab.alert = None;
-                self.settings_tab.pending_key_remove = None;
-                if !self.reply_generating {
+                self.settings.sub_view = SettingsSubView::Overview;
+                self.settings.alert = None;
+                self.settings.pending_key_remove = None;
+                if !self.live.reply_generating {
                     self.next_spinner_tick = None;
                 }
                 (true, None)
             }
             SettingsUpdate::Busy(task) => {
-                if let SettingsSubView::KeyInput(ref mut input) = self.settings_tab.sub_view {
+                if let SettingsSubView::KeyInput(ref mut input) = self.settings.sub_view {
                     if task == SettingsTask::Listing {
                         input.set_busy(true);
                     }
-                } else if let SettingsSubView::ModelPicker(ref mut picker) =
-                    self.settings_tab.sub_view
+                } else if let SettingsSubView::ModelPicker(ref mut picker) = self.settings.sub_view
                 {
                     let _ = picker.apply_settings_update(&SettingsUpdate::Busy(task));
                 }
@@ -1904,7 +1640,7 @@ impl TuiState {
                 ..
             } => {
                 let speech_count = speech.len();
-                match self.settings_tab.sub_view {
+                match self.settings.sub_view {
                     SettingsSubView::KeyInput(_) => {
                         let picker = ModelPickerState::new(
                             ModelPurpose::Translate,
@@ -1913,8 +1649,8 @@ impl TuiState {
                             speech_count,
                             None,
                         );
-                        self.settings_tab.sub_view = SettingsSubView::ModelPicker(picker);
-                        if !self.reply_generating {
+                        self.settings.sub_view = SettingsSubView::ModelPicker(picker);
+                        if !self.live.reply_generating {
                             self.next_spinner_tick = None;
                         }
                         (true, None)
@@ -1934,8 +1670,8 @@ impl TuiState {
                             speech_count,
                             Some(initial),
                         );
-                        self.settings_tab.sub_view = SettingsSubView::ModelPicker(picker);
-                        if !self.reply_generating {
+                        self.settings.sub_view = SettingsSubView::ModelPicker(picker);
+                        if !self.live.reply_generating {
                             self.next_spinner_tick = None;
                         }
                         (true, None)
@@ -1950,20 +1686,20 @@ impl TuiState {
             } => {
                 match purpose {
                     ModelPurpose::Translate => {
-                        self.settings_tab.translate_probe = Some((model.clone(), latency_ms));
+                        self.settings.translate_probe = Some((model.clone(), latency_ms));
                     }
                     ModelPurpose::Reply => {
-                        self.settings_tab.reply_probe = Some((model.clone(), latency_ms));
+                        self.settings.reply_probe = Some((model.clone(), latency_ms));
                     }
                     ModelPurpose::Notes => {
                         if model.is_empty() {
-                            self.settings_tab.notes_probe = None;
+                            self.settings.notes_probe = None;
                         } else {
-                            self.settings_tab.notes_probe = Some((model.clone(), latency_ms));
+                            self.settings.notes_probe = Some((model.clone(), latency_ms));
                         }
                     }
                 }
-                if let SettingsSubView::ModelPicker(ref mut picker) = self.settings_tab.sub_view {
+                if let SettingsSubView::ModelPicker(ref mut picker) = self.settings.sub_view {
                     let update_ref = SettingsUpdate::Probed {
                         purpose,
                         model,
@@ -1979,7 +1715,7 @@ impl TuiState {
                         ModelPickerUpdateResult::Applied(status) => {
                             self.settings_status = status;
                             self.key_state_known = true;
-                            self.settings_tab.sub_view = SettingsSubView::Overview;
+                            self.settings.sub_view = SettingsSubView::Overview;
                             (true, None)
                         }
                     };
@@ -1987,20 +1723,20 @@ impl TuiState {
                 (true, None)
             }
             SettingsUpdate::Failed { task, reason } => {
-                if !self.reply_generating {
+                if !self.live.reply_generating {
                     self.next_spinner_tick = None;
                 }
                 if task == SettingsTask::SavingNotes {
-                    self.settings_tab.pending_enable_review = false;
+                    self.settings.pending_enable_review = false;
                 }
-                match &mut self.settings_tab.sub_view {
+                match &mut self.settings.sub_view {
                     SettingsSubView::KeyInput(input) if task == SettingsTask::Listing => {
                         input.set_error(reason);
                         (true, None)
                     }
                     SettingsSubView::LoadingModels { .. } if task == SettingsTask::Listing => {
-                        self.settings_tab.sub_view = SettingsSubView::Overview;
-                        self.settings_tab.alert = Some(AlertLine {
+                        self.settings.sub_view = SettingsSubView::Overview;
+                        self.settings.alert = Some(AlertLine {
                             text: reason,
                             is_error: true,
                             is_raw: false,
@@ -2010,8 +1746,8 @@ impl TuiState {
                     SettingsSubView::LoadingDestinations
                         if task == SettingsTask::ListingDestinations =>
                     {
-                        self.settings_tab.sub_view = SettingsSubView::Overview;
-                        self.settings_tab.alert = Some(AlertLine {
+                        self.settings.sub_view = SettingsSubView::Overview;
+                        self.settings.alert = Some(AlertLine {
                             text: reason,
                             is_error: true,
                             is_raw: false,
@@ -2021,8 +1757,8 @@ impl TuiState {
                     SettingsSubView::LoadingReviewDatabases { .. }
                         if task == SettingsTask::ListingReviewDatabases =>
                     {
-                        self.settings_tab.sub_view = SettingsSubView::Overview;
-                        self.settings_tab.alert = Some(AlertLine {
+                        self.settings.sub_view = SettingsSubView::Overview;
+                        self.settings.alert = Some(AlertLine {
                             text: reason,
                             is_error: true,
                             is_raw: false,
@@ -2037,7 +1773,7 @@ impl TuiState {
                         (true, None)
                     }
                     _ => {
-                        self.settings_tab.alert = Some(AlertLine {
+                        self.settings.alert = Some(AlertLine {
                             text: reason,
                             is_error: true,
                             is_raw: false,
@@ -2047,17 +1783,14 @@ impl TuiState {
                 }
             }
             SettingsUpdate::Destinations { items, problems } => {
-                if matches!(
-                    self.settings_tab.sub_view,
-                    SettingsSubView::LoadingDestinations
-                ) {
+                if matches!(self.settings.sub_view, SettingsSubView::LoadingDestinations) {
                     let picker = DestinationPickerState::new(
                         items,
                         problems,
                         &self.settings_status.notes_export,
                     );
-                    self.settings_tab.sub_view = SettingsSubView::DestinationPicker(picker);
-                    if !self.reply_generating {
+                    self.settings.sub_view = SettingsSubView::DestinationPicker(picker);
+                    if !self.live.reply_generating {
                         self.next_spinner_tick = None;
                     }
                     (true, None)
@@ -2068,7 +1801,7 @@ impl TuiState {
             SettingsUpdate::ReviewDatabases { items, problems } => {
                 if let SettingsSubView::LoadingReviewDatabases {
                     enable_after_select,
-                } = self.settings_tab.sub_view
+                } = self.settings.sub_view
                 {
                     let current_db_id = match &self.settings_status.notes_export {
                         NotesExport::Notion { review_db, .. } => review_db.as_deref(),
@@ -2080,8 +1813,8 @@ impl TuiState {
                         current_db_id,
                         enable_after_select,
                     );
-                    self.settings_tab.sub_view = SettingsSubView::ReviewDbPicker(picker);
-                    if !self.reply_generating {
+                    self.settings.sub_view = SettingsSubView::ReviewDbPicker(picker);
+                    if !self.live.reply_generating {
                         self.next_spinner_tick = None;
                     }
                     (true, None)
@@ -2095,7 +1828,7 @@ impl TuiState {
     /// Handles a bracketed paste (`Event::Paste`) event for the active screen (U-2, U-3).
     pub fn handle_paste(&mut self, text: &str) -> bool {
         if self.active_tab == ActiveTab::Settings {
-            return match &mut self.settings_tab.sub_view {
+            return match &mut self.settings.sub_view {
                 SettingsSubView::KeyInput(input) => input.handle_paste(text),
                 SettingsSubView::ModelPicker(picker) => picker.handle_paste(text),
                 _ => false,
@@ -2107,7 +1840,7 @@ impl TuiState {
     /// Returns the monotonic live-view floor (`SentenceId` below which incoming upserts are dropped).
     #[must_use]
     pub fn live_floor(&self) -> SentenceId {
-        self.live_floor
+        self.live.live_floor
     }
 
     /// Clears completed sentences from the live view while preserving any contiguous trailing
@@ -2116,8 +1849,8 @@ impl TuiState {
     /// (docs/live-clear-plan.md 3.3, L-2, L-3).
     pub fn clear_live(&mut self) -> SentenceId {
         let mut trailing_open_start: Option<usize> = None;
-        for idx in (0..self.row_meta.len()).rev() {
-            if self.row_meta[idx].1 == EntryState::Open {
+        for idx in (0..self.live.row_meta.len()).rev() {
+            if self.live.row_meta[idx].1 == EntryState::Open {
                 trailing_open_start = Some(idx);
             } else {
                 break;
@@ -2125,55 +1858,55 @@ impl TuiState {
         }
 
         let keep_from = match trailing_open_start {
-            Some(idx) => self.row_meta[idx].0,
-            None => match self.max_seen_id {
+            Some(idx) => self.live.row_meta[idx].0,
+            None => match self.live.max_seen_id {
                 Some(max_id) => max_id.next(),
                 None => SentenceId(0),
             },
         };
 
-        if keep_from > self.live_floor {
-            self.live_floor = keep_from;
+        if keep_from > self.live.live_floor {
+            self.live.live_floor = keep_from;
         }
         self.retain_rows_from_floor();
 
-        self.follow = true;
-        self.scroll_top = 0;
-        self.pending_evicted_rows = 0;
+        self.live.follow = true;
+        self.live.scroll_top = 0;
+        self.live.pending_evicted_rows = 0;
 
-        self.reply_open = false;
-        self.reply_generating = false;
+        self.live.reply_open = false;
+        self.live.reply_generating = false;
         self.next_spinner_tick = None;
-        self.reply_options.clear();
-        self.reply_plain_text.clear();
-        self.reply_plain_is_error = false;
-        self.reply_plain_is_raw = false;
-        self.copied_index = None;
-        self.copied_until = None;
-        self.lang_panel = None;
+        self.live.reply_options.clear();
+        self.live.reply_plain_text.clear();
+        self.live.reply_plain_is_error = false;
+        self.live.reply_plain_is_raw = false;
+        self.live.copied_index = None;
+        self.live.copied_until = None;
+        self.live.lang_panel = None;
 
-        self.live_floor
+        self.live.live_floor
     }
 
     fn retain_rows_from_floor(&mut self) {
-        self.history_index.retain_from(self.live_floor);
-        let mut next_rows = Vec::with_capacity(self.rows.len());
-        let mut next_meta = Vec::with_capacity(self.row_meta.len());
-        for (row, meta) in self.rows.drain(..).zip(self.row_meta.drain(..)) {
-            if meta.0 >= self.live_floor {
+        self.live.history_index.retain_from(self.live.live_floor);
+        let mut next_rows = Vec::with_capacity(self.live.rows.len());
+        let mut next_meta = Vec::with_capacity(self.live.row_meta.len());
+        for (row, meta) in self.live.rows.drain(..).zip(self.live.row_meta.drain(..)) {
+            if meta.0 >= self.live.live_floor {
                 next_rows.push(row);
                 next_meta.push(meta);
             }
         }
-        self.rows = next_rows;
-        self.row_meta = next_meta;
+        self.live.rows = next_rows;
+        self.live.row_meta = next_meta;
     }
 
     /// Requests a reply suggestion (used by keyboard `r`/`R`/Korean IME alias and global hotkey).
     ///
     /// Returns `Some(UiCommand::RequestReply)` unless a reply is already generating.
     pub fn trigger_reply_request(&self) -> Option<UiCommand> {
-        if self.reply_generating {
+        if self.live.reply_generating {
             None
         } else {
             Some(UiCommand::RequestReply)
@@ -2212,24 +1945,24 @@ impl TuiState {
         }
 
         // Inline rename input captures all keys until Enter / Esc (U-6).
-        if self.rename_input.is_some() {
+        if self.sessions.rename_input.is_some() {
             return self.handle_rename_key(key);
         }
 
         // File explorer overlay captures all keys until file selected or Esc (U-9).
-        if self.explorer.is_some() {
+        if self.sessions.explorer.is_some() {
             return self.handle_explorer_key(key);
         }
 
         // F10 language panel captures all keys except Ctrl+C (U-L1, T-3).
-        if self.lang_panel.is_some() {
+        if self.live.lang_panel.is_some() {
             return self.handle_lang_panel_key(key);
         }
 
         // Settings tab (U-4, U-7): Ctrl+C already handled above; sub-views capture all keys,
         // and overview ignores unrelated shortcuts (F2..F10, q) while allowing Tab/Shift+Tab.
         if self.active_tab == ActiveTab::Settings {
-            if self.settings_tab.captures_all_keys() {
+            if self.settings.captures_all_keys() {
                 return self.handle_settings_key(key, now);
             }
             let no_ctrl_alt = !key
@@ -2263,7 +1996,7 @@ impl TuiState {
             KeyCode::F(2) if no_ctrl_alt => {
                 self.session_alert = None;
                 self.lang_alert_active = false;
-                self.pending_trash = None;
+                self.sessions.pending_trash = None;
                 return (false, TuiAction::Session(SessionCommand::ToggleRecording));
             }
             KeyCode::F(3) if no_ctrl_alt => {
@@ -2274,7 +2007,7 @@ impl TuiState {
             KeyCode::F(4) if no_ctrl_alt => {
                 self.session_alert = None;
                 self.lang_alert_active = false;
-                self.pending_trash = None;
+                self.sessions.pending_trash = None;
                 let keep_from = self.clear_live();
                 return (
                     true,
@@ -2288,11 +2021,11 @@ impl TuiState {
                 // L-8: F8 requests a summary, temporarily shows the notes pane for this run
                 // (without saving notes_pane), re-engages notes follow, keeps focus unchanged,
                 // and switches to Live from Sessions/Playback.
-                self.pending_trash = None;
+                self.sessions.pending_trash = None;
                 let switched = self.active_tab != ActiveTab::Live;
                 self.active_tab = ActiveTab::Live;
                 let revealed = !self.should_show_notes_pane();
-                self.notes_pane_temp_shown = true;
+                self.live.notes_pane_temp_shown = true;
                 let followed = self.notes_scroll_end();
                 return (
                     switched || revealed || followed,
@@ -2339,104 +2072,110 @@ impl TuiState {
     pub(crate) fn explorer_and_hit_map_mut(
         &mut self,
     ) -> (Option<&mut AudioFileExplorer>, &mut HitMap) {
-        (self.explorer.as_mut(), &mut self.hit_map)
+        (self.sessions.explorer.as_mut(), &mut self.hit_map)
     }
 
     /// Scrolls the notes pane to the top (`Home`, `liveui-plan` L-7).
     pub fn notes_scroll_home(&mut self) -> bool {
         let max_scroll = self
+            .live
             .notes_total_lines
-            .saturating_sub(self.notes_viewport_height);
-        let prev_top = if self.notes_follow {
+            .saturating_sub(self.live.notes_viewport_height);
+        let prev_top = if self.live.notes_follow {
             max_scroll
         } else {
-            self.notes_scroll_top.min(max_scroll)
+            self.live.notes_scroll_top.min(max_scroll)
         };
         let next_follow = max_scroll == 0;
-        let changed = prev_top != 0 || self.notes_follow != next_follow;
-        self.notes_scroll_top = 0;
-        self.notes_follow = next_follow;
+        let changed = prev_top != 0 || self.live.notes_follow != next_follow;
+        self.live.notes_scroll_top = 0;
+        self.live.notes_follow = next_follow;
         changed
     }
 
     /// Scrolls the notes pane to the bottom and re-engages auto-follow.
     pub fn notes_scroll_end(&mut self) -> bool {
         let max_scroll = self
+            .live
             .notes_total_lines
-            .saturating_sub(self.notes_viewport_height);
-        let changed = !self.notes_follow || self.notes_scroll_top != max_scroll;
-        self.notes_follow = true;
-        self.notes_scroll_top = max_scroll;
+            .saturating_sub(self.live.notes_viewport_height);
+        let changed = !self.live.notes_follow || self.live.notes_scroll_top != max_scroll;
+        self.live.notes_follow = true;
+        self.live.notes_scroll_top = max_scroll;
         changed
     }
 
     /// Scrolls the notes pane upward by `delta` rows, disengaging auto-follow if moved above bottom.
     pub fn notes_scroll_up(&mut self, delta: usize) -> bool {
         let max_scroll = self
+            .live
             .notes_total_lines
-            .saturating_sub(self.notes_viewport_height);
-        let prev_top = if self.notes_follow {
+            .saturating_sub(self.live.notes_viewport_height);
+        let prev_top = if self.live.notes_follow {
             max_scroll
         } else {
-            self.notes_scroll_top.min(max_scroll)
+            self.live.notes_scroll_top.min(max_scroll)
         };
         let next_top = prev_top.saturating_sub(delta);
-        let was_follow = self.notes_follow;
-        self.notes_scroll_top = next_top;
+        let was_follow = self.live.notes_follow;
+        self.live.notes_scroll_top = next_top;
         if next_top < max_scroll {
-            self.notes_follow = false;
+            self.live.notes_follow = false;
         }
-        next_top != prev_top || self.notes_follow != was_follow
+        next_top != prev_top || self.live.notes_follow != was_follow
     }
 
     /// Scrolls the notes pane downward by `delta` rows, re-engaging auto-follow at bottom.
     pub fn notes_scroll_down(&mut self, delta: usize) -> bool {
-        if self.notes_follow {
+        if self.live.notes_follow {
             return false;
         }
         let max_scroll = self
+            .live
             .notes_total_lines
-            .saturating_sub(self.notes_viewport_height);
-        let prev_top = self.notes_scroll_top.min(max_scroll);
+            .saturating_sub(self.live.notes_viewport_height);
+        let prev_top = self.live.notes_scroll_top.min(max_scroll);
         let next_top = prev_top.saturating_add(delta).min(max_scroll);
-        self.notes_scroll_top = next_top;
+        self.live.notes_scroll_top = next_top;
         if next_top >= max_scroll {
-            self.notes_follow = true;
+            self.live.notes_follow = true;
         }
-        next_top != prev_top || self.notes_follow
+        next_top != prev_top || self.live.notes_follow
     }
 
     pub(crate) fn scroll_up(&mut self, delta: usize) -> bool {
         let max_scroll = self
+            .live
             .last_total_lines
-            .saturating_sub(self.last_viewport_height);
-        let prev_top = if self.follow {
+            .saturating_sub(self.live.last_viewport_height);
+        let prev_top = if self.live.follow {
             max_scroll
         } else {
-            self.scroll_top.min(max_scroll)
+            self.live.scroll_top.min(max_scroll)
         };
         let next_top = prev_top.saturating_sub(delta);
-        let was_follow = self.follow;
-        self.scroll_top = next_top;
+        let was_follow = self.live.follow;
+        self.live.scroll_top = next_top;
         if next_top < max_scroll {
-            self.follow = false;
+            self.live.follow = false;
         }
-        next_top != prev_top || self.follow != was_follow
+        next_top != prev_top || self.live.follow != was_follow
     }
 
     pub(crate) fn scroll_down(&mut self, delta: usize) -> bool {
-        if self.follow {
+        if self.live.follow {
             return false;
         }
         let max_scroll = self
+            .live
             .last_total_lines
-            .saturating_sub(self.last_viewport_height);
-        let prev_top = self.scroll_top.min(max_scroll);
+            .saturating_sub(self.live.last_viewport_height);
+        let prev_top = self.live.scroll_top.min(max_scroll);
         let next_top = prev_top.saturating_add(delta).min(max_scroll);
-        self.scroll_top = next_top;
+        self.live.scroll_top = next_top;
         if next_top >= max_scroll {
-            self.follow = true;
+            self.live.follow = true;
         }
-        next_top != prev_top || self.follow
+        next_top != prev_top || self.live.follow
     }
 }
