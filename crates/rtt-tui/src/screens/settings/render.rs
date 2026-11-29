@@ -1,8 +1,6 @@
 //! Settings popup frame, overview rendering, dropdown overlay dispatch, and shared render helpers
 //! (`onboard-plan` U-4, `notes-plan` N-U5/N-U6, `review-plan` R-19, `setpop-plan` 3.2 & 3.3).
 
-use std::time::Instant;
-
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -204,7 +202,6 @@ pub(crate) fn render_settings_popup(area: Rect, state: &mut TuiState, buf: &mut 
         theme,
         hit_map,
         throbber: throbber_state,
-        now: Instant::now(),
     };
 
     // Drop occluded hit regions from the underlying screen so background clicks close the popup.

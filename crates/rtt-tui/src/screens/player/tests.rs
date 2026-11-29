@@ -378,7 +378,6 @@ fn player_hints_pin_all_candidates_and_click_targets() {
         theme: Theme::Dark,
         hit_map: &mut hm_narrow,
         throbber: &mut throbber,
-        now: Instant::now(),
     };
     render_bottom_border_hints(
         area,

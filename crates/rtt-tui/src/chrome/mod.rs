@@ -5,8 +5,6 @@ pub(crate) mod hints;
 pub(crate) mod status_bar;
 pub(crate) mod tabs;
 
-use std::time::Instant;
-
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -134,7 +132,6 @@ fn render_framed<R: CurrentSentenceRenderer>(
         theme,
         hit_map,
         throbber: throbber_state,
-        now: Instant::now(),
     };
     render_bottom_border_hints(
         Rect::new(left_x, bottom_border_y, area.width, 1),
@@ -421,7 +418,6 @@ fn render_frameless_live<R: CurrentSentenceRenderer>(
         theme,
         hit_map,
         throbber: throbber_state,
-        now: Instant::now(),
     };
     render_frameless_footer(
         Rect::new(inner_x, footer_y, inner_w, footer_h),

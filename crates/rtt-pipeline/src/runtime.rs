@@ -597,25 +597,14 @@ pub fn spawn_pipeline_with_speaker(
     spawn_pipeline_with_prices(deps, translation_switch, speaker_attribution, shared_prices)
 }
 
-/// Spawns the single-threaded pipeline loop with a shared [`TranslationSwitch`], optional
-/// [`SpeakerAttribution`], and a live [`SharedPriceTable`] (`price-plan` P-8).
-pub fn spawn_pipeline_with_prices(
+/// Builds the engine wiring shared by the threaded runtime and [`PipelineDriver`]
+/// (`tidy-plan` T-2). Does not call `start()`.
+fn build_engine(
     deps: PipelineDeps,
     translation_switch: TranslationSwitch,
     speaker_attribution: Option<SpeakerAttribution>,
     shared_prices: SharedPriceTable,
-) -> std::io::Result<PipelineHandle> {
-    let (tx, rx) = mpsc::channel::<PipelineInput>();
-    let spawner = Arc::new(ThreadSpawner::new());
-    let stop = deps.stop.clone();
-
-    let loop_tx = tx.clone();
-    let loop_stop = stop.clone();
-    let loop_spawner: Arc<dyn WorkerSpawner> = Arc::clone(&spawner) as Arc<dyn WorkerSpawner>;
-    let translator = Arc::clone(&deps.translator);
-    let reply_suggester = Arc::clone(&deps.reply_suggester);
-    let note_taker = Arc::clone(&deps.note_taker);
-
+) -> PipelineEngine {
     let mut engine = PipelineEngine::new(
         deps.config,
         deps.clock,
@@ -635,6 +624,29 @@ pub fn spawn_pipeline_with_prices(
     if let Some(attr) = speaker_attribution {
         engine = engine.with_speaker_attribution(attr);
     }
+    engine
+}
+
+/// Spawns the single-threaded pipeline loop with a shared [`TranslationSwitch`], optional
+/// [`SpeakerAttribution`], and a live [`SharedPriceTable`] (`price-plan` P-8).
+pub fn spawn_pipeline_with_prices(
+    deps: PipelineDeps,
+    translation_switch: TranslationSwitch,
+    speaker_attribution: Option<SpeakerAttribution>,
+    shared_prices: SharedPriceTable,
+) -> std::io::Result<PipelineHandle> {
+    let (tx, rx) = mpsc::channel::<PipelineInput>();
+    let spawner = Arc::new(ThreadSpawner::new());
+    let stop = deps.stop.clone();
+
+    let loop_tx = tx.clone();
+    let loop_stop = stop.clone();
+    let loop_spawner: Arc<dyn WorkerSpawner> = Arc::clone(&spawner) as Arc<dyn WorkerSpawner>;
+    let translator = Arc::clone(&deps.translator);
+    let reply_suggester = Arc::clone(&deps.reply_suggester);
+    let note_taker = Arc::clone(&deps.note_taker);
+
+    let mut engine = build_engine(deps, translation_switch, speaker_attribution, shared_prices);
 
     let handle = thread::Builder::new()
         .name("rtt-pipeline".to_string())
@@ -737,32 +749,17 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
         shared_prices: SharedPriceTable,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
-        let mut engine = PipelineEngine::new(
-            deps.config,
-            deps.clock,
-            deps.ui,
-            deps.store,
-            deps.utc_offset,
-            deps.llm_available.available(),
-            deps.startup_notices,
-        )
-        .with_llm_available(deps.llm_available)
-        .with_history_load_limit(deps.history_load_limit)
-        .with_translation_switch(translation_switch)
-        .with_languages(deps.languages)
-        .with_shared_prices(shared_prices)
-        .with_note_sink(deps.note_sink)
-        .with_notes_settings(deps.notes);
-        if let Some(attr) = speaker_attribution {
-            engine = engine.with_speaker_attribution(attr);
-        }
+        let translator = Arc::clone(&deps.translator);
+        let reply_suggester = Arc::clone(&deps.reply_suggester);
+        let note_taker = Arc::clone(&deps.note_taker);
+        let mut engine = build_engine(deps, translation_switch, speaker_attribution, shared_prices);
         engine.start();
 
         Self {
             engine,
-            translator: deps.translator,
-            reply_suggester: deps.reply_suggester,
-            note_taker: deps.note_taker,
+            translator,
+            reply_suggester,
+            note_taker,
             spawner,
             tx,
             rx,

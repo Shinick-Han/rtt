@@ -939,7 +939,7 @@ impl NotesManager {
     }
 
     /// Handles `UiCommand::RequestSummary` (F8, 3.3).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn on_request_summary(&mut self, ctx: NotesDispatchCtx<'_>) {
         self.on_request_summary_with_resume(None, ctx);
     }

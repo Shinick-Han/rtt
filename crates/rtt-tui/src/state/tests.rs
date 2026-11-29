@@ -1556,9 +1556,7 @@ mod keymap_invariants {
 
     fn sample_key_event(km: KeyMatch) -> KeyEvent {
         let mods = match km.mods {
-            ModMatch::None | ModMatch::NoCtrlAlt | ModMatch::NoCtrlAltNoShift | ModMatch::Any => {
-                KeyModifiers::NONE
-            }
+            ModMatch::NoCtrlAlt | ModMatch::NoCtrlAltNoShift | ModMatch::Any => KeyModifiers::NONE,
             ModMatch::ShiftNoCtrlAlt => KeyModifiers::SHIFT,
             ModMatch::CtrlNoAlt => KeyModifiers::CONTROL,
         };

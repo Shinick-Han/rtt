@@ -442,7 +442,6 @@ pub(crate) fn render_range_summary_popup(area: Rect, state: &mut TuiState, buf: 
             theme,
             hit_map,
             throbber,
-            now: Instant::now(),
         };
         render_popup_bottom_hints(popup, active_ctx, keymap, &mut ctx, buf);
     }
