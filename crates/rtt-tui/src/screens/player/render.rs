@@ -4,15 +4,31 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use rtt_core::Speaker;
-use rtt_session_core::PlayerStatus;
+use rtt_session_core::{PlayerStatus, TranscriptLine};
 
 use crate::chrome::{render_scrollbar, StyledSpanLine};
 use crate::hit::{HitMap, HitTarget};
 use crate::state::{format_duration_compact, TuiState};
+use crate::theme::Theme;
 use crate::wrap::{
     dialogue_item_width, display_width, render_span_line_clipped, truncate_to_width,
     wrap_right_aligned, wrap_text,
 };
+
+struct RenderedPlayerLine {
+    item_idx: Option<usize>,
+    text: String,
+    x_offset: usize,
+    style: Style,
+    selected_bg: bool,
+}
+
+struct PlayerProgress {
+    position_ms: u64,
+    duration_ms: Option<u64>,
+    playing: bool,
+    finished: bool,
+}
 
 /// Renders the Player screen (U-8) inside the frame:
 /// - Top row: session title (+ live_transcribing badge)
@@ -54,10 +70,7 @@ pub(crate) fn render_player_content(
 
     let width = usize::from(text_area.width);
     let muted = theme.muted();
-    let body = theme.body();
-    let rule = theme.rule();
     let primary_bold = theme.primary_bold();
-    let selected_style = theme.selected();
 
     // Row 0: Title (+ live_transcribing indicator when active).
     let mut top_y = text_area.y;
@@ -94,13 +107,13 @@ pub(crate) fn render_player_content(
     let bar_y = top_y.saturating_add(rem_h.saturating_sub(1));
     render_player_progress_bar(
         Rect::new(text_area.x, bar_y, text_area.width, 1),
-        position_ms,
-        duration_ms,
-        playing,
-        finished,
-        body,
-        rule,
-        muted,
+        PlayerProgress {
+            position_ms,
+            duration_ms,
+            playing,
+            finished,
+        },
+        theme,
         state.hit_map_mut(),
         buf,
     );
@@ -124,19 +137,55 @@ pub(crate) fn render_player_content(
         return;
     }
 
-    // Build virtual wrapped transcript lines and track line spans for focus scrolling (U-8, MU-5).
-    struct RenderedPlayerLine {
-        item_idx: Option<usize>,
-        text: String,
-        x_offset: usize,
-        style: Style,
-        selected_bg: bool,
-    }
+    let is_following = state.is_player_following();
+    let selected_item = state.player_selected();
+    let (lines, item_ranges) = build_player_transcript_lines(
+        state.player_transcript(),
+        current_line,
+        is_following,
+        selected_item,
+        width,
+        theme,
+    );
 
-    let dialogue_mode = state
-        .player_transcript()
-        .iter()
-        .any(|item| item.speaker.is_some());
+    let focus_idx = if is_following {
+        current_line.or_else(|| {
+            if live_transcribing {
+                item_ranges.len().checked_sub(1)
+            } else {
+                None
+            }
+        })
+    } else {
+        Some(selected_item.min(item_ranges.len().saturating_sub(1)))
+    };
+    let focus_range = focus_idx.and_then(|i| item_ranges.get(i).copied());
+
+    let scroll_top = state.sync_player_scroll(lines.len(), list_h, focus_range);
+    draw_player_transcript_lines(
+        Rect::new(text_area.x, top_y, text_area.width, rem_h),
+        Rect::new(sb_area.x, top_y, 1, rem_h),
+        &lines,
+        scroll_top,
+        state,
+        buf,
+    );
+}
+
+/// Builds virtual wrapped transcript lines and per-item line spans for focus scrolling (U-8, MU-5).
+fn build_player_transcript_lines(
+    transcript: &[TranscriptLine],
+    current_line: Option<usize>,
+    is_following: bool,
+    selected_item: usize,
+    width: usize,
+    theme: Theme,
+) -> (Vec<RenderedPlayerLine>, Vec<(usize, usize)>) {
+    let muted = theme.muted();
+    let body = theme.body();
+    let primary_bold = theme.primary_bold();
+
+    let dialogue_mode = transcript.iter().any(|item| item.speaker.is_some());
     let left_item_w = if dialogue_mode {
         dialogue_item_width(width)
     } else {
@@ -144,8 +193,8 @@ pub(crate) fn render_player_content(
     };
     let highlight_idx = if dialogue_mode {
         current_line.and_then(|cur| {
-            let bound = cur.min(state.player_transcript().len().saturating_sub(1));
-            state.player_transcript()[..=bound]
+            let bound = cur.min(transcript.len().saturating_sub(1));
+            transcript[..=bound]
                 .iter()
                 .rposition(|l| l.speaker != Some(Speaker::Me))
         })
@@ -153,12 +202,10 @@ pub(crate) fn render_player_content(
         current_line
     };
 
-    let is_following = state.is_player_following();
-    let selected_item = state.player_selected();
     let mut lines: Vec<RenderedPlayerLine> = Vec::new();
-    let mut item_ranges: Vec<(usize, usize)> = Vec::with_capacity(state.player_transcript().len());
+    let mut item_ranges: Vec<(usize, usize)> = Vec::with_capacity(transcript.len());
 
-    for (idx, item) in state.player_transcript().iter().enumerate() {
+    for (idx, item) in transcript.iter().enumerate() {
         if idx > 0 {
             lines.push(RenderedPlayerLine {
                 item_idx: None,
@@ -232,27 +279,28 @@ pub(crate) fn render_player_content(
         item_ranges.push((start, end));
     }
 
-    let focus_idx = if is_following {
-        current_line.or_else(|| {
-            if live_transcribing {
-                item_ranges.len().checked_sub(1)
-            } else {
-                None
-            }
-        })
-    } else {
-        Some(selected_item.min(item_ranges.len().saturating_sub(1)))
-    };
-    let focus_range = focus_idx.and_then(|i| item_ranges.get(i).copied());
+    (lines, item_ranges)
+}
 
+fn draw_player_transcript_lines(
+    list_area: Rect,
+    sb_area: Rect,
+    lines: &[RenderedPlayerLine],
+    scroll_top: usize,
+    state: &mut TuiState,
+    buf: &mut Buffer,
+) {
+    let theme = state.theme();
+    let selected_style = theme.selected();
+    let width = usize::from(list_area.width);
+    let list_h = usize::from(list_area.height);
     let total_lines = lines.len();
-    let scroll_top = state.sync_player_scroll(total_lines, list_h, focus_range);
 
     for (row_offset, line) in lines.iter().skip(scroll_top).take(list_h).enumerate() {
-        let y = top_y.saturating_add(row_offset as u16);
+        let y = list_area.y.saturating_add(row_offset as u16);
         if line.selected_bg {
-            for dx in 0..text_area.width {
-                buf[(text_area.x.saturating_add(dx), y)].set_style(selected_style);
+            for dx in 0..list_area.width {
+                buf[(list_area.x.saturating_add(dx), y)].set_style(selected_style);
             }
         }
         if !line.text.is_empty() && line.x_offset < width {
@@ -263,7 +311,7 @@ pub(crate) fn render_player_content(
             };
             let avail_w = width.saturating_sub(line.x_offset);
             buf.set_stringn(
-                text_area.x.saturating_add(line.x_offset as u16),
+                list_area.x.saturating_add(line.x_offset as u16),
                 y,
                 &line.text,
                 avail_w,
@@ -272,34 +320,21 @@ pub(crate) fn render_player_content(
         }
         if let Some(item_idx) = line.item_idx {
             state.hit_map_mut().push(
-                Rect::new(text_area.x, y, text_area.width, 1),
+                Rect::new(list_area.x, y, list_area.width, 1),
                 HitTarget::PlayerLine(item_idx),
             );
         }
     }
 
     if total_lines > list_h {
-        render_scrollbar(
-            Rect::new(sb_area.x, top_y, 1, rem_h),
-            total_lines,
-            list_h,
-            scroll_top,
-            theme,
-            buf,
-        );
+        render_scrollbar(sb_area, total_lines, list_h, scroll_top, theme, buf);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_player_progress_bar(
     area: Rect,
-    position_ms: u64,
-    duration_ms: Option<u64>,
-    playing: bool,
-    finished: bool,
-    body: Style,
-    rule: Style,
-    muted: Style,
+    progress: PlayerProgress,
+    theme: Theme,
     hit_map: &mut HitMap,
     buf: &mut Buffer,
 ) {
@@ -308,11 +343,17 @@ fn render_player_progress_bar(
         return;
     }
 
-    let pos_str = format_duration_compact(position_ms);
-    let dur_str = duration_ms.map_or_else(|| "--:--".to_string(), format_duration_compact);
-    let status_tag = if finished {
+    let body = theme.body();
+    let rule = theme.rule();
+    let muted = theme.muted();
+
+    let pos_str = format_duration_compact(progress.position_ms);
+    let dur_str = progress
+        .duration_ms
+        .map_or_else(|| "--:--".to_string(), format_duration_compact);
+    let status_tag = if progress.finished {
         "Ended"
-    } else if playing {
+    } else if progress.playing {
         "Playing"
     } else {
         "Paused"
@@ -335,9 +376,9 @@ fn render_player_progress_bar(
 
     let bar_w = width.saturating_sub(label_w.saturating_add(1));
     if bar_w > 0 {
-        let filled = match duration_ms {
+        let filled = match progress.duration_ms {
             Some(dur) if dur > 0 => {
-                let clamped = position_ms.min(dur);
+                let clamped = progress.position_ms.min(dur);
                 ((u128::from(clamped) * (bar_w as u128)) / u128::from(dur)) as usize
             }
             _ => 0,
