@@ -198,19 +198,16 @@ pub fn scan_recent_note_json_files(
     paths
 }
 
-/// Finds the most recent persisted note in `<data_dir>/notes/*.json` that:
-/// - is not `exclude_id`,
-/// - has at least one key point or non-empty summary, and
-/// - had its last recorded activity within `max_age_ms` of `now`.
+/// Same selection rule as [`load_previous_note`], but returns the full [`NoteRecord`].
 ///
-/// Read-only: never modifies or creates any file on disk (`keep-plan` 3.2).
+/// Read-only: never modifies or creates any file on disk (`resume-plan` 3.1).
 #[must_use]
-pub fn load_previous_note(
+pub fn load_previous_note_record(
     data_dir: &Path,
     now: Timestamp,
     max_age_ms: i64,
     exclude_id: Option<&NoteId>,
-) -> Option<NotesView> {
+) -> Option<NoteRecord> {
     if max_age_ms < 0 {
         return None;
     }
@@ -266,5 +263,22 @@ pub fn load_previous_note(
         }
     }
 
-    best.map(|(_, _, record)| note_record_to_view(&record))
+    best.map(|(_, _, record)| record)
+}
+
+/// Finds the most recent persisted note in `<data_dir>/notes/*.json` that:
+/// - is not `exclude_id`,
+/// - has at least one key point or non-empty summary, and
+/// - had its last recorded activity within `max_age_ms` of `now`.
+///
+/// Read-only: never modifies or creates any file on disk (`keep-plan` 3.2).
+#[must_use]
+pub fn load_previous_note(
+    data_dir: &Path,
+    now: Timestamp,
+    max_age_ms: i64,
+    exclude_id: Option<&NoteId>,
+) -> Option<NotesView> {
+    load_previous_note_record(data_dir, now, max_age_ms, exclude_id)
+        .map(|record| note_record_to_view(&record))
 }

@@ -50,9 +50,10 @@ pub use review::{
     REVIEWS_LOCK_FILE_NAME, STALE_LOCK_AGE,
 };
 pub use storage::{
-    load_note_from_path, load_previous_note, note_json_path, note_md_path, notes_dir,
-    safe_note_stem, save_note, save_note_json, scan_recent_note_json_files, NotesStorageError,
-    PREVIOUS_NOTE_MAX_AGE_MS, STARTUP_RETRY_MAX_AGE,
+    load_note_from_path, load_previous_note, load_previous_note_record, note_json_path,
+    note_md_path, notes_dir, safe_note_stem, save_note, save_note_json,
+    scan_recent_note_json_files, NotesStorageError, PREVIOUS_NOTE_MAX_AGE_MS,
+    STARTUP_RETRY_MAX_AGE,
 };
 
 use exporter::{flush_pending_export_with_cache, CliCache, ExportOutcome};
@@ -543,6 +544,7 @@ impl WorkerContext {
                 }
             }
             QueuedItem::Other(NoteEvent::Started { .. }) => {}
+            QueuedItem::Other(NoteEvent::Resumed { .. }) => {}
             QueuedItem::Other(NoteEvent::Keynotes { id, items }) => {
                 if items.is_empty() {
                     return;
