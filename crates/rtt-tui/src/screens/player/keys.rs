@@ -1,0 +1,131 @@
+//! Playback screen keyboard handlers.
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use rtt_session_core::{PlayerStatus, SessionCommand};
+
+use crate::state::{TuiAction, TuiState, PLAYER_SEEK_BIG_STEP_MS, PLAYER_SEEK_STEP_MS};
+
+impl TuiState {
+    pub(crate) fn handle_player_key(
+        &mut self,
+        key: KeyEvent,
+        no_ctrl_alt: bool,
+    ) -> (bool, TuiAction) {
+        if !no_ctrl_alt {
+            return (false, TuiAction::None);
+        }
+
+        match key.code {
+            KeyCode::Char(' ') => {
+                self.session_alert = None;
+                (false, TuiAction::Session(SessionCommand::PlayPause))
+            }
+            KeyCode::Left => {
+                let delta = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    -PLAYER_SEEK_BIG_STEP_MS
+                } else {
+                    -PLAYER_SEEK_STEP_MS
+                };
+                (false, TuiAction::Session(SessionCommand::SeekBy(delta)))
+            }
+            KeyCode::Right => {
+                let delta = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    PLAYER_SEEK_BIG_STEP_MS
+                } else {
+                    PLAYER_SEEK_STEP_MS
+                };
+                (false, TuiAction::Session(SessionCommand::SeekBy(delta)))
+            }
+            KeyCode::Up => {
+                if self.player_transcript.is_empty() {
+                    return (false, TuiAction::None);
+                }
+                let prev_follow = self.player_follow;
+                let prev_sel = self.player_selected;
+                if self.player_follow {
+                    if let PlayerStatus::Open {
+                        current_line: Some(cur),
+                        ..
+                    } = &self.player_status
+                    {
+                        self.player_selected = (*cur).min(self.player_transcript.len() - 1);
+                    }
+                    self.player_follow = false;
+                }
+                self.player_selected = self.player_selected.saturating_sub(1);
+                (
+                    self.player_follow != prev_follow || self.player_selected != prev_sel,
+                    TuiAction::None,
+                )
+            }
+            KeyCode::Down => {
+                if self.player_transcript.is_empty() {
+                    return (false, TuiAction::None);
+                }
+                let prev_follow = self.player_follow;
+                let prev_sel = self.player_selected;
+                let last = self.player_transcript.len() - 1;
+                if self.player_follow {
+                    if let PlayerStatus::Open {
+                        current_line: Some(cur),
+                        ..
+                    } = &self.player_status
+                    {
+                        self.player_selected = (*cur).min(last);
+                    }
+                    self.player_follow = false;
+                }
+                self.player_selected = self.player_selected.saturating_add(1).min(last);
+                (
+                    self.player_follow != prev_follow || self.player_selected != prev_sel,
+                    TuiAction::None,
+                )
+            }
+            KeyCode::Enter => {
+                if self.player_selected < self.player_transcript.len() {
+                    (
+                        false,
+                        TuiAction::Session(SessionCommand::SeekToLine(self.player_selected)),
+                    )
+                } else {
+                    (false, TuiAction::None)
+                }
+            }
+            KeyCode::End => {
+                let prev_follow = self.player_follow;
+                let prev_sel = self.player_selected;
+                self.player_follow = true;
+                if let PlayerStatus::Open {
+                    current_line: Some(cur),
+                    ..
+                } = &self.player_status
+                {
+                    if !self.player_transcript.is_empty() {
+                        self.player_selected = (*cur).min(self.player_transcript.len() - 1);
+                    }
+                }
+                (
+                    self.player_follow != prev_follow || self.player_selected != prev_sel,
+                    TuiAction::None,
+                )
+            }
+            KeyCode::Esc => {
+                self.session_alert = None;
+                (false, TuiAction::Session(SessionCommand::ClosePlayer))
+            }
+            _ => (false, TuiAction::None),
+        }
+    }
+
+    /// Selects Playback transcript line `idx` if in bounds and disengages auto-follow.
+    pub(crate) fn select_player_line(&mut self, idx: usize) -> bool {
+        if idx >= self.player_transcript.len() {
+            return false;
+        }
+        let prev_follow = self.player_follow;
+        let prev_sel = self.player_selected;
+        self.player_follow = false;
+        self.player_selected = idx;
+        prev_follow != self.player_follow || prev_sel != self.player_selected
+    }
+}

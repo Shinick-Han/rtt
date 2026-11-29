@@ -8,9 +8,9 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 
+use crate::chrome::render_tui;
 use crate::current_renderer::BoldCurrentRenderer;
 use crate::onboarding::{render_onboarding, OnboardingAction, OnboardingState};
-use crate::render::render_tui;
 use crate::state::{TuiAction, TuiState};
 use crate::wrap::display_width;
 

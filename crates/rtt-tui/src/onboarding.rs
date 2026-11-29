@@ -15,7 +15,7 @@ use rtt_session_core::{SettingsCommand, SettingsTask, SettingsUpdate};
 use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 
 use crate::hit::{HitMap, HitTarget, MouseInput, MouseTracker, WHEEL_STEP};
-use crate::settings_ui::{
+use crate::screens::settings::{
     render_key_input_rows, render_model_picker, KeyInputAction, KeyInputState, ModelPickerAction,
     ModelPickerState, ModelPickerUpdateResult,
 };

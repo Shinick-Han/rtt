@@ -35,12 +35,12 @@ pub use rtt_runtime::app::{
     SessionOverrides as TuiSessionOverrides,
 };
 
+use crate::chrome::render_tui;
 use crate::current_renderer::BoldCurrentRenderer;
 use crate::onboarding::{
     render_onboarding, ConsentSession, FirstRunCaptions, FirstRunOutcome, OnboardingAction,
     OnboardingState, SystemFirstRunCaptions,
 };
-use crate::render::render_tui;
 use crate::state::{TuiAction, TuiState};
 use crate::terminal::LiveTerminal;
 use crate::theme::Theme;

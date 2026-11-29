@@ -6,19 +6,16 @@
 //! Connects engine assembly (`rtt-runtime`) with formatting, history,
 //! global hotkey, and clipboard helpers (`rtt-uicommon`).
 
+pub(crate) mod chrome;
 pub mod cli;
 pub mod current_renderer;
 pub mod explorer;
 #[cfg(any(test, feature = "testing"))]
 pub mod fake_backend;
 pub mod hit;
-mod mouse_browse;
-mod mouse_live;
-mod mouse_settings;
 pub mod onboarding;
-pub mod render;
 pub mod runner;
-pub mod settings_ui;
+pub(crate) mod screens;
 pub mod state;
 pub mod terminal;
 #[cfg(any(test, feature = "testing"))]
@@ -27,6 +24,10 @@ pub mod test_support;
 pub mod theme;
 pub mod wrap;
 
+pub use chrome::{
+    render_tui, MIN_FRAMED_HEIGHT, MIN_FRAMED_WIDTH, MIN_HEIGHT_FOR_FOOTER_SPACER,
+    SCROLLBAR_THUMB_SYMBOL,
+};
 pub use cli::{parse_cli_args, CliArgs};
 pub use current_renderer::{BoldCurrentRenderer, CurrentSentenceInput, CurrentSentenceRenderer};
 pub use explorer::{
@@ -43,10 +44,6 @@ pub use onboarding::{
     FirstRunCaptions, FirstRunOutcome, OnboardingAction, OnboardingState, OnboardingStep,
     SystemFirstRunCaptions, CONSENT_POLL_INTERVAL, MISSING_LIVE_CAPTIONS_NOTICE,
 };
-pub use render::{
-    render_tui, MIN_FRAMED_HEIGHT, MIN_FRAMED_WIDTH, MIN_HEIGHT_FOR_FOOTER_SPACER,
-    SCROLLBAR_THUMB_SYMBOL,
-};
 pub use runner::{
     persist_notes_pane_config, prepare_tui_session, prepare_tui_session_with_deps,
     prepare_tui_session_with_overrides, run_tui_app, run_tui_loop, run_tui_loop_with_backend,
@@ -54,7 +51,7 @@ pub use runner::{
     PreparedTuiSession, SessionTickScheduler, TuiError, TuiLaunchConfig, TuiOptions,
     TuiSessionDeps, TuiSessionOverrides, TuiSink, SESSION_TICK_INTERVAL,
 };
-pub use settings_ui::{
+pub use screens::settings::{
     format_model_price, format_probe_seconds, format_review_setting_value,
     render_destination_picker, render_key_input_rows, render_model_picker, render_review_db_picker,
     render_review_menu, render_settings_tab_content, DestinationPickerAction,
