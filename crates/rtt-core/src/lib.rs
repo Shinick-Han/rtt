@@ -27,8 +27,8 @@ pub use config::Config;
 pub use cost::{Price, PriceTable, SharedPriceTable};
 pub use lang::{CaptionLocale, FixedLanguages, Lang, LanguageSettings, LanguageView};
 pub use llm::{
-    ContextPair, LlmError, ReplyOutput, ReplyPair, ReplyRequest, ReplySet, ReplySuggester,
-    TranslateOutput, TranslateRequest, Translator, Usage,
+    ComposeRequest, ContextPair, LlmError, ReplyOutput, ReplyPair, ReplyRequest, ReplySet,
+    ReplySuggester, TranslateOutput, TranslateRequest, Translator, Usage,
 };
 pub use notes::*;
 pub use provider::{
@@ -36,8 +36,8 @@ pub use provider::{
     SecretText,
 };
 pub use ui::{
-    EntryState, LogEntry, ReplyState, Speaker, StatsSnapshot, UiCommand, UiCommandSink, UiSink,
-    UiUpdate,
+    ComposeId, ComposeState, EntryState, LogEntry, ReplyState, Speaker, StatsSnapshot, UiCommand,
+    UiCommandSink, UiSink, UiUpdate,
 };
 
 /// Monotonically incremented contract version for `rtt-core`.

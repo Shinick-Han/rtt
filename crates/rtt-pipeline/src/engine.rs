@@ -1190,6 +1190,7 @@ impl PipelineEngine {
                 actions.push(PipelineAction::Shutdown);
             }
             UiCommand::ClearLive { keep_from } => self.on_clear_live(keep_from, actions),
+            UiCommand::Compose { .. } => {}
         }
     }
 
