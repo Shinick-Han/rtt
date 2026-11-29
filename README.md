@@ -115,6 +115,35 @@ rtt --merge-reviews
 
 It prints one line per merged, rejected, or failed brief followed by `pending <n>`, exiting `0` when all checks succeed (including when nothing is pending) and `1` if any item fails.
 
+## History
+
+On startup, RTT loads the last 300 saved translation lines above the current run so you can pick up where you left off. Older lines are separated from new lines by a muted `── Earlier ──` divider (or a date divider such as `── Nov 28 ──` when crossing midnight). When you scroll to the top of the `Live` translation pane (`↑`, `PgUp`, or mouse wheel), RTT loads older pages across days within `history_retention_days` until it reaches the beginning (`Start of saved history`). Up to 20,000 lines are kept in memory; when exceeded, the oldest lines are trimmed and loaded again if you scroll back up.
+
+Pressing `Ctrl+L` clears the `Live` screen, including older history, and stops loading older history for the rest of the current run. Relaunching `rtt` loads the last 300 saved lines again.
+
+When the current run does not yet have any live key points or summary, the `Live` notes pane displays the most recent non-empty note from the last 7 days as read-only (`Previous note · Nov 29 14:36`). As soon as the current note receives its first key point or summary, the pane switches to the current note automatically.
+
+## Saving
+
+Press `Ctrl+S` in the `Live` tab (rebindable via the `save` action) to open the save panel and export translation lines to a Markdown file:
+
+- `Selection (N lines)` — shown at the top and selected by default only when text is selected in the `Live` translation pane
+- `Last 10 minutes`
+- `Last 30 minutes`
+- `Last hour`
+- `Since last clear`
+- `Today`
+
+Use `↑` / `↓` or click to choose a range, press `Enter` (or click the selected row again) to save, and press `Esc` to close. Saved files are written to `Documents\RTT\Saved\Live YYYY-MM-DD HHMM-HHMM.md` (appending ` (2)`, ` (3)`, and so on if the filename already exists; empty ranges create no file). Each file contains a `# Live YYYY-MM-DD HH:MM–HH:MM` heading followed by timestamped bullets (`- **HH:MM:SS**`), prefixing microphone user lines with `(Me) ` and indenting translations below the source line when present. `Say` lines are not included in saved transcripts.
+
+## Selecting and copying
+
+Drag with the left mouse button inside the `Live` translation pane, notes pane (including a previous note), or `Say` list pane to select text within that pane. Selection starts after moving at least one cell (a plain click keeps normal focus or copy behavior), stays clamped to the pane boundaries, and scrolls automatically when dragging past the top or bottom edge.
+
+Press `Ctrl+C` to copy the selected text (rejoining wrapped continuation lines cleanly), clear the selection, and show `Copied` in the status bar. On main tabs (`Live`, `Sessions`, `Playback`, `Settings`), `Ctrl+C` is copy-only and does not exit the app — use `q` to quit. In text-input screens where `q` types a letter (first-run setup, API key or base URL entry, `Say` input, and session rename), `Ctrl+C` still exits when nothing is selected. Press `Esc` to clear an active selection before closing overlays.
+
+Press `Ctrl+V` (or use terminal paste) in the `Live` tab to paste clipboard text into the `Say` input line and focus it (newlines are collapsed to spaces, up to 500 characters). Hold `Shift` while dragging to use your terminal's native text selection.
+
 ## Key bindings
 
 | Key | Action |
@@ -123,7 +152,10 @@ It prints one line per merged, rejected, or failed brief followed by `pending <n
 | `Enter` / `Space` / `r` | Request reply suggestions for recent captions |
 | `Ctrl+Alt+R` | Global hotkey for reply suggestions (change via `hotkey` in `config.json`) |
 | `1`, `2`, `3` | Copy a suggested reply |
-| `Esc` | Close the reply panel or active overlay |
+| `Ctrl+C` | Copy the selected text in the `Live` translation, notes, or Say list pane (exits only in text-input screens such as first-run setup, API key entry, Say input, and session rename) |
+| `Ctrl+V` | Paste clipboard text into the `Live` Say input line |
+| `Ctrl+S` | Open the `Live` save panel to export transcript lines to Markdown |
+| `Esc` | Clear active text selection, or close the reply panel or active overlay |
 | `F2` | Start or stop recording |
 | `F3` | Switch mode (`Translate` / `Transcribe` / `Record only`) |
 | `F8` | Summarize the current note in the `Live` notes pane |
@@ -134,11 +166,11 @@ It prints one line per merged, rejected, or failed brief followed by `pending <n
 | `←` / `→` | Switch scroll focus between the `Live` translation and notes panes |
 | `Ctrl+L` | Clear the `Live` screen |
 | `↑` / `↓` / `PgUp` / `PgDn` / `End` | Scroll the focused pane and return to the latest line (`Home` jumps to the top in notes) |
-| `q` / `Ctrl+C` | Quit |
+| `q` | Quit |
 
 ## Keys
 
-You can rebind 10 live and global actions in `%LOCALAPPDATA%\RTT\tui.json` under `"keys"`:
+You can rebind 11 live and global actions in `%LOCALAPPDATA%\RTT\tui.json` under `"keys"`:
 
 | Action | Description | Default |
 |---|---|---|
@@ -152,6 +184,7 @@ You can rebind 10 live and global actions in `%LOCALAPPDATA%\RTT\tui.json` under
 | `notes` | Show or hide the `Live` notes pane | `n` |
 | `reply` | Request or retry reply suggestions | `Enter` |
 | `say` | Focus the `Live` Say pane | `i` |
+| `save` | Open the `Live` save panel | `Ctrl+S` |
 
 Supported key names (case-insensitive): `F1`–`F12`, `Shift+F1`–`Shift+F12`, `Ctrl+<letter>`, and a single ASCII letter or digit (`m`, `7`). Rebinding to a letter automatically adds the matching Korean 2-beolsik IME key on the same physical key, and the previous default key (along with its IME alias) is unbound. Entries with an unknown action name, an unsupported key, or a key that collides with another binding in any active context (including two custom entries that collide with each other) are ignored and reported as a startup notice.
 
@@ -208,7 +241,7 @@ Entries that are not integers in `10`–`90` are ignored individually with a sta
 ## Data locations
 
 - Settings, daily usage, caption history, notes, and logs: `%LOCALAPPDATA%\RTT` (`config.json`, `tui.json`, `usage.json`, `history\`, `notes\`, `rtt.log`)
-- Recorded sessions, audio files, and transcripts: `Documents\RTT` (configurable in `tui.json`)
+- Recorded sessions, audio files, transcripts, and saved `Live` Markdown exports: `Documents\RTT` (`Documents\RTT\Saved` for `Ctrl+S` exports; base folder configurable in `tui.json`)
 - API key: Windows Credential Manager generic credential `RTT/api-key` (never saved in `config.json` or logs)
 
 ## Uninstalling
