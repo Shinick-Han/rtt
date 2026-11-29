@@ -7,8 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rtt_core::{
-    CancelToken, LlmError, ReplyOutput, ReplyPair, ReplyRequest, ReplySet, ReplySuggester,
-    TranslateOutput, TranslateRequest, Translator, Usage,
+    CancelToken, ComposeRequest, LlmError, ReplyOutput, ReplyPair, ReplyRequest, ReplySet,
+    ReplySuggester, TranslateOutput, TranslateRequest, Translator, Usage,
 };
 
 const CANCEL_POLL_SLICE: Duration = Duration::from_millis(5);
@@ -89,7 +89,9 @@ impl FakeTranslateAction {
 #[derive(Debug, Default)]
 struct TranslatorState {
     actions: VecDeque<FakeTranslateAction>,
+    compose_actions: VecDeque<FakeTranslateAction>,
     requests: Vec<TranslateRequest>,
+    compose_requests: Vec<ComposeRequest>,
     default_delay: Duration,
     default_error: Option<LlmError>,
 }
@@ -177,6 +179,42 @@ impl FakeTranslator {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.requests.clear();
     }
+
+    /// Enqueues a scripted action specifically for [`Translator::compose`] in FIFO order.
+    pub fn push_compose_action(&self, action: FakeTranslateAction) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.compose_actions.push_back(action);
+    }
+
+    /// Enqueues a successful compose response with zero delay.
+    pub fn push_compose_ok(&self, text: impl Into<String>) {
+        self.push_compose_action(FakeTranslateAction::ok(text));
+    }
+
+    /// Enqueues a failing compose response with zero delay.
+    pub fn push_compose_err(&self, err: LlmError) {
+        self.push_compose_action(FakeTranslateAction::err(err));
+    }
+
+    /// Returns a snapshot of all recorded [`ComposeRequest`]s in call order.
+    #[must_use]
+    pub fn compose_requests(&self) -> Vec<ComposeRequest> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.compose_requests.clone()
+    }
+
+    /// Returns the number of recorded compose calls.
+    #[must_use]
+    pub fn compose_call_count(&self) -> usize {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.compose_requests.len()
+    }
+
+    /// Clears all recorded compose requests.
+    pub fn clear_compose_requests(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.compose_requests.clear();
+    }
 }
 
 impl Translator for FakeTranslator {
@@ -195,6 +233,49 @@ impl Translator for FakeTranslator {
                     Some(err) => Err(err.clone()),
                     None => Ok(TranslateOutput {
                         text: format!("[ko] {}", req.text),
+                        usage: Usage {
+                            model: "gpt-5.4-mini".to_string(),
+                            input_tokens: 50,
+                            cached_input_tokens: 0,
+                            output_tokens: 20,
+                        },
+                        latency_ms: u32::try_from(guard.default_delay.as_millis())
+                            .unwrap_or(u32::MAX),
+                    }),
+                };
+                FakeTranslateAction {
+                    delay: guard.default_delay,
+                    result,
+                }
+            }
+        };
+
+        if sleep_cancellable(action.delay, cancel) {
+            return Err(LlmError::Cancelled);
+        }
+
+        action.result
+    }
+
+    fn compose(
+        &self,
+        req: &ComposeRequest,
+        cancel: &CancelToken,
+    ) -> Result<TranslateOutput, LlmError> {
+        let action = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.compose_requests.push(req.clone());
+            if let Some(scripted) = guard
+                .compose_actions
+                .pop_front()
+                .or_else(|| guard.actions.pop_front())
+            {
+                scripted
+            } else {
+                let result = match &guard.default_error {
+                    Some(err) => Err(err.clone()),
+                    None => Ok(TranslateOutput {
+                        text: format!("[{}] {}", req.target.code(), req.text),
                         usage: Usage {
                             model: "gpt-5.4-mini".to_string(),
                             input_tokens: 50,
@@ -605,5 +686,38 @@ mod tests {
         assert_eq!(res, Err(LlmError::Cancelled));
         assert!(started.elapsed() < Duration::from_millis(500));
         assert_eq!(fake.call_count(), 3);
+    }
+
+    #[test]
+    fn fake_translator_records_compose_requests_and_supports_scripted_compose_actions() {
+        let fake = FakeTranslator::new();
+        fake.push_compose_ok("Hold on a sec.");
+        fake.push_compose_err(LlmError::Timeout);
+
+        let req = ComposeRequest {
+            text: "잠깐만".to_string(),
+            context: vec!["Are you ready?".to_string()],
+            source: Lang::Ko,
+            target: Lang::En,
+        };
+        let cancel = CancelToken::new();
+
+        let first = fake.compose(&req, &cancel).expect("scripted compose ok");
+        assert_eq!(first.text, "Hold on a sec.");
+
+        let second = fake
+            .compose(&req, &cancel)
+            .expect_err("scripted compose err");
+        assert_eq!(second, LlmError::Timeout);
+
+        let third = fake.compose(&req, &cancel).expect("default compose ok");
+        assert_eq!(third.text, "[en] 잠깐만");
+
+        assert_eq!(fake.compose_call_count(), 3);
+        assert_eq!(fake.call_count(), 0);
+        assert_eq!(fake.compose_requests()[0], req);
+
+        fake.clear_compose_requests();
+        assert_eq!(fake.compose_call_count(), 0);
     }
 }

@@ -14,8 +14,9 @@ pub mod speaker;
 
 pub use cost::CostMeter;
 pub use engine::{
-    PipelineAction, PipelineEngine, PipelineInput, TranslateKind, TranslationSwitch,
-    DEFAULT_HISTORY_LOAD_LIMIT, DEFAULT_MAX_RETAINED_SENTENCES, MISSING_KEY_NOTICE,
+    resolve_compose_languages, PipelineAction, PipelineEngine, PipelineInput, TranslateKind,
+    TranslationSwitch, COMPOSE_SET_LISTENING_LANGUAGE_MESSAGE, DEFAULT_HISTORY_LOAD_LIMIT,
+    DEFAULT_MAX_RETAINED_SENTENCES, MAX_IN_FLIGHT_COMPOSE, MISSING_KEY_NOTICE,
     MISSING_KEY_REPLY_MESSAGE, NO_CAPTIONS_MESSAGE,
 };
 pub use notes::{

@@ -30,9 +30,9 @@ pub use parse::{
     MAX_KEYNOTE_ITEM_CHARS,
 };
 pub use prompts::{
-    brief_system_prompt, keynotes_system_prompt, reply_system_prompt, summary_system_prompt,
-    translate_system_prompt, BRIEF_SYSTEM_TEMPLATE, KEYNOTES_SYSTEM_TEMPLATE,
-    SUMMARY_SYSTEM_TEMPLATE,
+    brief_system_prompt, compose_system_prompt, keynotes_system_prompt, reply_system_prompt,
+    summary_system_prompt, translate_system_prompt, BRIEF_SYSTEM_TEMPLATE, COMPOSE_SYSTEM_TEMPLATE,
+    KEYNOTES_SYSTEM_TEMPLATE, SUMMARY_SYSTEM_TEMPLATE,
 };
 pub use switch::LlmSwitch;
 

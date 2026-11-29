@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rtt_core::{
-    BriefOutput, BriefRequest, CancelToken, Config, KeynoteOutput, KeynoteRequest, LlmError,
-    NoteLine, NoteTaker, Provider, ReplyOutput, ReplyRequest, ReplySuggester, Speaker,
+    BriefOutput, BriefRequest, CancelToken, ComposeRequest, Config, KeynoteOutput, KeynoteRequest,
+    LlmError, NoteLine, NoteTaker, Provider, ReplyOutput, ReplyRequest, ReplySuggester, Speaker,
     SummaryOutput, SummaryRequest, TranslateOutput, TranslateRequest, Translator, Usage,
 };
 use serde::Deserialize;
@@ -21,8 +21,8 @@ use crate::parse::{
     clean_translation, parse_brief, parse_keynotes, parse_reply, parse_summary, TRANSLATE_MARKER,
 };
 use crate::prompts::{
-    brief_system_prompt, keynotes_system_prompt, reply_system_prompt, summary_system_prompt,
-    translate_system_prompt,
+    brief_system_prompt, compose_system_prompt, keynotes_system_prompt, reply_system_prompt,
+    summary_system_prompt, translate_system_prompt,
 };
 use crate::transport::{build_agent, is_cancelled_io_error, is_cancelled_ureq_error, ActiveCalls};
 
@@ -182,6 +182,43 @@ impl OpenAiClient {
             "user",
             &format!("{TRANSLATE_MARKER} {} {TRANSLATE_MARKER}", req.text),
         ));
+
+        let mut root = Map::new();
+        root.insert(
+            "model".to_string(),
+            Value::String(self.inner.translate_model.clone()),
+        );
+        root.insert("messages".to_string(), Value::Array(messages));
+        for (k, v) in &self.inner.translate_extra {
+            if k != "model" && k != "messages" {
+                root.insert(k.clone(), v.clone());
+            }
+        }
+
+        serde_json::to_vec(&Value::Object(root))
+            .map_err(|e| LlmError::BadResponse(format!("failed to serialize request: {e}")))
+    }
+
+    fn build_compose_body(&self, req: &ComposeRequest) -> Result<Vec<u8>, LlmError> {
+        let system_prompt = compose_system_prompt(req.source, req.target);
+        let user_content = if req.context.is_empty() {
+            req.text.clone()
+        } else {
+            let mut buf =
+                String::from("Recent conversation (for reference only, do not translate):");
+            for line in &req.context {
+                buf.push_str("\n- ");
+                buf.push_str(line);
+            }
+            buf.push_str("\n\nSentence to translate:\n");
+            buf.push_str(&req.text);
+            buf
+        };
+
+        let messages = vec![
+            json_message("system", &system_prompt),
+            json_message("user", &user_content),
+        ];
 
         let mut root = Map::new();
         root.insert(
@@ -537,6 +574,83 @@ impl Translator for OpenAiClient {
             "translate id={} model={} in_chars={} out_chars={} latency_ms={} tokens={}/{}",
             req.id,
             usage.model,
+            req.text.chars().count(),
+            text.chars().count(),
+            latency_ms,
+            usage.input_tokens,
+            usage.output_tokens
+        );
+
+        Ok(TranslateOutput {
+            text,
+            usage,
+            latency_ms,
+        })
+    }
+
+    fn compose(
+        &self,
+        req: &ComposeRequest,
+        cancel: &CancelToken,
+    ) -> Result<TranslateOutput, LlmError> {
+        let api_key = self.require_key()?;
+        if cancel.is_cancelled() {
+            return Err(LlmError::Cancelled);
+        }
+
+        let started = Instant::now();
+        let body_bytes = self.build_compose_body(req)?;
+        let _guard = self.inner.active_calls.register(cancel.clone());
+
+        let mut resp =
+            self.post_json(&body_bytes, self.inner.timeouts.translate, api_key, cancel)?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(self.handle_non_success(resp, api_key, cancel));
+        }
+
+        let raw_body = resp
+            .body_mut()
+            .with_config()
+            .limit(MAX_TRANSLATE_BODY_BYTES)
+            .read_to_string()
+            .map_err(|e| map_ureq_error(e, Some(api_key), cancel))?;
+
+        if cancel.is_cancelled() {
+            return Err(LlmError::Cancelled);
+        }
+
+        let parsed: ChatCompletionResponse = serde_json::from_str(&raw_body).map_err(|e| {
+            let msg = sanitize_message(
+                &format!("invalid compose JSON: {e}"),
+                Some(api_key),
+                Some(MAX_API_ERROR_CHARS),
+            );
+            log::warn!("compose failed to parse JSON response");
+            LlmError::BadResponse(msg)
+        })?;
+
+        let content = parsed
+            .choices
+            .first()
+            .and_then(|c| c.message.as_ref())
+            .and_then(|m| m.content.as_deref())
+            .ok_or_else(|| {
+                log::warn!("compose missing choices[0].message.content");
+                LlmError::BadResponse("missing choices[0].message.content".to_string())
+            })?;
+
+        let text = clean_translation(content);
+        let usage = build_usage(&self.inner.translate_model, parsed.usage);
+        let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+
+        // C-SEC-4: log metadata only (languages, counts, latency), never user text.
+        log::debug!(
+            "compose model={} src={} dst={} ctx_lines={} in_chars={} out_chars={} latency_ms={} tokens={}/{}",
+            usage.model,
+            req.source.code(),
+            req.target.code(),
+            req.context.len(),
             req.text.chars().count(),
             text.chars().count(),
             latency_ms,

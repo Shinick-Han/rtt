@@ -5,12 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rtt_core::{
-    BriefOutput, BriefRequest, CancelToken, CaptionEvent, Clock, Config, ContextPair, EntryState,
-    FixedAvailability, FixedLanguages, KeynoteOutput, KeynoteRequest, Lang, LanguageSettings,
-    LanguageView, LlmAvailability, LlmError, LogEntry, NoteId, NoteSink, Phase, ReplyOutput,
-    ReplyRequest, ReplyState, SentenceId, SentenceUpdate, SharedNotesSettings, SharedPriceTable,
-    Speaker, SummaryOutput, SummaryRequest, Timestamp, TranslateOutput, TranslateRequest,
-    UiCommand, UiSink, UiUpdate,
+    BriefOutput, BriefRequest, CancelToken, CaptionEvent, Clock, ComposeId, ComposeRequest,
+    ComposeState, Config, ContextPair, EntryState, FixedAvailability, FixedLanguages,
+    KeynoteOutput, KeynoteRequest, Lang, LanguageSettings, LanguageView, LlmAvailability, LlmError,
+    LogEntry, NoteId, NoteSink, Phase, ReplyOutput, ReplyRequest, ReplyState, SentenceId,
+    SentenceUpdate, SharedNotesSettings, SharedPriceTable, Speaker, SummaryOutput, SummaryRequest,
+    Timestamp, TranslateOutput, TranslateRequest, UiCommand, UiSink, UiUpdate,
 };
 use rtt_session_core::{CaptureSource, MicCaptionsState};
 use rtt_store::{local_date_string, DataStore, UtcOffset};
@@ -42,6 +42,13 @@ pub const MISSING_KEY_NOTICE: &str =
 /// Provider-neutral reply failure message when no API key is available (E-2).
 pub const MISSING_KEY_REPLY_MESSAGE: &str = "No API key.";
 
+/// User-facing Say failure message when both user and listening languages are English (`say-plan` C-1).
+pub const COMPOSE_SET_LISTENING_LANGUAGE_MESSAGE: &str = "Set the listening language in F10 first.";
+
+/// Maximum number of concurrent Say compose translations in flight (`say-plan` C-2).
+pub const MAX_IN_FLIGHT_COMPOSE: usize = 2;
+
+const COMPOSE_CONTEXT_LINES: usize = 4;
 const CLOSED_RETRY_DEFAULT_DELAY_MS: u64 = 500;
 const RATE_LIMIT_MAX_DELAY_MS: u64 = 10_000;
 const BACKLOG_PAUSE_THRESHOLD: usize = 5;
@@ -51,6 +58,30 @@ const REPLY_FALLBACK_LINES: usize = 6;
 const REPLY_DELTA_MIN_INTERVAL_MS: u64 = 100;
 const STATS_INTERVAL_MS: u64 = 1_000;
 const USAGE_SAVE_INTERVAL_MS: u64 = 15_000;
+
+/// Resolves `(source, target)` for Say compose translation from current [`LanguageSettings`]
+/// (`say-plan` 3.2, C-1).
+///
+/// - `source` is the user's language (`langs.target`).
+/// - `target` is the heard conversation language (`langs.heard`) when present and different from
+///   `source`, otherwise `Lang::En` unless `source` is already `Lang::En`.
+/// - When `source == Lang::En` and `heard` is `None` or `Some(Lang::En)`, returns
+///   `Err(COMPOSE_SET_LISTENING_LANGUAGE_MESSAGE)`.
+pub fn resolve_compose_languages(langs: LanguageSettings) -> Result<(Lang, Lang), &'static str> {
+    let source = langs.target;
+    let target = match langs.heard {
+        Some(h) if h != source => h,
+        _ if source != Lang::En => Lang::En,
+        _ => return Err(COMPOSE_SET_LISTENING_LANGUAGE_MESSAGE),
+    };
+    Ok((source, target))
+}
+
+fn format_budget_exceeded_message(hourly: f64, limit: f64) -> String {
+    format!(
+        "Estimated hourly cost (${hourly:.2}) exceeded limit (${limit:.2}); partial translation paused (rechecking in 5 min)."
+    )
+}
 
 /// Kind of translation request scheduled by [`PipelineEngine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +215,17 @@ pub enum PipelineInput {
         /// Outcome of `NoteTaker::brief`.
         outcome: Result<BriefOutput, LlmError>,
     },
+    /// Completed Say compose translation call returned from a compose worker (`say-plan` C-2).
+    ComposeResult {
+        /// Monotonic job identifier assigned when the call was dispatched.
+        job_id: u64,
+        /// UI-assigned compose identifier.
+        compose_id: ComposeId,
+        /// Attempt index (`0` for initial attempt, `1` for retry).
+        attempt: u8,
+        /// Outcome of `Translator::compose`.
+        outcome: Result<TranslateOutput, LlmError>,
+    },
     /// Periodic timer tick driving retries, stats snapshots, usage persistence, and budget rechecks.
     Tick,
     /// External one-line notice forwarded to the UI (e.g., hotkey failure or worker panic).
@@ -255,6 +297,19 @@ pub enum PipelineAction {
         note_id: NoteId,
         /// Brief payload passed to `NoteTaker::brief`.
         request: BriefRequest,
+    },
+    /// Launch a Say compose translation call on the compose worker lane (`say-plan` C-2).
+    StartCompose {
+        /// Monotonic job identifier.
+        job_id: u64,
+        /// UI-assigned compose identifier.
+        compose_id: ComposeId,
+        /// Attempt index (`0` for initial, `1` for retry).
+        attempt: u8,
+        /// Compose payload passed to `Translator::compose`.
+        request: ComposeRequest,
+        /// Cancellation token checked by `Translator::compose`.
+        cancel: CancelToken,
     },
     /// Stop the pipeline loop cleanly (triggered by `UiCommand::Quit`).
     Shutdown,
@@ -328,6 +383,27 @@ struct PendingClosedRetry {
     seq: u64,
     ready_at: Timestamp,
     attempt: u8,
+}
+
+#[derive(Debug, Clone)]
+struct QueuedCompose {
+    compose_id: ComposeId,
+    request: ComposeRequest,
+}
+
+#[derive(Debug, Clone)]
+struct PendingComposeRetry {
+    compose_id: ComposeId,
+    request: ComposeRequest,
+    ready_at: Timestamp,
+    attempt: u8,
+}
+
+#[derive(Debug, Clone)]
+struct InFlightCompose {
+    job_id: u64,
+    request: ComposeRequest,
+    cancel: CancelToken,
 }
 
 #[derive(Debug, Clone)]
@@ -447,6 +523,10 @@ pub struct PipelineEngine {
     in_flight_reply: Option<InFlightReply>,
     reply_floor: SentenceId,
 
+    compose_queue: VecDeque<QueuedCompose>,
+    compose_retries: VecDeque<PendingComposeRetry>,
+    in_flight_compose: Vec<InFlightCompose>,
+
     last_stats_sent_at: Option<Timestamp>,
     last_usage_save_at: Timestamp,
 
@@ -510,6 +590,9 @@ impl PipelineEngine {
             meter_failure_notified: false,
             in_flight_reply: None,
             reply_floor: SentenceId(0),
+            compose_queue: VecDeque::new(),
+            compose_retries: VecDeque::new(),
+            in_flight_compose: Vec::new(),
             last_stats_sent_at: None,
             last_usage_save_at: now,
             history_write_error_notified: false,
@@ -717,6 +800,12 @@ impl PipelineEngine {
                 note_id,
                 outcome,
             } => self.on_brief_result(job_id, note_id, outcome, &mut actions),
+            PipelineInput::ComposeResult {
+                job_id,
+                compose_id,
+                attempt,
+                outcome,
+            } => self.on_compose_result(job_id, compose_id, attempt, outcome, &mut actions),
             PipelineInput::Tick => self.on_tick(&mut actions),
             PipelineInput::Notice(msg) => self.ui.send(UiUpdate::Notice(msg)),
         }
@@ -733,6 +822,9 @@ impl PipelineEngine {
         }
         if let Some(ref r) = self.in_flight_reply {
             r.cancel.cancel();
+        }
+        for c in &self.in_flight_compose {
+            c.cancel.cancel();
         }
         self.notes.shutdown();
         let now = self.clock.now();
@@ -763,6 +855,18 @@ impl PipelineEngine {
     #[must_use]
     pub fn queued_closed_count(&self) -> usize {
         self.closed_queue.len()
+    }
+
+    /// Returns the number of Say compose requests currently in flight.
+    #[must_use]
+    pub fn in_flight_compose_count(&self) -> usize {
+        self.in_flight_compose.len()
+    }
+
+    /// Returns the number of Say compose requests waiting in the queue.
+    #[must_use]
+    pub fn queued_compose_count(&self) -> usize {
+        self.compose_queue.len()
     }
 
     /// Returns the number of sentences currently retained in the engine's map.
@@ -1190,8 +1294,252 @@ impl PipelineEngine {
                 actions.push(PipelineAction::Shutdown);
             }
             UiCommand::ClearLive { keep_from } => self.on_clear_live(keep_from, actions),
-            UiCommand::Compose { .. } => {}
+            UiCommand::Compose { id, text } => self.on_compose(id, text, actions),
         }
+    }
+
+    fn on_compose(&mut self, id: ComposeId, text: String, actions: &mut Vec<PipelineAction>) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+
+        if !self.sync_llm_availability() {
+            self.notify_missing_key_once();
+            self.ui.send(UiUpdate::Compose {
+                id,
+                state: ComposeState::Failed {
+                    message: MISSING_KEY_REPLY_MESSAGE.to_string(),
+                },
+            });
+            return;
+        }
+
+        let now = self.clock.now();
+        self.evaluate_budget_guard(now);
+        if self.partial_paused_by_budget {
+            if let Some(limit) = self.config.max_hourly_usd {
+                let hourly = self.cost_meter.hourly_usd(now);
+                self.ui.send(UiUpdate::Compose {
+                    id,
+                    state: ComposeState::Failed {
+                        message: format_budget_exceeded_message(hourly, limit),
+                    },
+                });
+                return;
+            }
+        }
+
+        let (source, target) = match resolve_compose_languages(self.languages.current()) {
+            Ok(pair) => pair,
+            Err(message) => {
+                self.ui.send(UiUpdate::Compose {
+                    id,
+                    state: ComposeState::Failed {
+                        message: message.to_string(),
+                    },
+                });
+                return;
+            }
+        };
+
+        let request = ComposeRequest {
+            text: trimmed.to_string(),
+            context: self.collect_compose_context(),
+            source,
+            target,
+        };
+        self.ui.send(UiUpdate::Compose {
+            id,
+            state: ComposeState::Translating,
+        });
+        self.compose_queue.push_back(QueuedCompose {
+            compose_id: id,
+            request,
+        });
+        self.maybe_dispatch_compose(actions);
+    }
+
+    fn collect_compose_context(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .sentence_order
+            .iter()
+            .rev()
+            .filter(|&&id| id >= self.reply_floor)
+            .filter_map(|id| self.sentences.get(id))
+            .filter(|s| !s.latest_text.trim().is_empty())
+            .take(COMPOSE_CONTEXT_LINES)
+            .map(|s| s.latest_text.clone())
+            .collect();
+        lines.reverse();
+        lines
+    }
+
+    fn has_waiting_compose(&self, now: Timestamp) -> bool {
+        !self.compose_queue.is_empty()
+            || self
+                .compose_retries
+                .iter()
+                .any(|r| now.as_millis() >= r.ready_at.as_millis())
+    }
+
+    fn fail_pending_compose(&mut self, message: &str) {
+        for retry in self.compose_retries.drain(..) {
+            self.ui.send(UiUpdate::Compose {
+                id: retry.compose_id,
+                state: ComposeState::Failed {
+                    message: message.to_string(),
+                },
+            });
+        }
+        for queued in self.compose_queue.drain(..) {
+            self.ui.send(UiUpdate::Compose {
+                id: queued.compose_id,
+                state: ComposeState::Failed {
+                    message: message.to_string(),
+                },
+            });
+        }
+    }
+
+    fn maybe_dispatch_compose(&mut self, actions: &mut Vec<PipelineAction>) {
+        if self.compose_retries.is_empty() && self.compose_queue.is_empty() {
+            return;
+        }
+        let now = self.clock.now();
+        if !self.sync_llm_availability() {
+            self.notify_missing_key_once();
+            self.fail_pending_compose(MISSING_KEY_REPLY_MESSAGE);
+            return;
+        }
+        if self.partial_paused_by_budget {
+            if let Some(limit) = self.config.max_hourly_usd {
+                let hourly = self.cost_meter.hourly_usd(now);
+                let msg = format_budget_exceeded_message(hourly, limit);
+                self.fail_pending_compose(&msg);
+                return;
+            }
+        }
+
+        while self.in_flight_compose.len() < MAX_IN_FLIGHT_COMPOSE {
+            if let Some(pos) = self
+                .compose_retries
+                .iter()
+                .position(|r| now.as_millis() >= r.ready_at.as_millis())
+            {
+                if let Some(retry) = self.compose_retries.remove(pos) {
+                    self.dispatch_compose(retry.compose_id, retry.request, retry.attempt, actions);
+                    continue;
+                }
+            }
+            if let Some(queued) = self.compose_queue.pop_front() {
+                self.dispatch_compose(queued.compose_id, queued.request, 0, actions);
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn dispatch_compose(
+        &mut self,
+        compose_id: ComposeId,
+        request: ComposeRequest,
+        attempt: u8,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        let job_id = self.alloc_job_id();
+        let cancel = CancelToken::new();
+        self.in_flight_compose.push(InFlightCompose {
+            job_id,
+            request: request.clone(),
+            cancel: cancel.clone(),
+        });
+        actions.push(PipelineAction::StartCompose {
+            job_id,
+            compose_id,
+            attempt,
+            request,
+            cancel,
+        });
+    }
+
+    fn on_compose_result(
+        &mut self,
+        job_id: u64,
+        compose_id: ComposeId,
+        attempt: u8,
+        outcome: Result<TranslateOutput, LlmError>,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        let Some(pos) = self
+            .in_flight_compose
+            .iter()
+            .position(|c| c.job_id == job_id)
+        else {
+            return;
+        };
+        let finished = self.in_flight_compose.remove(pos);
+        let now = self.clock.now();
+
+        match outcome {
+            Ok(output) => {
+                if let Some((prev_day, prev_usd)) =
+                    self.cost_meter.record_usage(&output.usage, now, true)
+                {
+                    self.persist_day_cost(&prev_day, prev_usd);
+                }
+                self.evaluate_budget_guard(now);
+                self.ui.send(UiUpdate::Compose {
+                    id: compose_id,
+                    state: ComposeState::Done {
+                        text: output.text,
+                        target: finished.request.target,
+                    },
+                });
+            }
+            Err(LlmError::Cancelled) => {
+                log::debug!("compose cancelled id={compose_id} job_id={job_id}");
+            }
+            Err(LlmError::MissingKey) => {
+                self.activate_missing_key_mode();
+                self.ui.send(UiUpdate::Compose {
+                    id: compose_id,
+                    state: ComposeState::Failed {
+                        message: MISSING_KEY_REPLY_MESSAGE.to_string(),
+                    },
+                });
+                return;
+            }
+            Err(err) => {
+                self.cost_meter.record_error();
+                log::warn!("compose failed id={compose_id} attempt={attempt}: {err}");
+                if attempt == 0 {
+                    let delay_ms = match err {
+                        LlmError::RateLimited { retry_after_ms } => retry_after_ms
+                            .unwrap_or(CLOSED_RETRY_DEFAULT_DELAY_MS)
+                            .min(RATE_LIMIT_MAX_DELAY_MS),
+                        _ => CLOSED_RETRY_DEFAULT_DELAY_MS,
+                    };
+                    self.compose_retries.push_back(PendingComposeRetry {
+                        compose_id,
+                        request: finished.request,
+                        ready_at: now.add_ms(i64::try_from(delay_ms).unwrap_or(i64::MAX)),
+                        attempt: 1,
+                    });
+                } else {
+                    self.ui.send(UiUpdate::Compose {
+                        id: compose_id,
+                        state: ComposeState::Failed {
+                            message: err.to_string(),
+                        },
+                    });
+                }
+            }
+        }
+
+        self.maybe_dispatch_compose(actions);
+        self.maybe_dispatch_closed(actions);
+        self.maybe_dispatch_partial(actions);
     }
 
     fn on_clear_live(&mut self, keep_from: SentenceId, actions: &mut Vec<PipelineAction>) {
@@ -1627,6 +1975,7 @@ impl PipelineEngine {
                 "dropping translation result from disabled switch or Me speaker id={sentence_id} kind={kind:?} job_id={job_id}"
             );
             self.update_backlog_guard();
+            self.maybe_dispatch_compose(actions);
             self.maybe_dispatch_closed(actions);
             self.maybe_dispatch_partial(actions);
             self.evict_old_sentences();
@@ -1684,6 +2033,7 @@ impl PipelineEngine {
         }
 
         self.update_backlog_guard();
+        self.maybe_dispatch_compose(actions);
         self.maybe_dispatch_closed(actions);
         self.maybe_dispatch_partial(actions);
         self.evict_old_sentences();
@@ -1870,7 +2220,8 @@ impl PipelineEngine {
         // Re-evaluate hourly budget pause after 5 minutes (P10).
         self.evaluate_budget_guard(now);
 
-        // Dispatch pending closed retry (P8), next queued closed/partial translation, and live keynotes.
+        // Dispatch pending compose (C-2 priority), closed retry (P8), queued closed/partial translation, and live keynotes.
+        self.maybe_dispatch_compose(actions);
         self.maybe_dispatch_closed(actions);
         self.maybe_dispatch_partial(actions);
         self.maybe_dispatch_notes_keynotes(actions);
@@ -1904,6 +2255,10 @@ impl PipelineEngine {
         if !self.is_translation_enabled() || self.in_flight_closed.is_some() {
             return;
         }
+        let now = self.clock.now();
+        if self.has_waiting_compose(now) {
+            return;
+        }
         if !self.sync_llm_availability() {
             if !self.closed_queue.is_empty() || self.pending_closed_retry.is_some() {
                 self.flush_pending_without_key();
@@ -1911,7 +2266,6 @@ impl PipelineEngine {
             return;
         }
 
-        let now = self.clock.now();
         let langs = self.languages.current();
 
         // P8: Honor an active closed retry before advancing to later queued sentences.
@@ -2033,11 +2387,13 @@ impl PipelineEngine {
     }
 
     fn maybe_dispatch_partial(&mut self, actions: &mut Vec<PipelineAction>) {
-        // P3, P4, P9, P10, P11, E-L2, E-L5, E-1
+        // P3, P4, P9, P10, P11, E-L2, E-L5, E-1, C-2
+        let now = self.clock.now();
         if !self.sync_llm_availability()
             || !self.is_partial_translation_active()
             || self.in_flight_partial.is_some()
             || self.open_sentences.is_empty()
+            || self.has_waiting_compose(now)
         {
             return;
         }
@@ -2052,8 +2408,6 @@ impl PipelineEngine {
         } else {
             self.config.partial_min_chars
         };
-
-        let now = self.clock.now();
 
         // Pick the most recently updated open sentence eligible under P3 (O(1) when few open).
         let candidate_id = self.open_sentences.iter().rev().copied().find(|id| {
@@ -2217,9 +2571,10 @@ impl PipelineEngine {
                 log::warn!(
                     "hourly cost (${hourly:.4}) exceeded max_hourly_usd (${limit:.4}); pausing partial translation for 5 minutes"
                 );
-                self.ui.send(UiUpdate::Notice(format!(
-                    "Estimated hourly cost (${hourly:.2}) exceeded limit (${limit:.2}); partial translation paused (rechecking in 5 min)."
-                )));
+                self.ui
+                    .send(UiUpdate::Notice(format_budget_exceeded_message(
+                        hourly, limit,
+                    )));
             }
         } else if self
             .budget_recheck_at
@@ -2364,6 +2719,7 @@ impl PipelineEngine {
     fn flush_pending_without_key(&mut self) {
         self.notify_missing_key_once();
         self.pending_closed_retry = None;
+        self.fail_pending_compose(MISSING_KEY_REPLY_MESSAGE);
 
         // Flush any queued closed sentences as caption-only records.
         let queued: Vec<SentenceId> = self.closed_queue.drain(..).collect();

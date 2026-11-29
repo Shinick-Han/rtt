@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use rtt_core::{LogEntry, UiSink, UiUpdate};
+use rtt_core::{ComposeId, ComposeState, LogEntry, UiSink, UiUpdate};
 
 /// [`UiSink`] implementation that records every [`UiUpdate`] in arrival order.
 ///
@@ -64,6 +64,18 @@ impl RecordingUiSink {
             .into_iter()
             .filter_map(|u| match u {
                 UiUpdate::Notice(msg) => Some(msg),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns all `(ComposeId, ComposeState)` updates recorded via [`UiUpdate::Compose`] in arrival order.
+    #[must_use]
+    pub fn compose_updates(&self) -> Vec<(ComposeId, ComposeState)> {
+        self.updates()
+            .into_iter()
+            .filter_map(|u| match u {
+                UiUpdate::Compose { id, state } => Some((id, state)),
                 _ => None,
             })
             .collect()
