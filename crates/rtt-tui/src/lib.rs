@@ -9,6 +9,7 @@
 pub mod cli;
 pub mod current_renderer;
 pub mod explorer;
+#[cfg(any(test, feature = "testing"))]
 pub mod fake_backend;
 pub mod hit;
 mod mouse_browse;
@@ -20,6 +21,7 @@ pub mod runner;
 pub mod settings_ui;
 pub mod state;
 pub mod terminal;
+#[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod test_support;
 pub mod theme;
@@ -30,6 +32,7 @@ pub use current_renderer::{BoldCurrentRenderer, CurrentSentenceInput, CurrentSen
 pub use explorer::{
     enumerate_drives, AudioFileExplorer, ExplorerAction, DEFAULT_SUPPORTED_EXTENSIONS,
 };
+#[cfg(any(test, feature = "testing"))]
 pub use fake_backend::{
     FakeConsentSession, FakeFirstRunCaptions, FakeSessionBackend, FakeSettingsBackend,
     FAKE_TICK_STEP_MS,

@@ -208,3 +208,83 @@ pub fn wheel_onboarding(
 ) -> (bool, OnboardingAction) {
     state.handle_mouse(wheel_event(x, y, down), now)
 }
+
+/// Replaces `rtt <APP_VERSION>` with `rtt <version>` in rendered screen captures while preserving
+/// right-border box alignment so captures stay valid across workspace version bumps (C-3).
+#[must_use]
+pub fn normalize_capture_version(text: &str) -> String {
+    normalize_capture_version_for(text, rtt_runtime::APP_VERSION)
+}
+
+/// Replaces `rtt <version>` (for a given version string) with `rtt <version>` while preserving
+/// right-border box alignment.
+#[must_use]
+pub fn normalize_capture_version_for(text: &str, version: &str) -> String {
+    let needle = format!("rtt {version}");
+    const PLACEHOLDER: &str = "rtt <version>";
+    if !text.contains(&needle) {
+        return text.to_string();
+    }
+    let needle_w = display_width(&needle);
+    let placeholder_w = display_width(PLACEHOLDER);
+    text.split('\n')
+        .map(|line| {
+            if !line.contains(&needle) {
+                return line.to_string();
+            }
+            let replaced = line.replace(&needle, PLACEHOLDER);
+            let count = line.matches(&needle).count();
+            if let Some(before_border) = replaced.strip_suffix('│') {
+                if placeholder_w > needle_w {
+                    let shrink = (placeholder_w - needle_w) * count;
+                    let trailing_spaces = before_border
+                        .bytes()
+                        .rev()
+                        .take_while(|&b| b == b' ')
+                        .count();
+                    let trim = shrink.min(trailing_spaces);
+                    let kept = &before_border[..before_border.len() - trim];
+                    return format!("{kept}│");
+                }
+                if needle_w > placeholder_w {
+                    let grow = (needle_w - placeholder_w) * count;
+                    return format!("{before_border}{}│", " ".repeat(grow));
+                }
+            }
+            replaced
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_capture_version_preserves_box_width_across_version_lengths() {
+        let line_short =
+            r"│ rtt 0.7.0 · C:\Users\demo\Tools\rtt\rtt.exe                                  │";
+        let line_longer =
+            r"│ rtt 0.10.0 · C:\Users\demo\Tools\rtt\rtt.exe                                 │";
+        let expected =
+            r"│ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe                              │";
+        assert_eq!(display_width(line_short), 80);
+        assert_eq!(display_width(line_longer), 80);
+        assert_eq!(display_width(expected), 80);
+        assert_eq!(normalize_capture_version_for(line_short, "0.7.0"), expected);
+        assert_eq!(
+            normalize_capture_version_for(line_longer, "0.10.0"),
+            expected
+        );
+
+        let narrow_52 = r"│ rtt 0.7.0 · C:\Users\demo\Tools\rtt\rtt.exe      │";
+        let expected_52 = r"│ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe  │";
+        assert_eq!(display_width(narrow_52), 52);
+        assert_eq!(display_width(expected_52), 52);
+        assert_eq!(
+            normalize_capture_version_for(narrow_52, "0.7.0"),
+            expected_52
+        );
+    }
+}

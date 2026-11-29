@@ -169,11 +169,6 @@ impl OnboardingState {
         &self.step
     }
 
-    /// Returns a mutable reference to the current onboarding step (for rendering/tests).
-    pub fn step_mut(&mut self) -> &mut OnboardingStep {
-        &mut self.step
-    }
-
     /// Returns `Some(&FirstRunOutcome)` once onboarding has reached [`OnboardingStep::Done`].
     #[must_use]
     pub fn outcome(&self) -> Option<&FirstRunOutcome> {

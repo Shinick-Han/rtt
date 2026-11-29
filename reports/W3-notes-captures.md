@@ -335,7 +335,7 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │   Notes model         Same as translation                                    │
 │   Export to           Obsidian · Vault                                       │
 │                                                                              │
-│ rtt 0.4.1 · C:\Users\demo\Tools\rtt\rtt.exe                                  │
+│ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │
@@ -361,7 +361,7 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │   Live notes          On                        ││
 │   Notes model         Same as translation       ││
 │   Export to           Obsidian · Vault          ││
-│ rtt 0.4.1 · C:\Users\demo\Tools\rtt\rtt.exe      │
+│ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe  │
 ╰────────── ↑↓ Move · Enter Change · Tab Next tab ─╯
              Translate English→Korean · Today $0.00
 ```

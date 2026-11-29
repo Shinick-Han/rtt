@@ -611,8 +611,9 @@ fn en_u6_captures_all_screens_at_80x24_and_52x16() {
     );
 
     fn push_capture(report: &mut String, title: &str, w: u16, h: u16, screen: &str) {
+        let normalized = rtt_tui::test_support::normalize_capture_version(screen);
         report.push_str(&format!(
-            "### {title} ({w}x{h})\n\n```text\n{screen}\n```\n\n"
+            "### {title} ({w}x{h})\n\n```text\n{normalized}\n```\n\n"
         ));
     }
 

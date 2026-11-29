@@ -40,7 +40,7 @@ handle.join();
 
 - `PipelineDeps`: bundles `Config`, optional `DataStore`, `Arc<dyn Translator>`, `Arc<dyn ReplySuggester>`, `Arc<dyn UiSink>`, `Arc<dyn Clock>`, `UtcOffset`, `StopToken`, `has_api_key`, and `startup_notices`.
 - `spawn_pipeline(PipelineDeps) -> std::io::Result<PipelineHandle>`: starts the single-threaded pipeline loop plus 3 dedicated worker threads (`rtt-translate-closed`, `rtt-translate-partial`, `rtt-reply`).
-- `PipelineHandle`: non-blocking `caption_sink()`, `ui_command_sink()`, `send_caption()`, `send_command()`, `send_notice()`, `stop()`, and `join()`.
+- `PipelineHandle`: non-blocking `caption_sink()`, `ui_command_sink()`, `send_caption()`, `send_command()`, `stop()`, and `join()`.
 - `PipelineEngine` / `PipelineDriver<S>`: deterministic, single-threaded state machine with injectable `Clock` and `WorkerSpawner` (`InlineSpawner`, `ManualSpawner`, `ThreadSpawner`) so tests run without real sleeps or live API calls.
 
 ## Testing

@@ -9,6 +9,7 @@ pub mod controller;
 pub mod media_probe;
 pub mod settings;
 pub mod storage;
+#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
 use rtt_session_core::SessionId;

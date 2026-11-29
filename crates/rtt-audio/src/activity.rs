@@ -269,12 +269,6 @@ impl ActivityTimeline {
             covered_ms,
         }
     }
-
-    /// Returns the most recent frame timestamp, if any.
-    #[must_use]
-    pub fn latest_at(&self) -> Option<Timestamp> {
-        self.frames.back().map(|f| f.at)
-    }
 }
 
 impl Default for ActivityTimeline {
