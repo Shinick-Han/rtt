@@ -1,6 +1,6 @@
 # W2 지시서 — 조립 코드를 rtt-runtime으로 (refactor M1)
 
-- worktree: `C:\Users\user\source\RTT\.worktrees\w2`, 브랜치 `rtt/w2-refactor`
+- worktree: `C:\Users\user\source\RTT\.worktrees\w3` (the `w2` folder is in use by the orchestrator session), 브랜치 `rtt/w2-refactor`
 - 읽을 것: `docs/refactor-plan.md` 전체(특히 2, 3.2, 5, 7, 8장), `docs/atlas-review.md` 3장, `docs/tasks/COMMON.md`(작업 위치·이 PC 규칙·커밋·보고. 소유표는 계획서 5장이 대신한다).
 
 ## 할 일
