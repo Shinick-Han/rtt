@@ -481,13 +481,6 @@ impl TuiState {
         }
     }
 
-    /// Returns whether the Live Say pane is enabled for rendering (defaults to `false` in M1
-    /// until M2 switches `render_framed_live` over to `live_layout`).
-    #[must_use]
-    pub fn say_pane_enabled(&self) -> bool {
-        self.live.say_pane_enabled
-    }
-
     /// Enables or disables rendering the Live Say pane (`say-plan` M1 gate).
     ///
     /// Resets [`LiveFocus::Say`] to [`LiveFocus::Translation`] when disabled.
@@ -946,12 +939,6 @@ impl TuiState {
     #[must_use]
     pub fn copied_index(&self) -> Option<usize> {
         self.live.copied_index
-    }
-
-    /// Returns the deadline when the `"Copied"` indicator expires, if active.
-    #[must_use]
-    pub fn copied_until(&self) -> Option<Instant> {
-        self.live.copied_until
     }
 
     /// Returns the latest [`NotesView`] snapshot pushed by the pipeline (`notes-plan` N-U2).

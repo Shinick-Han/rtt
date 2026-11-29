@@ -947,11 +947,6 @@ impl TuiState {
         &self.throbber_state
     }
 
-    /// Returns a mutable reference to the reply spinner state for `StatefulWidget` rendering.
-    pub fn throbber_state_mut(&mut self) -> &mut ThrobberState {
-        &mut self.throbber_state
-    }
-
     /// Returns the formatted cost text (`"Today $0.05"` or `"Cost unknown"`, U-5).
     #[must_use]
     pub fn cost_text(&self) -> String {

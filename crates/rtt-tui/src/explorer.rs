@@ -89,22 +89,10 @@ impl AudioFileExplorer {
         &self.cwd
     }
 
-    /// Returns the normalized lowercase audio extensions currently allowed by the filter.
-    #[must_use]
-    pub fn supported_extensions(&self) -> &[String] {
-        &self.extensions
-    }
-
     /// Returns `true` when the drive-picker subview is active.
     #[must_use]
     pub fn is_picking_drive(&self) -> bool {
         self.picking_drive
-    }
-
-    /// Returns the list of drives shown while the drive picker is open.
-    #[must_use]
-    pub fn drives(&self) -> &[PathBuf] {
-        &self.drives
     }
 
     /// Returns the highlighted drive index while the drive picker is open.
@@ -184,12 +172,6 @@ impl AudioFileExplorer {
         let changed = exp.selected_idx() != idx;
         exp.set_selected_idx(idx);
         changed
-    }
-
-    /// Returns the last directory-read error message, if any.
-    #[must_use]
-    pub fn error_message(&self) -> Option<&str> {
-        self.error_message.as_deref()
     }
 
     /// Opens the drive picker populated with the supplied list of root paths.

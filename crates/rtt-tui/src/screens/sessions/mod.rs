@@ -6,7 +6,7 @@ pub(crate) mod render;
 #[cfg(test)]
 mod tests;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use ratatui::layout::Rect;
@@ -102,12 +102,6 @@ impl TuiState {
     /// Sets the display path shown on line 0 of the Sessions screen (U-7).
     pub fn set_sessions_dir_display(&mut self, path: impl Into<String>) {
         self.sessions.dir_display = path.into();
-    }
-
-    /// Returns the starting directory used when opening the audio file explorer (U-9).
-    #[must_use]
-    pub fn last_open_dir(&self) -> Option<&Path> {
-        self.sessions.last_open_dir.as_deref()
     }
 
     /// Sets the starting directory used when opening the audio file explorer (U-9).

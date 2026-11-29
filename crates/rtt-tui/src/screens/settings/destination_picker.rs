@@ -1,19 +1,11 @@
 //! Notes export destination picker state machine and renderer (`notes-plan` N-U5).
 
-use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::KeyEvent;
-use ratatui::layout::Rect;
-use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
 use rtt_core::{Destination, NotesExport};
 
-use crate::chrome::SCROLLBAR_THUMB_SYMBOL;
-use crate::hit::{HitMap, HitTarget, ScrollTarget};
 use crate::keymap::{self, Action, KeyContext};
 use crate::screens::settings::dropdown::DropdownItem;
 use crate::screens::settings::keys::SettingsAction;
-use crate::screens::settings::render::{render_settings_subview_hints, StyledSpanLine};
-use crate::theme::Theme;
-use crate::wrap::{render_span_line_clipped, truncate_to_width, wrap_text};
 
 /// Side effect returned by [`DestinationPickerState::handle_key`].
 #[derive(Debug, Clone, PartialEq)]
@@ -100,12 +92,6 @@ impl DestinationPickerState {
     #[must_use]
     pub fn items(&self) -> &[Destination] {
         &self.items
-    }
-
-    /// Returns non-selectable discovery problem lines shown below the list in muted text.
-    #[must_use]
-    pub fn problems(&self) -> &[String] {
-        &self.problems
     }
 
     /// Returns the currently highlighted destination index within [`Self::items`].
@@ -257,136 +243,5 @@ impl DestinationPickerState {
             ),
             _ => (false, DestinationPickerAction::None),
         }
-    }
-}
-
-/// Renders the Notes `Export to` destination picker (`notes-plan` N-U5) inside `area`.
-pub fn render_destination_picker(
-    area: Rect,
-    sb_area: Option<Rect>,
-    picker: &mut DestinationPickerState,
-    theme: Theme,
-    hit_map: &mut HitMap,
-    buf: &mut Buffer,
-) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let width = usize::from(area.width);
-    let primary_bold = theme.primary_bold();
-    let body = theme.body();
-    let muted = theme.muted();
-
-    // Row 0: title
-    let header_y = area.y;
-    let clipped_title = truncate_to_width("Export to", width);
-    buf.set_stringn(area.x, header_y, &clipped_title, width, primary_bold);
-
-    let rem_after_header = area.height.saturating_sub(1);
-    if rem_after_header == 0 {
-        return;
-    }
-
-    // Reserve bottom row for key hints.
-    let hint_y = area.y.saturating_add(area.height.saturating_sub(1));
-    let hint_rows = u16::from(rem_after_header >= 2);
-    let avail_h = rem_after_header.saturating_sub(hint_rows);
-
-    // Pre-wrap non-selectable problem lines shown in muted style below the selectable items.
-    let mut wrapped_problems: Vec<String> = Vec::new();
-    let problem_w = width.saturating_sub(2).max(1);
-    for problem in picker.problems() {
-        for line in wrap_text(problem, problem_w) {
-            wrapped_problems.push(format!("  {line}"));
-        }
-    }
-
-    // Ensure at least 1 row for selectable items; allocate remaining space to problems below.
-    let min_list_h = (picker.items().len().min(avail_h as usize)).max(1) as u16;
-    let max_problem_block = avail_h.saturating_sub(min_list_h.min(avail_h));
-    let (problem_spacer, problem_rows) = if wrapped_problems.is_empty() || max_problem_block == 0 {
-        (0u16, 0u16)
-    } else if max_problem_block >= 2 {
-        let rows = (wrapped_problems.len() as u16).min(max_problem_block.saturating_sub(1));
-        (1u16, rows)
-    } else {
-        (0u16, 1u16)
-    };
-
-    let list_h_u16 = avail_h
-        .saturating_sub(problem_spacer)
-        .saturating_sub(problem_rows);
-    let list_y = header_y.saturating_add(1);
-    let list_h = usize::from(list_h_u16);
-    let total = picker.items().len();
-    let scroll_top = picker.sync_scroll(list_h);
-    let selected = picker.selected();
-
-    for (row_offset, dest) in picker
-        .items()
-        .iter()
-        .skip(scroll_top)
-        .take(list_h)
-        .enumerate()
-    {
-        let idx = scroll_top + row_offset;
-        let y = list_y.saturating_add(row_offset as u16);
-        let style = if idx == selected { primary_bold } else { body };
-        let spans: StyledSpanLine = vec![("  ".to_string(), muted), (dest.label.clone(), style)];
-        render_span_line_clipped(area.x, y, width, &spans, buf);
-        hit_map.push(
-            Rect::new(area.x, y, area.width, 1),
-            HitTarget::PickerRow(idx),
-        );
-    }
-
-    if total > list_h {
-        if let Some(sb) = sb_area {
-            let sb_rect = Rect::new(sb.x, list_y, 1, list_h_u16);
-            let max_scroll = total.saturating_sub(list_h);
-            let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
-                .viewport_content_length(list_h)
-                .position(scroll_top.min(max_scroll));
-            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None)
-                .track_symbol(None)
-                .thumb_symbol(SCROLLBAR_THUMB_SYMBOL)
-                .thumb_style(theme.rule());
-            StatefulWidget::render(scrollbar, sb_rect, buf, &mut sb_state);
-            hit_map.push(sb_rect, HitTarget::Scrollbar(ScrollTarget::SettingsList));
-        }
-    }
-
-    if problem_rows > 0 {
-        let rendered_list_rows = (total.min(list_h)) as u16;
-        let mut py = list_y
-            .saturating_add(rendered_list_rows)
-            .saturating_add(problem_spacer);
-        let max_py = if hint_rows > 0 {
-            hint_y
-        } else {
-            area.y.saturating_add(area.height)
-        };
-        for line in wrapped_problems.iter().take(usize::from(problem_rows)) {
-            if py >= max_py {
-                break;
-            }
-            let clipped = truncate_to_width(line, width);
-            buf.set_stringn(area.x, py, &clipped, width, muted);
-            py = py.saturating_add(1);
-        }
-    }
-
-    if hint_rows > 0 {
-        render_settings_subview_hints(
-            area.x,
-            hint_y,
-            width,
-            KeyContext::SettingsDestinationPicker,
-            theme,
-            hit_map,
-            buf,
-        );
     }
 }

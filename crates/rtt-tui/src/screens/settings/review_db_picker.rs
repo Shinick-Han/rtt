@@ -1,20 +1,12 @@
 //! Notion review database picker state machine and renderer (`review-plan` R-19, RV-10).
 
-use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::KeyEvent;
-use ratatui::layout::Rect;
-use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
 use rtt_core::ReviewDatabase;
 
-use crate::chrome::SCROLLBAR_THUMB_SYMBOL;
-use crate::hit::{HitMap, HitTarget, ScrollTarget};
 use crate::keymap::{self, Action, KeyContext};
 use crate::screens::settings::dropdown::DropdownItem;
 use crate::screens::settings::keys::SettingsAction;
-use crate::screens::settings::render::{render_settings_subview_hints, StyledSpanLine};
 use crate::screens::settings::REVIEW_DB_INVALID_REASON;
-use crate::theme::Theme;
-use crate::wrap::{render_span_line_clipped, truncate_to_width, wrap_text};
 
 /// Side effect returned by [`ReviewDbPickerState::handle_key`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,12 +111,6 @@ impl ReviewDbPickerState {
         &self.items
     }
 
-    /// Returns non-selectable discovery problem lines shown below the list in muted text.
-    #[must_use]
-    pub fn problems(&self) -> &[String] {
-        &self.problems
-    }
-
     /// Returns the currently highlighted valid database index, or `None` when none are valid.
     #[must_use]
     pub fn selected(&self) -> Option<usize> {
@@ -135,12 +121,6 @@ impl ReviewDbPickerState {
     #[must_use]
     pub fn has_invalid_items(&self) -> bool {
         self.items.iter().any(|db| !db.valid)
-    }
-
-    /// Returns whether review should be enabled after selecting a database.
-    #[must_use]
-    pub fn enable_after_select(&self) -> bool {
-        self.enable_after_select
     }
 
     /// Returns `true` when the last scrollbar drag landed on a page with no valid database.
@@ -326,180 +306,4 @@ impl ReviewDbPickerState {
             _ => (false, ReviewDbPickerAction::None),
         }
     }
-}
-
-/// Renders the Notion `Review database` picker (`review-plan` R-19, RV-10) inside `area`.
-pub fn render_review_db_picker(
-    area: Rect,
-    sb_area: Option<Rect>,
-    picker: &mut ReviewDbPickerState,
-    theme: Theme,
-    hit_map: &mut HitMap,
-    buf: &mut Buffer,
-) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let width = usize::from(area.width);
-    let primary_bold = theme.primary_bold();
-    let muted = theme.muted();
-
-    let header_y = area.y;
-    let clipped_title = truncate_to_width("Review database", width);
-    buf.set_stringn(area.x, header_y, &clipped_title, width, primary_bold);
-
-    let rem_after_header = area.height.saturating_sub(1);
-    if rem_after_header == 0 {
-        return;
-    }
-
-    let hint_y = area.y.saturating_add(area.height.saturating_sub(1));
-    let hint_rows = u16::from(rem_after_header >= 2);
-    let avail_h = rem_after_header.saturating_sub(hint_rows);
-
-    // Pre-wrap RV-10 note (when any DB is invalid) and any discovery problems in muted text.
-    let mut wrapped_notes: Vec<String> = Vec::new();
-    let note_w = width.saturating_sub(2).max(1);
-    if picker.has_invalid_items() {
-        for line in wrap_text(REVIEW_DB_INVALID_REASON, note_w) {
-            wrapped_notes.push(format!("  {line}"));
-        }
-    }
-    for problem in picker.problems() {
-        for line in wrap_text(problem, note_w) {
-            wrapped_notes.push(format!("  {line}"));
-        }
-    }
-
-    let item_count = picker.items().len();
-    // Reserve room for RV-10 / discovery notes even when the database list scrolls.
-    let min_list_h = (item_count.clamp(1, 3) as u16).min(avail_h);
-    let max_note_block = avail_h.saturating_sub(min_list_h);
-    let (note_spacer, note_rows) = if wrapped_notes.is_empty() || max_note_block == 0 {
-        (0u16, 0u16)
-    } else if max_note_block >= 2 {
-        let rows = (wrapped_notes.len() as u16).min(max_note_block.saturating_sub(1));
-        (1u16, rows)
-    } else {
-        (0u16, 1u16)
-    };
-
-    let list_h_u16 = avail_h
-        .saturating_sub(note_spacer)
-        .saturating_sub(note_rows);
-    let list_y = header_y.saturating_add(1);
-    let rendered_list_rows = render_review_db_rows(
-        Rect::new(area.x, list_y, area.width, list_h_u16),
-        sb_area,
-        picker,
-        theme,
-        hit_map,
-        buf,
-    );
-
-    if note_rows > 0 {
-        let mut py = list_y
-            .saturating_add(rendered_list_rows)
-            .saturating_add(note_spacer);
-        let max_py = if hint_rows > 0 {
-            hint_y
-        } else {
-            area.y.saturating_add(area.height)
-        };
-        for line in wrapped_notes.iter().take(usize::from(note_rows)) {
-            if py >= max_py {
-                break;
-            }
-            let clipped = truncate_to_width(line, width);
-            buf.set_stringn(area.x, py, &clipped, width, muted);
-            py = py.saturating_add(1);
-        }
-    }
-
-    if hint_rows > 0 {
-        render_settings_subview_hints(
-            area.x,
-            hint_y,
-            width,
-            KeyContext::SettingsReviewDbPicker,
-            theme,
-            hit_map,
-            buf,
-        );
-    }
-}
-
-fn render_review_db_rows(
-    list_area: Rect,
-    sb_area: Option<Rect>,
-    picker: &mut ReviewDbPickerState,
-    theme: Theme,
-    hit_map: &mut HitMap,
-    buf: &mut Buffer,
-) -> u16 {
-    let width = usize::from(list_area.width);
-    let list_h = usize::from(list_area.height);
-    let primary_bold = theme.primary_bold();
-    let body = theme.body();
-    let muted = theme.muted();
-    let item_count = picker.items().len();
-    let scroll_top = picker.sync_scroll(list_h);
-    let selected = picker.selected();
-
-    if item_count == 0 {
-        if list_h > 0 {
-            let empty_msg = truncate_to_width("  No Notion databases found", width);
-            buf.set_stringn(list_area.x, list_area.y, &empty_msg, width, muted);
-            return 1;
-        }
-        return 0;
-    }
-
-    for (row_offset, db) in picker
-        .items()
-        .iter()
-        .skip(scroll_top)
-        .take(list_h)
-        .enumerate()
-    {
-        let idx = scroll_top + row_offset;
-        let y = list_area.y.saturating_add(row_offset as u16);
-        let style = if !db.valid {
-            muted
-        } else if selected == Some(idx) {
-            primary_bold
-        } else {
-            body
-        };
-        let label = if db.title.trim().is_empty() {
-            db.id.clone()
-        } else {
-            db.title.clone()
-        };
-        let spans: StyledSpanLine = vec![("  ".to_string(), muted), (label, style)];
-        render_span_line_clipped(list_area.x, y, width, &spans, buf);
-        hit_map.push(
-            Rect::new(list_area.x, y, list_area.width, 1),
-            HitTarget::PickerRow(idx),
-        );
-    }
-
-    if item_count > list_h {
-        if let Some(sb) = sb_area {
-            let sb_rect = Rect::new(sb.x, list_area.y, 1, list_area.height);
-            let max_scroll = item_count.saturating_sub(list_h);
-            let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
-                .viewport_content_length(list_h)
-                .position(scroll_top.min(max_scroll));
-            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None)
-                .track_symbol(None)
-                .thumb_symbol(SCROLLBAR_THUMB_SYMBOL)
-                .thumb_style(theme.rule());
-            StatefulWidget::render(scrollbar, sb_rect, buf, &mut sb_state);
-            hit_map.push(sb_rect, HitTarget::Scrollbar(ScrollTarget::SettingsList));
-        }
-    }
-    (item_count.min(list_h)) as u16
 }

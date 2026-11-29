@@ -302,20 +302,6 @@ impl SessionTickScheduler {
     }
 }
 
-/// Runs the interactive terminal event loop with a default [`NoopSessionBackend`].
-pub fn run_tui_loop(
-    options: TuiOptions,
-    updates_rx: Receiver<UiUpdate>,
-    on_command: UiCommandSink,
-) -> Result<(), TuiError> {
-    run_tui_loop_with_backend(
-        options,
-        updates_rx,
-        on_command,
-        Box::new(NoopSessionBackend),
-    )
-}
-
 /// Runs the interactive terminal event loop on the calling (main) thread owning `backend`
 /// exclusively (single-threaded, lock-free per docs/session-plan.md 2.2) until the user quits
 /// (`q` / `Q` / Korean IME `q`-key alias / `Ctrl+C`) or `options.stop_token` is triggered.

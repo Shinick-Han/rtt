@@ -73,13 +73,6 @@ impl Selection {
         let ((start_line, _), (end_line, _)) = self.ordered();
         (start_line, end_line)
     }
-
-    /// Returns the number of visual lines spanned by this selection (at least 1).
-    #[must_use]
-    pub fn line_count(self) -> usize {
-        let (start_line, end_line) = self.line_range();
-        end_line.saturating_sub(start_line).saturating_add(1)
-    }
 }
 
 /// One rendered visual line tracked for drag selection and smart wrapped-line copy.
