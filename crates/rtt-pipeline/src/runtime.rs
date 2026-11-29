@@ -905,7 +905,8 @@ fn dispatch_action(
         }
         action @ (PipelineAction::StartKeynotes { .. }
         | PipelineAction::StartSummary { .. }
-        | PipelineAction::StartBrief { .. }) => {
+        | PipelineAction::StartBrief { .. }
+        | PipelineAction::StartRangeSummary { .. }) => {
             dispatch_notes_action(action, tx, note_taker, spawner);
             false
         }
@@ -968,6 +969,33 @@ fn dispatch_action(
             let tx = tx.clone();
             spawner.spawn_io(Box::new(move || {
                 let outcome = store.save_live_range_to(&saved_dir, from, to);
+                let _ = tx.send(PipelineInput::SaveLiveFinished(outcome));
+            }));
+            false
+        }
+        PipelineAction::LoadRangeLines {
+            job_id,
+            store,
+            from,
+            to,
+        } => {
+            let tx = tx.clone();
+            spawner.spawn_io(Box::new(move || {
+                let result = store
+                    .load_history_in_range(from, to)
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(PipelineInput::RangeLinesLoaded { job_id, result });
+            }));
+            false
+        }
+        PipelineAction::SaveRangeSummary {
+            saved_dir,
+            offset,
+            summary,
+        } => {
+            let tx = tx.clone();
+            spawner.spawn_io(Box::new(move || {
+                let outcome = rtt_store::save_range_summary_markdown(&saved_dir, &summary, offset);
                 let _ = tx.send(PipelineInput::SaveLiveFinished(outcome));
             }));
             false
@@ -1059,12 +1087,36 @@ fn dispatch_notes_action(
                 }),
             );
         }
+        PipelineAction::StartRangeSummary {
+            job_id,
+            request,
+            cancel,
+        } => {
+            let note_taker = Arc::clone(note_taker);
+            let tx = tx.clone();
+            spawner.spawn(
+                WorkerKind::Notes,
+                Box::new(move || {
+                    let delta_tx = tx.clone();
+                    let mut on_delta = |full_text: &str| {
+                        let _ = delta_tx.send(PipelineInput::RangeSummaryDelta {
+                            job_id,
+                            text: full_text.to_string(),
+                        });
+                    };
+                    let outcome = note_taker.summarize(&request, &mut on_delta, &cancel);
+                    let _ = tx.send(PipelineInput::RangeSummaryResult { job_id, outcome });
+                }),
+            );
+        }
         PipelineAction::StartTranslate { .. }
         | PipelineAction::StartReply { .. }
         | PipelineAction::StartCompose { .. }
         | PipelineAction::LoadOlderHistory { .. }
         | PipelineAction::LoadNoteLines { .. }
         | PipelineAction::SaveLive { .. }
+        | PipelineAction::LoadRangeLines { .. }
+        | PipelineAction::SaveRangeSummary { .. }
         | PipelineAction::Shutdown => {}
     }
 }
