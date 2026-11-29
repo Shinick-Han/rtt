@@ -159,6 +159,13 @@ struct AllocatedPartPaths {
     mic_path: PathBuf,
 }
 
+struct SeekTarget {
+    part_idx: usize,
+    local_offset: u64,
+    need_switch: bool,
+    was_playing: bool,
+}
+
 #[derive(Debug)]
 struct ActiveRecording {
     manifest: SessionManifest,
@@ -921,8 +928,7 @@ impl SessionController {
                 manifest.updated_at = self.clock.now();
                 let _ = self.store.save_manifest(manifest);
             }
-            let _ = self.refresh_summaries();
-            updates.push(SessionUpdate::List(self.summaries.clone()));
+            self.push_refreshed_list(updates);
             updates.push(SessionUpdate::Error(format!(
                 "Could not start recording: {err}"
             )));
@@ -1502,8 +1508,7 @@ impl SessionController {
         self.sync_gate();
 
         if list_needs_emit || manifest_updated {
-            let _ = self.refresh_summaries();
-            updates.push(SessionUpdate::List(self.summaries.clone()));
+            self.push_refreshed_list(updates);
         }
         updates.push(SessionUpdate::Transcript(loaded.lines));
         updates.push(SessionUpdate::Player(status));
@@ -1588,33 +1593,42 @@ impl SessionController {
         self.sync_gate();
 
         if state.transcript_dirty {
-            let _ = self.refresh_summaries();
-            updates.push(SessionUpdate::List(self.summaries.clone()));
+            self.push_refreshed_list(updates);
         }
         if emit_closed {
             updates.push(SessionUpdate::Player(PlayerStatus::Closed));
         }
     }
 
+    fn push_refreshed_list(&mut self, updates: &mut Vec<SessionUpdate>) {
+        let _ = self.refresh_summaries();
+        updates.push(SessionUpdate::List(self.summaries.clone()));
+    }
+
+    fn resync_player_state(&mut self) -> Option<PlayerStatus> {
+        let state = self.player_state.as_mut()?;
+        let local_pos = self.player.position_ms();
+        state.current_part_max_pos_ms = state.current_part_max_pos_ms.max(local_pos);
+        let actual_pos = state
+            .part_base_ms(state.current_part_idx)
+            .saturating_add(local_pos);
+        state.position_ms = actual_pos;
+        state.playing = self.player.is_playing();
+        state.finished =
+            self.player.is_finished() && state.current_part_idx + 1 >= state.part_paths.len();
+        state.current_line = state.compute_current_line(actual_pos);
+        state.last_emitted_sec = actual_pos / 1_000;
+        state.last_emitted_playing = state.playing;
+        state.last_emitted_finished = state.finished;
+        state.last_emitted_line = state.current_line;
+        state.last_emit_at = self.clock.now();
+        Some(state.status())
+    }
+
     fn sync_player_after_seek_error(&mut self, updates: &mut Vec<SessionUpdate>, err_msg: String) {
-        if let Some(state) = &mut self.player_state {
-            let local_pos = self.player.position_ms();
-            state.current_part_max_pos_ms = state.current_part_max_pos_ms.max(local_pos);
-            let actual_pos = state
-                .part_base_ms(state.current_part_idx)
-                .saturating_add(local_pos);
-            state.position_ms = actual_pos;
-            state.playing = self.player.is_playing();
-            state.finished =
-                self.player.is_finished() && state.current_part_idx + 1 >= state.part_paths.len();
-            state.current_line = state.compute_current_line(actual_pos);
-            state.last_emitted_sec = actual_pos / 1_000;
-            state.last_emitted_playing = state.playing;
-            state.last_emitted_finished = state.finished;
-            state.last_emitted_line = state.current_line;
-            state.last_emit_at = self.clock.now();
+        if let Some(status) = self.resync_player_state() {
             // R1-14: re-emit Player status even when seek fails.
-            updates.push(SessionUpdate::Player(state.status()));
+            updates.push(SessionUpdate::Player(status));
         }
         updates.push(SessionUpdate::Error(err_msg));
     }
@@ -1659,8 +1673,47 @@ impl SessionController {
         Ok(manifest_updated)
     }
 
+    fn finish_seek(
+        &mut self,
+        target: SeekTarget,
+        seek_err_prefix: &str,
+        updates: &mut Vec<SessionUpdate>,
+    ) {
+        let mut manifest_updated = false;
+        if target.need_switch {
+            match self.switch_player_to_part(target.part_idx, updates) {
+                Ok(updated) => manifest_updated = updated,
+                Err(err) => {
+                    self.sync_player_after_seek_error(
+                        updates,
+                        format!("Could not switch part: {err}"),
+                    );
+                    return;
+                }
+            }
+        }
+
+        if let Err(err) = self.player.seek_to(target.local_offset) {
+            self.sync_player_after_seek_error(updates, format!("{seek_err_prefix}: {err}"));
+            return;
+        }
+
+        if target.was_playing && !self.player.is_finished() {
+            self.player.play();
+        }
+
+        let Some(status) = self.resync_player_state() else {
+            return;
+        };
+
+        if manifest_updated {
+            self.push_refreshed_list(updates);
+        }
+        updates.push(SessionUpdate::Player(status));
+    }
+
     fn seek_to_cumulative(&mut self, target_ms: u64, updates: &mut Vec<SessionUpdate>) {
-        let (target_part_idx, local_offset, need_switch, was_playing) = {
+        let target = {
             let Some(state) = &self.player_state else {
                 return;
             };
@@ -1669,130 +1722,41 @@ impl SessionController {
                 None => target_ms,
             };
             let eff = state.effective_part_durations();
-            let (idx, off) = resolve_part_and_offset(&eff, clamped);
-            (idx, off, idx != state.current_part_idx, state.playing)
-        };
-
-        let mut manifest_updated = false;
-        if need_switch {
-            match self.switch_player_to_part(target_part_idx, updates) {
-                Ok(updated) => manifest_updated = updated,
-                Err(err) => {
-                    self.sync_player_after_seek_error(
-                        updates,
-                        format!("Could not switch part: {err}"),
-                    );
-                    return;
-                }
+            let (part_idx, local_offset) = resolve_part_and_offset(&eff, clamped);
+            SeekTarget {
+                part_idx,
+                local_offset,
+                need_switch: part_idx != state.current_part_idx,
+                was_playing: state.playing,
             }
-        }
-
-        if let Err(err) = self.player.seek_to(local_offset) {
-            self.sync_player_after_seek_error(updates, format!("Could not seek: {err}"));
-            return;
-        }
-
-        if was_playing && !self.player.is_finished() {
-            self.player.play();
-        }
-
-        let Some(state) = &mut self.player_state else {
-            return;
         };
-        let local_pos = self.player.position_ms();
-        state.current_part_max_pos_ms = state.current_part_max_pos_ms.max(local_pos);
-        let actual_pos = state
-            .part_base_ms(state.current_part_idx)
-            .saturating_add(local_pos);
-        state.position_ms = actual_pos;
-        state.playing = self.player.is_playing();
-        state.finished =
-            self.player.is_finished() && state.current_part_idx + 1 >= state.part_paths.len();
-        state.current_line = state.compute_current_line(actual_pos);
-        state.last_emitted_sec = actual_pos / 1_000;
-        state.last_emitted_playing = state.playing;
-        state.last_emitted_finished = state.finished;
-        state.last_emitted_line = state.current_line;
-        state.last_emit_at = self.clock.now();
-        let status = state.status();
 
-        if manifest_updated {
-            let _ = self.refresh_summaries();
-            updates.push(SessionUpdate::List(self.summaries.clone()));
-        }
-        updates.push(SessionUpdate::Player(status));
+        self.finish_seek(target, "Could not seek", updates);
     }
 
     fn seek_to_line_index(&mut self, line_idx: usize, updates: &mut Vec<SessionUpdate>) {
-        let (target_part_idx, offset_ms, need_switch, was_playing) = {
+        let target = {
             let Some(state) = &self.player_state else {
                 return;
             };
             let Some(line) = state.transcript.get(line_idx) else {
                 return;
             };
-            let idx = state
+            let part_idx = state
                 .manifest
                 .parts
                 .iter()
                 .position(|p| p.index == line.pos.part)
                 .unwrap_or(0);
-            (
-                idx,
-                line.pos.offset_ms,
-                idx != state.current_part_idx,
-                state.playing,
-            )
-        };
-
-        let mut manifest_updated = false;
-        if need_switch {
-            match self.switch_player_to_part(target_part_idx, updates) {
-                Ok(updated) => manifest_updated = updated,
-                Err(err) => {
-                    self.sync_player_after_seek_error(
-                        updates,
-                        format!("Could not switch part: {err}"),
-                    );
-                    return;
-                }
+            SeekTarget {
+                part_idx,
+                local_offset: line.pos.offset_ms,
+                need_switch: part_idx != state.current_part_idx,
+                was_playing: state.playing,
             }
-        }
-
-        if let Err(err) = self.player.seek_to(offset_ms) {
-            self.sync_player_after_seek_error(updates, format!("Could not jump to line: {err}"));
-            return;
-        }
-
-        if was_playing && !self.player.is_finished() {
-            self.player.play();
-        }
-
-        let Some(state) = &mut self.player_state else {
-            return;
         };
-        let local_pos = self.player.position_ms();
-        state.current_part_max_pos_ms = state.current_part_max_pos_ms.max(local_pos);
-        let actual_pos = state
-            .part_base_ms(state.current_part_idx)
-            .saturating_add(local_pos);
-        state.position_ms = actual_pos;
-        state.playing = self.player.is_playing();
-        state.finished =
-            self.player.is_finished() && state.current_part_idx + 1 >= state.part_paths.len();
-        state.current_line = state.compute_current_line(actual_pos);
-        state.last_emitted_sec = actual_pos / 1_000;
-        state.last_emitted_playing = state.playing;
-        state.last_emitted_finished = state.finished;
-        state.last_emitted_line = state.current_line;
-        state.last_emit_at = self.clock.now();
-        let status = state.status();
 
-        if manifest_updated {
-            let _ = self.refresh_summaries();
-            updates.push(SessionUpdate::List(self.summaries.clone()));
-        }
-        updates.push(SessionUpdate::Player(status));
+        self.finish_seek(target, "Could not jump to line", updates);
     }
 
     fn persist_last_open_dir(&self, file_path: &Path) {
@@ -1925,8 +1889,7 @@ impl SessionController {
                         updates.push(SessionUpdate::Player(p.status()));
                     }
                 }
-                let _ = self.refresh_summaries();
-                updates.push(SessionUpdate::List(self.summaries.clone()));
+                self.push_refreshed_list(updates);
             }
             Err(err) => {
                 updates.push(SessionUpdate::Error(format!(
@@ -1953,8 +1916,7 @@ impl SessionController {
                 if self.active_session.as_ref() == Some(&id) {
                     self.active_session = None;
                 }
-                let _ = self.refresh_summaries();
-                updates.push(SessionUpdate::List(self.summaries.clone()));
+                self.push_refreshed_list(updates);
             }
             Err(err) => {
                 updates.push(SessionUpdate::Error(format!(
@@ -2063,8 +2025,7 @@ impl SessionController {
             state.last_emit_at = self.clock.now();
             let status = state.status();
             if manifest_updated {
-                let _ = self.refresh_summaries();
-                updates.push(SessionUpdate::List(self.summaries.clone()));
+                self.push_refreshed_list(updates);
             }
             updates.push(SessionUpdate::Player(status));
         }
@@ -2372,8 +2333,7 @@ impl SessionBackend for SessionController {
         let list_needs_refresh = self.tick_player_progress(now, &mut updates);
 
         if list_needs_refresh {
-            let _ = self.refresh_summaries();
-            updates.push(SessionUpdate::List(self.summaries.clone()));
+            self.push_refreshed_list(&mut updates);
         }
 
         // MS-10: emit Mic update (and Error once on Failed) when gate state changes.

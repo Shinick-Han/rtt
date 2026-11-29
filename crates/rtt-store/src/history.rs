@@ -124,11 +124,10 @@ pub fn load_recent_history(data_dir: &Path, limit: usize) -> HistoryLoadResult {
         return HistoryLoadResult::default();
     }
 
-    let history_dir = data_dir.join("history");
-    let dir_iter = match fs::read_dir(&history_dir) {
-        Ok(it) => it,
-        Err(err) if err.kind() == ErrorKind::NotFound => return HistoryLoadResult::default(),
-        Err(err) => {
+    let mut dated_files = match list_history_files(data_dir) {
+        Ok(Some(files)) => files,
+        Ok(None) => return HistoryLoadResult::default(),
+        Err((_, err)) => {
             log::warn!("failed to read history directory: {err}");
             return HistoryLoadResult {
                 entries: Vec::new(),
@@ -137,73 +136,17 @@ pub fn load_recent_history(data_dir: &Path, limit: usize) -> HistoryLoadResult {
         }
     };
 
-    let mut dated_files: Vec<(Date, PathBuf)> = Vec::new();
-    for entry in dir_iter.flatten() {
-        let path = entry.path();
-        if let Some(date) = parse_history_filename(&path) {
-            dated_files.push((date, path));
-        }
-    }
-
     // Read newest dates first so we stop once `limit` entries are collected.
     dated_files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
-    let mut chunks_newest_first: Vec<Vec<ParsedHistoryRow>> = Vec::new();
-    let mut collected = 0usize;
-    let mut notices = Vec::new();
-    let mut skipped_lines = 0usize;
+    let CollectedRows { rows, notices, .. } =
+        collect_newest_rows(dated_files, limit, |_| true, |collected| collected >= limit);
 
-    for (_date, path) in dated_files {
-        match read_daily_file(&path, &mut skipped_lines) {
-            Ok(rows) => {
-                collected += rows.len();
-                chunks_newest_first.push(rows);
-                if collected >= limit {
-                    break;
-                }
-            }
-            Err(err) => {
-                log::warn!("failed to read history file {}: {err}", path.display());
-                if notices.is_empty() {
-                    notices.push(format!("Could not read some history files: {err}"));
-                }
-            }
-        }
-    }
-
-    if skipped_lines > 0 {
-        log::warn!("skipped {skipped_lines} malformed history JSONL lines");
-        notices.push(format!("Skipped {skipped_lines} corrupted history lines."));
-    }
-
-    // Reassemble chronologically (oldest first), then keep the last `limit`.
-    let mut all_rows: Vec<ParsedHistoryRow> = Vec::with_capacity(collected);
-    for chunk in chunks_newest_first.into_iter().rev() {
-        all_rows.extend(chunk);
-    }
-    if all_rows.len() > limit {
-        let drop_count = all_rows.len() - limit;
-        all_rows.drain(0..drop_count);
-    }
-
-    let entries = all_rows
+    let entries = rows
         .into_iter()
         .enumerate()
         .map(|(idx, row)| {
-            let translation = if row.translation.is_empty() {
-                None
-            } else {
-                Some(row.translation)
-            };
-            LogEntry {
-                id: SentenceId(HISTORY_ID_BASE.saturating_add(idx as u64)),
-                at: row.at,
-                source: row.source,
-                translation,
-                state: EntryState::Done,
-                speaker: row.speaker,
-                lang: row.lang,
-            }
+            row_to_log_entry(SentenceId(HISTORY_ID_BASE.saturating_add(idx as u64)), row)
         })
         .collect();
 
@@ -222,17 +165,16 @@ pub fn load_older_history(
     before: Timestamp,
     limit: usize,
 ) -> OlderHistoryLoadResult {
-    let history_dir = data_dir.join("history");
-    let dir_iter = match fs::read_dir(&history_dir) {
-        Ok(it) => it,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
+    let mut dated_files = match list_history_files(data_dir) {
+        Ok(Some(files)) => files,
+        Ok(None) => {
             return OlderHistoryLoadResult {
                 entries: Vec::new(),
                 reached_start: true,
                 notices: Vec::new(),
             };
         }
-        Err(err) => {
+        Err((_, err)) => {
             log::warn!("failed to read history directory: {err}");
             return OlderHistoryLoadResult {
                 entries: Vec::new(),
@@ -242,62 +184,24 @@ pub fn load_older_history(
         }
     };
 
-    let mut dated_files: Vec<(Date, PathBuf)> = Vec::new();
-    for entry in dir_iter.flatten() {
-        let path = entry.path();
-        if let Some(date) = parse_history_filename(&path) {
-            dated_files.push((date, path));
-        }
-    }
-
     dated_files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
-    let mut chunks_newest_first: Vec<Vec<ParsedHistoryRow>> = Vec::new();
-    let mut collected = 0usize;
-    let mut notices = Vec::new();
-    let mut skipped_lines = 0usize;
-
-    for (_date, path) in dated_files {
-        match read_daily_file(&path, &mut skipped_lines) {
-            Ok(rows) => {
-                let matching: Vec<ParsedHistoryRow> =
-                    rows.into_iter().filter(|r| r.at < before).collect();
-                if !matching.is_empty() {
-                    collected += matching.len();
-                    chunks_newest_first.push(matching);
-                    // Collect strictly more than `limit` so we know for certain whether
-                    // at least one older entry remains on disk.
-                    if collected > limit {
-                        break;
-                    }
-                }
-            }
-            Err(err) => {
-                log::warn!("failed to read history file {}: {err}", path.display());
-                if notices.is_empty() {
-                    notices.push(format!("Could not read some history files: {err}"));
-                }
-            }
-        }
-    }
-
-    if skipped_lines > 0 {
-        log::warn!("skipped {skipped_lines} malformed history JSONL lines");
-        notices.push(format!("Skipped {skipped_lines} corrupted history lines."));
-    }
+    // Collect strictly more than `limit` so we know for certain whether
+    // at least one older entry remains on disk.
+    let CollectedRows {
+        rows,
+        collected,
+        notices,
+    } = collect_newest_rows(
+        dated_files,
+        limit,
+        |r| r.at < before,
+        |collected| collected > limit,
+    );
 
     let reached_start = collected <= limit;
 
-    let mut all_rows: Vec<ParsedHistoryRow> = Vec::with_capacity(collected);
-    for chunk in chunks_newest_first.into_iter().rev() {
-        all_rows.extend(chunk);
-    }
-    if all_rows.len() > limit {
-        let drop_count = all_rows.len() - limit;
-        all_rows.drain(0..drop_count);
-    }
-
-    let entries = all_rows
+    let entries = rows
         .into_iter()
         .map(|row| row_to_log_entry(next_older_sentence_id(), row))
         .collect();
@@ -324,16 +228,10 @@ pub fn load_history_in_range(
         return Ok(Vec::new());
     }
 
-    let history_dir = data_dir.join("history");
-    let dir_iter = match fs::read_dir(&history_dir) {
-        Ok(it) => it,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => {
-            return Err(StoreError::Io {
-                path: history_dir,
-                source,
-            })
-        }
+    let dated_files_raw = match list_history_files(data_dir) {
+        Ok(Some(files)) => files,
+        Ok(None) => return Ok(Vec::new()),
+        Err((path, source)) => return Err(StoreError::Io { path, source }),
     };
 
     // Guard by +/- 1 calendar day around UTC dates so any local UTC offset (-12..=+14) is covered.
@@ -344,16 +242,12 @@ pub fn load_history_in_range(
         .date()
         .next_day();
 
-    let mut dated_files: Vec<(Date, PathBuf)> = Vec::new();
-    for entry in dir_iter.flatten() {
-        let path = entry.path();
-        if let Some(date) = parse_history_filename(&path) {
-            if min_date.is_some_and(|d| date < d) || max_date.is_some_and(|d| date > d) {
-                continue;
-            }
-            dated_files.push((date, path));
-        }
-    }
+    let mut dated_files: Vec<(Date, PathBuf)> = dated_files_raw
+        .into_iter()
+        .filter(|(date, _)| {
+            !min_date.is_some_and(|d| *date < d) && !max_date.is_some_and(|d| *date > d)
+        })
+        .collect();
 
     dated_files.sort_by_key(|a| a.0);
 
@@ -415,16 +309,10 @@ pub fn prune_history(
         return Ok(0);
     }
 
-    let history_dir = data_dir.join("history");
-    let dir_iter = match fs::read_dir(&history_dir) {
-        Ok(it) => it,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
-        Err(source) => {
-            return Err(StoreError::Io {
-                path: history_dir,
-                source,
-            })
-        }
+    let dated_files = match list_history_files(data_dir) {
+        Ok(Some(files)) => files,
+        Ok(None) => return Ok(0),
+        Err((path, source)) => return Err(StoreError::Io { path, source }),
     };
 
     let today = timestamp_to_offset_datetime(now, offset).date();
@@ -432,11 +320,7 @@ pub fn prune_history(
     let mut removed = 0usize;
     let mut first_err: Option<StoreError> = None;
 
-    for entry in dir_iter.flatten() {
-        let path = entry.path();
-        let Some(file_date) = parse_history_filename(&path) else {
-            continue;
-        };
+    for (file_date, path) in dated_files {
         let age_days = (today - file_date).whole_days();
         if age_days >= retention {
             match fs::remove_file(&path) {
@@ -455,6 +339,93 @@ pub fn prune_history(
         return Err(err);
     }
     Ok(removed)
+}
+
+type HistoryFileList = Vec<(Date, PathBuf)>;
+
+struct CollectedRows {
+    rows: Vec<ParsedHistoryRow>,
+    collected: usize,
+    notices: Vec<String>,
+}
+
+fn list_history_files(
+    data_dir: &Path,
+) -> Result<Option<HistoryFileList>, (PathBuf, std::io::Error)> {
+    let history_dir = data_dir.join("history");
+    let dir_iter = match fs::read_dir(&history_dir) {
+        Ok(it) => it,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err((history_dir, err)),
+    };
+
+    let mut dated_files = Vec::new();
+    for entry in dir_iter.flatten() {
+        let path = entry.path();
+        if let Some(date) = parse_history_filename(&path) {
+            dated_files.push((date, path));
+        }
+    }
+    Ok(Some(dated_files))
+}
+
+fn collect_newest_rows<F, S>(
+    dated_files: Vec<(Date, PathBuf)>,
+    limit: usize,
+    mut keep_row: F,
+    stop_when: S,
+) -> CollectedRows
+where
+    F: FnMut(&ParsedHistoryRow) -> bool,
+    S: Fn(usize) -> bool,
+{
+    let mut chunks_newest_first: Vec<Vec<ParsedHistoryRow>> = Vec::new();
+    let mut collected = 0usize;
+    let mut notices = Vec::new();
+    let mut skipped_lines = 0usize;
+
+    for (_date, path) in dated_files {
+        match read_daily_file(&path, &mut skipped_lines) {
+            Ok(rows) => {
+                let matching: Vec<ParsedHistoryRow> =
+                    rows.into_iter().filter(&mut keep_row).collect();
+                if !matching.is_empty() {
+                    collected += matching.len();
+                    chunks_newest_first.push(matching);
+                    if stop_when(collected) {
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                log::warn!("failed to read history file {}: {err}", path.display());
+                if notices.is_empty() {
+                    notices.push(format!("Could not read some history files: {err}"));
+                }
+            }
+        }
+    }
+
+    if skipped_lines > 0 {
+        log::warn!("skipped {skipped_lines} malformed history JSONL lines");
+        notices.push(format!("Skipped {skipped_lines} corrupted history lines."));
+    }
+
+    // Reassemble chronologically (oldest first), then keep the last `limit`.
+    let mut rows: Vec<ParsedHistoryRow> = Vec::with_capacity(collected);
+    for chunk in chunks_newest_first.into_iter().rev() {
+        rows.extend(chunk);
+    }
+    if rows.len() > limit {
+        let drop_count = rows.len() - limit;
+        rows.drain(0..drop_count);
+    }
+
+    CollectedRows {
+        rows,
+        collected,
+        notices,
+    }
 }
 
 #[derive(Debug)]
