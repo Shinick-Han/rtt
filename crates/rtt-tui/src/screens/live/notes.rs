@@ -6,11 +6,13 @@ use rtt_core::{ExportState, NotesView, SummaryState};
 use time::UtcOffset;
 
 use crate::chrome::{render_scrollbar, StyledSpanLine};
+use crate::hit::HitTarget;
 use crate::key_config::RebindableAction;
-use crate::layout::NotesSplit;
+use crate::layout::{NotesSplit, Splitter};
 use crate::screens::live::format_month_day_hm;
 use crate::selection::{
-    apply_selection_highlight, sync_notes_selectable_lines, PaneViewport, SelectablePane,
+    apply_selection_highlight, sync_notes_keynotes_selectable_lines, sync_notes_selectable_lines,
+    sync_summary_selectable_lines, PaneViewport, SelectablePane,
 };
 use crate::state::{
     format_note_hm, format_review_state, LiveFocus, TuiState, NOTES_EMPTY_DISABLED_TEXT,
@@ -66,8 +68,66 @@ fn format_previous_note_header(
     format!("Previous note · {summary_key} continue")
 }
 
+fn subpane_text_rect(pane: Rect) -> Rect {
+    Rect::new(
+        pane.x.saturating_add(1),
+        pane.y,
+        pane.width.saturating_sub(2),
+        pane.height,
+    )
+}
+
+fn subpane_sb_rect(pane: Rect) -> Rect {
+    Rect::new(
+        pane.x.saturating_add(pane.width.saturating_sub(1)),
+        pane.y,
+        1,
+        pane.height,
+    )
+}
+
+struct NotesRenderSnapshot {
+    notes: NotesView,
+    export_state: ExportState,
+    summary_key: String,
+    local_offset: UtcOffset,
+    notes_enabled: bool,
+    showing_previous: bool,
+    theme: Theme,
+}
+
+impl NotesRenderSnapshot {
+    fn capture(state: &TuiState) -> Self {
+        let showing_previous = state.is_showing_previous_note();
+        let notes = if showing_previous {
+            state
+                .previous_note()
+                .cloned()
+                .unwrap_or_else(|| state.notes_view().clone())
+        } else {
+            state.notes_view().clone()
+        };
+        Self {
+            notes,
+            export_state: state.notes_export().clone(),
+            summary_key: state
+                .keymap()
+                .active_key_label(RebindableAction::Summary)
+                .to_string(),
+            local_offset: state.local_offset(),
+            notes_enabled: state.settings_status().notes_enabled,
+            showing_previous,
+            theme: state.theme(),
+        }
+    }
+}
+
 /// Renders the embedded Live notes pane (`notes-plan` N-U2/N-U3/N-C1/N-C2/N-C7/N-C8,
-/// `liveui-plan` L-5, L-7, `keep-plan` 3.3) inside `text_area`.
+/// `liveui-plan` L-5, L-7, `keep-plan` 3.3, `notesplit-plan` 3.4) inside `text_area`.
+///
+/// When `notes_split.summary` is `None`, follows the exact legacy single-list path.
+/// When `notes_split.summary` is `Some(summary_rect)`, renders key points and summary in
+/// independent scrollable/selectable sub-panes.
 pub(crate) fn render_notes_content(
     text_area: Rect,
     sb_area: Rect,
@@ -76,7 +136,14 @@ pub(crate) fn render_notes_content(
     state: &mut TuiState,
     buf: &mut Buffer,
 ) {
-    let _ = notes_split;
+    if let Some(summary_rect) = notes_split.summary {
+        render_notes_split_content(side_by_side, notes_split, summary_rect, state, buf);
+        return;
+    }
+
+    state.set_summary_pane_rendered(false, None);
+    state.sync_summary_scroll_metrics(0, 0);
+
     let theme = state.theme();
     if text_area.width == 0 || text_area.height == 0 {
         state.sync_notes_scroll_metrics(0, 0);
@@ -101,7 +168,15 @@ pub(crate) fn render_notes_content(
     let summary_key = state.keymap().active_key_label(RebindableAction::Summary);
 
     let (cur_y, rem_h) = if showing_previous {
-        render_previous_note_header(text_area, &notes, local_offset, summary_key, theme, buf)
+        render_previous_note_header(
+            text_area,
+            side_by_side && notes_focused,
+            &notes,
+            local_offset,
+            summary_key,
+            theme,
+            buf,
+        )
     } else {
         render_notes_header(
             text_area,
@@ -176,8 +251,280 @@ pub(crate) fn render_notes_content(
     }
 }
 
+fn render_notes_split_content(
+    side_by_side: bool,
+    notes_split: NotesSplit,
+    summary_rect: Rect,
+    state: &mut TuiState,
+    buf: &mut Buffer,
+) {
+    state.set_summary_pane_rendered(true, Some(summary_rect));
+    state
+        .hit_map_mut()
+        .push(summary_rect, HitTarget::SummaryPane);
+    let snap = NotesRenderSnapshot::capture(state);
+
+    if let Some((sep_rect, Splitter::SummaryWidth)) = notes_split.splitter {
+        let rule = snap.theme.rule();
+        for y in sep_rect.y..sep_rect.y.saturating_add(sep_rect.height) {
+            buf.set_stringn(sep_rect.x, y, "│", 1, rule);
+        }
+    }
+
+    render_split_keynotes_pane(side_by_side, notes_split.keynotes, &snap, state, buf);
+    render_split_summary_pane(summary_rect, &snap, state, buf);
+}
+
+fn render_split_keynotes_pane(
+    side_by_side: bool,
+    pane: Rect,
+    snap: &NotesRenderSnapshot,
+    state: &mut TuiState,
+    buf: &mut Buffer,
+) {
+    let text_area = subpane_text_rect(pane);
+    let sb_area = subpane_sb_rect(pane);
+    if text_area.width == 0 || text_area.height == 0 {
+        state.sync_notes_scroll_metrics(0, 0);
+        state.live.selection.notes.viewport = PaneViewport::default();
+        return;
+    }
+
+    let width = usize::from(text_area.width);
+    let notes_focused = state.live_focus() == LiveFocus::Notes;
+    let (cur_y, rem_h) = if snap.showing_previous {
+        render_previous_note_header(
+            text_area,
+            side_by_side && notes_focused,
+            &snap.notes,
+            snap.local_offset,
+            &snap.summary_key,
+            snap.theme,
+            buf,
+        )
+    } else {
+        render_notes_header(
+            text_area,
+            side_by_side,
+            &snap.notes,
+            &snap.export_state,
+            notes_focused,
+            snap.theme,
+            buf,
+        )
+    };
+
+    let list_h = usize::from(rem_h);
+    if list_h == 0 {
+        state.sync_notes_scroll_metrics(0, 0);
+        state.live.selection.notes.viewport = PaneViewport::default();
+        return;
+    }
+
+    let lines = build_notes_keynotes_lines(
+        &snap.notes,
+        snap.notes_enabled,
+        &snap.summary_key,
+        snap.local_offset,
+        width,
+        snap.theme,
+    );
+    let total_lines = lines.len();
+    let scroll_top = state.sync_notes_scroll_metrics(total_lines, list_h);
+
+    for (row_offset, spans) in lines.iter().skip(scroll_top).take(list_h).enumerate() {
+        let y = cur_y.saturating_add(row_offset as u16);
+        if !spans.is_empty() {
+            render_span_line_clipped(text_area.x, y, width, spans, buf);
+        }
+    }
+
+    let notes_vp = PaneViewport {
+        area: Rect::new(text_area.x, cur_y, text_area.width, rem_h),
+        y_base: cur_y,
+        scroll_top,
+        visible_lines: total_lines.saturating_sub(scroll_top).min(list_h),
+    };
+    sync_notes_keynotes_selectable_lines(
+        &mut state.live.selection.notes,
+        &snap.notes,
+        snap.notes_enabled,
+        &snap.summary_key,
+        snap.local_offset,
+        notes_vp,
+    );
+    apply_selection_highlight(
+        SelectablePane::Notes,
+        notes_vp,
+        &state.live.selection.notes.lines,
+        state.live.selection.selection,
+        snap.theme,
+        buf,
+    );
+
+    if total_lines > list_h {
+        render_scrollbar(
+            Rect::new(sb_area.x, cur_y, 1, rem_h),
+            total_lines,
+            list_h,
+            scroll_top,
+            snap.theme,
+            buf,
+        );
+    }
+}
+
+fn render_split_summary_pane(
+    pane: Rect,
+    snap: &NotesRenderSnapshot,
+    state: &mut TuiState,
+    buf: &mut Buffer,
+) {
+    let text_area = subpane_text_rect(pane);
+    let sb_area = subpane_sb_rect(pane);
+    if text_area.width == 0 || text_area.height == 0 {
+        state.sync_summary_scroll_metrics(0, 0);
+        state.live.selection.summary.viewport = PaneViewport::default();
+        return;
+    }
+
+    let width = usize::from(text_area.width);
+    let summary_focused = state.live_focus() == LiveFocus::Summary;
+    let (cur_y, rem_h) = render_summary_header(
+        text_area,
+        &snap.notes,
+        snap.local_offset,
+        summary_focused,
+        snap.theme,
+        buf,
+    );
+
+    let list_h = usize::from(rem_h);
+    if list_h == 0 {
+        state.sync_summary_scroll_metrics(0, 0);
+        state.live.selection.summary.viewport = PaneViewport::default();
+        return;
+    }
+
+    let lines = build_summary_body_lines(&snap.notes, width, snap.theme);
+    let total_lines = lines.len();
+    let scroll_top = state.sync_summary_scroll_metrics(total_lines, list_h);
+
+    for (row_offset, spans) in lines.iter().skip(scroll_top).take(list_h).enumerate() {
+        let y = cur_y.saturating_add(row_offset as u16);
+        if !spans.is_empty() {
+            render_span_line_clipped(text_area.x, y, width, spans, buf);
+        }
+    }
+
+    let summary_vp = PaneViewport {
+        area: Rect::new(text_area.x, cur_y, text_area.width, rem_h),
+        y_base: cur_y,
+        scroll_top,
+        visible_lines: total_lines.saturating_sub(scroll_top).min(list_h),
+    };
+    sync_summary_selectable_lines(&mut state.live.selection.summary, &snap.notes, summary_vp);
+    apply_selection_highlight(
+        SelectablePane::Summary,
+        summary_vp,
+        &state.live.selection.summary.lines,
+        state.live.selection.selection,
+        snap.theme,
+        buf,
+    );
+
+    if total_lines > list_h {
+        render_scrollbar(
+            Rect::new(sb_area.x, cur_y, 1, rem_h),
+            total_lines,
+            list_h,
+            scroll_top,
+            snap.theme,
+            buf,
+        );
+    }
+}
+
+fn render_summary_header(
+    text_area: Rect,
+    notes: &NotesView,
+    local_offset: UtcOffset,
+    summary_focused: bool,
+    theme: Theme,
+    buf: &mut Buffer,
+) -> (u16, u16) {
+    let width = usize::from(text_area.width);
+    let label_style = if summary_focused {
+        theme.primary_bold()
+    } else {
+        theme.muted()
+    };
+    let label = match &notes.summary {
+        SummaryState::Done { at, .. } => {
+            let hm = format_note_hm(*at, local_offset);
+            format!("Summary · {hm}")
+        }
+        SummaryState::Generating { .. } => NOTES_WRITING_SUMMARY_TEXT.to_string(),
+        SummaryState::Failed { .. } | SummaryState::Idle => "Summary".to_string(),
+    };
+    let label_w = display_width(&label);
+    let mut header_spans: StyledSpanLine = vec![(label, label_style)];
+    if label_w.saturating_add(2) < width {
+        let rule_w = width.saturating_sub(label_w.saturating_add(1));
+        header_spans.push((" ".to_string(), label_style));
+        header_spans.push(("─".repeat(rule_w), theme.rule()));
+    }
+    render_span_line_clipped(text_area.x, text_area.y, width, &header_spans, buf);
+
+    let mut cur_y = text_area.y.saturating_add(1);
+    let mut rem_h = text_area.height.saturating_sub(1);
+    if rem_h >= 3 {
+        cur_y = cur_y.saturating_add(1);
+        rem_h = rem_h.saturating_sub(1);
+    }
+    (cur_y, rem_h)
+}
+
+fn build_summary_body_lines(notes: &NotesView, width: usize, theme: Theme) -> Vec<StyledSpanLine> {
+    let muted = theme.muted();
+    let danger = theme.danger();
+    let mut lines: Vec<StyledSpanLine> = Vec::new();
+
+    match &notes.summary {
+        SummaryState::Idle => {}
+        SummaryState::Generating { text } => {
+            if !text.trim().is_empty() {
+                lines.extend(build_notes_markdown_lines(text, width, theme));
+            }
+        }
+        SummaryState::Done { markdown, .. } => {
+            if !markdown.trim().is_empty() {
+                lines.extend(build_notes_markdown_lines(markdown, width, theme));
+            }
+        }
+        SummaryState::Failed { message } => {
+            for wrapped in wrap_text(message, width) {
+                lines.push(vec![(wrapped, danger)]);
+            }
+        }
+    }
+
+    if let Some((review_text, is_error)) = format_review_state(&notes.review) {
+        if !lines.is_empty() {
+            lines.push(Vec::new());
+        }
+        let review_style = if is_error { danger } else { muted };
+        for wrapped in wrap_text(&review_text, width) {
+            lines.push(vec![(wrapped, review_style)]);
+        }
+    }
+
+    lines
+}
+
 fn render_previous_note_header(
     text_area: Rect,
+    highlight_focus: bool,
     notes: &NotesView,
     local_offset: UtcOffset,
     summary_key: &str,
@@ -189,7 +536,12 @@ fn render_previous_note_header(
         &format_previous_note_header(notes, local_offset, summary_key),
         width,
     );
-    buf.set_stringn(text_area.x, text_area.y, &header, width, theme.muted());
+    let style = if highlight_focus {
+        theme.primary_bold()
+    } else {
+        theme.muted()
+    };
+    buf.set_stringn(text_area.x, text_area.y, &header, width, style);
 
     let mut cur_y = text_area.y.saturating_add(1);
     let mut rem_h = text_area.height.saturating_sub(1);
@@ -808,9 +1160,22 @@ mod tests {
             let mut st = make_state();
             let buf = render_full(&mut st, w, h);
             let text = buf_text(&buf);
+            if w >= 100 {
+                assert!(
+                    text.contains("Previous note · Nov 28 14:36 · F8 continue"),
+                    "{w}x{h} missing continue header:\n{text}"
+                );
+            } else {
+                // At 80x24 with a Done summary, Notes splits left/right so the 36-col keynotes
+                // header keeps the timestamp while clipping the trailing continue hint.
+                assert!(
+                    text.contains("Previous note · Nov 28 14:36"),
+                    "{w}x{h} missing previous note timestamp header:\n{text}"
+                );
+            }
             assert!(
-                text.contains("Previous note · Nov 28 14:36 · F8 continue"),
-                "{w}x{h} missing continue header:\n{text}"
+                text.contains("Summary · 14:45") && text.contains("Decisions"),
+                "{w}x{h} missing split previous summary:\n{text}"
             );
             if print {
                 println!("=== RESUME_HEADER_{w}x{h} ===");

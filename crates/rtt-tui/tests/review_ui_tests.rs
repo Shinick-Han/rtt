@@ -222,19 +222,41 @@ fn rt7_notes_pane_review_status_lines_rv1_through_rv7() {
             "unexpected style for `{expected_text}`"
         );
 
-        // 80x24 stacked: review status appears (notes follow scrolls to bottom) and Live bottom
-        // hint line stays unchanged (R-20, L-11).
+        // 80x24 stacked: split summary sub-pane starts at top, scrolling summary to bottom shows
+        // the review status line; Live bottom hint line stays unchanged (R-20, L-11, notesplit 3.4).
         let txt_80 = render_tui_text(&mut st, 80, 24);
-        assert!(
-            inner_collapsed_text(&txt_80).contains(expected_text),
-            "80x24 missing `{expected_text}`:\n{txt_80}"
-        );
         let bottom_hint = txt_80.lines().nth(22).unwrap_or("");
         assert!(
             bottom_hint.contains(
                 "Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear"
             ),
             "80x24 Live hint changed: {bottom_hint}"
+        );
+        let _ = st.summary_scroll_end();
+        let buf_80_end = render_tui_buffer(&mut st, 80, 24);
+        let txt_80_end = buffer_to_text(&buf_80_end);
+        // Extract the right-hand summary sub-pane text (columns 41..78 in 80x24 split) before
+        // collapsing wrapped lines so left-pane keynote rows do not interleave with wrapped text.
+        let summary_col_text: String = (0..buf_80_end.area.height)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 41u16;
+                while x < 78 {
+                    let sym = buf_80_end[(x, y)].symbol();
+                    let w = display_width(sym).max(1) as u16;
+                    row.push_str(sym);
+                    x = x.saturating_add(w);
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            summary_col_text.contains(expected_text),
+            "80x24 summary sub-pane missing `{expected_text}` after summary_scroll_end:\n{txt_80_end}"
         );
     }
 

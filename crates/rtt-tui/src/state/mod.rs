@@ -742,6 +742,7 @@ impl TuiState {
             }
             HitTarget::LivePane
             | HitTarget::NotesPane
+            | HitTarget::SummaryPane
             | HitTarget::ReplyOption(_)
             | HitTarget::LangPanelRow(_)
             | HitTarget::SayPane

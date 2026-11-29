@@ -31,7 +31,7 @@ use crate::hit::{HitTarget, MouseInput};
 use crate::layout::{LiveLayoutFlags, PaneSizes, Splitter};
 use crate::screens::live::save::{format_save_outcome, SavePanelState};
 use crate::screens::live::say::{SayEntry, SayState};
-use crate::selection::{LiveSelectionState, SelectablePane};
+use crate::selection::{LiveSelectionState, PaneViewport, SelectablePane};
 use crate::state::{
     AlertLine, LangPanelState, LiveFocus, TuiAction, TuiState, SPINNER_TICK_INTERVAL,
 };
@@ -151,6 +151,11 @@ pub(crate) struct LiveScreen {
     pub(crate) notes_scroll_top: usize,
     pub(crate) notes_viewport_height: usize,
     pub(crate) notes_total_lines: usize,
+    pub(crate) summary_scroll_top: usize,
+    pub(crate) summary_viewport_height: usize,
+    pub(crate) summary_total_lines: usize,
+    pub(crate) summary_pane_rendered: Option<bool>,
+    pub(crate) last_summary_rect: Option<Rect>,
 
     pub(crate) notes_pane: bool,
     pub(crate) notes_pane_temp_shown: bool,
@@ -218,6 +223,11 @@ impl LiveScreen {
             notes_scroll_top: 0,
             notes_viewport_height: 0,
             notes_total_lines: 0,
+            summary_scroll_top: 0,
+            summary_viewport_height: 0,
+            summary_total_lines: 0,
+            summary_pane_rendered: None,
+            last_summary_rect: None,
             notes_pane: true,
             notes_pane_temp_shown: false,
             notes_pane_rendered: None,
@@ -309,7 +319,8 @@ impl TuiState {
         if !visible {
             self.live.notes_pane_temp_shown = false;
             self.live.selection.clear_if_pane(SelectablePane::Notes);
-            if self.live.live_focus == LiveFocus::Notes {
+            self.live.selection.clear_if_pane(SelectablePane::Summary);
+            if matches!(self.live.live_focus, LiveFocus::Notes | LiveFocus::Summary) {
                 self.live.live_focus = LiveFocus::Translation;
             }
         }
@@ -361,16 +372,51 @@ impl TuiState {
         self.should_show_notes_pane() && self.live.notes_pane_rendered.unwrap_or(true)
     }
 
+    /// Returns `true` when the split summary sub-pane inside Notes is currently visible on screen
+    /// (`notesplit-plan` 3.4).
+    #[must_use]
+    pub fn is_summary_pane_visible(&self) -> bool {
+        self.is_notes_pane_visible()
+            && self.has_visible_summary()
+            && self.live.summary_pane_rendered.unwrap_or(true)
+    }
+
     /// Records whether the latest frame actually rendered the Live notes pane (L-3, L-4, L-7, L-10).
     ///
-    /// Resets [`LiveFocus::Notes`] to [`LiveFocus::Translation`] whenever the notes pane is hidden.
+    /// Resets [`LiveFocus::Notes`] and [`LiveFocus::Summary`] to [`LiveFocus::Translation`]
+    /// whenever the notes pane is hidden.
     pub(crate) fn set_notes_pane_rendered(&mut self, rendered: bool) {
         self.live.notes_pane_rendered = Some(rendered);
         if !rendered {
+            self.live.summary_pane_rendered = Some(false);
+            self.live.last_summary_rect = None;
             self.live.selection.clear_if_pane(SelectablePane::Notes);
+            self.live.selection.clear_if_pane(SelectablePane::Summary);
+            self.live.selection.summary.viewport = PaneViewport::default();
         }
-        if !rendered && self.live.live_focus == LiveFocus::Notes {
+        if !rendered && matches!(self.live.live_focus, LiveFocus::Notes | LiveFocus::Summary) {
             self.live.live_focus = LiveFocus::Translation;
+        }
+    }
+
+    /// Records whether the latest frame rendered the split summary sub-pane and its outer rect
+    /// (`notesplit-plan` 3.4).
+    ///
+    /// When the summary sub-pane disappears while focused, focus falls back to [`LiveFocus::Notes`]
+    /// (or [`LiveFocus::Translation`] if Notes itself is hidden).
+    pub(crate) fn set_summary_pane_rendered(&mut self, rendered: bool, rect: Option<Rect>) {
+        self.live.summary_pane_rendered = Some(rendered);
+        self.live.last_summary_rect = if rendered { rect } else { None };
+        if !rendered {
+            self.live.selection.clear_if_pane(SelectablePane::Summary);
+            self.live.selection.summary.viewport = PaneViewport::default();
+            if self.live.live_focus == LiveFocus::Summary {
+                self.live.live_focus = if self.is_notes_pane_visible() {
+                    LiveFocus::Notes
+                } else {
+                    LiveFocus::Translation
+                };
+            }
         }
     }
 
@@ -413,25 +459,28 @@ impl TuiState {
         }
     }
 
-    /// Returns the effective focus inside the Live tab (falls back to `Translation` when the
-    /// focused pane is hidden, L-7, `say-plan` 3.4).
+    /// Returns the effective focus inside the Live tab (falls back to `Notes` when Summary is
+    /// hidden, or `Translation` when the focused pane is hidden, L-7, `say-plan` 3.4, `notesplit-plan` 3.4).
     #[must_use]
     pub fn live_focus(&self) -> LiveFocus {
         match self.live.live_focus {
             LiveFocus::Translation => LiveFocus::Translation,
             LiveFocus::Notes if self.is_notes_pane_visible() => LiveFocus::Notes,
-            LiveFocus::Summary => LiveFocus::Translation,
+            LiveFocus::Summary if self.is_summary_pane_visible() => LiveFocus::Summary,
+            LiveFocus::Summary if self.is_notes_pane_visible() => LiveFocus::Notes,
             LiveFocus::Say if self.is_say_pane_visible() => LiveFocus::Say,
             _ => LiveFocus::Translation,
         }
     }
 
-    /// Updates the focused pane inside the Live tab (hidden panes fall back to `Translation`).
+    /// Updates the focused pane inside the Live tab (hidden Summary falls back to `Notes`, other
+    /// hidden panes fall back to `Translation`).
     pub fn set_live_focus(&mut self, focus: LiveFocus) -> bool {
         let target = match focus {
             LiveFocus::Translation => LiveFocus::Translation,
             LiveFocus::Notes if self.is_notes_pane_visible() => LiveFocus::Notes,
-            LiveFocus::Summary => LiveFocus::Translation,
+            LiveFocus::Summary if self.is_summary_pane_visible() => LiveFocus::Summary,
+            LiveFocus::Summary if self.is_notes_pane_visible() => LiveFocus::Notes,
             LiveFocus::Say if self.is_say_pane_visible() => LiveFocus::Say,
             _ => LiveFocus::Translation,
         };
@@ -446,7 +495,9 @@ impl TuiState {
         if self.should_show_notes_pane() {
             self.live.notes_pane = false;
             self.live.notes_pane_temp_shown = false;
-            if self.live.live_focus == LiveFocus::Notes {
+            self.live.selection.clear_if_pane(SelectablePane::Notes);
+            self.live.selection.clear_if_pane(SelectablePane::Summary);
+            if matches!(self.live.live_focus, LiveFocus::Notes | LiveFocus::Summary) {
                 self.live.live_focus = LiveFocus::Translation;
             }
         } else {
@@ -864,6 +915,12 @@ impl TuiState {
         self.live.notes_scroll_top
     }
 
+    /// Returns the current top scroll line offset of the split Summary sub-pane (`notesplit-plan` 3.4).
+    #[must_use]
+    pub fn summary_scroll_top(&self) -> usize {
+        self.live.summary_scroll_top
+    }
+
     /// Applies one [`UiUpdate`] to the live screen state.
     pub fn apply_update(&mut self, update: UiUpdate) {
         match update {
@@ -895,8 +952,11 @@ impl TuiState {
                     if was_showing_prev && !self.is_showing_previous_note() {
                         self.live.notes_follow = true;
                         self.live.notes_scroll_top = 0;
+                        self.live.summary_scroll_top = 0;
                         self.live.selection.clear_if_pane(SelectablePane::Notes);
+                        self.live.selection.clear_if_pane(SelectablePane::Summary);
                     }
+                    self.normalize_summary_focus_after_update();
                 }
             }
             UiUpdate::ReviewStatus(status) => {
@@ -914,6 +974,7 @@ impl TuiState {
                     && (!view.keynotes.is_empty() || !matches!(view.summary, SummaryState::Idle))
                 {
                     self.live.previous_note = Some(view);
+                    self.live.summary_scroll_top = 0;
                 }
             }
             UiUpdate::SaveResult(outcome) => {
@@ -1091,21 +1152,63 @@ impl TuiState {
         }
     }
 
+    fn normalize_summary_focus_after_update(&mut self) {
+        if !self.has_visible_summary() {
+            self.live.summary_scroll_top = 0;
+            self.live.selection.clear_if_pane(SelectablePane::Summary);
+            if self.live.live_focus == LiveFocus::Summary {
+                self.live.live_focus = if self.is_notes_pane_visible() {
+                    LiveFocus::Notes
+                } else {
+                    LiveFocus::Translation
+                };
+            }
+        }
+    }
+
     fn apply_notes_update(&mut self, mut view: NotesView) {
         let was_showing_prev = self.is_showing_previous_note();
+        let prev_done_at = match self.live.notes_view.summary {
+            SummaryState::Done { at, .. } => Some(at),
+            _ => None,
+        };
+        let was_generating = matches!(
+            self.live.notes_view.summary,
+            SummaryState::Generating { .. }
+        );
+        let was_failed = matches!(self.live.notes_view.summary, SummaryState::Failed { .. });
+
+        let new_done_at = match view.summary {
+            SummaryState::Done { at, .. } => Some(at),
+            _ => None,
+        };
+        let now_generating = matches!(view.summary, SummaryState::Generating { .. });
+        let now_failed = matches!(view.summary, SummaryState::Failed { .. });
+
         if view.id != self.live.notes_view.id {
             self.live.notes_follow = true;
             self.live.notes_scroll_top = 0;
+            self.live.summary_scroll_top = 0;
+            self.live.selection.clear_if_pane(SelectablePane::Notes);
+            self.live.selection.clear_if_pane(SelectablePane::Summary);
             if view.id.is_none() {
                 self.live.notes_export = ExportState::Local;
             }
             self.live.last_pipeline_review = view.review.clone();
-        } else if view.review != self.live.last_pipeline_review {
-            self.live.last_pipeline_review = view.review.clone();
         } else {
-            // Preserve any asynchronous NotesReview state pushed by NotesService
-            // when pipeline refreshes lines/keynotes without changing review state.
-            view.review = self.live.notes_view.review.clone();
+            if (new_done_at.is_some() && new_done_at != prev_done_at)
+                || (now_generating && !was_generating)
+                || (now_failed && !was_failed)
+            {
+                self.live.summary_scroll_top = 0;
+            }
+            if view.review != self.live.last_pipeline_review {
+                self.live.last_pipeline_review = view.review.clone();
+            } else {
+                // Preserve any asynchronous NotesReview state pushed by NotesService
+                // when pipeline refreshes lines/keynotes without changing review state.
+                view.review = self.live.notes_view.review.clone();
+            }
         }
         self.live.notes_view = view;
         if self.has_notes_content() {
@@ -1114,8 +1217,11 @@ impl TuiState {
         if was_showing_prev && !self.is_showing_previous_note() {
             self.live.notes_follow = true;
             self.live.notes_scroll_top = 0;
+            self.live.summary_scroll_top = 0;
             self.live.selection.clear_if_pane(SelectablePane::Notes);
+            self.live.selection.clear_if_pane(SelectablePane::Summary);
         }
+        self.normalize_summary_focus_after_update();
     }
 
     fn apply_reply(&mut self, state: &ReplyState) {
@@ -1215,6 +1321,22 @@ impl TuiState {
             self.live.notes_scroll_top = max_scroll;
         }
         self.live.notes_scroll_top
+    }
+
+    /// Updates split Summary sub-pane scroll geometry computed by the renderer and returns the
+    /// clamped `summary_scroll_top` offset (`notesplit-plan` 3.4).
+    pub(crate) fn sync_summary_scroll_metrics(
+        &mut self,
+        total_lines: usize,
+        viewport_height: usize,
+    ) -> usize {
+        self.live.summary_total_lines = total_lines;
+        self.live.summary_viewport_height = viewport_height;
+        let max_scroll = total_lines.saturating_sub(viewport_height);
+        if self.live.summary_scroll_top > max_scroll {
+            self.live.summary_scroll_top = max_scroll;
+        }
+        self.live.summary_scroll_top
     }
 
     /// Returns the monotonic live-view floor (`SentenceId` below which incoming upserts are dropped).
@@ -1374,6 +1496,52 @@ impl TuiState {
             self.live.notes_follow = true;
         }
         next_top != prev_top || self.live.notes_follow
+    }
+
+    /// Scrolls the split Summary sub-pane to the top (`Home`, `notesplit-plan` 3.4).
+    pub fn summary_scroll_home(&mut self) -> bool {
+        let max_scroll = self
+            .live
+            .summary_total_lines
+            .saturating_sub(self.live.summary_viewport_height);
+        let prev_top = self.live.summary_scroll_top.min(max_scroll);
+        self.live.summary_scroll_top = 0;
+        prev_top != 0
+    }
+
+    /// Scrolls the split Summary sub-pane to the bottom (`End`, `notesplit-plan` 3.4).
+    pub fn summary_scroll_end(&mut self) -> bool {
+        let max_scroll = self
+            .live
+            .summary_total_lines
+            .saturating_sub(self.live.summary_viewport_height);
+        let prev_top = self.live.summary_scroll_top.min(max_scroll);
+        self.live.summary_scroll_top = max_scroll;
+        prev_top != max_scroll
+    }
+
+    /// Scrolls the split Summary sub-pane upward by `delta` rows (`notesplit-plan` 3.4).
+    pub fn summary_scroll_up(&mut self, delta: usize) -> bool {
+        let max_scroll = self
+            .live
+            .summary_total_lines
+            .saturating_sub(self.live.summary_viewport_height);
+        let prev_top = self.live.summary_scroll_top.min(max_scroll);
+        let next_top = prev_top.saturating_sub(delta);
+        self.live.summary_scroll_top = next_top;
+        next_top != prev_top
+    }
+
+    /// Scrolls the split Summary sub-pane downward by `delta` rows (`notesplit-plan` 3.4).
+    pub fn summary_scroll_down(&mut self, delta: usize) -> bool {
+        let max_scroll = self
+            .live
+            .summary_total_lines
+            .saturating_sub(self.live.summary_viewport_height);
+        let prev_top = self.live.summary_scroll_top.min(max_scroll);
+        let next_top = prev_top.saturating_add(delta).min(max_scroll);
+        self.live.summary_scroll_top = next_top;
+        next_top != prev_top
     }
 
     pub(crate) fn scroll_up(&mut self, delta: usize) -> bool {
