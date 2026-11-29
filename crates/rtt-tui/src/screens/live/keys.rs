@@ -28,6 +28,8 @@ pub(crate) enum LiveBinding {
     ReplyCopy3,
     CloseReply,
     NotesPane,
+    Memo,
+    Pin,
     Say,
     FocusTranslation,
     FocusNotes,
@@ -69,6 +71,8 @@ const B_CTRL_L_CLEAR: BindingId = BindingId::Live(LiveBinding::Clear);
 const B_CTRL_S_SAVE: BindingId = BindingId::Live(LiveBinding::SavePanel);
 const B_RANGE_SUMMARY: BindingId = BindingId::Live(LiveBinding::RangeSummary);
 const B_N_NOTES: BindingId = BindingId::Live(LiveBinding::NotesPane);
+const B_M_MEMO: BindingId = BindingId::Live(LiveBinding::Memo);
+const B_K_PIN: BindingId = BindingId::Live(LiveBinding::Pin);
 const B_I_SAY: BindingId = BindingId::Live(LiveBinding::Say);
 const B_SAY_SUBMIT: BindingId = BindingId::Live(LiveBinding::SaySubmit);
 const B_SAY_EXIT: BindingId = BindingId::Live(LiveBinding::SayExit);
@@ -164,6 +168,36 @@ const BINDING_NOTES_PANE: Binding = Binding {
     hint_label: " Notes",
     clickable: true,
     action: Action::ToggleNotesPane,
+};
+
+const BINDING_MEMO: Binding = Binding {
+    id: B_M_MEMO,
+    keys: &[
+        KeyMatch::new(KeyCode::Char('m'), ModMatch::NoCtrlAlt),
+        KeyMatch::new(KeyCode::Char('M'), ModMatch::NoCtrlAlt),
+        // hangul-ok-begin: Korean IME key alias for m (annot-plan A-1)
+        KeyMatch::new(KeyCode::Char('ㅡ'), ModMatch::NoCtrlAlt),
+        // hangul-ok-end
+    ],
+    hint_key: "m",
+    hint_label: " Memo",
+    clickable: true,
+    action: Action::Memo,
+};
+
+const BINDING_PIN: Binding = Binding {
+    id: B_K_PIN,
+    keys: &[
+        KeyMatch::new(KeyCode::Char('k'), ModMatch::NoCtrlAlt),
+        KeyMatch::new(KeyCode::Char('K'), ModMatch::NoCtrlAlt),
+        // hangul-ok-begin: Korean IME key alias for k (annot-plan A-2)
+        KeyMatch::new(KeyCode::Char('ㅏ'), ModMatch::NoCtrlAlt),
+        // hangul-ok-end
+    ],
+    hint_key: "k",
+    hint_label: " Pin",
+    clickable: true,
+    action: Action::Pin,
 };
 
 const BINDING_SAY: Binding = Binding {
@@ -268,6 +302,8 @@ const LIVE_IDLE_BINDINGS: &[Binding] = &[
         action: Action::Reply,
     },
     BINDING_NOTES_PANE,
+    BINDING_MEMO,
+    BINDING_PIN,
     BINDING_SAY,
     BINDING_FOCUS_TRANSLATION,
     BINDING_FOCUS_NOTES,
@@ -318,6 +354,8 @@ const LIVE_REPLY_OPEN_BINDINGS: &[Binding] = &[
         action: Action::Copy(2),
     },
     BINDING_NOTES_PANE,
+    BINDING_MEMO,
+    BINDING_PIN,
     BINDING_SAY,
     Binding {
         id: B_CLOSE_REPLY,
@@ -342,6 +380,8 @@ const LIVE_REPLY_GENERATING_BINDINGS: &[Binding] = &[
     BINDING_SAVE_PANEL,
     BINDING_RANGE_SUMMARY,
     BINDING_NOTES_PANE,
+    BINDING_MEMO,
+    BINDING_PIN,
     BINDING_SAY,
     BINDING_FOCUS_TRANSLATION,
     BINDING_FOCUS_NOTES,
@@ -960,6 +1000,7 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
             }
         }
         Action::ToggleNotesPane => (state.toggle_notes_pane(), TuiAction::None),
+        Action::Memo | Action::Pin => (false, TuiAction::None),
         Action::Focus(focus) => (perform_live_focus(state, focus), TuiAction::None),
         Action::ScrollUp(step) => perform_live_scroll_up(state, step),
         Action::ScrollDown(step) => (perform_live_scroll_down(state, step), TuiAction::None),

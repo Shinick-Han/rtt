@@ -873,10 +873,12 @@ fn make_m2_live_state() -> TuiState {
             Keynote {
                 at: Timestamp::from_millis(1_795_703_520_000),
                 text: "Release check moved to tomorrow morning.".to_string(),
+                kind: rtt_core::KeynoteKind::Auto,
             },
             Keynote {
                 at: Timestamp::from_millis(1_795_703_530_000),
                 text: "Updated checklist shared tonight.".to_string(),
+                kind: rtt_core::KeynoteKind::Auto,
             },
         ],
         updating: false,

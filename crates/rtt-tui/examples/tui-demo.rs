@@ -364,7 +364,12 @@ fn main() -> ExitCode {
                                 | UiCommand::LoadOlderHistory { .. }
                                 | UiCommand::SaveLive { .. }
                                 | UiCommand::RequestRangeSummary { .. }
-                                | UiCommand::SaveRangeSummary,
+                                | UiCommand::SaveRangeSummary
+                                | UiCommand::AddMemo { .. }
+                                | UiCommand::PinKeynote { .. }
+                                | UiCommand::RemoveNoteItem { .. }
+                                | UiCommand::EditNoteItem { .. }
+                                | UiCommand::LoadAnnotations { .. },
                             )
                             | Err(mpsc::RecvTimeoutError::Timeout) => {
                                 elapsed = elapsed.saturating_add(50);
@@ -381,7 +386,12 @@ fn main() -> ExitCode {
                     UiCommand::LoadOlderHistory { .. }
                     | UiCommand::SaveLive { .. }
                     | UiCommand::RequestRangeSummary { .. }
-                    | UiCommand::SaveRangeSummary,
+                    | UiCommand::SaveRangeSummary
+                    | UiCommand::AddMemo { .. }
+                    | UiCommand::PinKeynote { .. }
+                    | UiCommand::RemoveNoteItem { .. }
+                    | UiCommand::EditNoteItem { .. }
+                    | UiCommand::LoadAnnotations { .. },
                 ) => {}
                 Ok(UiCommand::ClearLive { .. }) => {
                     reply_sink.send(UiUpdate::Reply(ReplyState::Idle));

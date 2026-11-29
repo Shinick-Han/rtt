@@ -1716,7 +1716,7 @@ mod keymap_invariants {
     fn sample_custom_keymap() -> crate::key_config::RuntimeKeymap {
         let mut overrides = std::collections::BTreeMap::new();
         overrides.insert("summary".to_string(), "F12".to_string());
-        overrides.insert("notes".to_string(), "m".to_string());
+        overrides.insert("notes".to_string(), "j".to_string());
         overrides.insert("clear".to_string(), "Ctrl+K".to_string());
         let res = crate::key_config::RuntimeKeymap::from_overrides(&overrides);
         assert!(

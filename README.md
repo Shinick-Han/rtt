@@ -211,7 +211,7 @@ Example in `%LOCALAPPDATA%\RTT\tui.json`:
   "keys": {
     "summary": "F12",
     "clear": "Ctrl+K",
-    "notes": "m"
+    "notes": "j"
   }
 }
 ```

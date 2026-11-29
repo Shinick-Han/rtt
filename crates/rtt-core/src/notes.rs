@@ -33,13 +33,51 @@ pub struct NoteLine {
     pub text: String,
 }
 
-/// One live key point.
+/// Origin kind of a note entry stored in a keynotes block (`annot-plan` A-3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeynoteKind {
+    /// Automatically extracted live key point.
+    #[default]
+    Auto,
+    /// User-pinned key point selected from captions.
+    Pinned,
+    /// User-authored personal memo.
+    Memo,
+}
+
+impl KeynoteKind {
+    /// Returns `true` when this item is an automatic key point.
+    #[must_use]
+    pub const fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
+/// One live key point, pinned key point, or personal memo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Keynote {
-    /// Timestamp of the last sentence in the batch that produced this key point.
+    /// Timestamp of the last sentence in the batch that produced this key point,
+    /// or the anchor timestamp of a pinned key point or memo.
     pub at: Timestamp,
-    /// Single key point text without list markers.
+    /// Single key point or memo text without list markers.
     pub text: String,
+    /// Origin kind of this entry; defaults to [`KeynoteKind::Auto`] for older files.
+    #[serde(default, skip_serializing_if = "KeynoteKind::is_auto")]
+    pub kind: KeynoteKind,
+}
+
+/// One timeline annotation loaded from a persisted note (`annot-plan` H-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Annotation {
+    /// Anchor UTC timestamp of this key point or memo.
+    pub at: Timestamp,
+    /// Origin kind (auto key point, pinned key point, or memo).
+    pub kind: KeynoteKind,
+    /// Display text without list markers.
+    pub text: String,
+    /// Identifier of the note that owns this annotation.
+    pub note: NoteId,
 }
 
 /// Input payload for generating incremental live key points.
@@ -226,6 +264,27 @@ pub enum NoteEvent {
         at: Timestamp,
         /// Structured brief content.
         brief: BriefOutput,
+    },
+    /// Removes the first keynote or memo matching `(at, text)` from a note (`annot-plan` D-4).
+    ItemRemoved {
+        /// Target note identifier.
+        id: NoteId,
+        /// Timestamp of the removed item.
+        at: Timestamp,
+        /// Exact text of the removed item.
+        text: String,
+    },
+    /// Replaces the text of the first keynote or memo matching `(at, old_text)` in a note
+    /// (`annot-plan` D-4).
+    ItemEdited {
+        /// Target note identifier.
+        id: NoteId,
+        /// Timestamp of the edited item.
+        at: Timestamp,
+        /// Previous text of the item to match.
+        old_text: String,
+        /// Replacement text for the item.
+        new_text: String,
     },
     /// Marks the end of a note segment (after segment clear or shutdown).
     Ended {
@@ -653,6 +712,7 @@ mod tests {
             keynotes: vec![Keynote {
                 at: Timestamp::from_millis(2_000),
                 text: "Schedule agreed".to_string(),
+                kind: KeynoteKind::Auto,
             }],
             lines: kn_req.lines.clone(),
         };
@@ -690,6 +750,7 @@ mod tests {
                 items: vec![Keynote {
                     at: Timestamp::from_millis(2_000),
                     text: "Schedule agreed".to_string(),
+                    kind: KeynoteKind::Auto,
                 }],
             },
             NoteEvent::Summary {
@@ -762,5 +823,100 @@ mod tests {
         fn _assert_destination_lister(_: Arc<dyn DestinationLister>) {}
         fn _assert_review_db_lister(_: Arc<dyn ReviewDbLister>) {}
         fn _assert_review_trigger(_: Arc<dyn ReviewTrigger>) {}
+    }
+
+    #[test]
+    fn annot_contract_types_serde_roundtrip() {
+        assert_eq!(KeynoteKind::default(), KeynoteKind::Auto);
+
+        // Legacy Keynote JSON without `kind` deserializes to KeynoteKind::Auto.
+        let legacy: Keynote =
+            serde_json::from_str(r#"{"at":1000,"text":"Legacy keynote"}"#).unwrap();
+        assert_eq!(
+            legacy,
+            Keynote {
+                at: Timestamp::from_millis(1_000),
+                text: "Legacy keynote".to_string(),
+                kind: KeynoteKind::Auto,
+            }
+        );
+
+        for kind in [KeynoteKind::Auto, KeynoteKind::Pinned, KeynoteKind::Memo] {
+            let kn = Keynote {
+                at: Timestamp::from_millis(2_000),
+                text: "Item text".to_string(),
+                kind,
+            };
+            let json = serde_json::to_string(&kn).unwrap();
+            assert_eq!(serde_json::from_str::<Keynote>(&json).unwrap(), kn);
+        }
+
+        let note_id = NoteId("20261129-143600".to_string());
+        let events = [
+            NoteEvent::ItemRemoved {
+                id: note_id.clone(),
+                at: Timestamp::from_millis(3_000),
+                text: "Old item".to_string(),
+            },
+            NoteEvent::ItemEdited {
+                id: note_id.clone(),
+                at: Timestamp::from_millis(3_500),
+                old_text: "Before".to_string(),
+                new_text: "After".to_string(),
+            },
+        ];
+        for ev in events {
+            let json = serde_json::to_string(&ev).unwrap();
+            assert_eq!(serde_json::from_str::<NoteEvent>(&json).unwrap(), ev);
+            NullNoteSink.send(ev);
+        }
+
+        let cmds = [
+            UiCommand::AddMemo {
+                at: Timestamp::from_millis(4_000),
+                text: "Check follow-up".to_string(),
+            },
+            UiCommand::PinKeynote {
+                at: Timestamp::from_millis(4_500),
+                text: "Ship on Monday".to_string(),
+            },
+            UiCommand::RemoveNoteItem {
+                note: note_id.clone(),
+                at: Timestamp::from_millis(5_000),
+                text: "Drop me".to_string(),
+            },
+            UiCommand::EditNoteItem {
+                note: note_id.clone(),
+                at: Timestamp::from_millis(5_500),
+                old_text: "Draft".to_string(),
+                new_text: "Final".to_string(),
+            },
+            UiCommand::LoadAnnotations {
+                from: Timestamp::from_millis(1_000),
+                to: Timestamp::from_millis(9_000),
+            },
+        ];
+        for cmd in cmds {
+            let json = serde_json::to_string(&cmd).unwrap();
+            assert_eq!(serde_json::from_str::<UiCommand>(&json).unwrap(), cmd);
+        }
+
+        let annotations = vec![
+            Annotation {
+                at: Timestamp::from_millis(4_000),
+                kind: KeynoteKind::Memo,
+                text: "Check follow-up".to_string(),
+                note: note_id.clone(),
+            },
+            Annotation {
+                at: Timestamp::from_millis(4_500),
+                kind: KeynoteKind::Pinned,
+                text: "Ship on Monday".to_string(),
+                note: note_id,
+            },
+        ];
+        let upd = UiUpdate::Annotations(annotations);
+        let upd_json = serde_json::to_string(&upd).unwrap();
+        assert_eq!(serde_json::from_str::<UiUpdate>(&upd_json).unwrap(), upd);
     }
 }

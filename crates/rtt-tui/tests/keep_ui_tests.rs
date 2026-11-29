@@ -847,6 +847,7 @@ fn w1_previous_note_shows_muted_header_without_export_and_switches_on_current_co
         keynotes: vec![Keynote {
             at: ts_utc(2026, Month::November, 29, 14, 38, 0),
             text: "Agreed on release checklist.".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
         updating: false,
         summary: SummaryState::Done {
@@ -907,6 +908,7 @@ fn w1_previous_note_shows_muted_header_without_export_and_switches_on_current_co
         keynotes: vec![Keynote {
             at: ts_utc(2026, Month::November, 29, 15, 12, 0),
             text: "New live key point.".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
         updating: false,
         summary: SummaryState::Idle,
@@ -929,6 +931,7 @@ fn w1_previous_note_shows_muted_header_without_export_and_switches_on_current_co
         keynotes: vec![Keynote {
             at: ts_utc(2026, Month::November, 28, 9, 5, 0),
             text: "Yesterday keynote.".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
         updating: false,
         summary: SummaryState::Idle,
@@ -1110,8 +1113,8 @@ fn w1_save_panel_keys_mouse_inflight_guard_and_outcome_alerts() {
 
 #[test]
 fn w1_save_action_rebinding_conflicts_korean_alias_and_keys_report() {
-    assert_eq!(RebindableAction::COUNT, 13);
-    assert_eq!(RebindableAction::ALL.len(), 13);
+    assert_eq!(RebindableAction::COUNT, 15);
+    assert_eq!(RebindableAction::ALL.len(), 15);
     assert_eq!(RebindableAction::Save.name(), "save");
     assert_eq!(RebindableAction::Save.default_key(), "Ctrl+S");
     assert_eq!(
@@ -1239,6 +1242,7 @@ fn w1_m2_save_panel_selection_row_connects_translation_selection_only() {
         keynotes: vec![Keynote {
             at: ts_utc(2026, Month::November, 29, 14, 36, 0),
             text: "Confirm rollout schedule with QA.".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
         updating: false,
         summary: SummaryState::Idle,
@@ -1392,10 +1396,12 @@ fn w1_m2_live_captures_at_80x24_and_120x30_older_previous_note_save_and_selectio
                 Keynote {
                     at: ts_utc(2026, Month::November, 29, 14, 36, 0),
                     text: "Release checklist approved for 0.10.0.".to_string(),
+                    kind: rtt_core::KeynoteKind::Auto,
                 },
                 Keynote {
                     at: ts_utc(2026, Month::November, 29, 14, 42, 0),
                     text: "Keep history scrollback capped at 20,000 rows.".to_string(),
+                    kind: rtt_core::KeynoteKind::Auto,
                 },
             ],
             updating: false,

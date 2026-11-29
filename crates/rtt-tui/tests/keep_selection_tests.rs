@@ -131,6 +131,7 @@ fn w3_drag_requires_one_cell_movement_and_preserves_plain_click_splitter_and_shi
         keynotes: vec![Keynote {
             at: Timestamp::from_millis(1_000),
             text: "Confirm release schedule".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
         summary: SummaryState::Idle,
         updating: false,
@@ -353,6 +354,7 @@ fn w3_drag_clamps_to_pane_edges_and_scrolls_one_line_when_dragging_outside_verti
         keynotes: vec![Keynote {
             at: Timestamp::from_millis(1_000),
             text: "Right pane text must not be selected".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
         summary: SummaryState::Idle,
         updating: false,
@@ -654,6 +656,7 @@ fn w3_notes_and_say_list_selection_copy_cleanly() {
         keynotes: vec![Keynote {
             at: Timestamp::from_millis(3_600_000),
             text: "Ship pane selection before saving release notes".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
         summary: SummaryState::Done {
             at: Timestamp::from_millis(3_660_000),
@@ -990,6 +993,7 @@ fn w3_previous_note_selection_and_live_save_preserves_selection() {
         keynotes: vec![Keynote {
             at: Timestamp::from_millis(40_000),
             text: "Review previous note selection behavior".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
         summary: SummaryState::Done {
             at: Timestamp::from_millis(45_000),

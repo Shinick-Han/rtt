@@ -1504,6 +1504,11 @@ impl PipelineEngine {
                 self.on_request_range_summary(from, to, actions);
             }
             UiCommand::SaveRangeSummary => self.on_save_range_summary(actions),
+            UiCommand::AddMemo { .. }
+            | UiCommand::PinKeynote { .. }
+            | UiCommand::RemoveNoteItem { .. }
+            | UiCommand::EditNoteItem { .. }
+            | UiCommand::LoadAnnotations { .. } => {}
         }
     }
 

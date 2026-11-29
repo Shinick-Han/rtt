@@ -161,6 +161,7 @@ fn w1_resume_reopens_persisted_note_appends_blocks_preserves_metadata_and_update
     initial.push_keynotes(vec![Keynote {
         at: ts_utc(14, 38),
         text: "Earlier decision on API contract".to_string(),
+        kind: rtt_core::KeynoteKind::Auto,
     }]);
     initial.push_summary(ts_utc(14, 42), "## Overview\nInitial summary.".to_string());
     initial.ended = true;
@@ -201,6 +202,7 @@ fn w1_resume_reopens_persisted_note_appends_blocks_preserves_metadata_and_update
         items: vec![Keynote {
             at: ts_utc(15, 5),
             text: "Follow-up point after resume".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
     });
     svc.send(NoteEvent::Summary {
@@ -273,6 +275,7 @@ fn w1_resume_unknown_note_id_is_ignored_without_creating_files() {
         items: vec![Keynote {
             at: ts_utc(15, 0),
             text: "Should be ignored".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
     });
     svc.send(NoteEvent::Summary {
@@ -314,6 +317,7 @@ fn w1_resume_continues_remote_export_from_saved_cursor_with_fake_cli() {
     initial.push_keynotes(vec![Keynote {
         at: ts_utc(14, 38),
         text: "Already exported keynote".to_string(),
+        kind: rtt_core::KeynoteKind::Auto,
     }]);
     initial.push_summary(
         ts_utc(14, 42),
@@ -376,6 +380,7 @@ fn w1_resume_continues_remote_export_from_saved_cursor_with_fake_cli() {
         items: vec![Keynote {
             at: ts_utc(15, 1),
             text: "New keynote after resume".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
     });
     svc.send(NoteEvent::Summary {
@@ -451,6 +456,7 @@ fn w1_load_previous_note_record_matches_load_previous_note_selection() {
     expired.push_keynotes(vec![Keynote {
         at: now.add_ms(-(PREVIOUS_NOTE_MAX_AGE_MS + 1)),
         text: "Expired point".to_string(),
+        kind: rtt_core::KeynoteKind::Auto,
     }]);
     save_note(dir.path(), &expired, UtcOffset::UTC).unwrap();
 
@@ -473,6 +479,7 @@ fn w1_load_previous_note_record_matches_load_previous_note_selection() {
     older.push_keynotes(vec![Keynote {
         at: now.add_ms(-2 * 3_600_000 + 60_000),
         text: "Older valid point".to_string(),
+        kind: rtt_core::KeynoteKind::Auto,
     }]);
     older.ended = true;
     save_note(dir.path(), &older, UtcOffset::UTC).unwrap();
@@ -491,6 +498,7 @@ fn w1_load_previous_note_record_matches_load_previous_note_selection() {
     newer.push_keynotes(vec![Keynote {
         at: now.add_ms(-1_200_000),
         text: "Newer valid point".to_string(),
+        kind: rtt_core::KeynoteKind::Auto,
     }]);
     newer.push_summary(now.add_ms(-600_000), "## Summary\nReady.".to_string());
     newer.export.remote_handle = Some("RTT/RTT 2026-11-29 1436.md".to_string());

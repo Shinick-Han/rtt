@@ -123,6 +123,7 @@ fn make_populated_state() -> TuiState {
         .map(|i| Keynote {
             at: Timestamp::from_millis(base_ms + i * 60_000),
             text: format!("Keypoint {i:02}: notes detail item."),
+            kind: rtt_core::KeynoteKind::Auto,
         })
         .collect();
     st.apply_update(UiUpdate::Notes(NotesView {

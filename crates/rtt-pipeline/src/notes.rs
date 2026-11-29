@@ -1126,6 +1126,7 @@ impl NotesManager {
                     .map(|text| Keynote {
                         at: last_line_at,
                         text,
+                        kind: rtt_core::KeynoteKind::Auto,
                     })
                     .collect();
                 if !new_items.is_empty() {
@@ -1175,6 +1176,7 @@ impl NotesManager {
                         .map(|text| Keynote {
                             at: last_line_at,
                             text,
+                            kind: rtt_core::KeynoteKind::Auto,
                         })
                         .collect();
                     if !new_items.is_empty() {

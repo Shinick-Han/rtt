@@ -56,10 +56,12 @@ fn sample_notes_with_summary(summary: SummaryState, review: ReviewState) -> Note
             Keynote {
                 at: Timestamp::from_millis(1_764_426_600_000),
                 text: "First key point from the conversation.".to_string(),
+                kind: rtt_core::KeynoteKind::Auto,
             },
             Keynote {
                 at: Timestamp::from_millis(1_764_426_720_000),
                 text: "Second key point tracking follow-up actions.".to_string(),
+                kind: rtt_core::KeynoteKind::Auto,
             },
         ],
         updating: false,

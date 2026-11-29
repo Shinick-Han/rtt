@@ -911,6 +911,7 @@ fn ut3_f8_switches_to_live_and_temporary_notes_pane_renders_in_live() {
         keynotes: vec![rtt_core::Keynote {
             at: Timestamp::from_millis(1_795_703_520_000),
             text: "Synthetic milestone checkpoint agreed.".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
         }],
         updating: false,
         summary: rtt_core::SummaryState::Idle,

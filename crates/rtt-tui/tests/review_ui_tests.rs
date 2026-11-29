@@ -109,10 +109,12 @@ fn sample_notes_view(review: ReviewState) -> NotesView {
             Keynote {
                 at: Timestamp::from_millis(base_ms),
                 text: "Launch target stays Thursday 15:00 UTC.".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
             },
             Keynote {
                 at: Timestamp::from_millis(base_ms + 180_000),
                 text: "Alex will prepare the migration runbook.".to_string(),
+            kind: rtt_core::KeynoteKind::Auto,
             },
         ],
         summary: SummaryState::Done {

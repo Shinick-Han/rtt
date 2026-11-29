@@ -797,6 +797,7 @@ mod tests {
                 items: vec![Keynote {
                     at: ts,
                     text: "Point A".to_string(),
+                    kind: rtt_core::KeynoteKind::Auto,
                 }],
             }],
             export: NoteExportRecord::new(target),
@@ -844,6 +845,7 @@ mod tests {
             items: vec![Keynote {
                 at: Timestamp::from_millis(1_700_000_060_000),
                 text: "Point B".to_string(),
+                kind: rtt_core::KeynoteKind::Auto,
             }],
         });
         let out = flush_obsidian(&mut record, target, &mut ctx, &mut |_| progress_count += 1);

@@ -743,6 +743,9 @@ impl TuiState {
                 }
             };
         }
+        if matches!(input, MouseInput::Hover { .. }) {
+            return (false, TuiAction::None);
+        }
         let Some(target) = input.target() else {
             return (false, TuiAction::None);
         };
@@ -828,6 +831,8 @@ impl TuiState {
             }
             HitTarget::Scrollbar(ScrollTarget::RangeSummary) => self.mouse_range_summary(input),
             HitTarget::Timeline => self.mouse_live(input, now),
+            HitTarget::NoteItem(_) => (false, TuiAction::None),
+            HitTarget::TimelineMarker => (false, TuiAction::None),
         };
         (changed || cleared_selection, action)
     }
