@@ -290,12 +290,14 @@ impl TuiState {
             scrolled = match pane {
                 SelectablePane::Translation => self.scroll_up(1),
                 SelectablePane::Notes => self.notes_scroll_up(1),
+                SelectablePane::Summary => false,
                 SelectablePane::Say => self.say_scroll_up(1),
             };
         } else if y >= area_bottom {
             scrolled = match pane {
                 SelectablePane::Translation => self.scroll_down(1),
                 SelectablePane::Notes => self.notes_scroll_down(1),
+                SelectablePane::Summary => false,
                 SelectablePane::Say => self.say_scroll_down(1),
             };
         }
@@ -304,6 +306,7 @@ impl TuiState {
             let new_top = match pane {
                 SelectablePane::Translation => self.scroll_top(),
                 SelectablePane::Notes => self.notes_scroll_top(),
+                SelectablePane::Summary => 0,
                 SelectablePane::Say => self.say_scroll_top(),
             };
             vp.scroll_top = new_top;

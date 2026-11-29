@@ -420,6 +420,7 @@ impl TuiState {
         match self.live.live_focus {
             LiveFocus::Translation => LiveFocus::Translation,
             LiveFocus::Notes if self.is_notes_pane_visible() => LiveFocus::Notes,
+            LiveFocus::Summary => LiveFocus::Translation,
             LiveFocus::Say if self.is_say_pane_visible() => LiveFocus::Say,
             _ => LiveFocus::Translation,
         }
@@ -430,6 +431,7 @@ impl TuiState {
         let target = match focus {
             LiveFocus::Translation => LiveFocus::Translation,
             LiveFocus::Notes if self.is_notes_pane_visible() => LiveFocus::Notes,
+            LiveFocus::Summary => LiveFocus::Translation,
             LiveFocus::Say if self.is_say_pane_visible() => LiveFocus::Say,
             _ => LiveFocus::Translation,
         };
@@ -549,6 +551,7 @@ impl TuiState {
             show_say: self.live.say_pane_enabled,
             lang_panel_open: self.is_lang_panel_open() || self.is_save_panel_open(),
             reply_open: self.is_reply_open(),
+            has_summary: false,
         }
     }
 

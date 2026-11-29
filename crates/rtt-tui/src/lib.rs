@@ -48,11 +48,14 @@ pub use key_config::{
     RebindableAction, RuntimeKeymap,
 };
 pub use layout::{
-    drag_splitter_pct, live_layout, LiveLayout, LiveLayoutFlags, PaneSizes, Splitter,
-    DEFAULT_NOTES_HEIGHT_PCT, DEFAULT_NOTES_MAX_HEIGHT, DEFAULT_NOTES_MIN_HEIGHT,
-    DEFAULT_NOTES_MIN_WIDTH, DEFAULT_NOTES_WIDTH_PCT, DEFAULT_SAY_HEIGHT_PCT, MIN_NOTES_HEIGHT,
-    MIN_NOTES_WIDTH, MIN_SAY_HEIGHT, MIN_TRANSLATION_HEIGHT, MIN_TRANSLATION_WIDTH, PANE_PCT_MAX,
-    PANE_PCT_MIN, WIDE_LAYOUT_MIN_WIDTH,
+    drag_splitter_pct, live_layout, notes_split, notes_split_with_header, LiveLayout,
+    LiveLayoutFlags, NotesSplit, OptionalPaneSizes, PaneSizes, Splitter, DEFAULT_NOTES_HEIGHT_PCT,
+    DEFAULT_NOTES_MAX_HEIGHT, DEFAULT_NOTES_MIN_HEIGHT, DEFAULT_NOTES_MIN_WIDTH,
+    DEFAULT_NOTES_WIDTH_PCT, DEFAULT_SAY_HEIGHT_PCT, DEFAULT_SUMMARY_HEIGHT_PCT,
+    DEFAULT_SUMMARY_WIDTH_PCT, MIN_KEYNOTES_SUB_HEIGHT, MIN_NOTES_HEIGHT, MIN_NOTES_SUB_HEIGHT,
+    MIN_NOTES_SUB_WIDTH, MIN_NOTES_WIDTH, MIN_SAY_HEIGHT, MIN_TRANSLATION_HEIGHT,
+    MIN_TRANSLATION_WIDTH, NOTES_WIDE_HEADER_LINES, PANE_PCT_MAX, PANE_PCT_MIN,
+    WIDE_LAYOUT_MIN_WIDTH,
 };
 pub use onboarding::{
     format_consent_elapsed, render_onboarding, render_onboarding_in_buffer, ConsentSession,

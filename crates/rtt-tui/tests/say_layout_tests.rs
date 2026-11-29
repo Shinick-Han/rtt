@@ -84,7 +84,7 @@ fn default_pane_sizes_match_contract() {
     assert!(!d.is_custom(Splitter::NotesWidth));
     assert!(!d.is_custom(Splitter::NotesHeight));
     assert!(!d.is_custom(Splitter::SayHeight));
-    assert_eq!(d.to_optional(), (None, None, None));
+    assert_eq!(d.to_optional(), (None, None, None, None, None));
 }
 
 #[test]
@@ -95,6 +95,7 @@ fn legacy_notes_dimensions_match_existing_calculation_when_no_user_values() {
         show_say: false,
         lang_panel_open: false,
         reply_open: false,
+        has_summary: false,
     };
 
     // Wide screens: interior.width >= 100 -> notes_w = ((inner_w * 40) / 100).max(36).
@@ -152,7 +153,7 @@ fn legacy_notes_dimensions_match_existing_calculation_when_no_user_values() {
 #[test]
 fn layout_table_wide_narrow_notes_custom_and_minimum_boundaries() {
     let default_prefs = PaneSizes::default();
-    let custom_prefs = PaneSizes::from_optional(Some(25), Some(60), Some(30));
+    let custom_prefs = PaneSizes::from_optional(Some(25), Some(60), Some(30), None, None);
 
     // 1. Wide 120x32 terminal -> interior 118x29 with Say + Notes (default).
     let int_120x32 = Rect::new(1, 1, 118, 29);
@@ -252,7 +253,7 @@ fn layout_table_wide_narrow_notes_custom_and_minimum_boundaries() {
         "custom notes_height must exceed legacy 12-row cap"
     );
 
-    let small_notes_custom = PaneSizes::from_optional(None, Some(10), Some(25));
+    let small_notes_custom = PaneSizes::from_optional(None, Some(10), Some(25), None, None);
     let int_h15 = Rect::new(1, 1, 78, 15); // say=3+1=4, upper=11 -> custom min 4 fits, default min 5 would not
     let l_min4 = live_layout(int_h15, &small_notes_custom, LiveLayoutFlags::default());
     assert_exact_partition(int_h15, &l_min4);
@@ -280,6 +281,7 @@ fn narrow_lang_panel_and_reply_hide_notes_while_wide_keeps_notes() {
             show_say: true,
             lang_panel_open,
             reply_open,
+            has_summary: false,
         };
         let ln = live_layout(narrow, &prefs, flags);
         assert_exact_partition(narrow, &ln);
@@ -301,7 +303,8 @@ fn extreme_percentages_respect_minimum_sizes_and_never_overflow() {
     for notes_w in [PANE_PCT_MIN, 50, PANE_PCT_MAX] {
         for notes_h in [PANE_PCT_MIN, 50, PANE_PCT_MAX] {
             for say_h in [PANE_PCT_MIN, 50, PANE_PCT_MAX] {
-                let prefs = PaneSizes::from_optional(Some(notes_w), Some(notes_h), Some(say_h));
+                let prefs =
+                    PaneSizes::from_optional(Some(notes_w), Some(notes_h), Some(say_h), None, None);
                 for (w, h) in [(38, 7), (50, 10), (78, 21), (99, 30), (100, 10), (118, 29)] {
                     let interior = Rect::new(2, 3, w, h);
                     let layout = live_layout(interior, &prefs, LiveLayoutFlags::default());
@@ -366,7 +369,10 @@ fn drag_splitter_pct_and_reset_round_trip() {
     assert_eq!(prefs.notes_height_pct, DEFAULT_NOTES_HEIGHT_PCT);
     assert!(prefs.is_custom(Splitter::NotesWidth));
     assert!(prefs.is_custom(Splitter::SayHeight));
-    assert_eq!(prefs.to_optional(), (Some(pct_w), None, Some(pct_say)));
+    assert_eq!(
+        prefs.to_optional(),
+        (Some(pct_w), None, Some(pct_say), None, None)
+    );
 }
 
 fn mouse_ev(kind: MouseEventKind, x: u16, y: u16, modifiers: KeyModifiers) -> MouseEvent {
@@ -968,7 +974,7 @@ fn m2_drag_updates_screen_immediately_and_writes_once_on_release() {
 fn m2_double_click_splitter_resets_only_that_value_and_writes_once() {
     let dir = temp_dir("double_click_reset");
     let mut st = make_m2_live_state();
-    let custom = PaneSizes::from_optional(Some(55), None, Some(35));
+    let custom = PaneSizes::from_optional(Some(55), None, Some(35), None, None);
     st.set_pane_sizes(custom);
     persist_layout_config(&dir, custom);
 
@@ -1037,7 +1043,7 @@ fn m2_double_click_splitter_resets_only_that_value_and_writes_once() {
 #[test]
 fn m2_window_resize_reapplies_percentages_and_clamps_without_saving() {
     let mut st = make_m2_live_state();
-    let saved = PaneSizes::from_optional(Some(85), Some(80), Some(60));
+    let saved = PaneSizes::from_optional(Some(85), Some(80), Some(60), None, None);
     st.set_pane_sizes(saved);
 
     // Wide 120x32 -> notes_width 85% clamps to keep Translation >= 30 cols; say_height 60% applies.
