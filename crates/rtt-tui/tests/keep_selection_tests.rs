@@ -829,3 +829,220 @@ fn w3_selection_time_range_returns_inclusive_entry_timestamps_for_translation_on
         ))
     );
 }
+
+// ============================================================================
+// 8. Older history (K-2), date/Earlier dividers, top banners, and PreviousNote
+// ============================================================================
+
+#[test]
+fn w3_older_history_dividers_and_banners_omit_chrome_on_copy_and_return_older_timestamps() {
+    let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Plain);
+    st.set_notes_pane(false);
+    st.set_say_pane_enabled(false);
+
+    // Nov 28 10:00 UTC, Nov 29 09:00 UTC (older), Nov 29 14:00 UTC (live).
+    let ts_nov28 = 1_795_860_000_000i64; // 2026-11-28 10:00:00 UTC
+    let ts_nov29_old = 1_795_942_800_000i64; // 2026-11-29 09:00:00 UTC
+    let ts_nov29_live = 1_795_960_800_000i64; // 2026-11-29 14:00:00 UTC
+
+    st.apply_update(UiUpdate::EntryUpsert(mk_entry(
+        1,
+        ts_nov29_live,
+        "Live session sentence",
+        Some("현재 세션 문장"),
+    )));
+    st.apply_update(UiUpdate::HistoryOlder {
+        entries: vec![
+            mk_entry(
+                100_000_001,
+                ts_nov28,
+                "Yesterday older line",
+                Some("어제 옛 기록"),
+            ),
+            mk_entry(
+                100_000_002,
+                ts_nov29_old,
+                "Earlier today older line",
+                Some("오늘 이전 기록"),
+            ),
+        ],
+        reached_start: true,
+    });
+
+    let buf = render_to_buffer(&mut st, 80, 26);
+    let screen = buffer_to_text(&buf);
+    assert!(screen.contains("Start of saved history"), "{screen}");
+    assert!(screen.contains("── Nov 28 ──"), "{screen}");
+    assert!(screen.contains("── Nov 29 ──"), "{screen}");
+    assert!(screen.contains("── Earlier ──"), "{screen}");
+
+    let (ban_x, ban_y) = find_text_all(&buf, "Start of saved history")[0];
+    let (old1_x, old1_y) = find_text_all(&buf, "Yesterday older line")[0];
+    let (div_x, div_y) = find_text_all(&buf, "── Earlier ──")[0];
+    let (live_x, live_y) = find_text_all(&buf, "Live session sentence")[0];
+    let t0 = Instant::now();
+
+    // 1. Dragging from top banner into the first older entry omits the banner on copy
+    //    and returns the older entry's timestamp.
+    drag_select(&mut st, ban_x, ban_y, old1_x + 19, old1_y, t0);
+    assert_eq!(
+        st.selected_text().as_deref(),
+        Some("어제 옛 기록\nYesterday older line")
+    );
+    assert_eq!(
+        st.selection_time_range(),
+        Some((
+            Timestamp::from_millis(ts_nov28),
+            Timestamp::from_millis(ts_nov28),
+        ))
+    );
+
+    // 2. Dragging across older entries, date divider, Earlier divider, and live entry
+    //    omits all divider text and spans (older_at, live_at).
+    drag_select(
+        &mut st,
+        old1_x,
+        old1_y,
+        live_x + 20,
+        live_y,
+        t0 + Duration::from_millis(500),
+    );
+    let copied = st.selected_text().expect("selected text");
+    assert!(
+        !copied.contains("── Nov 29 ──"),
+        "must omit date divider: {copied:?}"
+    );
+    assert!(
+        !copied.contains("── Earlier ──"),
+        "must omit Earlier divider: {copied:?}"
+    );
+    assert!(copied.contains("Yesterday older line"), "{copied:?}");
+    assert!(copied.contains("Earlier today older line"), "{copied:?}");
+    assert!(copied.contains("Live session sentence"), "{copied:?}");
+    assert_eq!(
+        st.selection_time_range(),
+        Some((
+            Timestamp::from_millis(ts_nov28),
+            Timestamp::from_millis(ts_nov29_live),
+        ))
+    );
+
+    // 3. Dragging only over a divider copies nothing and yields None for selection_time_range.
+    drag_select(
+        &mut st,
+        div_x,
+        div_y,
+        div_x + 10,
+        div_y,
+        t0 + Duration::from_secs(1),
+    );
+    assert_eq!(st.selected_text().as_deref(), Some(""));
+    assert_eq!(st.selection_time_range(), None);
+    assert_eq!(
+        st.handle_key(ctrl('c'), t0 + Duration::from_secs(1)),
+        (true, TuiAction::None)
+    );
+
+    // 4. Active selection on a live row stays anchored when more older history is prepended.
+    drag_select(
+        &mut st,
+        live_x,
+        live_y,
+        live_x + 11,
+        live_y,
+        t0 + Duration::from_secs(2),
+    );
+    assert_eq!(st.selected_text().as_deref(), Some("Live session"));
+    st.apply_update(UiUpdate::HistoryOlder {
+        entries: vec![mk_entry(
+            100_000_000,
+            ts_nov28 - 86_400_000,
+            "Even earlier entry",
+            Some("더 옛 기록"),
+        )],
+        reached_start: true,
+    });
+    let _ = render_to_buffer(&mut st, 80, 26);
+    assert_eq!(st.selected_text().as_deref(), Some("Live session"));
+    assert_eq!(
+        st.selection_time_range(),
+        Some((
+            Timestamp::from_millis(ts_nov29_live),
+            Timestamp::from_millis(ts_nov29_live),
+        ))
+    );
+}
+
+#[test]
+fn w3_previous_note_selection_and_live_save_preserves_selection() {
+    let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Plain);
+    st.apply_update(UiUpdate::EntryUpsert(mk_entry(
+        1,
+        50_000,
+        "Current meeting line",
+        Some("현재 회의 줄"),
+    )));
+    st.apply_update(UiUpdate::PreviousNote(NotesView {
+        id: Some(NoteId("20261129-1436-abcd".to_string())),
+        title: "Yesterday sync".to_string(),
+        lines: 12,
+        keynotes: vec![Keynote {
+            at: Timestamp::from_millis(40_000),
+            text: "Review previous note selection behavior".to_string(),
+        }],
+        summary: SummaryState::Done {
+            at: Timestamp::from_millis(45_000),
+            markdown: "- Previous summary bullet".to_string(),
+        },
+        updating: false,
+        review: Default::default(),
+    }));
+    assert!(st.is_showing_previous_note());
+
+    let buf = render_to_buffer(&mut st, 120, 30);
+    let screen = buffer_to_text(&buf);
+    assert!(screen.contains("Previous note · Nov 29 14:36"), "{screen}");
+
+    // 1. Selecting and copying text inside PreviousNote works cleanly.
+    let (p1_x, p1_y) = find_text_all(&buf, "Review previous")[0];
+    let (p2_x, p2_y) = find_text_all(&buf, "behavior")[0];
+    let t0 = Instant::now();
+    drag_select(&mut st, p1_x, p1_y, p2_x + 7, p2_y, t0);
+    assert_eq!(st.selection().map(|s| s.pane), Some(SelectablePane::Notes));
+    assert_eq!(
+        st.selected_text().as_deref(),
+        Some("Review previous note selection behavior")
+    );
+    assert_eq!(st.selection_time_range(), None);
+    let (ch, act) = st.handle_key(ctrl('c'), t0 + Duration::from_millis(100));
+    assert!(ch);
+    assert_eq!(
+        act,
+        TuiAction::CopyToClipboard("Review previous note selection behavior".to_string())
+    );
+
+    // 2. Opening Ctrl+S (LiveSave) preserves an active Translation selection for M2,
+    //    blocks paste into Say, and Esc closes LiveSave instead of clearing selection first.
+    let (tr_x, tr_y) = find_text_all(&buf, "Current meeting line")[0];
+    drag_select(
+        &mut st,
+        tr_x,
+        tr_y,
+        tr_x + 14,
+        tr_y,
+        t0 + Duration::from_millis(500),
+    );
+    assert_eq!(st.selected_text().as_deref(), Some("Current meeting"));
+
+    let (open_ch, _) = st.handle_key(ctrl('s'), t0 + Duration::from_millis(600));
+    assert!(open_ch);
+    assert!(st.is_save_panel_open());
+    assert_eq!(st.selected_text().as_deref(), Some("Current meeting"));
+    assert!(!st.handle_paste("ignored while save panel is open"));
+    assert_eq!(st.say_input(), "");
+
+    let (esc_ch, _) = st.handle_key(press(KeyCode::Esc), t0 + Duration::from_millis(700));
+    assert!(esc_ch);
+    assert!(!st.is_save_panel_open());
+    assert_eq!(st.selected_text().as_deref(), Some("Current meeting"));
+}

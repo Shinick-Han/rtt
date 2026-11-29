@@ -135,6 +135,7 @@ pub(crate) enum Action {
     // Live actions
     ClearLive,
     OpenLangPanel,
+    OpenSavePanel,
     Reply,
     Copy(usize),
     Close,
@@ -147,6 +148,8 @@ pub(crate) enum Action {
     LangPanelRow(LangPanelRow),
     LangPanelCycle(bool),
     ApplyLangPanel,
+    SavePanelMove(bool),
+    ConfirmSavePanel,
     SaySubmit,
     SayCursorLeft,
     SayCursorRight,
@@ -238,6 +241,7 @@ pub(crate) enum KeyContext {
     LiveReplyGenerating,
     LiveSay,
     LangPanel,
+    LiveSave,
     Sessions,
     SessionsRename,
     Explorer,
@@ -366,7 +370,8 @@ pub(crate) fn bindings(ctx: KeyContext) -> &'static [Binding] {
         | KeyContext::LiveReplyOpen
         | KeyContext::LiveReplyGenerating
         | KeyContext::LiveSay
-        | KeyContext::LangPanel => crate::screens::live::keys::bindings(ctx),
+        | KeyContext::LangPanel
+        | KeyContext::LiveSave => crate::screens::live::keys::bindings(ctx),
         KeyContext::Sessions | KeyContext::SessionsRename | KeyContext::Explorer => {
             crate::screens::sessions::keys::bindings(ctx)
         }
@@ -396,7 +401,8 @@ pub(crate) fn hint_candidates(ctx: KeyContext, inner_w: usize) -> HintCandidates
         | KeyContext::LiveReplyOpen
         | KeyContext::LiveReplyGenerating
         | KeyContext::LiveSay
-        | KeyContext::LangPanel => crate::screens::live::keys::hint_candidates(ctx, inner_w),
+        | KeyContext::LangPanel
+        | KeyContext::LiveSave => crate::screens::live::keys::hint_candidates(ctx, inner_w),
         KeyContext::Sessions | KeyContext::SessionsRename | KeyContext::Explorer => {
             crate::screens::sessions::keys::hint_candidates(ctx, inner_w)
         }

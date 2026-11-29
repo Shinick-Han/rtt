@@ -3,7 +3,7 @@
 ## 1. 구현 요약
 
 - **작업 위치**: `C:\Users\user\source\RTT\.worktrees\w4`, 브랜치 `rtt/w3-keep`
-- **병합 기준**: `main` `ea50c39` (W2 M0 `8bf826a` + W2 M1 `ea50c39`) 병합 완료 (`8d2429c`, 충돌 없음)
+- **병합 기준**: `main` `cd0d669` (W2 M0/M1 + W1 M1) 병합 및 충돌 해결 완료
 - **빌드 출력 경로**: `C:\Users\user\source\RTT\.worktrees\w4\target`
 - **주요 구현 (`docs/keep-plan.md` 3.5)**:
   - **`crates/rtt-uicommon/src/clipboard.rs` · `src/lib.rs`**:
@@ -27,9 +27,13 @@
   - **`crates/rtt-tui/src/key_config.rs`**:
     - `find_fixed_conflict`의 `Ctrl+C` 소유 표시를 `"Quit"` → `"Copy"`로 갱신.
   - **W1 소유 파일 최소 변경**:
-    - `screens/live/mod.rs`: `row_timestamps`, `rows_version`, `selection` 필드 및 행 갱신·제거 동기화만 추가(W2 M0 빈 갈래 무변경).
+    - `screens/live/mod.rs`: W1의 `RowMeta { id, at, state, is_older }`를 그대로 재사용해 중복 `row_timestamps`를 제거하고, `rows_version`, `selection` 필드 및 `apply_history_loaded`/`apply_entry_upsert`/`apply_history_older`/`apply_notes_update`/`clear_live`/`retain_rows_from_floor` 동기화만 연결.
     - `screens/live/render.rs` · `screens/live/notes.rs`: `SelectableLines` 동기화 및 `apply_selection_highlight` 호출만 추가.
 - **규칙 확인**: 제품 함수 모두 150줄 이하, `too_many_arguments` 신규 추가 0건, 매 프레임 신규 할당 없음, 기존 캡처·비선택 렌더 결과 무변경.
+
+### 1.1 `main` (`cd0d669`, W1 M1) 병합 충돌 해결 방식
+
+`git merge main` 시 발생한 4개 파일(`screens/live/{mod,notes,render}.rs`, `state/mod.rs`)의 충돌을 W1의 모든 동작(옛 기록 묶음 K-2, 날짜/`── Earlier ──` 구분선, `Loading earlier…`/`Start of saved history` 배너, 보던 줄 고정, 이전 노트 표시, `Ctrl+S` 저장 칸)을 그대로 살리면서 W3 선택·복사 기능을 그 위에 얹는 방식으로 해결했습니다. `screens/live/mod.rs`에서는 중복 `row_timestamps`를 제거하고 W1의 `RowMeta.at`을 직접 사용해 옛 기록과 현재 실행 기록 모두의 시각을 1:1로 연동했으며, `apply_history_older` 앞쪽 삽입 시 선택 앵커를 행 기준 `(row_index + kept, offset)`으로 재매핑하도록 연결했습니다. `screens/live/render.rs`와 `selection.rs`에서는 상단 배너·날짜/Earlier 구분선 및 뒤따르는 빈 줄을 `copyable: false`로 `SelectableLines`에 포함시켜 화면 줄 번호를 1:1로 맞추되, 복사(`extract_selected_text`) 시에는 배너·구분선 텍스트를 제외하고 `selection_time_range()`는 옛 기록 줄의 `at`까지 포함해 반환하도록 맞췄습니다. `screens/live/notes.rs`와 `selection.rs`는 현재 표시 중인 `&NotesView`(이전 노트 포함, `id: None`이면서 내용이 있는 경우 포함)를 그대로 선택·강조하도록 일치시켰고, `state/mod.rs`·`screens/settings/mod.rs`에서는 `LiveSave` 모달이 열려 있는 동안 번역 칸 선택을 유지하고 `Esc`가 선택 대신 `LiveSave`를 먼저 닫으며 붙여넣기를 차단하도록 조정했습니다.
 
 ---
 
@@ -61,18 +65,18 @@ W3는 소유표(4장)에 따라 `README.md`를 직접 수정하지 않았습니�
 
 ## 3. 테스트 및 검증 결과
 
-`pwsh -NoProfile -File scripts/check.ps1` 실행 결과 (병합 커밋 `8d2429c` 기준):
+`pwsh -NoProfile -File scripts/check.ps1` 실행 결과 (`main` `cd0d669` 병합 후 기준):
 
 | 검사 | 결과 | 측정값 |
 |---|---|---|
 | `cargo fmt --check` | 통과 | 위반 0건 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 통과 | 경고 0건 |
-| `cargo test --workspace` | 통과 | 총 **695 passed**, 0 failed |
+| `cargo test --workspace` | 통과 | 총 **707 passed**, 0 failed |
 | `node scripts/sync-version.mjs --check` | 통과 | `0.9.0` 일치 |
-| `node scripts/check-hangul.mjs` | 통과 | 157개 파일 위반 0건 |
+| `node scripts/check-hangul.mjs` | 통과 | 158개 파일 위반 0건 |
 | `node scripts/check-deps.mjs` | 통과 | `rtt-tui` 의존성 정상 |
 
-### 신규 추가 테스트 (총 12개)
+### 신규 추가 테스트 (총 14개)
 
 - `crates/rtt-uicommon/src/clipboard.rs` (1):
   - `wide_roundtrip_handles_ascii_korean_and_nul_truncation`
@@ -80,10 +84,10 @@ W3는 소유표(4장)에 따라 `README.md`를 직접 수정하지 않았습니�
   - `annotate_wrapped_lines_distinguishes_spaces_unbroken_korean_and_newlines`
   - `extract_selected_text_handles_hangul_width_and_continuation_joining`
 - `crates/rtt-tui/src/state/tests.rs` (1):
-  - `i5_ctrl_c_quits_only_in_text_input_contexts_and_is_copy_only_elsewhere` (전체 `ALL_CONTEXTS` 불변식 + `LiveSay` 선택 우선 복사 검증)
+  - `i5_ctrl_c_quits_only_in_text_input_contexts_and_is_copy_only_elsewhere` (전체 `ALL_CONTEXTS`(새 `KeyContext::LiveSave` 포함) 불변식 + `LiveSay` 선택 우선 복사 검증)
 - `crates/rtt-tui/src/runner.rs` (1):
   - `apply_tui_action_paste_from_clipboard_reads_and_pastes_into_say` (클립보드 리더 주입으로 OS 클립보드 미접촉 검증)
-- `crates/rtt-tui/tests/keep_selection_tests.rs` (7):
+- `crates/rtt-tui/tests/keep_selection_tests.rs` (9):
   - `w3_drag_requires_one_cell_movement_and_preserves_plain_click_splitter_and_shift`
   - `w3_drag_clamps_to_pane_edges_and_scrolls_one_line_when_dragging_outside_vertically`
   - `w3_selection_survives_new_captions_and_scrolling_without_per_frame_realloc`
@@ -91,17 +95,18 @@ W3는 소유표(4장)에 따라 `README.md`를 직접 수정하지 않았습니�
   - `w3_notes_and_say_list_selection_copy_cleanly`
   - `w3_paste_on_live_tab_focuses_say_replaces_newlines_caps_500_and_keeps_settings_paste`
   - `w3_selection_time_range_returns_inclusive_entry_timestamps_for_translation_only`
+  - `w3_older_history_dividers_and_banners_omit_chrome_on_copy_and_return_older_timestamps`
+  - `w3_previous_note_selection_and_live_save_preserves_selection`
 
 ---
 
 ## 4. 미검증 항목
 
 - 실제 OS 클립보드(`OpenClipboard`/`GetClipboardData`) 왕복과 실제 터미널 창에서의 마우스 끌기·`Shift+끌기` 동작: 이 PC 규칙(창 띄우기 금지·사용자 클립보드 오염 금지)에 따라 미검증. 대신 UTF-16 NUL 디코딩 단위 테스트, 주입 클립보드 리더 테스트, `TestBackend` 버퍼 + `MouseTracker` 통합 테스트로 로직 검증 완료.
-- `PreviousNote` 표시 상태에서의 노트 선택: W1 M1(`PreviousNote` 화면 반영)이 아직 `main`에 병합되기 전이므로 미검증. 다만 `notes.rs`의 `sync_notes_selectable_lines`가 표시 중인 `&NotesView`를 그대로 받도록 연결해 두어 W1 M1 병합 시 자동 연동됨.
 
 ---
 
 ## 5. 다음 단계 / 비고
 
-- W3 KEEP-M1 범위 완료. 오케스트레이터의 병합 및 다음 지시를 대기합니다.
-- 참고(W1 M1/M2 병합 시): `docs/keep-plan.md` 9장 K-2에 따라 W1이 옛 기록 묶음(`older_rows` 등)을 번역 칸 위쪽에 별도로 그릴 때, `sync_translation_selectable_lines`에 옛 기록 줄(및 각 항목 `Timestamp`)도 함께 넘겨 주면 옛 기록 영역의 끌기 선택·복사·`selection_time_range()`까지 그대로 동작합니다.
+- W3 KEEP-M1 및 `main`(`cd0d669`, W1 M1) 병합 완료. 오케스트레이터의 `main` 병합 및 다음 지시를 대기합니다.
+- W1 M2에서 `SavePanelState`를 열 때 `TuiState::selection_time_range()`와 `Selection::line_count()`를 바로 연결할 수 있으며, `Ctrl+S`를 눌러 저장 칸을 열어도 기존 번역 칸 선택이 유지됩니다.

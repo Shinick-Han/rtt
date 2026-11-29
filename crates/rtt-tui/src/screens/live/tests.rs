@@ -175,26 +175,33 @@ fn follow_mode_pauses_on_scroll_up_stays_stationary_on_new_entries_and_resumes_o
 #[test]
 fn enforces_history_2000_entry_cap_via_history_index() {
     let mut st = TuiState::new(UtcOffset::UTC);
-    for id in 1..=(MAX_HISTORY_ENTRIES as u64) {
-        st.apply_update(UiUpdate::EntryUpsert(entry(
-            id,
-            &format!("Line {id}"),
-            Some(&format!("줄 {id}")),
-            EntryState::Done,
-        )));
-    }
+    let cap = MAX_HISTORY_ENTRIES as u64;
+    let initial: Vec<LogEntry> = (1..=cap)
+        .map(|id| {
+            entry(
+                id,
+                &format!("Line {id}"),
+                Some(&format!("줄 {id}")),
+                EntryState::Done,
+            )
+        })
+        .collect();
+    st.apply_update(UiUpdate::HistoryLoaded(initial));
     assert_eq!(st.rows().len(), MAX_HISTORY_ENTRIES);
 
-    // 2,001st entry evicts oldest 500 -> 1,501 entries remaining.
+    // (MAX_HISTORY_ENTRIES + 1)th entry evicts oldest 500 -> 19,501 entries remaining.
     st.apply_update(UiUpdate::EntryUpsert(entry(
-        (MAX_HISTORY_ENTRIES as u64) + 1,
-        "Line 2001",
-        Some("줄 2001"),
+        cap + 1,
+        &format!("Line {}", cap + 1),
+        Some(&format!("줄 {}", cap + 1)),
         EntryState::Done,
     )));
-    assert_eq!(st.rows().len(), 1_501);
+    assert_eq!(st.rows().len(), MAX_HISTORY_ENTRIES - 500 + 1);
     assert_eq!(st.rows()[0].source, "Line 501");
-    assert_eq!(st.rows()[1_500].source, "Line 2001");
+    assert_eq!(
+        st.rows()[MAX_HISTORY_ENTRIES - 500].source,
+        format!("Line {}", cap + 1)
+    );
 }
 
 #[test]

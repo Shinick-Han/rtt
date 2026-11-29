@@ -587,6 +587,7 @@ impl TuiState {
         }
         if self.active_tab == ActiveTab::Live
             && self.live.lang_panel.is_none()
+            && self.live.save_panel.is_none()
             && self.is_say_pane_visible()
             && !text.is_empty()
         {

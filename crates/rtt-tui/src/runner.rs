@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event};
 use rtt_core::{
-    CaptionLocale, CaptionSource, Clock, Config, Lang, Provider, StopToken, SystemClock, UiCommand,
-    UiCommandSink, UiSink, UiUpdate,
+    CaptionLocale, CaptionSource, Clock, Config, Lang, Provider, StopToken, SystemClock, Timestamp,
+    UiCommand, UiCommandSink, UiSink, UiUpdate,
 };
 use rtt_runtime::app::{
     load_tui_config, new_settings_controller, save_tui_config, system_session_deps,
@@ -817,6 +817,12 @@ impl TuiLoopRunner {
         while let Ok(update) = self.updates_rx.try_recv() {
             let session_updates = self.backend.on_ui_update(&update);
             self.state.apply_update(update);
+            if let Some(cmd) = self
+                .state
+                .take_startup_history_request(Timestamp::now_utc())
+            {
+                (self.on_command)(cmd);
+            }
             let _ = self.state.apply_session_updates(session_updates);
             self.dirty = true;
         }

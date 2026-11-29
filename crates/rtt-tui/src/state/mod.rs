@@ -18,7 +18,7 @@ use rtt_uicommon::format::{format_cost_line, format_status_line};
 use throbber_widgets_tui::ThrobberState;
 use time::{OffsetDateTime, UtcOffset};
 
-use crate::hit::{HitMap, HitTarget, MouseInput, MouseTracker};
+use crate::hit::{HitMap, HitTarget, MouseInput, MouseTracker, WHEEL_STEP};
 use crate::key_config::{korean_jamo_for_ascii_letter, RuntimeKeymap};
 use crate::keymap::{self, Action, KeyContext};
 use crate::screens::live::LiveScreen;
@@ -595,6 +595,9 @@ impl TuiState {
         if self.sessions.explorer.is_some() {
             return matches!(target, HitTarget::ExplorerRow(_));
         }
+        if self.live.save_panel.is_some() {
+            return matches!(target, HitTarget::PickerRow(_));
+        }
         if self.live.lang_panel.is_some() {
             return matches!(target, HitTarget::LangPanelRow(_));
         }
@@ -641,7 +644,8 @@ impl TuiState {
         let cleared_selection = if matches!(
             input,
             MouseInput::Click { .. } | MouseInput::DoubleClick { .. }
-        ) {
+        ) && self.live.save_panel.is_none()
+        {
             self.clear_selection()
         } else {
             false
@@ -666,6 +670,9 @@ impl TuiState {
                 }
                 _ => (false, TuiAction::None),
             },
+            HitTarget::LivePane if matches!(input, MouseInput::Wheel { down: false, .. }) => {
+                self.scroll_up_live(WHEEL_STEP)
+            }
             HitTarget::LivePane
             | HitTarget::NotesPane
             | HitTarget::ReplyOption(_)
@@ -675,6 +682,11 @@ impl TuiState {
             HitTarget::SessionRow(_) | HitTarget::ExplorerRow(_) => self.mouse_sessions(input, now),
             HitTarget::PlayerLine(_) | HitTarget::PlayerProgress { .. } => {
                 self.mouse_player(input, now)
+            }
+            HitTarget::PickerRow(_)
+                if self.active_tab == ActiveTab::Live && self.live.save_panel.is_some() =>
+            {
+                self.mouse_live_save(input)
             }
             HitTarget::SettingsRow(_) | HitTarget::PickerRow(_) => self.mouse_settings(input, now),
             HitTarget::Splitter(_) => self.mouse_live(input, now),
@@ -876,12 +888,22 @@ impl TuiState {
                 return Some(alert.clone());
             }
         }
+        if let Some(ref alert) = self.live.save_alert {
+            if alert.is_error && !alert.text.is_empty() {
+                return Some(alert.clone());
+            }
+        }
         if !self.source_banner.is_empty() && !self.source_banner_error {
             return Some(AlertLine {
                 text: self.source_banner.clone(),
                 is_error: false,
                 is_raw: false,
             });
+        }
+        if let Some(ref alert) = self.live.save_alert {
+            if !alert.text.is_empty() {
+                return Some(alert.clone());
+            }
         }
         if !self.notice_text.is_empty() {
             return Some(AlertLine {
@@ -1115,6 +1137,9 @@ impl TuiState {
         if self.sessions.explorer.is_some() {
             return KeyContext::Explorer;
         }
+        if self.live.save_panel.is_some() {
+            return KeyContext::LiveSave;
+        }
         if self.live.lang_panel.is_some() {
             return KeyContext::LangPanel;
         }
@@ -1154,7 +1179,9 @@ impl TuiState {
     /// Returns the Live [`KeyContext`] used by the narrow frameless footer (ignores active tab).
     #[must_use]
     pub(crate) fn frameless_live_key_context(&self) -> KeyContext {
-        if self.live.lang_panel.is_some() {
+        if self.live.save_panel.is_some() {
+            KeyContext::LiveSave
+        } else if self.live.lang_panel.is_some() {
             KeyContext::LangPanel
         } else if self.live.reply_generating {
             KeyContext::LiveReplyGenerating
@@ -1278,9 +1305,9 @@ impl TuiState {
             KeyContext::SessionsRename => return self.handle_rename_key(key),
             // File explorer overlay captures all keys until file selected or Esc (U-9).
             KeyContext::Explorer => return self.handle_explorer_key(key),
-            // F10 language panel captures all keys except Ctrl+C (U-L1, T-3).
-            KeyContext::LangPanel => {
-                if let Some(binding) = keymap::lookup(KeyContext::LangPanel, &key) {
+            // F10 language panel and Ctrl+S save panel capture all keys except Ctrl+C (U-L1, T-3, keep 3.4).
+            KeyContext::LangPanel | KeyContext::LiveSave => {
+                if let Some(binding) = keymap::lookup(primary, &key) {
                     return crate::screens::live::keys::perform(self, binding.action, now);
                 }
                 return (false, TuiAction::None);
@@ -1407,8 +1434,11 @@ impl TuiState {
         }
 
         // Esc clears an active pane selection without triggering any other Esc behavior
-        // (`keep-plan` 3.5).
-        if key.code == KeyCode::Esc && self.live.selection.selection.is_some() {
+        // (`keep-plan` 3.5), except when the LiveSave modal is open (Esc closes Save panel).
+        if key.code == KeyCode::Esc
+            && primary != KeyContext::LiveSave
+            && self.live.selection.selection.is_some()
+        {
             self.clear_selection();
             return Some((true, TuiAction::None));
         }

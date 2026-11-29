@@ -14,6 +14,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::key_config::RebindableAction;
 use crate::screens::live::say::{SayEntry, SAY_TRANSLATING_TEXT};
+use crate::screens::live::{format_date_divider_ymd, local_ymd, RowMeta, HISTORY_EARLIER_DIVIDER};
 use crate::state::{
     format_note_hm, format_review_state, TuiAction, TuiState, COPIED_LABEL,
     NOTES_EMPTY_DISABLED_TEXT, NOTES_EMPTY_ENABLED_TEXT, NOTES_WRITING_SUMMARY_TEXT,
@@ -93,8 +94,12 @@ pub struct SelectableLine {
     /// Timestamp of the owning translation entry (`None` for blank separators, Notes, or Say).
     pub timestamp: Option<Timestamp>,
     /// Index of the owning `FormattedRow` in `LiveScreen::rows`, used to keep selection anchored
-    /// if older rows are evicted from the top.
+    /// if older rows are evicted from or prepended to the top.
     pub row_index: Option<usize>,
+    /// `false` for non-copyable UI chrome inside a pane (top history banners, date/`Earlier`
+    /// dividers, and their trailing blank spacers). Such lines remain selectable on screen so
+    /// line numbering stays 1:1, but are omitted when copying text.
+    pub copyable: bool,
 }
 
 /// Collection of rendered visual lines for one selectable pane.
@@ -120,7 +125,7 @@ impl SelectableLines {
         self.lines.push(line);
     }
 
-    /// Appends an empty separator line (`continued = false`).
+    /// Appends an empty separator line (`continued = false`, `copyable = true`).
     pub fn push_blank(&mut self) {
         self.lines.push(SelectableLine {
             text: String::new(),
@@ -129,6 +134,21 @@ impl SelectableLines {
             join_with_space: false,
             timestamp: None,
             row_index: None,
+            copyable: true,
+        });
+    }
+
+    /// Appends a non-copyable chrome line (such as a history banner, date/Earlier divider, or
+    /// its trailing spacer).
+    pub fn push_non_copyable(&mut self, text: String) {
+        self.lines.push(SelectableLine {
+            text,
+            x_offset: 0,
+            continued: false,
+            join_with_space: false,
+            timestamp: None,
+            row_index: None,
+            copyable: false,
         });
     }
 
@@ -147,6 +167,7 @@ impl SelectableLines {
             join_with_space: false,
             timestamp,
             row_index,
+            copyable: true,
         });
     }
 
@@ -169,6 +190,7 @@ impl SelectableLines {
                 join_with_space,
                 timestamp,
                 row_index,
+                copyable: true,
             });
         }
     }
@@ -191,6 +213,7 @@ impl SelectableLines {
                 join_with_space,
                 timestamp,
                 row_index,
+                copyable: true,
             });
         }
     }
@@ -294,6 +317,7 @@ pub(crate) struct LiveSelectionState {
     pub(crate) selection: Option<Selection>,
     pub(crate) dragging: bool,
     pub(crate) copied_until: Option<Instant>,
+    pending_translation_remap: Option<((usize, usize), (usize, usize))>,
     pub(crate) translation: PaneSelectionCache,
     pub(crate) notes: PaneSelectionCache,
     pub(crate) say: PaneSelectionCache,
@@ -304,6 +328,7 @@ impl LiveSelectionState {
         let had = self.selection.is_some() || self.dragging;
         self.selection = None;
         self.dragging = false;
+        self.pending_translation_remap = None;
         had
     }
 
@@ -328,6 +353,50 @@ impl LiveSelectionState {
             SelectablePane::Translation => &mut self.translation,
             SelectablePane::Notes => &mut self.notes,
             SelectablePane::Say => &mut self.say,
+        }
+    }
+
+    /// Captures the `(row_index + prepended, offset_within_row)` anchors for an active
+    /// Translation selection before `prepended` older history rows are spliced at the top.
+    pub(crate) fn capture_translation_prepend_anchor(&mut self, prepended: usize) {
+        if prepended == 0 {
+            return;
+        }
+        let Some(sel) = self.selection else {
+            return;
+        };
+        if sel.pane != SelectablePane::Translation {
+            return;
+        }
+        if let Some((a, h)) = self.pending_translation_remap {
+            self.pending_translation_remap = Some(((a.0 + prepended, a.1), (h.0 + prepended, h.1)));
+            return;
+        }
+        let anchor_loc = line_to_row_offset(&self.translation.lines, sel.anchor.0);
+        let head_loc = line_to_row_offset(&self.translation.lines, sel.head.0);
+        if let (Some((ar, ao)), Some((hr, ho))) = (anchor_loc, head_loc) {
+            self.pending_translation_remap = Some((
+                (ar.saturating_add(prepended), ao),
+                (hr.saturating_add(prepended), ho),
+            ));
+        }
+    }
+
+    pub(crate) fn apply_pending_translation_remap(&mut self) {
+        let Some(((ar, ao), (hr, ho))) = self.pending_translation_remap.take() else {
+            return;
+        };
+        let Some(ref mut sel) = self.selection else {
+            return;
+        };
+        if sel.pane != SelectablePane::Translation {
+            return;
+        }
+        let new_anchor = row_offset_to_line(&self.translation.lines, ar, ao);
+        let new_head = row_offset_to_line(&self.translation.lines, hr, ho);
+        if let (Some(al), Some(hl)) = (new_anchor, new_head) {
+            sel.anchor.0 = al;
+            sel.head.0 = hl;
         }
     }
 
@@ -357,8 +426,31 @@ impl LiveSelectionState {
             _ => {
                 self.selection = None;
                 self.dragging = false;
+                self.pending_translation_remap = None;
             }
         }
+    }
+}
+
+fn line_to_row_offset(lines: &SelectableLines, line_idx: usize) -> Option<(usize, usize)> {
+    let row = lines.get(line_idx)?.row_index?;
+    let first = lines
+        .as_slice()
+        .iter()
+        .position(|l| l.row_index == Some(row))?;
+    Some((row, line_idx.saturating_sub(first)))
+}
+
+fn row_offset_to_line(lines: &SelectableLines, row: usize, offset: usize) -> Option<usize> {
+    let first = lines
+        .as_slice()
+        .iter()
+        .position(|l| l.row_index == Some(row))?;
+    let target = first.saturating_add(offset);
+    if target < lines.len() {
+        Some(target)
+    } else {
+        Some(first)
     }
 }
 
@@ -427,30 +519,48 @@ fn annotate_wrapped_strs(original: &str, wrapped: &[&str]) -> Vec<(bool, bool)> 
     out
 }
 
-/// Extracts the selected text from `lines`, joining wrapped continuation lines without newlines
-/// and inserting a single space only when the original wrap point had a space (`keep-plan` 3.5).
+/// Extracts the selected text from `lines`, joining wrapped continuation lines without newlines,
+/// inserting a single space only when the original wrap point had a space, and omitting
+/// non-copyable chrome lines (banners and date/`Earlier` dividers) (`keep-plan` 3.5).
 #[must_use]
 pub fn extract_selected_text(lines: &SelectableLines, selection: Selection) -> String {
     let (start, end) = selection.ordered();
     let mut out = String::new();
     let mut has_prev = false;
+    let mut pending_blank = false;
 
     for line_idx in start.0..=end.0 {
         let Some(line) = lines.get(line_idx) else {
             continue;
         };
+        if !line.copyable {
+            continue;
+        }
+        if line.text.is_empty() {
+            if has_prev {
+                pending_blank = true;
+            }
+            continue;
+        }
         let slice = slice_line_for_selection(line, line_idx, start, end);
         if has_prev {
-            if line.continued {
+            if pending_blank {
+                if !slice.is_empty() {
+                    out.push_str("\n\n");
+                }
+                pending_blank = false;
+            } else if line.continued {
                 if line.join_with_space && !out.is_empty() && !slice.is_empty() {
                     out.push(' ');
                 }
-            } else {
+            } else if !slice.is_empty() {
                 out.push('\n');
             }
         }
-        out.push_str(slice);
-        has_prev = true;
+        if !slice.is_empty() {
+            out.push_str(slice);
+            has_prev = true;
+        }
     }
 
     out
@@ -625,10 +735,43 @@ fn hash_speaker(speaker: Option<Speaker>, h: &mut DefaultHasher) {
     tag.hash(h);
 }
 
+fn date_divider_for_row(
+    row_meta: &[RowMeta],
+    idx: usize,
+    local_offset: UtcOffset,
+) -> Option<String> {
+    let meta = row_meta.get(idx)?;
+    if !row_meta.iter().any(|m| m.is_older) {
+        return None;
+    }
+    let cur_date = local_ymd(meta.at, local_offset)?;
+    if idx == 0 {
+        let newest_date = local_ymd(row_meta.last()?.at, local_offset)?;
+        if meta.is_older && cur_date != newest_date {
+            return Some(format_date_divider_ymd(cur_date));
+        }
+        return None;
+    }
+    let prev = row_meta.get(idx - 1)?;
+    if !prev.is_older && !meta.is_older {
+        return None;
+    }
+    let prev_date = local_ymd(prev.at, local_offset)?;
+    if cur_date != prev_date {
+        Some(format_date_divider_ymd(cur_date))
+    } else if prev.is_older && !meta.is_older {
+        Some(HISTORY_EARLIER_DIVIDER.to_string())
+    } else {
+        None
+    }
+}
+
 fn translation_fingerprint(
     rows: &[FormattedRow],
-    timestamps: &[Timestamp],
+    row_meta: &[RowMeta],
     rows_version: u64,
+    top_banner: Option<&str>,
+    local_offset: UtcOffset,
     width: usize,
     dialogue_mode: bool,
 ) -> u64 {
@@ -636,16 +779,21 @@ fn translation_fingerprint(
     rows_version.hash(&mut h);
     width.hash(&mut h);
     dialogue_mode.hash(&mut h);
+    top_banner.hash(&mut h);
+    local_offset.whole_seconds().hash(&mut h);
     rows.len().hash(&mut h);
-    timestamps.len().hash(&mut h);
+    row_meta.len().hash(&mut h);
+    let older_count = row_meta.iter().take_while(|m| m.is_older).count();
+    older_count.hash(&mut h);
     if let Some(first) = rows.first() {
         first.source.hash(&mut h);
         first.translation.hash(&mut h);
         hash_row_state_kind(first.state_kind, &mut h);
         hash_speaker(first.speaker, &mut h);
     }
-    if let Some(&ts) = timestamps.first() {
-        ts.as_millis().hash(&mut h);
+    if let Some(meta) = row_meta.first() {
+        meta.at.as_millis().hash(&mut h);
+        meta.is_older.hash(&mut h);
     }
     if let Some(last) = rows.last() {
         last.source.hash(&mut h);
@@ -653,57 +801,93 @@ fn translation_fingerprint(
         hash_row_state_kind(last.state_kind, &mut h);
         hash_speaker(last.speaker, &mut h);
     }
-    if let Some(&ts) = timestamps.last() {
-        ts.as_millis().hash(&mut h);
+    if let Some(meta) = row_meta.last() {
+        meta.at.as_millis().hash(&mut h);
+        meta.is_older.hash(&mut h);
     }
     h.finish()
 }
 
-/// Rebuilds the Translation pane's [`SelectableLines`] only when its inputs changed, and records
-/// its latest rendered [`PaneViewport`].
+/// Rebuilds the Translation pane's [`SelectableLines`] only when its inputs changed, records its
+/// latest rendered [`PaneViewport`], and applies any pending selection remap from `HistoryOlder`.
 pub(crate) fn sync_translation_selectable_lines(
-    cache: &mut PaneSelectionCache,
+    selection: &mut LiveSelectionState,
     rows: &[FormattedRow],
-    timestamps: &[Timestamp],
+    row_meta: &[RowMeta],
     rows_version: u64,
+    top_banner: Option<&str>,
+    local_offset: UtcOffset,
     viewport: PaneViewport,
 ) {
-    cache.viewport = viewport;
+    selection.translation.viewport = viewport;
     let width = usize::from(viewport.area.width);
     if width == 0 || rows.is_empty() {
-        if !cache.lines.is_empty() || cache.fingerprint.is_some() {
-            cache.lines.clear();
-            cache.fingerprint = None;
+        if !selection.translation.lines.is_empty() || selection.translation.fingerprint.is_some() {
+            selection.translation.lines.clear();
+            selection.translation.fingerprint = None;
         }
         return;
     }
 
     let dialogue_mode = rows.iter().any(|r| r.speaker.is_some());
-    let fp = translation_fingerprint(rows, timestamps, rows_version, width, dialogue_mode);
-    if cache.fingerprint == Some(fp) {
+    let fp = translation_fingerprint(
+        rows,
+        row_meta,
+        rows_version,
+        top_banner,
+        local_offset,
+        width,
+        dialogue_mode,
+    );
+    if selection.translation.fingerprint == Some(fp) {
         return;
     }
 
-    cache.lines.clear();
-    if dialogue_mode {
-        fill_dialogue_selectable_lines(&mut cache.lines, rows, timestamps, width);
-    } else {
-        fill_standard_selectable_lines(&mut cache.lines, rows, timestamps, width);
+    selection.translation.lines.clear();
+    if let Some(banner) = top_banner {
+        selection
+            .translation
+            .lines
+            .push_non_copyable(truncate_to_width(banner, width));
+        selection.translation.lines.push_non_copyable(String::new());
     }
-    cache.fingerprint = Some(fp);
+    if dialogue_mode {
+        fill_dialogue_selectable_lines(
+            &mut selection.translation.lines,
+            rows,
+            row_meta,
+            local_offset,
+            width,
+        );
+    } else {
+        fill_standard_selectable_lines(
+            &mut selection.translation.lines,
+            rows,
+            row_meta,
+            local_offset,
+            width,
+        );
+    }
+    selection.translation.fingerprint = Some(fp);
+    selection.apply_pending_translation_remap();
 }
 
 fn fill_standard_selectable_lines(
     out: &mut SelectableLines,
     rows: &[FormattedRow],
-    timestamps: &[Timestamp],
+    row_meta: &[RowMeta],
+    local_offset: UtcOffset,
     width: usize,
 ) {
     for (idx, row) in rows.iter().enumerate() {
         if idx > 0 {
             out.push_blank();
         }
-        let ts = timestamps.get(idx).copied();
+        if let Some(div) = date_divider_for_row(row_meta, idx, local_offset) {
+            out.push_non_copyable(truncate_to_width(&div, width));
+            out.push_non_copyable(String::new());
+        }
+        let ts = row_meta.get(idx).map(|m| m.at);
         if !row.translation.is_empty() {
             let wrapped = wrap_text(&row.translation, width);
             out.push_wrapped(&row.translation, wrapped, 0, ts, Some(idx));
@@ -716,7 +900,8 @@ fn fill_standard_selectable_lines(
 fn fill_dialogue_selectable_lines(
     out: &mut SelectableLines,
     rows: &[FormattedRow],
-    timestamps: &[Timestamp],
+    row_meta: &[RowMeta],
+    local_offset: UtcOffset,
     width: usize,
 ) {
     let item_w = dialogue_item_width(width);
@@ -724,7 +909,11 @@ fn fill_dialogue_selectable_lines(
         if idx > 0 {
             out.push_blank();
         }
-        let ts = timestamps.get(idx).copied();
+        if let Some(div) = date_divider_for_row(row_meta, idx, local_offset) {
+            out.push_non_copyable(truncate_to_width(&div, width));
+            out.push_non_copyable(String::new());
+        }
+        let ts = row_meta.get(idx).map(|m| m.at);
         if row.speaker == Some(Speaker::Me) {
             let src_aligned: Vec<(String, usize)> = wrap_right_aligned(&row.source, width)
                 .into_iter()
@@ -846,7 +1035,10 @@ fn fill_notes_selectable_lines(
         }
     };
 
-    if notes.id.is_none() {
+    if notes.id.is_none()
+        && notes.keynotes.is_empty()
+        && matches!(notes.summary, SummaryState::Idle)
+    {
         let copy = empty_copy();
         let wrapped = wrap_text(&copy, width);
         out.push_wrapped(&copy, wrapped, 0, None, None);
@@ -875,6 +1067,7 @@ fn fill_notes_selectable_lines(
                         join_with_space: false,
                         timestamp: None,
                         row_index: None,
+                        copyable: true,
                     });
                 } else {
                     out.push(SelectableLine {
@@ -884,6 +1077,7 @@ fn fill_notes_selectable_lines(
                         join_with_space,
                         timestamp: None,
                         row_index: None,
+                        copyable: true,
                     });
                 }
             }
@@ -1000,6 +1194,7 @@ fn append_notes_markdown_selectable(out: &mut SelectableLines, markdown: &str, w
                             join_with_space: false,
                             timestamp: None,
                             row_index: None,
+                            copyable: true,
                         });
                     } else {
                         out.push(SelectableLine {
@@ -1009,6 +1204,7 @@ fn append_notes_markdown_selectable(out: &mut SelectableLines, markdown: &str, w
                             join_with_space,
                             timestamp: None,
                             row_index: None,
+                            copyable: true,
                         });
                     }
                 }
@@ -1079,6 +1275,7 @@ pub(crate) fn build_say_selectable_lines(
                             join_with_space,
                             timestamp: None,
                             row_index: None,
+                            copyable: true,
                         });
                     }
                     if is_copied && !copied_placed {
