@@ -42,7 +42,9 @@ pub use fake_backend::{
     FakeConsentSession, FakeFirstRunCaptions, FakeSessionBackend, FakeSettingsBackend,
     FAKE_TICK_STEP_MS,
 };
-pub use hit::{HitMap, HitTarget, MouseInput, MouseTracker, DOUBLE_CLICK_MS, WHEEL_STEP};
+pub use hit::{
+    HitMap, HitTarget, MouseInput, MouseTracker, ScrollTarget, DOUBLE_CLICK_MS, WHEEL_STEP,
+};
 pub use key_config::{
     format_keys_for_data_dir, format_keys_report, korean_jamo_for_ascii_letter, KeymapLoadResult,
     RebindableAction, RuntimeKeymap,

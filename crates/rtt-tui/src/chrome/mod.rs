@@ -434,6 +434,30 @@ fn render_frameless_live<R: CurrentSentenceRenderer>(
     );
 }
 
+/// Maps a pointer row `y` onto the target `scroll_top` for a vertical scrollbar column
+/// (`sbdrag-plan` SB-2, C0-3).
+///
+/// - Clamps `y - sb_area.y` to `0..=(h - 1)` so dragging above or below the scrollbar reaches
+///   the top (`0`) or bottom (`max_scroll`).
+/// - Rounds `p * max_scroll / (h - 1)` to the nearest integer without overflowing.
+/// - Returns `0` when `sb_area.height <= 1` or content does not overflow `viewport_h`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn scrollbar_scroll_top(
+    sb_area: Rect,
+    total_lines: usize,
+    viewport_h: usize,
+    y: u16,
+) -> usize {
+    let max_scroll = total_lines.saturating_sub(viewport_h);
+    if sb_area.height <= 1 || max_scroll == 0 {
+        return 0;
+    }
+    let max_p = usize::from(sb_area.height - 1);
+    let p = usize::from(y.saturating_sub(sb_area.y)).min(max_p);
+    let num = (p as u128) * (max_scroll as u128) + (max_p as u128) / 2;
+    (num / (max_p as u128)) as usize
+}
+
 pub(crate) fn render_scrollbar(
     sb_area: Rect,
     total_lines: usize,
@@ -543,5 +567,48 @@ pub(crate) fn build_alert_lines(
             .collect()
     } else {
         vec![(truncate_to_width(&alert.text, width), style)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrollbar_scroll_top_handles_edges_clamping_and_rounding() {
+        let sb = Rect::new(78, 3, 1, 11); // h = 11 -> max_p = 10, rows 3..=13
+
+        // Top row and above top clamp to 0.
+        assert_eq!(scrollbar_scroll_top(sb, 100, 10, 0), 0);
+        assert_eq!(scrollbar_scroll_top(sb, 100, 10, 3), 0);
+
+        // Bottom row and below bottom clamp to max_scroll (= 90).
+        assert_eq!(scrollbar_scroll_top(sb, 100, 10, 13), 90);
+        assert_eq!(scrollbar_scroll_top(sb, 100, 10, 25), 90);
+
+        // Midpoint: p = 5, max_p = 10, max_scroll = 90 -> 45.
+        assert_eq!(scrollbar_scroll_top(sb, 100, 10, 8), 45);
+
+        // Rounding check with odd max_p = 3 (h = 4, rows 5..=8), max_scroll = 10:
+        // p = 0 -> 0, p = 1 -> round(10/3) = 3, p = 2 -> round(20/3) = 7, p = 3 -> 10.
+        let sb4 = Rect::new(10, 5, 1, 4);
+        assert_eq!(scrollbar_scroll_top(sb4, 20, 10, 5), 0);
+        assert_eq!(scrollbar_scroll_top(sb4, 20, 10, 6), 3);
+        assert_eq!(scrollbar_scroll_top(sb4, 20, 10, 7), 7);
+        assert_eq!(scrollbar_scroll_top(sb4, 20, 10, 8), 10);
+
+        // Half-way rounding check: max_p = 4 (h = 5), max_scroll = 2:
+        // p = 1 -> 2/4 = 0.5 -> 1; p = 3 -> 6/4 = 1.5 -> 2.
+        let sb5 = Rect::new(10, 2, 1, 5);
+        assert_eq!(scrollbar_scroll_top(sb5, 12, 10, 3), 1);
+        assert_eq!(scrollbar_scroll_top(sb5, 12, 10, 5), 2);
+    }
+
+    #[test]
+    fn scrollbar_scroll_top_degenerate_height_or_no_overflow_returns_zero() {
+        assert_eq!(scrollbar_scroll_top(Rect::new(10, 2, 1, 0), 50, 10, 2), 0);
+        assert_eq!(scrollbar_scroll_top(Rect::new(10, 2, 1, 1), 50, 10, 2), 0);
+        assert_eq!(scrollbar_scroll_top(Rect::new(10, 2, 1, 10), 10, 10, 7), 0);
+        assert_eq!(scrollbar_scroll_top(Rect::new(10, 2, 1, 10), 5, 10, 7), 0);
     }
 }
