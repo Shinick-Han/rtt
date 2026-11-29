@@ -189,6 +189,21 @@ pub enum MouseInput {
         /// Current row coordinate.
         y: u16,
     },
+    /// Vertical scroll wheel while a pane text selection is active or pending (left button held
+    /// inside a selectable pane, `wheelsel-plan` C-1).
+    SelectWheel {
+        /// Selectable pane target where the selection began.
+        target: HitTarget,
+        /// Initial press `(anchor_x, anchor_y)` when selection had not started yet (`WS-3`), or
+        /// `None` once selection is already active (`WS-1`).
+        start: Option<(u16, u16)>,
+        /// `true` when scrolling down, `false` when scrolling up.
+        down: bool,
+        /// Current pointer column coordinate of the wheel event.
+        x: u16,
+        /// Current pointer row coordinate of the wheel event.
+        y: u16,
+    },
     /// Left-button release ending an active pane text selection drag.
     SelectEnd,
 }
@@ -203,7 +218,8 @@ impl MouseInput {
             Self::Click { target, .. }
             | Self::DoubleClick { target, .. }
             | Self::Wheel { target, .. }
-            | Self::SelectStart { target, .. } => Some(target),
+            | Self::SelectStart { target, .. }
+            | Self::SelectWheel { target, .. } => Some(target),
             Self::DragStart { splitter, .. } => Some(HitTarget::Splitter(splitter)),
             Self::DragMove { .. } | Self::DragEnd | Self::SelectMove { .. } | Self::SelectEnd => {
                 None
@@ -394,21 +410,36 @@ impl MouseTracker {
                     None
                 }
             }
-            MouseEventKind::ScrollUp => {
-                if self.active_drag.is_some() || self.active_select() {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                if self.active_drag.is_some() {
                     return None;
                 }
-                map.hit(ev.column, ev.row).map(|target| MouseInput::Wheel {
-                    target,
-                    down: false,
-                })
-            }
-            MouseEventKind::ScrollDown => {
-                if self.active_drag.is_some() || self.active_select() {
-                    return None;
+                let down = matches!(ev.kind, MouseEventKind::ScrollDown);
+                if let Some(ref mut sel) = self.pending_select {
+                    if sel.active {
+                        return Some(MouseInput::SelectWheel {
+                            target: sel.target,
+                            start: None,
+                            down,
+                            x: ev.column,
+                            y: ev.row,
+                        });
+                    }
+                    if map.hit(ev.column, ev.row) == Some(sel.target) {
+                        sel.active = true;
+                        self.last_click = None;
+                        return Some(MouseInput::SelectWheel {
+                            target: sel.target,
+                            start: Some((sel.anchor_x, sel.anchor_y)),
+                            down,
+                            x: ev.column,
+                            y: ev.row,
+                        });
+                    }
+                    self.pending_select = None;
                 }
                 map.hit(ev.column, ev.row)
-                    .map(|target| MouseInput::Wheel { target, down: true })
+                    .map(|target| MouseInput::Wheel { target, down })
             }
             _ => None,
         }

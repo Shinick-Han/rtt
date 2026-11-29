@@ -284,12 +284,118 @@ impl TuiState {
                 self.live.selection.selection = Some(sel);
                 (changed, TuiAction::None)
             }
+            MouseInput::SelectWheel {
+                target,
+                start,
+                down,
+                x,
+                y,
+            } => self.mouse_live_select_wheel(target, start, down, x, y),
             MouseInput::SelectEnd => {
                 self.live.selection.dragging = false;
                 (false, TuiAction::None)
             }
             _ => (false, TuiAction::None),
         }
+    }
+
+    fn mouse_live_select_wheel(
+        &mut self,
+        target: HitTarget,
+        start: Option<(u16, u16)>,
+        down: bool,
+        x: u16,
+        y: u16,
+    ) -> (bool, TuiAction) {
+        if self.active_tab != ActiveTab::Live {
+            return (false, TuiAction::None);
+        }
+        if let Some((anchor_x, anchor_y)) = start {
+            let Some(pane) = self.selectable_pane_for_target(target, anchor_x, anchor_y) else {
+                return (false, TuiAction::None);
+            };
+            let vp = self.live.selection.pane_cache(pane).viewport;
+            if !vp.contains(anchor_x, anchor_y) {
+                return (false, TuiAction::None);
+            }
+            let total_lines = self.pane_selectable_lines(pane).len();
+            let Some(anchor) = vp.map_point(total_lines, anchor_x, anchor_y) else {
+                return (false, TuiAction::None);
+            };
+            if pane == SelectablePane::Say {
+                self.live.say.copied_id = None;
+                self.live.say.copied_until = None;
+            }
+            let (_, head) = self.wheel_scroll_and_map_selection_point(pane, down, x, y);
+            let head = head.unwrap_or(anchor);
+            self.live.selection.selection = Some(Selection { pane, anchor, head });
+            self.live.selection.dragging = true;
+            return (true, TuiAction::None);
+        }
+
+        if !self.live.selection.dragging {
+            return (false, TuiAction::None);
+        }
+        let Some(mut sel) = self.live.selection.selection else {
+            self.live.selection.dragging = false;
+            return (false, TuiAction::None);
+        };
+        let (scrolled, next_head) = self.wheel_scroll_and_map_selection_point(sel.pane, down, x, y);
+        let Some(head) = next_head else {
+            return (scrolled, TuiAction::None);
+        };
+        let changed = scrolled || sel.head != head;
+        sel.head = head;
+        self.live.selection.selection = Some(sel);
+        (changed, TuiAction::None)
+    }
+
+    fn scroll_pane_lines(&mut self, pane: SelectablePane, down: bool, step: usize) -> bool {
+        if down {
+            match pane {
+                SelectablePane::Translation => self.scroll_down(step),
+                SelectablePane::Notes => self.notes_scroll_down(step),
+                SelectablePane::Summary => self.summary_scroll_down(step),
+                SelectablePane::Say => self.say_scroll_down(step),
+            }
+        } else {
+            match pane {
+                SelectablePane::Translation => self.scroll_up(step),
+                SelectablePane::Notes => self.notes_scroll_up(step),
+                SelectablePane::Summary => self.summary_scroll_up(step),
+                SelectablePane::Say => self.say_scroll_up(step),
+            }
+        }
+    }
+
+    fn pane_scroll_top(&self, pane: SelectablePane) -> usize {
+        match pane {
+            SelectablePane::Translation => self.scroll_top(),
+            SelectablePane::Notes => self.notes_scroll_top(),
+            SelectablePane::Summary => self.summary_scroll_top(),
+            SelectablePane::Say => self.say_scroll_top(),
+        }
+    }
+
+    fn wheel_scroll_and_map_selection_point(
+        &mut self,
+        pane: SelectablePane,
+        down: bool,
+        x: u16,
+        y: u16,
+    ) -> (bool, Option<(usize, usize)>) {
+        let mut vp = self.live.selection.pane_cache(pane).viewport;
+        let total_lines = self.pane_selectable_lines(pane).len();
+        if vp.area.width == 0 || vp.area.height == 0 || total_lines == 0 {
+            return (false, None);
+        }
+        let scrolled = self.scroll_pane_lines(pane, down, WHEEL_STEP);
+        if scrolled {
+            let new_top = self.pane_scroll_top(pane);
+            vp.scroll_top = new_top;
+            self.live.selection.pane_cache_mut(pane).viewport.scroll_top = new_top;
+        }
+        (scrolled, vp.map_point(total_lines, x, y))
     }
 
     fn scroll_and_map_selection_point(
@@ -307,28 +413,13 @@ impl TuiState {
         let mut scrolled = false;
         let area_bottom = vp.area.y.saturating_add(vp.area.height);
         if y < vp.area.y {
-            scrolled = match pane {
-                SelectablePane::Translation => self.scroll_up(1),
-                SelectablePane::Notes => self.notes_scroll_up(1),
-                SelectablePane::Summary => self.summary_scroll_up(1),
-                SelectablePane::Say => self.say_scroll_up(1),
-            };
+            scrolled = self.scroll_pane_lines(pane, false, 1);
         } else if y >= area_bottom {
-            scrolled = match pane {
-                SelectablePane::Translation => self.scroll_down(1),
-                SelectablePane::Notes => self.notes_scroll_down(1),
-                SelectablePane::Summary => self.summary_scroll_down(1),
-                SelectablePane::Say => self.say_scroll_down(1),
-            };
+            scrolled = self.scroll_pane_lines(pane, true, 1);
         }
 
         if scrolled {
-            let new_top = match pane {
-                SelectablePane::Translation => self.scroll_top(),
-                SelectablePane::Notes => self.notes_scroll_top(),
-                SelectablePane::Summary => self.summary_scroll_top(),
-                SelectablePane::Say => self.say_scroll_top(),
-            };
+            let new_top = self.pane_scroll_top(pane);
             vp.scroll_top = new_top;
             self.live.selection.pane_cache_mut(pane).viewport.scroll_top = new_top;
         }
@@ -372,7 +463,10 @@ impl TuiState {
 const fn is_selection_mouse_input(input: MouseInput) -> bool {
     matches!(
         input,
-        MouseInput::SelectStart { .. } | MouseInput::SelectMove { .. } | MouseInput::SelectEnd
+        MouseInput::SelectStart { .. }
+            | MouseInput::SelectMove { .. }
+            | MouseInput::SelectWheel { .. }
+            | MouseInput::SelectEnd
     )
 }
 
