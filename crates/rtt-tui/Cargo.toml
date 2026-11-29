@@ -13,15 +13,9 @@ path = "src/main.rs"
 log = { workspace = true, features = ["std"] }
 ratatui.workspace = true
 ratatui-explorer.workspace = true
-rtt-audio.workspace = true
-rtt-captions.workspace = true
 rtt-core.workspace = true
-rtt-llm.workspace = true
-rtt-notes.workspace = true
 rtt-runtime.workspace = true
-rtt-session.workspace = true
 rtt-session-core.workspace = true
-rtt-store.workspace = true
 rtt-uicommon.workspace = true
 terminal-colorsaurus.workspace = true
 throbber-widgets-tui.workspace = true
@@ -29,5 +23,8 @@ time.workspace = true
 unicode-width.workspace = true
 
 [dev-dependencies]
+rtt-audio.workspace = true
+rtt-llm.workspace = true
+rtt-session.workspace = true
 rtt-testkit.workspace = true
 serde_json.workspace = true

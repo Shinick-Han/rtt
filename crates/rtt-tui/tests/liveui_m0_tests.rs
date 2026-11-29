@@ -13,11 +13,11 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
-use rtt_captions::first_run::{ConsentProgress, LiveCaptionsAvailability};
 use rtt_core::{
     CaptionLocale, EntryState, Lang, LogEntry, ModelInfo, ModelKind, ReplyOutput, ReplyPair,
     ReplySet, ReplyState, SentenceId, Speaker, Timestamp, UiUpdate, Usage,
 };
+use rtt_runtime::app::{ConsentProgress, LiveCaptionsAvailability};
 use rtt_session::{load_tui_config, parse_tui_config_str, save_tui_config, TuiConfig};
 use rtt_session_core::{
     CaptionLocaleState, LanguageStatus, SessionBackend, SessionCommand, SessionId, SettingsBackend,

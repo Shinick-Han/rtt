@@ -7,11 +7,11 @@
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use rtt_captions::first_run::{ConsentProgress, LiveCaptionsAvailability};
 use rtt_core::{
     CaptionLocale, Destination, Lang, ModelInfo, ModelKind, ModelPurpose, NotesExport, Price,
     Provider,
 };
+use rtt_runtime::app::{ConsentProgress, LiveCaptionsAvailability};
 use rtt_session_core::{
     CaptionLocaleState, LanguageStatus, SessionCommand, SettingsBackend, SettingsCommand,
     SettingsUpdate,

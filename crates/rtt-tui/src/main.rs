@@ -6,8 +6,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use log::LevelFilter;
-use rtt_captions::LiveCaptionsSource;
-use rtt_llm::KeySource;
+use rtt_runtime::app::{live_captions_source, run_merge_reviews_cli, KeySource};
 use rtt_runtime::logging::init_file_logger;
 use rtt_runtime::single_instance::{InstanceAcquire, SingleInstanceGuard};
 use rtt_runtime::{resolve_data_dir, CredentialKeyStore, APP_VERSION};
@@ -40,12 +39,8 @@ fn main() -> ExitCode {
 
     if cli.merge_reviews {
         let data_dir = resolve_data_dir();
-        let loaded = rtt_store::load_config(&data_dir);
-        let store = rtt_notes::ReviewStore::new(data_dir);
-        let settings = rtt_core::SharedNotesSettings::new(loaded.config.notes_settings());
-        let queue = rtt_notes::ReviewQueue::new(store, settings);
         let mut stdout = std::io::stdout().lock();
-        return match rtt_notes::run_merge_reviews(&queue, &mut stdout) {
+        return match run_merge_reviews_cli(&data_dir, &mut stdout) {
             Ok(true) => ExitCode::SUCCESS,
             Ok(false) => ExitCode::FAILURE,
             Err(err) => {
@@ -106,14 +101,7 @@ fn main() -> ExitCode {
         Arc::new(CredentialKeyStore),
         KeySource::System,
         launch,
-        |config, clock, mic_switch, locale_switch| {
-            Box::new(
-                LiveCaptionsSource::from_config(config)
-                    .with_clock(clock)
-                    .with_mic_switch(mic_switch)
-                    .with_locale_switch(locale_switch),
-            )
-        },
+        live_captions_source,
     ) {
         Ok(()) => {
             log::info!(target: "rtt_tui", "rtt exited cleanly");

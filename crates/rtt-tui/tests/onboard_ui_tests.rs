@@ -8,11 +8,11 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Color, Modifier};
 use ratatui::Terminal;
-use rtt_captions::first_run::{ConsentProgress, LiveCaptionsAvailability};
 use rtt_core::{
     CaptionLocale, Config, KeyOrigin, Lang, ModelInfo, ModelKind, ModelPurpose, Price, Provider,
     StatsSnapshot, UiCommand, UiUpdate,
 };
+use rtt_runtime::app::{ConsentProgress, LiveCaptionsAvailability};
 use rtt_session_core::{
     CaptionLocaleState, KeyHint, LanguageStatus, MicCaptionsState, MicMode, SessionCommand,
     SettingsBackend, SettingsCommand, SettingsStatus, SettingsTask, SettingsUpdate,

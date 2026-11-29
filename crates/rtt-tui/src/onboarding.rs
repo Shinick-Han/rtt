@@ -9,10 +9,8 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::StatefulWidget;
 use ratatui::Frame;
-use rtt_captions::first_run::{
-    live_captions_availability, ConsentHelper, ConsentProgress, LiveCaptionsAvailability,
-};
 use rtt_core::ModelPurpose;
+use rtt_runtime::app::{ConsentProgress, LiveCaptionsAvailability};
 use rtt_session_core::{SettingsCommand, SettingsTask, SettingsUpdate};
 use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 
@@ -32,49 +30,7 @@ pub const MISSING_LIVE_CAPTIONS_NOTICE: &str =
 /// Polling interval for [`ConsentSession::poll`] (500ms, `onboard-plan` L-2).
 pub const CONSENT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Abstraction over [`ConsentHelper`] so first-run consent transitions can be tested deterministically.
-pub trait ConsentSession: Send {
-    /// Polls the current Live Captions consent / speech-pack download progress.
-    fn poll(&mut self) -> ConsentProgress;
-
-    /// Closes Live Captions only if this helper launched it.
-    fn finish(self: Box<Self>);
-}
-
-struct RealConsentSession(ConsentHelper);
-
-impl ConsentSession for RealConsentSession {
-    fn poll(&mut self) -> ConsentProgress {
-        self.0.poll()
-    }
-
-    fn finish(self: Box<Self>) {
-        self.0.finish();
-    }
-}
-
-/// Injectable first-run Live Captions probe and consent starter (`W6-onboard.md`).
-pub trait FirstRunCaptions: Send {
-    /// Checks whether Windows Live Captions is ready, needs first-run consent, or is missing.
-    fn availability(&mut self) -> LiveCaptionsAvailability;
-
-    /// Launches (or attaches to) a visible Live Captions window for user consent.
-    fn start_consent(&mut self) -> Result<Box<dyn ConsentSession>, String>;
-}
-
-/// Production [`FirstRunCaptions`] backed by `rtt_captions::first_run`.
-#[derive(Debug, Default)]
-pub struct SystemFirstRunCaptions;
-
-impl FirstRunCaptions for SystemFirstRunCaptions {
-    fn availability(&mut self) -> LiveCaptionsAvailability {
-        live_captions_availability()
-    }
-
-    fn start_consent(&mut self) -> Result<Box<dyn ConsentSession>, String> {
-        ConsentHelper::start().map(|h| Box::new(RealConsentSession(h)) as Box<dyn ConsentSession>)
-    }
-}
+pub use rtt_runtime::app::{ConsentSession, FirstRunCaptions, SystemFirstRunCaptions};
 
 /// Final outcome once the first-run sequence finishes.
 #[derive(Debug, Clone, PartialEq, Eq)]

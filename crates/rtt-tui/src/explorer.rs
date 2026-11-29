@@ -14,7 +14,7 @@ use crate::theme::Theme;
 use crate::wrap::{display_width, middle_truncate_path, truncate_to_width};
 
 /// Audio file extensions supported by `rtt-audio` (wired in S4, U-9).
-pub const DEFAULT_SUPPORTED_EXTENSIONS: &[&str] = rtt_audio::SUPPORTED_EXTENSIONS;
+pub const DEFAULT_SUPPORTED_EXTENSIONS: &[&str] = rtt_runtime::app::SUPPORTED_EXTENSIONS;
 
 /// Result of handling a key event inside [`AudioFileExplorer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
