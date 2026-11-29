@@ -7,6 +7,7 @@ use time::UtcOffset;
 
 use crate::chrome::{render_scrollbar, StyledSpanLine};
 use crate::key_config::RebindableAction;
+use crate::layout::NotesSplit;
 use crate::screens::live::format_month_day_hm;
 use crate::selection::{
     apply_selection_highlight, sync_notes_selectable_lines, PaneViewport, SelectablePane,
@@ -71,9 +72,11 @@ pub(crate) fn render_notes_content(
     text_area: Rect,
     sb_area: Rect,
     side_by_side: bool,
+    notes_split: NotesSplit,
     state: &mut TuiState,
     buf: &mut Buffer,
 ) {
+    let _ = notes_split;
     let theme = state.theme();
     if text_area.width == 0 || text_area.height == 0 {
         state.sync_notes_scroll_metrics(0, 0);
@@ -640,6 +643,7 @@ mod tests {
             Rect::new(0, 0, 31, 6),
             Rect::new(31, 0, 1, 6),
             true,
+            NotesSplit::unsplit(area),
             &mut st,
             &mut buf,
         );
@@ -661,6 +665,7 @@ mod tests {
             Rect::new(0, 0, 19, 6),
             Rect::new(19, 0, 1, 6),
             true,
+            NotesSplit::unsplit(narrow),
             &mut st,
             &mut narrow_buf,
         );

@@ -16,6 +16,12 @@ pub const DEFAULT_NOTES_HEIGHT_PCT: u8 = 35;
 /// Default Say pane height percentage.
 pub const DEFAULT_SAY_HEIGHT_PCT: u8 = 25;
 
+/// Default Summary sub-pane height percentage inside Notes in wide layout (`notesplit-plan` 3.1).
+pub const DEFAULT_SUMMARY_HEIGHT_PCT: u8 = 50;
+
+/// Default Summary sub-pane width percentage inside Notes in narrow layout (`notesplit-plan` 3.1).
+pub const DEFAULT_SUMMARY_WIDTH_PCT: u8 = 50;
+
 /// Minimum allowed user-configured percentage (`10..=90`).
 pub const PANE_PCT_MIN: u8 = 10;
 
@@ -37,6 +43,18 @@ pub const MIN_NOTES_HEIGHT: u16 = 4;
 /// Minimum inner height of the Say pane (2 list rows + 1 input row).
 pub const MIN_SAY_HEIGHT: u16 = 3;
 
+/// Minimum height of a Notes sub-pane in wide layout (Summary includes its top divider/header row).
+pub const MIN_NOTES_SUB_HEIGHT: u16 = 3;
+
+/// Header rows reserved in the wide-layout key points sub-pane (title + spacer, or stacked title + export).
+pub const NOTES_WIDE_HEADER_LINES: u16 = 2;
+
+/// Minimum height of the key points sub-pane in wide layout (`NOTES_WIDE_HEADER_LINES + 2`).
+pub const MIN_KEYNOTES_SUB_HEIGHT: u16 = NOTES_WIDE_HEADER_LINES + 2;
+
+/// Minimum width of each Notes sub-pane in narrow layout (`notesplit-plan` 3.1).
+pub const MIN_NOTES_SUB_WIDTH: u16 = 24;
+
 /// Legacy default minimum width of the Notes pane when no user override is set.
 pub const DEFAULT_NOTES_MIN_WIDTH: u16 = 36;
 
@@ -46,7 +64,7 @@ pub const DEFAULT_NOTES_MIN_HEIGHT: u16 = 5;
 /// Legacy default maximum height of the Notes pane in stacked layout when no user override is set.
 pub const DEFAULT_NOTES_MAX_HEIGHT: u16 = 12;
 
-/// Identifies a draggable pane border inside the Live tab (`say-plan` 3.5).
+/// Identifies a draggable pane border inside the Live tab (`say-plan` 3.5, `notesplit-plan` 3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Splitter {
     /// Vertical separator (`│`) between Translation and Notes in wide layout.
@@ -55,9 +73,18 @@ pub enum Splitter {
     NotesHeight,
     /// Horizontal separator (`─ Say ─`) above the bottom Say pane.
     SayHeight,
+    /// Wide layout: horizontal separator inside Notes between key points (top) and summary (bottom).
+    /// The first row of the summary sub-pane is this divider line.
+    SummaryHeight,
+    /// Narrow layout: vertical separator (`│`) inside Notes between key points (left) and summary (right).
+    SummaryWidth,
 }
 
-/// Preferred pane sizes (in percent) for the Live tab (`say-plan` 3.5).
+/// Five optional user-customized pane percentages:
+/// `(notes_width, notes_height, say_height, summary_height, summary_width)`.
+pub type OptionalPaneSizes = (Option<u8>, Option<u8>, Option<u8>, Option<u8>, Option<u8>);
+
+/// Preferred pane sizes (in percent) for the Live tab (`say-plan` 3.5, `notesplit-plan` 3.1).
 ///
 /// When a `*_custom` flag is `false`, [`live_layout`] uses the legacy default rule for that pane
 /// (40% min 36 columns for Notes width; 35% clamped to 5..=12 rows for Notes height). Once a user
@@ -71,12 +98,20 @@ pub struct PaneSizes {
     pub notes_height_pct: u8,
     /// Say pane height percentage (`10..=90`, default `25`).
     pub say_height_pct: u8,
+    /// Summary sub-pane height percentage inside Notes in wide layout (`10..=90`, default `50`).
+    pub summary_height_pct: u8,
+    /// Summary sub-pane width percentage inside Notes in narrow layout (`10..=90`, default `50`).
+    pub summary_width_pct: u8,
     /// Whether `notes_width_pct` was explicitly customized by the user.
     pub notes_width_custom: bool,
     /// Whether `notes_height_pct` was explicitly customized by the user.
     pub notes_height_custom: bool,
     /// Whether `say_height_pct` was explicitly customized by the user.
     pub say_height_custom: bool,
+    /// Whether `summary_height_pct` was explicitly customized by the user.
+    pub summary_height_custom: bool,
+    /// Whether `summary_width_pct` was explicitly customized by the user.
+    pub summary_width_custom: bool,
 }
 
 impl Default for PaneSizes {
@@ -85,9 +120,13 @@ impl Default for PaneSizes {
             notes_width_pct: DEFAULT_NOTES_WIDTH_PCT,
             notes_height_pct: DEFAULT_NOTES_HEIGHT_PCT,
             say_height_pct: DEFAULT_SAY_HEIGHT_PCT,
+            summary_height_pct: DEFAULT_SUMMARY_HEIGHT_PCT,
+            summary_width_pct: DEFAULT_SUMMARY_WIDTH_PCT,
             notes_width_custom: false,
             notes_height_custom: false,
             say_height_custom: false,
+            summary_height_custom: false,
+            summary_width_custom: false,
         }
     }
 }
@@ -99,6 +138,8 @@ impl PaneSizes {
         notes_width: Option<u8>,
         notes_height: Option<u8>,
         say_height: Option<u8>,
+        summary_height: Option<u8>,
+        summary_width: Option<u8>,
     ) -> Self {
         let mut sizes = Self::default();
         if let Some(pct) = notes_width {
@@ -110,12 +151,19 @@ impl PaneSizes {
         if let Some(pct) = say_height {
             sizes.set_pct(Splitter::SayHeight, pct);
         }
+        if let Some(pct) = summary_height {
+            sizes.set_pct(Splitter::SummaryHeight, pct);
+        }
+        if let Some(pct) = summary_width {
+            sizes.set_pct(Splitter::SummaryWidth, pct);
+        }
         sizes
     }
 
-    /// Exports only user-customized percentages as `(notes_width, notes_height, say_height)`.
+    /// Exports only user-customized percentages as
+    /// `(notes_width, notes_height, say_height, summary_height, summary_width)`.
     #[must_use]
-    pub const fn to_optional(&self) -> (Option<u8>, Option<u8>, Option<u8>) {
+    pub const fn to_optional(&self) -> OptionalPaneSizes {
         (
             if self.notes_width_custom {
                 Some(self.notes_width_pct)
@@ -129,6 +177,16 @@ impl PaneSizes {
             },
             if self.say_height_custom {
                 Some(self.say_height_pct)
+            } else {
+                None
+            },
+            if self.summary_height_custom {
+                Some(self.summary_height_pct)
+            } else {
+                None
+            },
+            if self.summary_width_custom {
+                Some(self.summary_width_pct)
             } else {
                 None
             },
@@ -151,6 +209,14 @@ impl PaneSizes {
                 self.say_height_pct = clamped;
                 self.say_height_custom = true;
             }
+            Splitter::SummaryHeight => {
+                self.summary_height_pct = clamped;
+                self.summary_height_custom = true;
+            }
+            Splitter::SummaryWidth => {
+                self.summary_width_pct = clamped;
+                self.summary_width_custom = true;
+            }
         }
     }
 
@@ -169,6 +235,14 @@ impl PaneSizes {
                 self.say_height_pct = DEFAULT_SAY_HEIGHT_PCT;
                 self.say_height_custom = false;
             }
+            Splitter::SummaryHeight => {
+                self.summary_height_pct = DEFAULT_SUMMARY_HEIGHT_PCT;
+                self.summary_height_custom = false;
+            }
+            Splitter::SummaryWidth => {
+                self.summary_width_pct = DEFAULT_SUMMARY_WIDTH_PCT;
+                self.summary_width_custom = false;
+            }
         }
     }
 
@@ -179,6 +253,8 @@ impl PaneSizes {
             Splitter::NotesWidth => self.notes_width_pct,
             Splitter::NotesHeight => self.notes_height_pct,
             Splitter::SayHeight => self.say_height_pct,
+            Splitter::SummaryHeight => self.summary_height_pct,
+            Splitter::SummaryWidth => self.summary_width_pct,
         }
     }
 
@@ -189,11 +265,117 @@ impl PaneSizes {
             Splitter::NotesWidth => self.notes_width_custom,
             Splitter::NotesHeight => self.notes_height_custom,
             Splitter::SayHeight => self.say_height_custom,
+            Splitter::SummaryHeight => self.summary_height_custom,
+            Splitter::SummaryWidth => self.summary_width_custom,
         }
     }
 }
 
-/// Visibility and overlay flags controlling [`live_layout`] (`say-plan` 3.5).
+/// Result of splitting the Live Notes pane into key points and summary sub-panes (`notesplit-plan` 3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotesSplit {
+    /// Upper (wide) or left (narrow) sub-pane containing header and key points, or the full Notes
+    /// rectangle when unsplit.
+    pub keynotes: Rect,
+    /// Lower (wide, first row is the divider line) or right (narrow) summary sub-pane; `None` when
+    /// the Notes pane is not split.
+    pub summary: Option<Rect>,
+    /// Active inner splitter rectangle and kind when the Notes pane is split.
+    pub splitter: Option<(Rect, Splitter)>,
+}
+
+impl NotesSplit {
+    /// Returns an unsplit [`NotesSplit`] covering `notes` as a single pane.
+    #[must_use]
+    pub const fn unsplit(notes: Rect) -> Self {
+        Self {
+            keynotes: notes,
+            summary: None,
+            splitter: None,
+        }
+    }
+}
+
+/// Splits the Notes pane outer rectangle into key points and summary sub-panes (`notesplit-plan` 3.1–3.2).
+///
+/// - `notes`: outer rectangle of the Notes pane from [`live_layout`].
+/// - `wide`: `true` when Translation and Notes are side-by-side (splits vertically into key points
+///   above summary); `false` when stacked (splits horizontally with a 1-column `│` separator).
+/// - `has_summary`: `true` when the visible note's summary or brief review state is not `Idle`.
+/// - Returns an unsplit [`NotesSplit`] (`summary: None`) when `has_summary` is `false` or when
+///   `notes` is too small to satisfy both sub-pane minimums.
+#[must_use]
+pub fn notes_split(notes: Rect, wide: bool, has_summary: bool, prefs: &PaneSizes) -> NotesSplit {
+    notes_split_with_header(notes, wide, has_summary, NOTES_WIDE_HEADER_LINES, prefs)
+}
+
+/// Like [`notes_split`], allowing callers or tests to specify the wide-layout header row count
+/// used to compute the key points sub-pane minimum height (`max(MIN_NOTES_SUB_HEIGHT, header_lines + 2)`).
+#[must_use]
+pub fn notes_split_with_header(
+    notes: Rect,
+    wide: bool,
+    has_summary: bool,
+    header_lines: u16,
+    prefs: &PaneSizes,
+) -> NotesSplit {
+    if !has_summary || notes.width == 0 || notes.height == 0 {
+        return NotesSplit::unsplit(notes);
+    }
+
+    if wide {
+        let min_keynotes_h = MIN_NOTES_SUB_HEIGHT.max(header_lines.saturating_add(2));
+        let min_total = min_keynotes_h.saturating_add(MIN_NOTES_SUB_HEIGHT);
+        if notes.height < min_total {
+            return NotesSplit::unsplit(notes);
+        }
+
+        let pct = prefs.summary_height_pct.clamp(PANE_PCT_MIN, PANE_PCT_MAX);
+        let desired = ((usize::from(notes.height) * usize::from(pct) + 50) / 100) as u16;
+        let max_summary_h = notes.height.saturating_sub(min_keynotes_h);
+        let summary_h = desired.clamp(MIN_NOTES_SUB_HEIGHT, max_summary_h);
+        let keynotes_h = notes.height.saturating_sub(summary_h);
+        let summary_y = notes.y.saturating_add(keynotes_h);
+
+        NotesSplit {
+            keynotes: Rect::new(notes.x, notes.y, notes.width, keynotes_h),
+            summary: Some(Rect::new(notes.x, summary_y, notes.width, summary_h)),
+            splitter: Some((
+                Rect::new(notes.x, summary_y, notes.width, 1),
+                Splitter::SummaryHeight,
+            )),
+        }
+    } else {
+        let min_total = MIN_NOTES_SUB_WIDTH.saturating_mul(2).saturating_add(1);
+        if notes.width < min_total {
+            return NotesSplit::unsplit(notes);
+        }
+
+        let avail_w = notes.width.saturating_sub(1);
+        let pct = prefs.summary_width_pct.clamp(PANE_PCT_MIN, PANE_PCT_MAX);
+        let desired = ((usize::from(avail_w) * usize::from(pct) + 50) / 100) as u16;
+        let max_summary_w = avail_w.saturating_sub(MIN_NOTES_SUB_WIDTH);
+        let summary_w = desired.clamp(MIN_NOTES_SUB_WIDTH, max_summary_w);
+        let keynotes_w = avail_w.saturating_sub(summary_w);
+        let sep_x = notes.x.saturating_add(keynotes_w);
+
+        NotesSplit {
+            keynotes: Rect::new(notes.x, notes.y, keynotes_w, notes.height),
+            summary: Some(Rect::new(
+                sep_x.saturating_add(1),
+                notes.y,
+                summary_w,
+                notes.height,
+            )),
+            splitter: Some((
+                Rect::new(sep_x, notes.y, 1, notes.height),
+                Splitter::SummaryWidth,
+            )),
+        }
+    }
+}
+
+/// Visibility and overlay flags controlling [`live_layout`] (`say-plan` 3.5, `notesplit-plan` 3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveLayoutFlags {
     /// Whether the user wants the Notes pane shown (`notes_pane` preference).
@@ -204,6 +386,8 @@ pub struct LiveLayoutFlags {
     pub lang_panel_open: bool,
     /// Whether the reply suggestion drawer is open (hides Notes in narrow stacked layout).
     pub reply_open: bool,
+    /// Whether the visible note has a non-idle summary or brief review (`notesplit-plan` 3.1).
+    pub has_summary: bool,
 }
 
 impl Default for LiveLayoutFlags {
@@ -213,17 +397,20 @@ impl Default for LiveLayoutFlags {
             show_say: true,
             lang_panel_open: false,
             reply_open: false,
+            has_summary: false,
         }
     }
 }
 
-/// Computed Live-tab pane rectangles and draggable splitter regions (`say-plan` 3.5).
+/// Computed Live-tab pane rectangles and draggable splitter regions (`say-plan` 3.5, `notesplit-plan` 3.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveLayout {
     /// Outer interior rectangle of the Translation pane (including its padding/scrollbar columns).
     pub translation: Rect,
     /// Outer interior rectangle of the Notes pane, when visible.
     pub notes: Option<Rect>,
+    /// Key points / summary split inside [`Self::notes`], when Notes is visible.
+    pub notes_split: Option<NotesSplit>,
     /// Outer interior rectangle of the Say pane (below its border line), when visible.
     pub say: Option<Rect>,
     /// Active border splitters and their exact screen rectangles.
@@ -256,16 +443,18 @@ pub fn live_layout(interior: Rect, prefs: &PaneSizes, flags: LiveLayoutFlags) ->
         return LiveLayout {
             translation: interior,
             notes: None,
+            notes_split: None,
             say: None,
             splitters: Vec::new(),
         };
     }
 
-    let mut splitters = Vec::with_capacity(2);
+    let mut splitters = Vec::with_capacity(3);
     let (upper_h, say, say_splitter) = compute_say_slice(interior, prefs, flags.show_say);
 
     let upper_rect = Rect::new(interior.x, interior.y, interior.width, upper_h);
-    let (translation, notes, notes_splitter) = if interior.width >= WIDE_LAYOUT_MIN_WIDTH {
+    let is_wide = interior.width >= WIDE_LAYOUT_MIN_WIDTH;
+    let (translation, notes, notes_splitter) = if is_wide {
         compute_wide_upper(upper_rect, prefs, flags.show_notes)
     } else {
         let allow_notes = flags.show_notes && !flags.lang_panel_open && !flags.reply_open;
@@ -279,9 +468,15 @@ pub fn live_layout(interior: Rect, prefs: &PaneSizes, flags: LiveLayoutFlags) ->
         splitters.push(s);
     }
 
+    let split = notes.map(|notes_rect| notes_split(notes_rect, is_wide, flags.has_summary, prefs));
+    if let Some(s) = split.and_then(|ns| ns.splitter) {
+        splitters.push(s);
+    }
+
     LiveLayout {
         translation,
         notes,
+        notes_split: split,
         say,
         splitters,
     }
@@ -351,6 +546,46 @@ pub fn drag_splitter_pct(
             let raw_h = upper_bottom.saturating_sub(y.saturating_add(1));
             let clamped_h = raw_h.clamp(MIN_NOTES_HEIGHT, max_notes_h);
             Some(cells_to_pct(clamped_h, upper_h))
+        }
+        Splitter::SummaryHeight => {
+            if interior.width < WIDE_LAYOUT_MIN_WIDTH || !flags.has_summary {
+                return None;
+            }
+            let (upper_h, _, _) = compute_say_slice(interior, prefs, flags.show_say);
+            let upper = Rect::new(interior.x, interior.y, interior.width, upper_h);
+            let (_, Some(notes), _) = compute_wide_upper(upper, prefs, flags.show_notes) else {
+                return None;
+            };
+            let min_total = MIN_KEYNOTES_SUB_HEIGHT.saturating_add(MIN_NOTES_SUB_HEIGHT);
+            if notes.height < min_total {
+                return None;
+            }
+            let max_summary_h = notes.height.saturating_sub(MIN_KEYNOTES_SUB_HEIGHT);
+            let notes_bottom = notes.y.saturating_add(notes.height);
+            let raw_h = notes_bottom.saturating_sub(y);
+            let clamped_h = raw_h.clamp(MIN_NOTES_SUB_HEIGHT, max_summary_h);
+            Some(cells_to_pct(clamped_h, notes.height))
+        }
+        Splitter::SummaryWidth => {
+            if interior.width >= WIDE_LAYOUT_MIN_WIDTH || !flags.has_summary {
+                return None;
+            }
+            let (upper_h, _, _) = compute_say_slice(interior, prefs, flags.show_say);
+            let upper = Rect::new(interior.x, interior.y, interior.width, upper_h);
+            let allow_notes = flags.show_notes && !flags.lang_panel_open && !flags.reply_open;
+            let (_, Some(notes), _) = compute_narrow_upper(upper, prefs, allow_notes) else {
+                return None;
+            };
+            let min_total = MIN_NOTES_SUB_WIDTH.saturating_mul(2).saturating_add(1);
+            if notes.width < min_total {
+                return None;
+            }
+            let avail_w = notes.width.saturating_sub(1);
+            let max_summary_w = avail_w.saturating_sub(MIN_NOTES_SUB_WIDTH);
+            let right_edge = notes.x.saturating_add(notes.width);
+            let raw_w = right_edge.saturating_sub(x.saturating_add(1));
+            let clamped_w = raw_w.clamp(MIN_NOTES_SUB_WIDTH, max_summary_w);
+            Some(cells_to_pct(clamped_w, avail_w))
         }
     }
 }

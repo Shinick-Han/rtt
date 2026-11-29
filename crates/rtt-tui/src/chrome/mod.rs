@@ -20,7 +20,7 @@ use crate::chrome::status_bar::{render_status_bar, StatusBarState};
 use crate::chrome::tabs::render_top_border_tabs;
 use crate::current_renderer::CurrentSentenceRenderer;
 use crate::hit::{HitMap, HitTarget};
-use crate::layout::{live_layout, Splitter};
+use crate::layout::{live_layout, NotesSplit, Splitter};
 use crate::screens::live::notes::render_notes_content;
 use crate::screens::live::render::render_live_content;
 use crate::screens::live::say::{render_say_content, say_border_label};
@@ -312,11 +312,15 @@ fn render_framed_live<R: CurrentSentenceRenderer>(
 
     // 2. Notes pane (if visible).
     if let Some(notes_rect) = layout.notes {
+        let split = layout
+            .notes_split
+            .unwrap_or_else(|| NotesSplit::unsplit(notes_rect));
         state.hit_map_mut().push(notes_rect, HitTarget::NotesPane);
         render_notes_content(
             pane_text_rect(notes_rect),
             pane_sb_rect(notes_rect),
             is_wide,
+            split,
             state,
             buf,
         );
@@ -382,6 +386,10 @@ fn render_live_splitter(rect: Rect, splitter: Splitter, state: &TuiState, buf: &
                 };
                 buf.set_stringn(rect.x.saturating_add(1), rect.y, &label, label_w, style);
             }
+        }
+        Splitter::SummaryHeight | Splitter::SummaryWidth => {
+            // Rendered inside `render_notes_content` (summary header rule in wide layout,
+            // vertical `│` column in narrow layout) so outer splitter pass never clobbers notes.
         }
     }
 }

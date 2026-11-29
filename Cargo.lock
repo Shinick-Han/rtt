@@ -1756,7 +1756,7 @@ checksum = "342e1478a6e1c839e7405033eabfdc954d4d5dabd39f34e83420a43a95acfb04"
 
 [[package]]
 name = "rtt-audio"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "cpal",
  "flacenc",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "rtt-captions"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "log",
  "regex",
@@ -1785,7 +1785,7 @@ dependencies = [
 
 [[package]]
 name = "rtt-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1794,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "rtt-llm"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "log",
  "regex",
@@ -1808,7 +1808,7 @@ dependencies = [
 
 [[package]]
 name = "rtt-notes"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "log",
  "rtt-core",
@@ -1820,7 +1820,7 @@ dependencies = [
 
 [[package]]
 name = "rtt-pipeline"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "log",
  "rtt-core",
@@ -1832,7 +1832,7 @@ dependencies = [
 
 [[package]]
 name = "rtt-runtime"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "log",
  "rtt-audio",
@@ -1851,7 +1851,7 @@ dependencies = [
 
 [[package]]
 name = "rtt-session"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "log",
  "rtt-core",
@@ -1868,7 +1868,7 @@ dependencies = [
 
 [[package]]
 name = "rtt-session-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "rtt-core",
  "serde",
@@ -1877,7 +1877,7 @@ dependencies = [
 
 [[package]]
 name = "rtt-store"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "log",
  "rtt-core",
@@ -1890,7 +1890,7 @@ dependencies = [
 
 [[package]]
 name = "rtt-testkit"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "rtt-core",
  "serde",
@@ -1900,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "rtt-tui"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "log",
  "ratatui",
@@ -1923,7 +1923,7 @@ dependencies = [
 
 [[package]]
 name = "rtt-uicommon"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "log",
  "rtt-core",

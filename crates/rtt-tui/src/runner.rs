@@ -380,11 +380,14 @@ pub fn persist_notes_pane_config(data_dir: &Path, visible: bool) {
 /// [`update_tui_layout_config`], preserving all other keys and refusing to overwrite
 /// a corrupt `tui.json` (`say-plan` 3.5).
 pub fn persist_layout_config(data_dir: &Path, sizes: PaneSizes) {
-    let (notes_width, notes_height, say_height) = sizes.to_optional();
+    let (notes_width, notes_height, say_height, summary_height, summary_width) =
+        sizes.to_optional();
     let layout = TuiLayoutConfig {
         notes_width,
         notes_height,
         say_height,
+        summary_height,
+        summary_width,
     };
     let _ = update_tui_layout_config(data_dir, &layout);
 }
@@ -1190,6 +1193,8 @@ pub fn run_tui_app(
         loaded_tui.config.layout.notes_width,
         loaded_tui.config.layout.notes_height,
         loaded_tui.config.layout.say_height,
+        loaded_tui.config.layout.summary_height,
+        loaded_tui.config.layout.summary_width,
     );
 
     let source_factory = build_caption_source_factory(

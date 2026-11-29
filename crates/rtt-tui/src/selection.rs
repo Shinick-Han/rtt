@@ -28,13 +28,15 @@ use crate::wrap::{
 /// (`keep-plan` section 3.5).
 pub const SELECTION_COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
 
-/// Live-tab pane that supports drag-to-select and `Ctrl+C` copy (`keep-plan` section 3.5).
+/// Live-tab pane that supports drag-to-select and `Ctrl+C` copy (`keep-plan` section 3.5, `notesplit-plan` 3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SelectablePane {
     /// Live translation/transcript history pane (excludes alerts, reply dock, and modals).
     Translation,
     /// Live notes pane body (current note or previous note; excludes header).
     Notes,
+    /// Live notes summary sub-pane body (excludes divider/header row).
+    Summary,
     /// Live Say translated entry list (excludes the bottom input line).
     Say,
 }
@@ -320,6 +322,7 @@ pub(crate) struct LiveSelectionState {
     pending_translation_remap: Option<((usize, usize), (usize, usize))>,
     pub(crate) translation: PaneSelectionCache,
     pub(crate) notes: PaneSelectionCache,
+    pub(crate) summary: PaneSelectionCache,
     pub(crate) say: PaneSelectionCache,
 }
 
@@ -344,6 +347,7 @@ impl LiveSelectionState {
         match pane {
             SelectablePane::Translation => &self.translation,
             SelectablePane::Notes => &self.notes,
+            SelectablePane::Summary => &self.summary,
             SelectablePane::Say => &self.say,
         }
     }
@@ -352,6 +356,7 @@ impl LiveSelectionState {
         match pane {
             SelectablePane::Translation => &mut self.translation,
             SelectablePane::Notes => &mut self.notes,
+            SelectablePane::Summary => &mut self.summary,
             SelectablePane::Say => &mut self.say,
         }
     }
@@ -1322,6 +1327,7 @@ impl TuiState {
         match pane {
             SelectablePane::Translation => &self.live.selection.translation.lines,
             SelectablePane::Notes => &self.live.selection.notes.lines,
+            SelectablePane::Summary => &self.live.selection.summary.lines,
             SelectablePane::Say => self.live.say.selectable_lines(),
         }
     }

@@ -276,14 +276,16 @@ pub struct AlertLine {
     pub is_raw: bool,
 }
 
-/// Focused pane inside the Live tab (`liveui-plan` L-7, `say-plan` 3.4).
+/// Focused pane inside the Live tab (`liveui-plan` L-7, `say-plan` 3.4, `notesplit-plan` 3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LiveFocus {
     /// Translation and caption history pane.
     #[default]
     Translation,
-    /// Embedded live notes and summary pane.
+    /// Embedded live notes (key points) pane.
     Notes,
+    /// Embedded live summary sub-pane inside Notes (`notesplit-plan` 3.1).
+    Summary,
     /// Embedded Say translation input and list pane.
     Say,
 }
