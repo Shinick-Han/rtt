@@ -31,6 +31,10 @@ pub const DEFAULT_HISTORY_LOAD_LIMIT: usize = 300;
 /// (`keep-plan` 3.2).
 pub const MAX_OLDER_HISTORY_LIMIT: usize = 500;
 
+/// Maximum number of most recent persisted history lines seeded at startup for reply context
+/// (`resume-plan` 3.2, R-1).
+pub const REPLY_SEED_LIMIT: usize = 40;
+
 /// Default maximum number of completed sentences retained in `PipelineEngine` memory.
 ///
 /// At ~680 sentences/hour (~34 sentences per 3 minutes), 256 covers ~22 minutes of captions
@@ -449,6 +453,19 @@ struct InFlightReply {
     pending_delta: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct ReplySeedLine {
+    at: Timestamp,
+    speaker: Option<Speaker>,
+    text: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReplyCandidate<'a> {
+    speaker: Option<Speaker>,
+    text: &'a str,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SentencePrevSnapshot {
     same_text: bool,
@@ -557,6 +574,7 @@ pub struct PipelineEngine {
 
     in_flight_reply: Option<InFlightReply>,
     reply_floor: SentenceId,
+    reply_seed: Vec<ReplySeedLine>,
 
     compose_queue: VecDeque<QueuedCompose>,
     compose_retries: VecDeque<PendingComposeRetry>,
@@ -629,6 +647,7 @@ impl PipelineEngine {
             meter_failure_notified: false,
             in_flight_reply: None,
             reply_floor: SentenceId(0),
+            reply_seed: Vec::new(),
             compose_queue: VecDeque::new(),
             compose_retries: VecDeque::new(),
             in_flight_compose: Vec::new(),
@@ -779,6 +798,18 @@ impl PipelineEngine {
                     self.ui.send(UiUpdate::Notice(notice));
                 }
                 self.ui.send(UiUpdate::HistoryLoaded(loaded.entries));
+
+                let seed = store.load_older_history(now, REPLY_SEED_LIMIT);
+                self.reply_seed = seed
+                    .entries
+                    .into_iter()
+                    .filter(|e| !e.source.trim().is_empty())
+                    .map(|e| ReplySeedLine {
+                        at: e.at,
+                        speaker: e.speaker,
+                        text: e.source,
+                    })
+                    .collect();
             } else {
                 self.ui.send(UiUpdate::HistoryLoaded(Vec::new()));
             }
@@ -1689,6 +1720,9 @@ impl PipelineEngine {
         }
         let floor = self.reply_floor;
 
+        // resume-plan 3.2: Drop startup history reply seed regardless of keep_from.
+        self.reply_seed.clear();
+
         // C-3: Drop pre-clear pairs from closed translation context.
         self.completed_closed_context.retain(|c| c.id >= floor);
 
@@ -1931,8 +1965,20 @@ impl PipelineEngine {
         let now = self.clock.now();
         let max_age_ms = self.config.reply_context_seconds.saturating_mul(1_000);
 
-        let mut all: Vec<&SentenceState> = Vec::with_capacity(self.sentence_order.len());
-        let mut fresh: Vec<&SentenceState> = Vec::new();
+        let mut all: Vec<ReplyCandidate<'_>> =
+            Vec::with_capacity(self.reply_seed.len() + self.sentence_order.len());
+        let mut fresh: Vec<ReplyCandidate<'_>> = Vec::new();
+
+        for seed in &self.reply_seed {
+            let cand = ReplyCandidate {
+                speaker: seed.speaker,
+                text: seed.text.as_str(),
+            };
+            all.push(cand);
+            if now.saturating_elapsed_ms(seed.at) <= max_age_ms {
+                fresh.push(cand);
+            }
+        }
 
         for id in &self.sentence_order {
             if *id < self.reply_floor {
@@ -1942,9 +1988,13 @@ impl PipelineEngine {
                 if s.latest_text.trim().is_empty() {
                     continue;
                 }
-                all.push(s);
+                let cand = ReplyCandidate {
+                    speaker: s.speaker,
+                    text: s.latest_text.as_str(),
+                };
+                all.push(cand);
                 if now.saturating_elapsed_ms(s.at) <= max_age_ms {
-                    fresh.push(s);
+                    fresh.push(cand);
                 }
             }
         }
@@ -1953,7 +2003,7 @@ impl PipelineEngine {
             return Vec::new();
         }
 
-        let selected: &[&SentenceState] = if !fresh.is_empty() {
+        let selected: &[ReplyCandidate<'_>] = if !fresh.is_empty() {
             let keep = self.config.reply_context_lines;
             let start = fresh.len().saturating_sub(keep);
             &fresh[start..]
@@ -1964,26 +2014,26 @@ impl PipelineEngine {
 
         // SP-7: When speaker attribution is inactive, preserve exact byte-for-byte behavior.
         if !self.is_speaker_attribution_active() {
-            return selected.iter().map(|s| s.latest_text.clone()).collect();
+            return selected.iter().map(|c| c.text.to_string()).collect();
         }
 
         // SP-7: Trim trailing Me lines after the last Them/Unknown/None line; fail if none.
         let Some(last_them_idx) = selected
             .iter()
-            .rposition(|s| !matches!(s.speaker, Some(Speaker::Me)))
+            .rposition(|c| !matches!(c.speaker, Some(Speaker::Me)))
         else {
             return Vec::new();
         };
 
         selected[..=last_them_idx]
             .iter()
-            .map(|s| {
-                let prefix = if s.speaker == Some(Speaker::Me) {
+            .map(|c| {
+                let prefix = if c.speaker == Some(Speaker::Me) {
                     "Me: "
                 } else {
                     "Them: "
                 };
-                format!("{prefix}{}", s.latest_text)
+                format!("{prefix}{}", c.text)
             })
             .collect()
     }

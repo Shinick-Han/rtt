@@ -17,7 +17,7 @@ pub use engine::{
     resolve_compose_languages, PipelineAction, PipelineEngine, PipelineInput, TranslateKind,
     TranslationSwitch, COMPOSE_SET_LISTENING_LANGUAGE_MESSAGE, DEFAULT_HISTORY_LOAD_LIMIT,
     DEFAULT_MAX_RETAINED_SENTENCES, MAX_IN_FLIGHT_COMPOSE, MAX_OLDER_HISTORY_LIMIT,
-    MISSING_KEY_NOTICE, MISSING_KEY_REPLY_MESSAGE, NO_CAPTIONS_MESSAGE,
+    MISSING_KEY_NOTICE, MISSING_KEY_REPLY_MESSAGE, NO_CAPTIONS_MESSAGE, REPLY_SEED_LIMIT,
 };
 pub use notes::{
     format_note_id_and_title, format_notes_error, format_notes_update_error_notice,
