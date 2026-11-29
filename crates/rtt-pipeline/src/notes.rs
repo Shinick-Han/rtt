@@ -996,8 +996,9 @@ impl NotesManager {
         });
     }
 
-    /// Handles `UiCommand::ClearLive` (3.3, N-E5).
+    /// Handles `UiCommand::ClearLive` (3.3, N-E5, `clearprev-plan` CP-2).
     pub(crate) fn on_clear_live(&mut self, ctx: NotesDispatchCtx<'_>) {
+        self.resume_candidate = None;
         if let Some(note) = self.current.take() {
             let auto_enabled = self.settings.snapshot().auto_summary;
             let should_auto_summarize = auto_enabled

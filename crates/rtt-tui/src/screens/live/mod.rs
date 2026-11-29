@@ -146,6 +146,7 @@ pub(crate) struct LiveScreen {
 
     pub(crate) notes_view: NotesView,
     pub(crate) previous_note: Option<NotesView>,
+    pub(crate) previous_note_dismissed: bool,
     pub(crate) notes_export: ExportState,
     pub(crate) last_pipeline_review: ReviewState,
     pub(crate) review_status: ReviewStatus,
@@ -227,6 +228,7 @@ impl LiveScreen {
             pending_evicted_rows: 0,
             notes_view: NotesView::default(),
             previous_note: None,
+            previous_note_dismissed: false,
             notes_export: ExportState::Local,
             last_pipeline_review: ReviewState::Idle,
             review_status: ReviewStatus::default(),
@@ -996,7 +998,8 @@ impl TuiState {
                 reached_start,
             } => self.apply_history_older(entries, reached_start),
             UiUpdate::PreviousNote(view) => {
-                if !self.has_notes_content()
+                if !self.live.previous_note_dismissed
+                    && !self.has_notes_content()
                     && (!view.keynotes.is_empty() || !matches!(view.summary, SummaryState::Idle))
                 {
                     self.live.previous_note = Some(view);
@@ -1451,6 +1454,20 @@ impl TuiState {
             .clear_if_pane(SelectablePane::Translation);
         self.live.timeline_range = None;
         self.live.timeline_drag = None;
+
+        // CP-1: Ctrl+L also clears any displayed previous note and prevents it from returning
+        // during the rest of this run, applying the same scroll/selection/focus cleanup rule.
+        let was_showing_prev = self.is_showing_previous_note();
+        self.live.previous_note = None;
+        self.live.previous_note_dismissed = true;
+        if was_showing_prev {
+            self.live.notes_follow = true;
+            self.live.notes_scroll_top = 0;
+            self.live.summary_scroll_top = 0;
+            self.live.selection.clear_if_pane(SelectablePane::Notes);
+            self.live.selection.clear_if_pane(SelectablePane::Summary);
+        }
+        self.normalize_summary_focus_after_update();
 
         self.live.live_floor
     }
