@@ -6,7 +6,7 @@ use rtt_core::{ExportState, NotesView, SummaryState};
 use time::UtcOffset;
 
 use crate::chrome::{render_scrollbar, StyledSpanLine};
-use crate::hit::HitTarget;
+use crate::hit::{HitTarget, ScrollTarget};
 use crate::key_config::RebindableAction;
 use crate::layout::{NotesSplit, Splitter};
 use crate::screens::live::format_month_day_hm;
@@ -239,15 +239,15 @@ pub(crate) fn render_notes_content(
         buf,
     );
 
-    if total_lines > list_h {
-        render_scrollbar(
-            Rect::new(sb_area.x, cur_y, 1, rem_h),
-            total_lines,
-            list_h,
-            scroll_top,
-            theme,
-            buf,
-        );
+    if total_lines > list_h && sb_area.width > 0 && rem_h > 0 {
+        let sb = Rect::new(sb_area.x, cur_y, 1, rem_h);
+        state.live.sb_keynotes = Some(sb);
+        state
+            .hit_map_mut()
+            .push(sb, HitTarget::Scrollbar(ScrollTarget::Keynotes));
+        render_scrollbar(sb, total_lines, list_h, scroll_top, theme, buf);
+    } else {
+        state.live.sb_keynotes = None;
     }
 }
 
@@ -362,15 +362,15 @@ fn render_split_keynotes_pane(
         buf,
     );
 
-    if total_lines > list_h {
-        render_scrollbar(
-            Rect::new(sb_area.x, cur_y, 1, rem_h),
-            total_lines,
-            list_h,
-            scroll_top,
-            snap.theme,
-            buf,
-        );
+    if total_lines > list_h && sb_area.width > 0 && rem_h > 0 {
+        let sb = Rect::new(sb_area.x, cur_y, 1, rem_h);
+        state.live.sb_keynotes = Some(sb);
+        state
+            .hit_map_mut()
+            .push(sb, HitTarget::Scrollbar(ScrollTarget::Keynotes));
+        render_scrollbar(sb, total_lines, list_h, scroll_top, snap.theme, buf);
+    } else {
+        state.live.sb_keynotes = None;
     }
 }
 
@@ -433,15 +433,15 @@ fn render_split_summary_pane(
         buf,
     );
 
-    if total_lines > list_h {
-        render_scrollbar(
-            Rect::new(sb_area.x, cur_y, 1, rem_h),
-            total_lines,
-            list_h,
-            scroll_top,
-            snap.theme,
-            buf,
-        );
+    if total_lines > list_h && sb_area.width > 0 && rem_h > 0 {
+        let sb = Rect::new(sb_area.x, cur_y, 1, rem_h);
+        state.live.sb_summary = Some(sb);
+        state
+            .hit_map_mut()
+            .push(sb, HitTarget::Scrollbar(ScrollTarget::Summary));
+        render_scrollbar(sb, total_lines, list_h, scroll_top, snap.theme, buf);
+    } else {
+        state.live.sb_summary = None;
     }
 }
 

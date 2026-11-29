@@ -3,17 +3,13 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
 use rtt_core::Speaker;
 use rtt_uicommon::format::{FormattedRow, RowStateKind};
 
 use crate::chrome::hints::register_hint_segment_hits;
-use crate::chrome::{
-    build_alert_lines, render_scrollbar, render_span_lines, render_styled_lines,
-    SCROLLBAR_THUMB_SYMBOL,
-};
+use crate::chrome::{build_alert_lines, render_scrollbar, render_span_lines, render_styled_lines};
 use crate::current_renderer::{CurrentSentenceInput, CurrentSentenceRenderer};
-use crate::hit::HitTarget;
+use crate::hit::{HitTarget, ScrollTarget};
 use crate::screens::live::lang_panel::build_lang_panel_lines;
 use crate::screens::live::reply::build_reply_lines;
 use crate::screens::live::save::{build_save_panel_lines, SavePanelState};
@@ -514,8 +510,16 @@ fn render_dialogue_history<R: CurrentSentenceRenderer>(
         );
     }
 
-    if !state.is_following() && total_lines > viewport_h {
-        render_scrollbar(sb_area, total_lines, viewport_h, scroll_top, theme, buf);
+    if total_lines > viewport_h && sb_area.width > 0 && sb_area.height > 0 {
+        state.live.sb_translation = Some(sb_area);
+        state
+            .hit_map_mut()
+            .push(sb_area, HitTarget::Scrollbar(ScrollTarget::Translation));
+        if !state.is_following() {
+            render_scrollbar(sb_area, total_lines, viewport_h, scroll_top, theme, buf);
+        }
+    } else {
+        state.live.sb_translation = None;
     }
 
     let vp = PaneViewport {
@@ -659,18 +663,16 @@ fn render_history<R: CurrentSentenceRenderer>(
         current_renderer.render(current_input, slice_rect, skip_rows, buf);
     }
 
-    if !state.is_following() && total_lines > viewport_h {
-        let max_scroll = total_lines.saturating_sub(viewport_h);
-        let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
-            .viewport_content_length(viewport_h)
-            .position(scroll_top);
-        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .track_symbol(None)
-            .thumb_symbol(SCROLLBAR_THUMB_SYMBOL)
-            .thumb_style(theme.rule());
-        StatefulWidget::render(scrollbar, sb_area, buf, &mut sb_state);
+    if total_lines > viewport_h && sb_area.width > 0 && sb_area.height > 0 {
+        state.live.sb_translation = Some(sb_area);
+        state
+            .hit_map_mut()
+            .push(sb_area, HitTarget::Scrollbar(ScrollTarget::Translation));
+        if !state.is_following() {
+            render_scrollbar(sb_area, total_lines, viewport_h, scroll_top, theme, buf);
+        }
+    } else {
+        state.live.sb_translation = None;
     }
 
     let vp = PaneViewport {

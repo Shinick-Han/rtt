@@ -261,6 +261,7 @@ fn render_framed_live<R: CurrentSentenceRenderer>(
         interior.content_h,
     );
     state.set_last_live_interior(interior_rect);
+    state.clear_live_scrollbar_rects();
 
     let layout = live_layout(
         interior_rect,
@@ -376,6 +377,7 @@ fn render_frameless_live<R: CurrentSentenceRenderer>(
 ) {
     state.set_notes_pane_rendered(false);
     state.set_say_pane_rendered(false);
+    state.clear_live_scrollbar_rects();
     let area = frame.area();
     let footer_spacer_h: u16 = u16::from(area.height >= MIN_HEIGHT_FOR_FOOTER_SPACER);
     if area.width <= 2 || area.height == 0 {
@@ -441,7 +443,6 @@ fn render_frameless_live<R: CurrentSentenceRenderer>(
 ///   the top (`0`) or bottom (`max_scroll`).
 /// - Rounds `p * max_scroll / (h - 1)` to the nearest integer without overflowing.
 /// - Returns `0` when `sb_area.height <= 1` or content does not overflow `viewport_h`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn scrollbar_scroll_top(
     sb_area: Rect,
     total_lines: usize,
