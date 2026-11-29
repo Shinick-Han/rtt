@@ -2,7 +2,7 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use rtt_core::{ExportState, NotesView, SummaryState};
+use rtt_core::{ExportState, KeynoteKind, NotesView, SummaryState};
 use time::UtcOffset;
 
 use crate::chrome::{render_scrollbar, StyledSpanLine};
@@ -10,6 +10,7 @@ use crate::hit::{HitTarget, ScrollTarget};
 use crate::key_config::RebindableAction;
 use crate::layout::{NotesSplit, Splitter};
 use crate::screens::live::format_month_day_hm;
+use crate::screens::live::memo_input::NOTE_DELETE_CONFIRM_TEXT;
 use crate::selection::{
     apply_selection_highlight, sync_notes_keynotes_selectable_lines, sync_notes_selectable_lines,
     sync_summary_selectable_lines, PaneViewport, SelectablePane,
@@ -196,25 +197,37 @@ pub(crate) fn render_notes_content(
         return;
     }
 
+    let mut item_ranges = std::mem::take(&mut state.live.note_item_line_ranges);
+    item_ranges.clear();
+    let pending_delete = state.live.pending_note_delete;
+    let selected_item = state.live.selected_note_item;
     let mut lines = build_notes_keynotes_lines(
-        &notes,
-        notes_enabled,
-        summary_key,
-        local_offset,
-        width,
-        theme,
+        &KeynotesBuildCtx {
+            notes: &notes,
+            notes_enabled,
+            summary_key,
+            local_offset,
+            width,
+            theme,
+            pending_delete,
+        },
+        &mut item_ranges,
     );
+    state.live.note_item_line_ranges = item_ranges;
     append_notes_summary_and_review(&mut lines, &notes, local_offset, width, theme);
 
     let total_lines = lines.len();
     let scroll_top = state.sync_notes_scroll_metrics(total_lines, list_h);
 
-    for (row_offset, spans) in lines.iter().skip(scroll_top).take(list_h).enumerate() {
-        let y = cur_y.saturating_add(row_offset as u16);
-        if !spans.is_empty() {
-            render_span_line_clipped(text_area.x, y, width, spans, buf);
-        }
-    }
+    render_keynotes_visible_rows(
+        Rect::new(text_area.x, cur_y, text_area.width, rem_h),
+        &lines,
+        scroll_top,
+        selected_item,
+        theme,
+        state.hit_map_mut(),
+        buf,
+    );
 
     let notes_vp = PaneViewport {
         area: Rect::new(text_area.x, cur_y, text_area.width, rem_h),
@@ -321,23 +334,35 @@ fn render_split_keynotes_pane(
         return;
     }
 
+    let mut item_ranges = std::mem::take(&mut state.live.note_item_line_ranges);
+    item_ranges.clear();
+    let pending_delete = state.live.pending_note_delete;
+    let selected_item = state.live.selected_note_item;
     let lines = build_notes_keynotes_lines(
-        &snap.notes,
-        snap.notes_enabled,
-        &snap.summary_key,
-        snap.local_offset,
-        width,
-        snap.theme,
+        &KeynotesBuildCtx {
+            notes: &snap.notes,
+            notes_enabled: snap.notes_enabled,
+            summary_key: &snap.summary_key,
+            local_offset: snap.local_offset,
+            width,
+            theme: snap.theme,
+            pending_delete,
+        },
+        &mut item_ranges,
     );
+    state.live.note_item_line_ranges = item_ranges;
     let total_lines = lines.len();
     let scroll_top = state.sync_notes_scroll_metrics(total_lines, list_h);
 
-    for (row_offset, spans) in lines.iter().skip(scroll_top).take(list_h).enumerate() {
-        let y = cur_y.saturating_add(row_offset as u16);
-        if !spans.is_empty() {
-            render_span_line_clipped(text_area.x, y, width, spans, buf);
-        }
-    }
+    render_keynotes_visible_rows(
+        Rect::new(text_area.x, cur_y, text_area.width, rem_h),
+        &lines,
+        scroll_top,
+        selected_item,
+        snap.theme,
+        state.hit_map_mut(),
+        buf,
+    );
 
     let notes_vp = PaneViewport {
         area: Rect::new(text_area.x, cur_y, text_area.width, rem_h),
@@ -653,17 +678,97 @@ fn notes_empty_copy(notes_enabled: bool, summary_key: &str) -> String {
     }
 }
 
-fn build_notes_keynotes_lines(
-    notes: &NotesView,
+/// Returns the plain-text prefix rendered before a keynote/memo body (`annot-plan` A-5).
+/// Shared between `notes.rs` and `selection.rs` so drag selection aligns 1:1 with rendered cells.
+#[must_use]
+pub(crate) fn keynote_prefix_text(hm: &str, kind: KeynoteKind) -> String {
+    match kind {
+        KeynoteKind::Auto => format!("{hm}  "),
+        KeynoteKind::Pinned => format!("{hm} ★ "),
+        KeynoteKind::Memo => format!("{hm} Memo "),
+    }
+}
+
+fn render_keynotes_visible_rows(
+    area: Rect,
+    lines: &[(StyledSpanLine, Option<usize>)],
+    scroll_top: usize,
+    selected_item: Option<usize>,
+    theme: Theme,
+    hit_map: &mut crate::hit::HitMap,
+    buf: &mut Buffer,
+) {
+    let width = usize::from(area.width);
+    let list_h = usize::from(area.height);
+    let selected_style = theme.selected();
+
+    for (row_offset, (spans, item_idx)) in lines.iter().skip(scroll_top).take(list_h).enumerate() {
+        let y = area.y.saturating_add(row_offset as u16);
+        let is_picked = item_idx.is_some() && *item_idx == selected_item;
+        if is_picked {
+            for dx in 0..area.width {
+                buf[(area.x.saturating_add(dx), y)].set_style(selected_style);
+            }
+        }
+        if !spans.is_empty() {
+            if is_picked {
+                let mut cursor = 0usize;
+                for (text, style) in spans {
+                    if cursor >= width {
+                        break;
+                    }
+                    let rem = width.saturating_sub(cursor);
+                    let clipped = truncate_to_width(text, rem);
+                    let w = display_width(&clipped);
+                    if w > 0 {
+                        buf.set_stringn(
+                            area.x.saturating_add(cursor as u16),
+                            y,
+                            &clipped,
+                            w,
+                            style.patch(selected_style),
+                        );
+                        cursor = cursor.saturating_add(w);
+                    }
+                }
+            } else {
+                render_span_line_clipped(area.x, y, width, spans, buf);
+            }
+        }
+        if let Some(idx) = *item_idx {
+            hit_map.push(
+                Rect::new(area.x, y, area.width, 1),
+                HitTarget::NoteItem(idx),
+            );
+        }
+    }
+}
+
+struct KeynotesBuildCtx<'a> {
+    notes: &'a NotesView,
     notes_enabled: bool,
-    summary_key: &str,
+    summary_key: &'a str,
     local_offset: UtcOffset,
     width: usize,
     theme: Theme,
-) -> Vec<StyledSpanLine> {
+    pending_delete: Option<usize>,
+}
+
+fn build_notes_keynotes_lines(
+    ctx: &KeynotesBuildCtx<'_>,
+    item_ranges: &mut Vec<(usize, usize)>,
+) -> Vec<(StyledSpanLine, Option<usize>)> {
+    let notes = ctx.notes;
+    let notes_enabled = ctx.notes_enabled;
+    let summary_key = ctx.summary_key;
+    let local_offset = ctx.local_offset;
+    let width = ctx.width;
+    let theme = ctx.theme;
+    let pending_delete = ctx.pending_delete;
     let body = theme.body();
     let muted = theme.muted();
-    let mut lines: Vec<StyledSpanLine> = Vec::new();
+    let danger = theme.danger();
+    let mut lines: Vec<(StyledSpanLine, Option<usize>)> = Vec::new();
 
     if notes.id.is_none()
         && notes.keynotes.is_empty()
@@ -671,32 +776,62 @@ fn build_notes_keynotes_lines(
     {
         let empty_copy = notes_empty_copy(notes_enabled, summary_key);
         for wrapped in wrap_text(&empty_copy, width) {
-            lines.push(vec![(wrapped, muted)]);
+            lines.push((vec![(wrapped, muted)], None));
         }
         return lines;
     }
 
-    // Keynotes: "HH:MM  text" (timestamp muted, body wrapped with hanging indent).
-    for kn in &notes.keynotes {
+    // Keynotes (`annot-plan` A-5, D-2):
+    // - Auto:   "HH:MM  text"
+    // - Pinned: "HH:MM ★ text"
+    // - Memo:   "HH:MM Memo text" (with muted "Memo")
+    for (item_idx, kn) in notes.keynotes.iter().enumerate() {
+        let start_line = lines.len();
         let hm = format_note_hm(kn.at, local_offset);
-        let prefix = format!("{hm}  ");
-        let prefix_w = display_width(&prefix);
+        let prefix_plain = keynote_prefix_text(&hm, kn.kind);
+        let prefix_w = display_width(&prefix_plain);
         let indent_w = if width > prefix_w + 4 { prefix_w } else { 0 };
         let text_w = width.saturating_sub(indent_w).max(1);
         let wrapped = wrap_text(&kn.text, text_w);
-        if wrapped.is_empty() {
-            lines.push(vec![(prefix, muted)]);
+        let is_deleting = pending_delete == Some(item_idx);
+
+        if is_deleting {
+            lines.push((
+                vec![(truncate_to_width(NOTE_DELETE_CONFIRM_TEXT, width), danger)],
+                Some(item_idx),
+            ));
+            for chunk in wrapped.into_iter().skip(1) {
+                if indent_w > 0 {
+                    lines.push((
+                        vec![(" ".repeat(indent_w), muted), (chunk, muted)],
+                        Some(item_idx),
+                    ));
+                } else {
+                    lines.push((vec![(chunk, muted)], Some(item_idx)));
+                }
+            }
+        } else if wrapped.is_empty() {
+            lines.push((
+                keynote_prefix_spans(&hm, kn.kind, muted, body),
+                Some(item_idx),
+            ));
         } else {
             for (idx, chunk) in wrapped.into_iter().enumerate() {
                 if idx == 0 {
-                    lines.push(vec![(prefix.clone(), muted), (chunk, body)]);
+                    let mut spans = keynote_prefix_spans(&hm, kn.kind, muted, body);
+                    spans.push((chunk, body));
+                    lines.push((spans, Some(item_idx)));
                 } else if indent_w > 0 {
-                    lines.push(vec![(" ".repeat(indent_w), muted), (chunk, body)]);
+                    lines.push((
+                        vec![(" ".repeat(indent_w), muted), (chunk, body)],
+                        Some(item_idx),
+                    ));
                 } else {
-                    lines.push(vec![(chunk, body)]);
+                    lines.push((vec![(chunk, body)], Some(item_idx)));
                 }
             }
         }
+        item_ranges.push((start_line, lines.len()));
     }
 
     if notes.keynotes.is_empty()
@@ -705,15 +840,28 @@ fn build_notes_keynotes_lines(
     {
         let empty_copy = notes_empty_copy(notes_enabled, summary_key);
         for wrapped in wrap_text(&empty_copy, width) {
-            lines.push(vec![(wrapped, muted)]);
+            lines.push((vec![(wrapped, muted)], None));
         }
     }
 
     lines
 }
 
+fn keynote_prefix_spans(
+    hm: &str,
+    kind: KeynoteKind,
+    muted: ratatui::style::Style,
+    body: ratatui::style::Style,
+) -> StyledSpanLine {
+    match kind {
+        KeynoteKind::Auto => vec![(format!("{hm}  "), muted)],
+        KeynoteKind::Pinned => vec![(format!("{hm} "), muted), ("★ ".to_string(), body)],
+        KeynoteKind::Memo => vec![(format!("{hm} Memo "), muted)],
+    }
+}
+
 fn append_notes_summary_and_review(
-    lines: &mut Vec<StyledSpanLine>,
+    lines: &mut Vec<(StyledSpanLine, Option<usize>)>,
     notes: &NotesView,
     local_offset: UtcOffset,
     width: usize,
@@ -728,17 +876,21 @@ fn append_notes_summary_and_review(
         SummaryState::Idle => {}
         SummaryState::Generating { text } => {
             if !lines.is_empty() {
-                lines.push(Vec::new());
+                lines.push((Vec::new(), None));
             }
-            lines.push(vec![(NOTES_WRITING_SUMMARY_TEXT.to_string(), muted)]);
+            lines.push((vec![(NOTES_WRITING_SUMMARY_TEXT.to_string(), muted)], None));
             if !text.trim().is_empty() {
-                lines.push(Vec::new());
-                lines.extend(build_notes_markdown_lines(text, width, theme));
+                lines.push((Vec::new(), None));
+                lines.extend(
+                    build_notes_markdown_lines(text, width, theme)
+                        .into_iter()
+                        .map(|s| (s, None)),
+                );
             }
         }
         SummaryState::Done { at, markdown } => {
             if !lines.is_empty() {
-                lines.push(Vec::new());
+                lines.push((Vec::new(), None));
             }
             let hm = format_note_hm(*at, local_offset);
             let label = format!("Summary · {hm}");
@@ -749,18 +901,22 @@ fn append_notes_summary_and_review(
                 divider.push((" ".to_string(), muted));
                 divider.push(("─".repeat(rule_w), rule));
             }
-            lines.push(divider);
+            lines.push((divider, None));
             if !markdown.trim().is_empty() {
-                lines.push(Vec::new());
-                lines.extend(build_notes_markdown_lines(markdown, width, theme));
+                lines.push((Vec::new(), None));
+                lines.extend(
+                    build_notes_markdown_lines(markdown, width, theme)
+                        .into_iter()
+                        .map(|s| (s, None)),
+                );
             }
         }
         SummaryState::Failed { message } => {
             if !lines.is_empty() {
-                lines.push(Vec::new());
+                lines.push((Vec::new(), None));
             }
             for wrapped in wrap_text(message, width) {
-                lines.push(vec![(wrapped, danger)]);
+                lines.push((vec![(wrapped, danger)], None));
             }
         }
     }
@@ -768,11 +924,11 @@ fn append_notes_summary_and_review(
     // Meeting brief review status line below the summary (review-plan R-17, RV-1..RV-7).
     if let Some((review_text, is_error)) = format_review_state(&notes.review) {
         if !lines.is_empty() {
-            lines.push(Vec::new());
+            lines.push((Vec::new(), None));
         }
         let review_style = if is_error { danger } else { muted };
         for wrapped in wrap_text(&review_text, width) {
-            lines.push(vec![(wrapped, review_style)]);
+            lines.push((vec![(wrapped, review_style)], None));
         }
     }
 }

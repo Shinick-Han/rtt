@@ -1410,13 +1410,14 @@ mod keymap_invariants {
     use rtt_runtime::app::{ConsentProgress, LiveCaptionsAvailability};
     use rtt_session_core::SettingsUpdate;
 
-    const ALL_CONTEXTS: [KeyContext; 26] = [
+    const ALL_CONTEXTS: [KeyContext; 27] = [
         KeyContext::Global,
         KeyContext::LiveIdle,
         KeyContext::LiveRecordOnly,
         KeyContext::LiveReplyOpen,
         KeyContext::LiveReplyGenerating,
         KeyContext::LiveSay,
+        KeyContext::LiveMemo,
         KeyContext::LangPanel,
         KeyContext::LiveSave,
         KeyContext::RangeSummary,
@@ -1458,6 +1459,7 @@ mod keymap_invariants {
             | KeyContext::LiveReplyOpen
             | KeyContext::LiveReplyGenerating
             | KeyContext::LiveSay
+            | KeyContext::LiveMemo
             | KeyContext::LangPanel
             | KeyContext::LiveSave
             | KeyContext::RangeSummary
@@ -1583,6 +1585,9 @@ mod keymap_invariants {
             KeyContext::LiveSay => {
                 st.set_say_pane_enabled(true);
                 assert!(st.set_live_focus(LiveFocus::Say));
+            }
+            KeyContext::LiveMemo => {
+                assert!(st.open_memo_input());
             }
             KeyContext::LangPanel => {
                 st.live.lang_panel = Some(LangPanelState {
@@ -2022,7 +2027,10 @@ mod keymap_invariants {
             let (_, action) = st.handle_key(ctrl_c, t0);
             if matches!(
                 ctx,
-                KeyContext::SettingsKeyInput | KeyContext::LiveSay | KeyContext::SessionsRename
+                KeyContext::SettingsKeyInput
+                    | KeyContext::LiveSay
+                    | KeyContext::LiveMemo
+                    | KeyContext::SessionsRename
             ) {
                 assert_eq!(
                     action,

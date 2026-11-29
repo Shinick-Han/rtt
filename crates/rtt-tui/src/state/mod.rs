@@ -508,6 +508,8 @@ impl TuiState {
         self.settings.pending_key_remove = None;
         self.settings.alert = None;
         self.live.active_drag = None;
+        self.live.lang_panel = None;
+        self.live.pending_note_delete = None;
         self.live.selection.clear();
         self.sessions.pending_trash = None;
         true
@@ -571,6 +573,7 @@ impl TuiState {
         if tab != self.active_tab {
             self.active_tab = tab;
             self.live.active_drag = None;
+            self.live.pending_note_delete = None;
             self.live.selection.clear();
             self.sessions.pending_trash = None;
             self.settings.pending_key_remove = None;
@@ -691,6 +694,9 @@ impl TuiState {
         }
         if self.live.lang_panel.is_some() {
             return matches!(target, HitTarget::LangPanelRow(_));
+        }
+        if self.live.memo_input.is_some() {
+            return false;
         }
         true
     }
@@ -830,8 +836,9 @@ impl TuiState {
                 self.mouse_settings(input, now)
             }
             HitTarget::Scrollbar(ScrollTarget::RangeSummary) => self.mouse_range_summary(input),
-            HitTarget::Timeline | HitTarget::TimelineMarker => self.mouse_live(input, now),
-            HitTarget::NoteItem(_) => (false, TuiAction::None),
+            HitTarget::Timeline | HitTarget::TimelineMarker | HitTarget::NoteItem(_) => {
+                self.mouse_live(input, now)
+            }
         };
         (changed || cleared_selection, action)
     }
@@ -1333,7 +1340,9 @@ impl TuiState {
         }
         match self.active_tab {
             ActiveTab::Live => {
-                if self.live_focus() == LiveFocus::Say {
+                if self.live.memo_input.is_some() {
+                    KeyContext::LiveMemo
+                } else if self.live_focus() == LiveFocus::Say {
                     KeyContext::LiveSay
                 } else if self.live.reply_generating {
                     KeyContext::LiveReplyGenerating
@@ -1437,7 +1446,7 @@ impl TuiState {
                 | KeyCode::PageDown
                 | KeyCode::Backspace
                 | KeyCode::Delete
-        ) || (primary == KeyContext::LiveSay
+        ) || (matches!(primary, KeyContext::LiveSay | KeyContext::LiveMemo)
             && matches!(key.code, KeyCode::Char(_)));
 
         // On Windows, crossterm delivers KeyEventKind::Release as well as Press.
@@ -1454,28 +1463,10 @@ impl TuiState {
         }
 
         match primary {
-            // Live Say pane: all plain character keys type into the input buffer outside keymap
-            // bindings (never firing Global/Live letter shortcuts such as q, n, 1-3, or IME aliases),
-            // while Global non-char shortcuts (F2..F9, Tab) and LiveSay editing keys work normally.
-            KeyContext::LiveSay => {
-                if let KeyCode::Char(ch) = key.code {
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                    {
-                        return self.handle_say_char(ch);
-                    }
-                }
-                if let Some(binding) = self.keymap.lookup(KeyContext::Global, &key) {
-                    let action = binding.action;
-                    return self.perform_global(action);
-                }
-                if let Some(binding) = self.keymap.lookup(KeyContext::LiveSay, &key) {
-                    let action = binding.action;
-                    return crate::screens::live::keys::perform(self, action, now);
-                }
-                return (false, TuiAction::None);
-            }
+            // Live Say pane & inline Memo input: plain char keys type into the input buffer
+            // outside keymap bindings, while Global non-char shortcuts and editor keys work normally.
+            KeyContext::LiveSay => return self.handle_live_say_key(key, now),
+            KeyContext::LiveMemo => return self.handle_live_memo_key(key, now),
             // Inline rename input captures all keys until Enter / Esc (U-6).
             KeyContext::SessionsRename => return self.handle_rename_key(key),
             // File explorer overlay captures all keys until file selected or Esc (U-9).
@@ -1551,19 +1542,85 @@ impl TuiState {
             | KeyContext::LiveRecordOnly
             | KeyContext::LiveReplyOpen
             | KeyContext::LiveReplyGenerating => {
-                if let Some(binding) = self.keymap.lookup(primary, &key) {
-                    let action = binding.action;
-                    if action == Action::OpenLangPanel {
-                        self.clear_selection();
-                    }
-                    crate::screens::live::keys::perform(self, action, now)
-                } else {
-                    (false, TuiAction::None)
-                }
+                self.handle_live_context_key(primary, key, no_ctrl_alt, now)
             }
             KeyContext::Sessions => self.handle_sessions_key(key, no_ctrl_alt, now),
             KeyContext::Player => self.handle_player_key(key, no_ctrl_alt),
             _ => (false, TuiAction::None),
+        }
+    }
+
+    fn handle_live_say_key(&mut self, key: KeyEvent, now: Instant) -> (bool, TuiAction) {
+        if let KeyCode::Char(ch) = key.code {
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return self.handle_say_char(ch);
+            }
+        }
+        if let Some(binding) = self.keymap.lookup(KeyContext::Global, &key) {
+            let action = binding.action;
+            return self.perform_global(action);
+        }
+        if let Some(binding) = self.keymap.lookup(KeyContext::LiveSay, &key) {
+            let action = binding.action;
+            return crate::screens::live::keys::perform(self, action, now);
+        }
+        (false, TuiAction::None)
+    }
+
+    fn handle_live_memo_key(&mut self, key: KeyEvent, now: Instant) -> (bool, TuiAction) {
+        if let KeyCode::Char(ch) = key.code {
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return self.handle_memo_char(ch);
+            }
+        }
+        if let Some(binding) = self.keymap.lookup(KeyContext::Global, &key) {
+            let action = binding.action;
+            return self.perform_global(action);
+        }
+        if let Some(binding) = self.keymap.lookup(KeyContext::LiveMemo, &key) {
+            let action = binding.action;
+            return crate::screens::live::keys::perform(self, action, now);
+        }
+        (false, TuiAction::None)
+    }
+
+    fn handle_live_context_key(
+        &mut self,
+        primary: KeyContext,
+        key: KeyEvent,
+        no_ctrl_alt: bool,
+        now: Instant,
+    ) -> (bool, TuiAction) {
+        if self.live.pending_note_delete.is_some() {
+            if no_ctrl_alt && key.code == KeyCode::Enter {
+                return self.confirm_delete_selected_note_item();
+            }
+            if key.code == KeyCode::Esc {
+                return (self.cancel_pending_note_delete(), TuiAction::None);
+            }
+        }
+        if self.live.selected_note_item.is_some() && no_ctrl_alt && key.code == KeyCode::Delete {
+            return (self.request_delete_selected_note_item(), TuiAction::None);
+        }
+        if let Some(binding) = self.keymap.lookup(primary, &key) {
+            let action = binding.action;
+            if action == Action::OpenLangPanel {
+                self.clear_selection();
+            }
+            crate::screens::live::keys::perform(self, action, now)
+        } else if self.live.selected_note_item.is_some()
+            && no_ctrl_alt
+            && is_ascii_or_jamo_key(key.code, 'e')
+        {
+            (self.open_memo_edit_for_selected(), TuiAction::None)
+        } else {
+            (false, TuiAction::None)
         }
     }
 
@@ -1605,40 +1662,61 @@ impl TuiState {
             }
             if matches!(
                 primary,
-                KeyContext::SettingsKeyInput | KeyContext::LiveSay | KeyContext::SessionsRename
+                KeyContext::SettingsKeyInput
+                    | KeyContext::LiveSay
+                    | KeyContext::LiveMemo
+                    | KeyContext::SessionsRename
             ) {
                 return Some((false, TuiAction::Command(UiCommand::Quit)));
             }
             return Some((false, TuiAction::None));
         }
 
-        // Ctrl+V on Live tab: fallback clipboard paste into Say input when terminal does not
-        // translate paste to `Event::Paste` (`keep-plan` 3.5).
+        // Ctrl+V on Live tab: fallback clipboard paste into open Memo input or Say input
+        // when terminal does not translate paste to `Event::Paste` (`keep-plan` 3.5, `annot-plan` A-1).
         if ctrl_only
             && is_ascii_or_jamo_key(key.code, 'v')
+            && (primary == KeyContext::LiveMemo
+                || (matches!(
+                    primary,
+                    KeyContext::LiveIdle
+                        | KeyContext::LiveRecordOnly
+                        | KeyContext::LiveReplyOpen
+                        | KeyContext::LiveReplyGenerating
+                        | KeyContext::LiveSay
+                ) && self.is_say_pane_visible()))
+        {
+            return Some((false, TuiAction::PasteFromClipboard));
+        }
+
+        // Esc clears an active pane selection without triggering any other Esc behavior
+        // (`keep-plan` 3.5), except when a modal popup (LiveSave, RangeSummary) or inline
+        // memo input (LiveMemo) is open.
+        if key.code == KeyCode::Esc
+            && !matches!(
+                primary,
+                KeyContext::LiveMemo
+                    | KeyContext::LiveSave
+                    | KeyContext::RangeSummary
+                    | KeyContext::RangeSummaryFailed
+            )
+            && self.live.selection.selection.is_some()
+        {
+            self.clear_selection();
+            return Some((true, TuiAction::None));
+        }
+
+        // Esc cancels pending note delete confirmation or clears a picked note item (`annot-plan` D-1/D-2).
+        if key.code == KeyCode::Esc
             && matches!(
                 primary,
                 KeyContext::LiveIdle
                     | KeyContext::LiveRecordOnly
                     | KeyContext::LiveReplyOpen
                     | KeyContext::LiveReplyGenerating
-                    | KeyContext::LiveSay
             )
-            && self.is_say_pane_visible()
+            && (self.cancel_pending_note_delete() || self.clear_note_item_selection())
         {
-            return Some((false, TuiAction::PasteFromClipboard));
-        }
-
-        // Esc clears an active pane selection without triggering any other Esc behavior
-        // (`keep-plan` 3.5), except when a modal popup (LiveSave, RangeSummary) is open.
-        if key.code == KeyCode::Esc
-            && !matches!(
-                primary,
-                KeyContext::LiveSave | KeyContext::RangeSummary | KeyContext::RangeSummaryFailed
-            )
-            && self.live.selection.selection.is_some()
-        {
-            self.clear_selection();
             return Some((true, TuiAction::None));
         }
 

@@ -50,6 +50,15 @@ pub(crate) enum LiveBinding {
     SayClearLine,
     SayScrollUp,
     SayScrollDown,
+    MemoSubmit,
+    MemoCancel,
+    MemoCursorLeft,
+    MemoCursorRight,
+    MemoCursorHome,
+    MemoCursorEnd,
+    MemoBackspace,
+    MemoDelete,
+    MemoClearLine,
     LangClose,
     LangPrevRow,
     LangNextRow,
@@ -79,6 +88,9 @@ const B_SAY_EXIT: BindingId = BindingId::Live(LiveBinding::SayExit);
 const B_SAY_CLEAR_LINE: BindingId = BindingId::Live(LiveBinding::SayClearLine);
 const B_SAY_SCROLL_UP: BindingId = BindingId::Live(LiveBinding::SayScrollUp);
 const B_SAY_SCROLL_DOWN: BindingId = BindingId::Live(LiveBinding::SayScrollDown);
+const B_MEMO_SUBMIT: BindingId = BindingId::Live(LiveBinding::MemoSubmit);
+const B_MEMO_CANCEL: BindingId = BindingId::Live(LiveBinding::MemoCancel);
+const B_MEMO_CLEAR_LINE: BindingId = BindingId::Live(LiveBinding::MemoClearLine);
 const B_LANG_PREV_ROW: BindingId = BindingId::Live(LiveBinding::LangPrevRow);
 const B_LANG_NEXT_ROW: BindingId = BindingId::Live(LiveBinding::LangNextRow);
 const B_LANG_PREV_VAL: BindingId = BindingId::Live(LiveBinding::LangPrevValue);
@@ -494,6 +506,91 @@ const LIVE_SAY_BINDINGS: &[Binding] = &[
     },
 ];
 
+/// Bindings active in [`KeyContext::LiveMemo`] (`annot-plan` A-1, D-3).
+///
+/// Plain character keys are intentionally absent so all letters, digits, and Korean IME input
+/// flow into the memo input buffer outside keymap bindings (same rule as [`KeyContext::LiveSay`]).
+const LIVE_MEMO_BINDINGS: &[Binding] = &[
+    Binding {
+        id: B_MEMO_SUBMIT,
+        keys: &[KeyMatch::new(KeyCode::Enter, ModMatch::NoCtrlAlt)],
+        hint_key: "Enter",
+        hint_label: " Save",
+        clickable: true,
+        action: Action::MemoSubmit,
+    },
+    Binding {
+        id: B_MEMO_CANCEL,
+        keys: &[KeyMatch::new(KeyCode::Esc, ModMatch::Any)],
+        hint_key: "Esc",
+        hint_label: " Cancel",
+        clickable: true,
+        action: Action::MemoCancel,
+    },
+    Binding {
+        id: BindingId::Live(LiveBinding::MemoCursorLeft),
+        keys: &[KeyMatch::new(KeyCode::Left, ModMatch::NoCtrlAlt)],
+        hint_key: "←",
+        hint_label: "",
+        clickable: false,
+        action: Action::MemoCursorLeft,
+    },
+    Binding {
+        id: BindingId::Live(LiveBinding::MemoCursorRight),
+        keys: &[KeyMatch::new(KeyCode::Right, ModMatch::NoCtrlAlt)],
+        hint_key: "→",
+        hint_label: "",
+        clickable: false,
+        action: Action::MemoCursorRight,
+    },
+    Binding {
+        id: BindingId::Live(LiveBinding::MemoCursorHome),
+        keys: &[KeyMatch::new(KeyCode::Home, ModMatch::NoCtrlAlt)],
+        hint_key: "Home",
+        hint_label: "",
+        clickable: false,
+        action: Action::MemoCursorHome,
+    },
+    Binding {
+        id: BindingId::Live(LiveBinding::MemoCursorEnd),
+        keys: &[KeyMatch::new(KeyCode::End, ModMatch::NoCtrlAlt)],
+        hint_key: "End",
+        hint_label: "",
+        clickable: false,
+        action: Action::MemoCursorEnd,
+    },
+    Binding {
+        id: BindingId::Live(LiveBinding::MemoBackspace),
+        keys: &[KeyMatch::new(KeyCode::Backspace, ModMatch::NoCtrlAlt)],
+        hint_key: "Backspace",
+        hint_label: "",
+        clickable: false,
+        action: Action::MemoBackspace,
+    },
+    Binding {
+        id: BindingId::Live(LiveBinding::MemoDelete),
+        keys: &[KeyMatch::new(KeyCode::Delete, ModMatch::NoCtrlAlt)],
+        hint_key: "Del",
+        hint_label: "",
+        clickable: false,
+        action: Action::MemoDelete,
+    },
+    Binding {
+        id: B_MEMO_CLEAR_LINE,
+        keys: &[
+            KeyMatch::new(KeyCode::Char('u'), ModMatch::CtrlNoAlt),
+            KeyMatch::new(KeyCode::Char('U'), ModMatch::CtrlNoAlt),
+            // hangul-ok-begin: Korean IME key alias for Ctrl+U
+            KeyMatch::new(KeyCode::Char('ㅕ'), ModMatch::CtrlNoAlt),
+            // hangul-ok-end
+        ],
+        hint_key: "Ctrl+U",
+        hint_label: " Clear",
+        clickable: true,
+        action: Action::MemoClearLine,
+    },
+];
+
 /// Bindings active in [`KeyContext::LangPanel`].
 const LANG_PANEL_BINDINGS: &[Binding] = &[
     Binding {
@@ -857,6 +954,26 @@ const LIVE_SAY_HINTS: HintCandidates = &[
     ],
 ];
 
+const LIVE_MEMO_HINTS: HintCandidates = &[
+    &[
+        HintItem::Full(B_MEMO_SUBMIT),
+        HintItem::Sep,
+        HintItem::Full(B_MEMO_CLEAR_LINE),
+        HintItem::Sep,
+        HintItem::Full(B_MEMO_CANCEL),
+    ],
+    &[
+        HintItem::Full(B_MEMO_SUBMIT),
+        HintItem::Sep,
+        HintItem::Full(B_MEMO_CANCEL),
+    ],
+    &[
+        HintItem::KeyOnly(B_MEMO_SUBMIT),
+        HintItem::Sep,
+        HintItem::KeyOnly(B_MEMO_CANCEL),
+    ],
+];
+
 const LANG_PANEL_FRAMELESS_HINTS: HintCandidates = &[
     &[
         HintItem::Full(B_LANG_APPLY),
@@ -921,6 +1038,7 @@ pub(crate) fn bindings(ctx: KeyContext) -> &'static [Binding] {
         KeyContext::LiveReplyOpen => LIVE_REPLY_OPEN_BINDINGS,
         KeyContext::LiveReplyGenerating => LIVE_REPLY_GENERATING_BINDINGS,
         KeyContext::LiveSay => LIVE_SAY_BINDINGS,
+        KeyContext::LiveMemo => LIVE_MEMO_BINDINGS,
         KeyContext::LangPanel => LANG_PANEL_BINDINGS,
         KeyContext::LiveSave => LIVE_SAVE_BINDINGS,
         _ => &[],
@@ -938,6 +1056,7 @@ pub(crate) fn hint_candidates(ctx: KeyContext, inner_w: usize) -> HintCandidates
         KeyContext::LiveReplyOpen => LIVE_REPLY_OPEN_HINTS,
         KeyContext::LiveReplyGenerating => LIVE_REPLY_GENERATING_HINTS,
         KeyContext::LiveSay => LIVE_SAY_HINTS,
+        KeyContext::LiveMemo => LIVE_MEMO_HINTS,
         KeyContext::LangPanel => LANG_PANEL_HINTS,
         KeyContext::LiveSave => LIVE_SAVE_HINTS,
         _ => &[],
@@ -949,6 +1068,7 @@ pub(crate) fn hint_candidates(ctx: KeyContext, inner_w: usize) -> HintCandidates
 pub(crate) fn frameless_hint_candidates(ctx: KeyContext) -> HintCandidates {
     match ctx {
         KeyContext::LiveSave => LIVE_SAVE_FRAMELESS_HINTS,
+        KeyContext::LiveMemo => LIVE_MEMO_HINTS,
         KeyContext::LangPanel => LANG_PANEL_FRAMELESS_HINTS,
         KeyContext::LiveReplyGenerating => LIVE_REPLY_GENERATING_HINTS,
         KeyContext::LiveReplyOpen => LIVE_REPLY_OPEN_HINTS,
@@ -1000,7 +1120,8 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
             }
         }
         Action::ToggleNotesPane => (state.toggle_notes_pane(), TuiAction::None),
-        Action::Memo | Action::Pin => (false, TuiAction::None),
+        Action::Memo => (state.open_memo_input(), TuiAction::None),
+        Action::Pin => state.trigger_pin_keynote(),
         Action::Focus(focus) => (perform_live_focus(state, focus), TuiAction::None),
         Action::ScrollUp(step) => perform_live_scroll_up(state, step),
         Action::ScrollDown(step) => (perform_live_scroll_down(state, step), TuiAction::None),
@@ -1045,6 +1166,56 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
         Action::SayClearLine => (state.live.say.clear_line(), TuiAction::None),
         Action::SayScrollUp => (state.live.say.scroll_up(1), TuiAction::None),
         Action::SayScrollDown => (state.live.say.scroll_down(1), TuiAction::None),
+        Action::MemoSubmit => state.submit_memo_input(),
+        Action::MemoCancel => (state.cancel_memo_input(), TuiAction::None),
+        Action::MemoCursorLeft => (
+            state
+                .live
+                .memo_input
+                .as_mut()
+                .is_some_and(|m| m.move_left()),
+            TuiAction::None,
+        ),
+        Action::MemoCursorRight => (
+            state
+                .live
+                .memo_input
+                .as_mut()
+                .is_some_and(|m| m.move_right()),
+            TuiAction::None,
+        ),
+        Action::MemoCursorHome => (
+            state
+                .live
+                .memo_input
+                .as_mut()
+                .is_some_and(|m| m.move_home()),
+            TuiAction::None,
+        ),
+        Action::MemoCursorEnd => (
+            state.live.memo_input.as_mut().is_some_and(|m| m.move_end()),
+            TuiAction::None,
+        ),
+        Action::MemoBackspace => (
+            state
+                .live
+                .memo_input
+                .as_mut()
+                .is_some_and(|m| m.backspace()),
+            TuiAction::None,
+        ),
+        Action::MemoDelete => (
+            state.live.memo_input.as_mut().is_some_and(|m| m.delete()),
+            TuiAction::None,
+        ),
+        Action::MemoClearLine => (
+            state
+                .live
+                .memo_input
+                .as_mut()
+                .is_some_and(|m| m.clear_line()),
+            TuiAction::None,
+        ),
         _ => (false, TuiAction::None),
     }
 }
@@ -1068,6 +1239,9 @@ fn perform_live_focus(state: &mut TuiState, focus: LiveFocus) -> bool {
 
 fn perform_live_scroll_up(state: &mut TuiState, step: ScrollStep) -> (bool, TuiAction) {
     match (state.live_focus(), step) {
+        (LiveFocus::Notes, ScrollStep::Line) if state.selected_note_item().is_some() => {
+            (state.move_selected_note_item(false), TuiAction::None)
+        }
         (LiveFocus::Notes, ScrollStep::Line) => (state.notes_scroll_up(1), TuiAction::None),
         (LiveFocus::Notes, ScrollStep::Page) => {
             let page = state.live.notes_viewport_height.saturating_sub(1).max(1);
@@ -1088,6 +1262,9 @@ fn perform_live_scroll_up(state: &mut TuiState, step: ScrollStep) -> (bool, TuiA
 
 fn perform_live_scroll_down(state: &mut TuiState, step: ScrollStep) -> bool {
     match (state.live_focus(), step) {
+        (LiveFocus::Notes, ScrollStep::Line) if state.selected_note_item().is_some() => {
+            state.move_selected_note_item(true)
+        }
         (LiveFocus::Notes, ScrollStep::Line) => state.notes_scroll_down(1),
         (LiveFocus::Notes, ScrollStep::Page) => {
             let page = state.live.notes_viewport_height.saturating_sub(1).max(1);
@@ -1124,6 +1301,28 @@ fn perform_live_scroll_end(state: &mut TuiState) -> bool {
     }
 }
 
+fn resolve_lang_panel_caption(
+    status: &rtt_session_core::LanguageStatus,
+) -> (
+    Option<rtt_core::CaptionLocale>,
+    Option<rtt_core::CaptionLocale>,
+) {
+    let current_caption = match &status.caption {
+        CaptionLocaleState::Set(loc) => Some(*loc),
+        CaptionLocaleState::Applying { to }
+        | CaptionLocaleState::NeedsRestart { to }
+        | CaptionLocaleState::Failed { to, .. } => Some(*to),
+        CaptionLocaleState::Unknown => None,
+    };
+    let selected_caption = match current_caption {
+        Some(loc) if status.installed.contains(&loc) => Some(loc),
+        Some(loc) if status.installed.is_empty() => Some(loc),
+        _ => status.installed.first().copied(),
+    };
+    let original_caption = current_caption.or(selected_caption);
+    (selected_caption, original_caption)
+}
+
 impl TuiState {
     pub(crate) fn open_lang_panel(&mut self) {
         // Opening the language panel closes the reply dock and save panel if open (U-L1, T-1).
@@ -1131,20 +1330,11 @@ impl TuiState {
         self.live.copied_index = None;
         self.live.copied_until = None;
         self.live.save_panel = None;
+        self.live.memo_input = None;
+        self.live.pending_note_delete = None;
 
-        let current_caption = match &self.language_status.caption {
-            CaptionLocaleState::Set(loc) => Some(*loc),
-            CaptionLocaleState::Applying { to }
-            | CaptionLocaleState::NeedsRestart { to }
-            | CaptionLocaleState::Failed { to, .. } => Some(*to),
-            CaptionLocaleState::Unknown => None,
-        };
-        let selected_caption = match current_caption {
-            Some(loc) if self.language_status.installed.contains(&loc) => Some(loc),
-            Some(loc) if self.language_status.installed.is_empty() => Some(loc),
-            _ => self.language_status.installed.first().copied(),
-        };
-        let original_caption = current_caption.or(selected_caption);
+        let (selected_caption, original_caption) =
+            resolve_lang_panel_caption(&self.language_status);
 
         self.live.lang_panel = Some(LangPanelState {
             selected_row: LangPanelRow::Caption,
@@ -1153,6 +1343,41 @@ impl TuiState {
             selected_target: self.language_status.target,
             original_target: self.language_status.target,
         });
+    }
+
+    /// Synchronizes an open F10 language panel with an incoming `SessionUpdate::Languages`
+    /// (`langsync` LS-2): updates `original_*` to the new values and advances any untouched
+    /// `selected_*` (`selected == previous original`) while preserving user-chosen values.
+    pub(crate) fn sync_lang_panel_with_languages(&mut self) -> bool {
+        let Some(ref mut panel) = self.live.lang_panel else {
+            return false;
+        };
+        let (new_selected_caption, new_original_caption) =
+            resolve_lang_panel_caption(&self.language_status);
+        let new_target = self.language_status.target;
+        let prev_orig_caption = panel.original_caption;
+        let prev_orig_target = panel.original_target;
+        let mut changed = false;
+
+        if panel.original_caption != new_original_caption {
+            panel.original_caption = new_original_caption;
+            changed = true;
+        }
+        if panel.selected_caption == prev_orig_caption
+            && panel.selected_caption != new_selected_caption
+        {
+            panel.selected_caption = new_selected_caption;
+            changed = true;
+        }
+        if panel.original_target != new_target {
+            panel.original_target = new_target;
+            changed = true;
+        }
+        if panel.selected_target == prev_orig_target && panel.selected_target != new_target {
+            panel.selected_target = new_target;
+            changed = true;
+        }
+        changed
     }
 
     fn cycle_lang_panel_value(&mut self, forward: bool) -> bool {

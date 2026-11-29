@@ -31,16 +31,16 @@ pub use cli::{
     VERSION_TIMEOUT,
 };
 pub use exporter::{
-    format_export_notice, format_notion_list_problem, format_obsidian_list_problem,
-    list_destinations, DEFAULT_OBSIDIAN_FOLDER, PROBLEM_NOTION_NOT_FOUND,
-    PROBLEM_OBSIDIAN_NOT_FOUND,
+    format_export_notice, format_item_mutation_notice, format_notion_list_problem,
+    format_obsidian_list_problem, list_destinations, ItemMutationAction, DEFAULT_OBSIDIAN_FOLDER,
+    PROBLEM_NOTION_NOT_FOUND, PROBLEM_OBSIDIAN_NOT_FOUND,
 };
 pub use format::{
-    demote_summary_headings, filename_safe_title, format_keynote_line, format_local_hhmm,
-    next_export_chunk, note_record_has_content, note_record_last_activity_at, note_record_to_view,
-    render_body, render_local_markdown, render_summary_block, split_chunks, NoteBlock,
-    NoteExportRecord, NoteRecord, KEY_POINTS_HEADING, OBSIDIAN_MAX_CHUNK_CHARS,
-    SUMMARY_HEADING_PREFIX,
+    demote_summary_headings, filename_safe_title, format_keynote_content, format_keynote_line,
+    format_local_hhmm, next_export_chunk, note_record_has_content, note_record_last_activity_at,
+    note_record_to_view, render_body, render_local_markdown, render_summary_block, split_chunks,
+    EditedNoteItem, NoteBlock, NoteExportRecord, NoteRecord, RemovedNoteItem, KEY_POINTS_HEADING,
+    OBSIDIAN_MAX_CHUNK_CHARS, SUMMARY_HEADING_PREFIX,
 };
 pub use review::{
     format_notion_db_list_problem, list_review_databases, note_brief_md_path,
@@ -56,7 +56,10 @@ pub use storage::{
     STARTUP_RETRY_MAX_AGE,
 };
 
-use exporter::{flush_pending_export_with_cache, CliCache, ExportOutcome};
+use exporter::{
+    flush_pending_export_with_cache, sync_remote_item_mutation, CliCache, ExportOutcome,
+    RemoteItemMutation, RemoteMutationKind,
+};
 
 enum QueuedItem {
     Started {
@@ -164,6 +167,7 @@ impl NotesService {
             queue: Arc::clone(&queue),
             notes: BTreeMap::new(),
             current_note_id: None,
+            pending_remote_mutations: Vec::new(),
         };
 
         let handle = thread::Builder::new()
@@ -365,6 +369,7 @@ struct WorkerContext {
     queue: Arc<(Mutex<QueueState>, Condvar)>,
     notes: BTreeMap<NoteId, NoteRecord>,
     current_note_id: Option<NoteId>,
+    pending_remote_mutations: Vec<RemoteItemMutation>,
 }
 
 enum NextWork {
@@ -618,7 +623,17 @@ impl WorkerContext {
                     self.sync_reviews();
                 }
             }
-            QueuedItem::Other(NoteEvent::ItemRemoved { .. } | NoteEvent::ItemEdited { .. }) => {}
+            QueuedItem::Other(NoteEvent::ItemRemoved { id, at, text }) => {
+                self.handle_item_removed(id, at, text, run_export_now);
+            }
+            QueuedItem::Other(NoteEvent::ItemEdited {
+                id,
+                at,
+                old_text,
+                new_text,
+            }) => {
+                self.handle_item_edited(id, at, old_text, new_text, run_export_now);
+            }
             QueuedItem::Other(NoteEvent::Ended { id }) => {
                 let has_content = self
                     .notes
@@ -645,6 +660,123 @@ impl WorkerContext {
                     }
                 }
             }
+        }
+    }
+
+    fn handle_item_removed(
+        &mut self,
+        id: NoteId,
+        at: rtt_core::Timestamp,
+        text: String,
+        run_export_now: bool,
+    ) {
+        if !self.ensure_note_loaded(&id) {
+            log::warn!("received ItemRemoved for unknown note id");
+            return;
+        }
+        let remote_mutation = {
+            let Some(rec) = self.notes.get_mut(&id) else {
+                return;
+            };
+            let Some(removed) = rec.remove_item(at, &text, self.utc_offset) else {
+                log::warn!("received ItemRemoved for missing keynote item");
+                return;
+            };
+            if let Err(err) = save_note(&self.data_dir, rec, self.utc_offset) {
+                log::warn!("failed to save local note after removal: {err}");
+            }
+            if removed.was_exported
+                && rec.export.target != NotesExport::Off
+                && rec.export.remote_handle.is_some()
+            {
+                Some(RemoteItemMutation {
+                    target: rec.export.target.clone(),
+                    remote_handle: rec.export.remote_handle.clone(),
+                    kind: RemoteMutationKind::Remove {
+                        old_line: removed.line,
+                        old_content: removed.content,
+                    },
+                })
+            } else {
+                None
+            }
+        };
+
+        if let Some(mutation) = remote_mutation {
+            if run_export_now {
+                self.apply_remote_mutation(&mutation, None);
+            } else {
+                self.pending_remote_mutations.push(mutation);
+            }
+        }
+    }
+
+    fn handle_item_edited(
+        &mut self,
+        id: NoteId,
+        at: rtt_core::Timestamp,
+        old_text: String,
+        new_text: String,
+        run_export_now: bool,
+    ) {
+        if !self.ensure_note_loaded(&id) {
+            log::warn!("received ItemEdited for unknown note id");
+            return;
+        }
+        let remote_mutation = {
+            let Some(rec) = self.notes.get_mut(&id) else {
+                return;
+            };
+            let Some(edited) = rec.edit_item(at, &old_text, &new_text, self.utc_offset) else {
+                log::warn!("received ItemEdited for missing keynote item");
+                return;
+            };
+            if let Err(err) = save_note(&self.data_dir, rec, self.utc_offset) {
+                log::warn!("failed to save local note after edit: {err}");
+            }
+            if edited.was_exported
+                && (edited.old_line != edited.new_line || edited.old_content != edited.new_content)
+                && rec.export.target != NotesExport::Off
+                && rec.export.remote_handle.is_some()
+            {
+                Some(RemoteItemMutation {
+                    target: rec.export.target.clone(),
+                    remote_handle: rec.export.remote_handle.clone(),
+                    kind: RemoteMutationKind::Edit {
+                        old_line: edited.old_line,
+                        new_line: edited.new_line,
+                        old_content: edited.old_content,
+                        new_content: edited.new_content,
+                    },
+                })
+            } else {
+                None
+            }
+        };
+
+        if let Some(mutation) = remote_mutation {
+            if run_export_now {
+                self.apply_remote_mutation(&mutation, None);
+            } else {
+                self.pending_remote_mutations.push(mutation);
+            }
+        }
+    }
+
+    fn apply_remote_mutation(&mut self, mutation: &RemoteItemMutation, deadline: Option<Instant>) {
+        let path_var = self.effective_path_var();
+        if let Err(err_msg) = sync_remote_item_mutation(
+            mutation,
+            self.runner.as_ref(),
+            &path_var,
+            deadline,
+            Some(&mut self.cli_cache),
+        ) {
+            self.ui.send(UiUpdate::Notice(format_item_mutation_notice(
+                mutation.kind.action(),
+                &mutation.target,
+                &err_msg,
+            )));
         }
     }
 
@@ -759,6 +891,14 @@ impl WorkerContext {
     }
 
     fn flush_pending_exports_on_shutdown(&mut self, deadline: Instant) {
+        let mutations = std::mem::take(&mut self.pending_remote_mutations);
+        for mutation in mutations {
+            if Instant::now() >= deadline {
+                break;
+            }
+            self.apply_remote_mutation(&mutation, Some(deadline));
+        }
+
         let ids: Vec<NoteId> = self.notes.keys().cloned().collect();
         for id in ids {
             if Instant::now() >= deadline {

@@ -206,6 +206,7 @@ impl RebindableAction {
             KeyContext::LiveReplyOpen,
             KeyContext::LiveReplyGenerating,
             KeyContext::LiveSay,
+            KeyContext::LiveMemo,
             KeyContext::Sessions,
             KeyContext::Player,
         ];

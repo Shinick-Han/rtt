@@ -2,6 +2,7 @@
 
 pub(crate) mod keys;
 pub(crate) mod lang_panel;
+pub(crate) mod memo_input;
 pub(crate) mod mouse;
 pub(crate) mod notes;
 pub(crate) mod render;
@@ -17,8 +18,8 @@ use std::time::Instant;
 
 use ratatui::layout::Rect;
 use rtt_core::{
-    Annotation, ComposeId, EntryState, ExportState, LogEntry, NotesView, ReplyState, ReviewState,
-    ReviewStatus, SentenceId, SummaryState, Timestamp, UiCommand, UiUpdate,
+    Annotation, ComposeId, EntryState, ExportState, KeynoteKind, LogEntry, NotesView, ReplyState,
+    ReviewState, ReviewStatus, SentenceId, SummaryState, Timestamp, UiCommand, UiUpdate,
 };
 use rtt_session_core::{CaptionLocaleState, LanguageStatus};
 use rtt_uicommon::format::{
@@ -30,12 +31,13 @@ use time::{OffsetDateTime, UtcOffset};
 
 use crate::hit::{HitTarget, MouseInput, ScrollTarget};
 use crate::layout::{LiveLayoutFlags, PaneSizes, Splitter};
+use crate::screens::live::memo_input::{normalize_pin_text, MemoInputState, PIN_EMPTY_NOTICE};
 use crate::screens::live::save::{format_save_outcome, SavePanelState};
 use crate::screens::live::say::{SayEntry, SayState};
 use crate::screens::live::timeline_bar::{
     TimelineBarLayout, TimelineCache, TimelineDragState, TimelinePopover,
 };
-use crate::selection::{LiveSelectionState, PaneViewport, SelectablePane};
+use crate::selection::{extract_selected_text, LiveSelectionState, PaneViewport, SelectablePane};
 use crate::state::{
     AlertLine, LangPanelState, LiveFocus, TuiAction, TuiState, SPINNER_TICK_INTERVAL,
 };
@@ -179,6 +181,11 @@ pub(crate) struct LiveScreen {
     pub(crate) pending_layout_save: Option<PaneSizes>,
     pub(crate) live_focus: LiveFocus,
     pub(crate) say: SayState,
+    pub(crate) memo_input: Option<MemoInputState>,
+    pub(crate) memo_cursor_pos: Option<(u16, u16)>,
+    pub(crate) selected_note_item: Option<usize>,
+    pub(crate) pending_note_delete: Option<usize>,
+    pub(crate) note_item_line_ranges: Vec<(usize, usize)>,
     pub(crate) selection: LiveSelectionState,
     pub(crate) timeline_range: Option<(Timestamp, Timestamp)>,
     pub(crate) timeline_cache: TimelineCache,
@@ -266,6 +273,11 @@ impl LiveScreen {
             pending_layout_save: None,
             live_focus: LiveFocus::Translation,
             say: SayState::new(),
+            memo_input: None,
+            memo_cursor_pos: None,
+            selected_note_item: None,
+            pending_note_delete: None,
+            note_item_line_ranges: Vec::new(),
             selection: LiveSelectionState::default(),
             timeline_range: None,
             timeline_cache: TimelineCache::default(),
@@ -294,6 +306,9 @@ impl TuiState {
         let prev_caption = self.language_status.caption.clone();
         let mut changed = self.language_status != status;
         self.language_status = status;
+        if self.sync_lang_panel_with_languages() {
+            changed = true;
+        }
 
         match self.language_status.caption.clone() {
             CaptionLocaleState::NeedsRestart { to } => {
@@ -360,6 +375,8 @@ impl TuiState {
         self.live.notes_pane = visible;
         if !visible {
             self.live.notes_pane_temp_shown = false;
+            self.live.selected_note_item = None;
+            self.live.pending_note_delete = None;
             self.live.selection.clear_if_pane(SelectablePane::Notes);
             self.live.selection.clear_if_pane(SelectablePane::Summary);
             if matches!(self.live.live_focus, LiveFocus::Notes | LiveFocus::Summary) {
@@ -432,6 +449,8 @@ impl TuiState {
         if !rendered {
             self.live.summary_pane_rendered = Some(false);
             self.live.last_summary_rect = None;
+            self.live.selected_note_item = None;
+            self.live.pending_note_delete = None;
             self.live.selection.clear_if_pane(SelectablePane::Notes);
             self.live.selection.clear_if_pane(SelectablePane::Summary);
             self.live.selection.summary.viewport = PaneViewport::default();
@@ -528,6 +547,10 @@ impl TuiState {
         };
         let changed = self.live.live_focus != target;
         self.live.live_focus = target;
+        if target != LiveFocus::Notes {
+            self.live.selected_note_item = None;
+            self.live.pending_note_delete = None;
+        }
         changed
     }
 
@@ -537,6 +560,8 @@ impl TuiState {
         if self.should_show_notes_pane() {
             self.live.notes_pane = false;
             self.live.notes_pane_temp_shown = false;
+            self.live.selected_note_item = None;
+            self.live.pending_note_delete = None;
             self.live.selection.clear_if_pane(SelectablePane::Notes);
             self.live.selection.clear_if_pane(SelectablePane::Summary);
             if matches!(self.live.live_focus, LiveFocus::Notes | LiveFocus::Summary) {
@@ -734,6 +759,8 @@ impl TuiState {
         self.live.copied_index = None;
         self.live.copied_until = None;
         self.live.lang_panel = None;
+        self.live.memo_input = None;
+        self.live.pending_note_delete = None;
         self.live.save_alert = None;
         let selection_opt = self.selection_time_range().map(|(from, to)| {
             let lines = self
@@ -1252,6 +1279,8 @@ impl TuiState {
             self.live.notes_follow = true;
             self.live.notes_scroll_top = 0;
             self.live.summary_scroll_top = 0;
+            self.live.selected_note_item = None;
+            self.live.pending_note_delete = None;
             self.live.selection.clear_if_pane(SelectablePane::Notes);
             self.live.selection.clear_if_pane(SelectablePane::Summary);
             if view.id.is_none() {
@@ -1259,6 +1288,9 @@ impl TuiState {
             }
             self.live.last_pipeline_review = view.review.clone();
         } else {
+            if view.keynotes != self.live.notes_view.keynotes {
+                self.live.pending_note_delete = None;
+            }
             if (new_done_at.is_some() && new_done_at != prev_done_at)
                 || (now_generating && !was_generating)
                 || (now_failed && !was_failed)
@@ -1281,9 +1313,12 @@ impl TuiState {
             self.live.notes_follow = true;
             self.live.notes_scroll_top = 0;
             self.live.summary_scroll_top = 0;
+            self.live.selected_note_item = None;
+            self.live.pending_note_delete = None;
             self.live.selection.clear_if_pane(SelectablePane::Notes);
             self.live.selection.clear_if_pane(SelectablePane::Summary);
         }
+        self.normalize_note_item_selection();
         self.normalize_summary_focus_after_update();
     }
 
@@ -1518,6 +1553,10 @@ impl TuiState {
         self.live.lang_panel = None;
         self.live.save_panel = None;
         self.live.save_alert = None;
+        self.live.memo_input = None;
+        self.live.memo_cursor_pos = None;
+        self.live.selected_note_item = None;
+        self.live.pending_note_delete = None;
         self.live
             .selection
             .clear_if_pane(SelectablePane::Translation);
@@ -1757,5 +1796,354 @@ impl TuiState {
             self.live.follow = true;
         }
         next_top != prev_top || self.live.follow
+    }
+
+    /// Returns the currently displayed note (`previous_note` when shown, otherwise `notes_view`).
+    #[must_use]
+    pub(crate) fn displayed_notes(&self) -> &NotesView {
+        if self.is_showing_previous_note() {
+            self.live
+                .previous_note
+                .as_ref()
+                .unwrap_or(&self.live.notes_view)
+        } else {
+            &self.live.notes_view
+        }
+    }
+
+    /// Returns `true` when the inline memo add/edit input line is open (`annot-plan` A-1, D-3).
+    #[must_use]
+    pub fn is_memo_input_open(&self) -> bool {
+        self.live.memo_input.is_some()
+    }
+
+    /// Returns `true` when the inline memo input is editing an existing note item (`e`, D-3).
+    #[must_use]
+    pub fn is_memo_input_editing(&self) -> bool {
+        self.live
+            .memo_input
+            .as_ref()
+            .is_some_and(MemoInputState::is_edit)
+    }
+
+    /// Returns the current text in the open inline memo input, if open.
+    #[must_use]
+    pub fn memo_input(&self) -> Option<&str> {
+        self.live.memo_input.as_ref().map(|m| m.input.as_str())
+    }
+
+    /// Returns the anchor timestamp of the open inline memo input, if open.
+    #[must_use]
+    pub fn memo_input_at(&self) -> Option<Timestamp> {
+        self.live.memo_input.as_ref().map(|m| m.at)
+    }
+
+    /// Returns the editing cursor byte offset inside [`Self::memo_input`], if open.
+    #[must_use]
+    pub fn memo_cursor_byte(&self) -> Option<usize> {
+        self.live.memo_input.as_ref().map(|m| m.cursor_byte)
+    }
+
+    /// Returns the terminal `(x, y)` cursor position set during the last render while the memo
+    /// input line is open.
+    #[must_use]
+    pub fn memo_cursor_position(&self) -> Option<(u16, u16)> {
+        self.live.memo_cursor_pos
+    }
+
+    /// Clears the cached memo input cursor position (called before each frame draw).
+    pub(crate) fn clear_memo_cursor_position(&mut self) {
+        self.live.memo_cursor_pos = None;
+    }
+
+    /// Returns the active terminal cursor position for the Live tab (memo input takes priority over Say).
+    #[must_use]
+    pub(crate) fn active_live_cursor_position(&self) -> Option<(u16, u16)> {
+        self.live.memo_cursor_pos.or(self.live.say.cursor_pos)
+    }
+
+    /// Returns the index of the picked keynote/memo item in the Notes pane, if any (`annot-plan` D-1).
+    #[must_use]
+    pub fn selected_note_item(&self) -> Option<usize> {
+        self.live.selected_note_item
+    }
+
+    /// Returns the index of the note item currently awaiting `Delete? Enter / Esc` confirmation (D-2).
+    #[must_use]
+    pub fn pending_note_delete(&self) -> Option<usize> {
+        self.live.pending_note_delete
+    }
+
+    /// Opens the inline memo input line for a new memo (`m`, A-1).
+    pub(crate) fn open_memo_input(&mut self) -> bool {
+        let at = self
+            .selection_time_range()
+            .map(|(from, _)| from)
+            .or_else(|| self.live.row_meta.last().map(|m| m.at))
+            .unwrap_or_else(Timestamp::now_utc);
+        if self.notice_text == PIN_EMPTY_NOTICE {
+            self.notice_text.clear();
+        }
+        self.live.pending_note_delete = None;
+        self.live.memo_input = Some(MemoInputState::new_add(at));
+        true
+    }
+
+    /// Opens the inline memo input pre-filled with the picked memo or pinned item's text (`e`, D-3).
+    /// Returns `false` when nothing is picked, the note has no ID, or the picked item is `Auto`.
+    pub(crate) fn open_memo_edit_for_selected(&mut self) -> bool {
+        let Some(idx) = self.live.selected_note_item else {
+            return false;
+        };
+        let (note_id, at, text) = {
+            let notes = self.displayed_notes();
+            let Some(note_id) = notes.id.clone() else {
+                return false;
+            };
+            let Some(item) = notes.keynotes.get(idx) else {
+                return false;
+            };
+            if item.kind == KeynoteKind::Auto {
+                return false;
+            }
+            (note_id, item.at, item.text.clone())
+        };
+        self.live.pending_note_delete = None;
+        self.live.memo_input = Some(MemoInputState::new_edit(note_id, at, text));
+        true
+    }
+
+    /// Inserts a plain character into the open memo input line (`KeyContext::LiveMemo`).
+    pub(crate) fn handle_memo_char(&mut self, ch: char) -> (bool, TuiAction) {
+        if let Some(ref mut memo) = self.live.memo_input {
+            (memo.insert_char(ch), TuiAction::None)
+        } else {
+            (false, TuiAction::None)
+        }
+    }
+
+    /// Cancels and closes the open memo input line (`Esc`, A-1).
+    pub(crate) fn cancel_memo_input(&mut self) -> bool {
+        self.live.memo_cursor_pos = None;
+        self.live.memo_input.take().is_some()
+    }
+
+    /// Submits the open memo input (`Enter`, A-1 / D-3), closing it and emitting `AddMemo` or
+    /// `EditNoteItem`. Does nothing if the trimmed input is empty.
+    pub(crate) fn submit_memo_input(&mut self) -> (bool, TuiAction) {
+        let Some(submit) = self
+            .live
+            .memo_input
+            .as_ref()
+            .and_then(MemoInputState::build_submit_command)
+        else {
+            return (false, TuiAction::None);
+        };
+        self.live.memo_input = None;
+        self.live.memo_cursor_pos = None;
+        let Some(cmd) = submit else {
+            return (true, TuiAction::None);
+        };
+        if let UiCommand::EditNoteItem {
+            ref note,
+            at,
+            ref old_text,
+            ref new_text,
+        } = cmd
+        {
+            if self.is_showing_previous_note() {
+                if let Some(ref mut prev) = self.live.previous_note {
+                    if prev.id.as_ref() == Some(note) {
+                        if let Some(item) = prev
+                            .keynotes
+                            .iter_mut()
+                            .find(|k| k.at == at && k.text == *old_text)
+                        {
+                            item.text = new_text.clone();
+                        }
+                    }
+                }
+            }
+        }
+        (true, TuiAction::Command(cmd))
+    }
+
+    /// Pins the active Translation-pane selection as a key point (`k`, A-2), or displays
+    /// [`PIN_EMPTY_NOTICE`] when no Translation selection is active.
+    pub(crate) fn trigger_pin_keynote(&mut self) -> (bool, TuiAction) {
+        let Some(sel) = self.live.selection.selection else {
+            self.notice_text = PIN_EMPTY_NOTICE.to_string();
+            return (true, TuiAction::None);
+        };
+        if sel.pane != SelectablePane::Translation {
+            self.notice_text = PIN_EMPTY_NOTICE.to_string();
+            return (true, TuiAction::None);
+        }
+        let Some((from, _)) = self.selection_time_range() else {
+            self.notice_text = PIN_EMPTY_NOTICE.to_string();
+            return (true, TuiAction::None);
+        };
+        let raw = extract_selected_text(&self.live.selection.translation.lines, sel);
+        let text = normalize_pin_text(&raw);
+        if text.is_empty() {
+            self.notice_text = PIN_EMPTY_NOTICE.to_string();
+            return (true, TuiAction::None);
+        }
+        if self.notice_text == PIN_EMPTY_NOTICE {
+            self.notice_text.clear();
+        }
+        self.clear_selection();
+        (
+            true,
+            TuiAction::Command(UiCommand::PinKeynote { at: from, text }),
+        )
+    }
+
+    /// Selects keynote/memo item `idx` in the Notes pane and focuses Notes (`annot-plan` D-1).
+    pub(crate) fn select_note_item(&mut self, idx: usize) -> bool {
+        let count = self.displayed_notes().keynotes.len();
+        if idx >= count {
+            return false;
+        }
+        let focused = self.set_live_focus(LiveFocus::Notes);
+        let prev_sel = self.live.selected_note_item;
+        let prev_del = self.live.pending_note_delete;
+        self.live.selected_note_item = Some(idx);
+        if self.live.pending_note_delete != Some(idx) {
+            self.live.pending_note_delete = None;
+        }
+        focused
+            || prev_sel != self.live.selected_note_item
+            || prev_del != self.live.pending_note_delete
+    }
+
+    /// Clears any picked note item and pending delete confirmation (`Esc`, D-1).
+    pub(crate) fn clear_note_item_selection(&mut self) -> bool {
+        let had_sel = self.live.selected_note_item.take().is_some();
+        let had_del = self.live.pending_note_delete.take().is_some();
+        had_sel || had_del
+    }
+
+    /// Moves the picked note item up (`down == false`) or down (`down == true`), keeping it
+    /// scrolled into view (`annot-plan` D-1).
+    pub(crate) fn move_selected_note_item(&mut self, down: bool) -> bool {
+        let count = self.displayed_notes().keynotes.len();
+        if count == 0 {
+            return self.clear_note_item_selection();
+        }
+        let Some(cur) = self.live.selected_note_item else {
+            return false;
+        };
+        let cur = cur.min(count - 1);
+        let next = if down {
+            cur.saturating_add(1).min(count - 1)
+        } else {
+            cur.saturating_sub(1)
+        };
+        let cleared_del = self.live.pending_note_delete.take().is_some();
+        let moved = next != cur;
+        self.live.selected_note_item = Some(next);
+        let scrolled = self.ensure_note_item_visible(next);
+        moved || cleared_del || scrolled
+    }
+
+    fn ensure_note_item_visible(&mut self, idx: usize) -> bool {
+        let Some(&(start, end)) = self.live.note_item_line_ranges.get(idx) else {
+            return false;
+        };
+        let vp_h = self.live.notes_viewport_height;
+        if vp_h == 0 || start >= end {
+            return false;
+        }
+        let max_scroll = self.live.notes_total_lines.saturating_sub(vp_h);
+        let cur_top = if self.live.notes_follow {
+            max_scroll
+        } else {
+            self.live.notes_scroll_top.min(max_scroll)
+        };
+        let next_top = if start < cur_top {
+            start
+        } else if end > cur_top.saturating_add(vp_h) {
+            end.saturating_sub(vp_h).min(max_scroll)
+        } else {
+            cur_top
+        };
+        let next_follow = next_top >= max_scroll;
+        let changed = next_top != cur_top || self.live.notes_follow != next_follow;
+        self.live.notes_scroll_top = next_top;
+        self.live.notes_follow = next_follow;
+        changed
+    }
+
+    /// Enters inline delete confirmation (`Delete? Enter / Esc`) for the picked note item (`Del`, D-2).
+    pub(crate) fn request_delete_selected_note_item(&mut self) -> bool {
+        let Some(idx) = self.live.selected_note_item else {
+            return false;
+        };
+        let notes = self.displayed_notes();
+        if notes.id.is_none() || idx >= notes.keynotes.len() {
+            return false;
+        }
+        let changed = self.live.pending_note_delete != Some(idx);
+        self.live.pending_note_delete = Some(idx);
+        changed
+    }
+
+    /// Cancels an active inline delete confirmation without clearing the picked item (`Esc`, D-2).
+    pub(crate) fn cancel_pending_note_delete(&mut self) -> bool {
+        self.live.pending_note_delete.take().is_some()
+    }
+
+    /// Confirms deletion of the pending note item (`Enter`, D-2), emitting `UiCommand::RemoveNoteItem`.
+    pub(crate) fn confirm_delete_selected_note_item(&mut self) -> (bool, TuiAction) {
+        let Some(idx) = self.live.pending_note_delete.take() else {
+            return (false, TuiAction::None);
+        };
+        let (note_id, at, text) = {
+            let notes = self.displayed_notes();
+            let Some(note_id) = notes.id.clone() else {
+                return (true, TuiAction::None);
+            };
+            let Some(item) = notes.keynotes.get(idx) else {
+                return (true, TuiAction::None);
+            };
+            (note_id, item.at, item.text.clone())
+        };
+        if self.is_showing_previous_note() {
+            if let Some(ref mut prev) = self.live.previous_note {
+                if idx < prev.keynotes.len() {
+                    prev.keynotes.remove(idx);
+                }
+            }
+            self.normalize_note_item_selection();
+        }
+        (
+            true,
+            TuiAction::Command(UiCommand::RemoveNoteItem {
+                note: note_id,
+                at,
+                text,
+            }),
+        )
+    }
+
+    /// Clamps or clears `selected_note_item` and `pending_note_delete` after note content changes.
+    pub(crate) fn normalize_note_item_selection(&mut self) {
+        let count = self.displayed_notes().keynotes.len();
+        if count == 0 {
+            self.live.selected_note_item = None;
+            self.live.pending_note_delete = None;
+            return;
+        }
+        if let Some(idx) = self.live.selected_note_item {
+            if idx >= count {
+                self.live.selected_note_item = Some(count - 1);
+            }
+        }
+        if let Some(idx) = self.live.pending_note_delete {
+            if idx >= count || self.live.selected_note_item != Some(idx) {
+                self.live.pending_note_delete = None;
+            }
+        }
     }
 }

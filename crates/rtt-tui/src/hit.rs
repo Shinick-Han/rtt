@@ -290,6 +290,7 @@ const fn is_selectable_target(target: HitTarget) -> bool {
         target,
         HitTarget::LivePane
             | HitTarget::NotesPane
+            | HitTarget::NoteItem(_)
             | HitTarget::SummaryPane
             | HitTarget::SayPane
             | HitTarget::SayEntry(_)
