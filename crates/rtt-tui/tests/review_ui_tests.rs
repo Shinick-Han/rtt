@@ -775,7 +775,8 @@ fn build_review_captures_markdown() -> String {
     let mut append_pair = |section_title: &str, state: &mut TuiState| {
         out.push_str(&format!("## {section_title}\n\n"));
         for (w, h) in [(80u16, 24u16), (52u16, 16u16)] {
-            let rendered = render_tui_text(state, w, h);
+            let rendered =
+                rtt_tui::test_support::normalize_capture_version(&render_tui_text(state, w, h));
             for line in rendered.lines() {
                 assert!(
                     display_width(line) <= usize::from(w),

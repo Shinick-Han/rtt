@@ -422,7 +422,7 @@ Generated via `ratatui::TestBackend` using `FakeSessionBackend`, `FakeSettingsBa
 │   Caption language    English (US)                                           │
 │   Translate to        Korean                                                 │
 │                                                                              │
-│ rtt 0.4.0 · C:\Users\demo\Tools\rtt\rtt.exe                                  │
+│ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │
@@ -451,7 +451,7 @@ Generated via `ratatui::TestBackend` using `FakeSessionBackend`, `FakeSettingsBa
 │   Caption language    English (US)                                           │
 │   Translate to        Korean                                                 │
 │                                                                              │
-│ rtt 0.4.0 · C:\Users\demo\Tools\rtt\rtt.exe                                  │
+│ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │
@@ -538,7 +538,7 @@ Generated via `ratatui::TestBackend` using `FakeSessionBackend`, `FakeSettingsBa
 │   Caption language    English (US)               │
 │   Translate to        Korean                     │
 │                                                  │
-│ rtt 0.4.0 · C:\Users\demo\Tools\rtt\rtt.exe      │
+│ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe  │
 │                                                  │
 │                                                  │
 ╰────────── ↑↓ Move · Enter Change · Tab Next tab ─╯
@@ -559,7 +559,7 @@ Generated via `ratatui::TestBackend` using `FakeSessionBackend`, `FakeSettingsBa
 │   Caption language    English (US)               │
 │   Translate to        Korean                     │
 │                                                  │
-│ rtt 0.4.0 · C:\Users\demo\Tools\rtt\rtt.exe      │
+│ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe  │
 │                                                  │
 │                                                  │
 ╰────────── ↑↓ Move · Enter Change · Tab Next tab ─╯
