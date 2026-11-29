@@ -37,8 +37,9 @@ pub use exporter::{
 };
 pub use format::{
     demote_summary_headings, filename_safe_title, format_keynote_line, format_local_hhmm,
-    next_export_chunk, render_body, render_local_markdown, render_summary_block, split_chunks,
-    NoteBlock, NoteExportRecord, NoteRecord, KEY_POINTS_HEADING, OBSIDIAN_MAX_CHUNK_CHARS,
+    next_export_chunk, note_record_has_content, note_record_last_activity_at, note_record_to_view,
+    render_body, render_local_markdown, render_summary_block, split_chunks, NoteBlock,
+    NoteExportRecord, NoteRecord, KEY_POINTS_HEADING, OBSIDIAN_MAX_CHUNK_CHARS,
     SUMMARY_HEADING_PREFIX,
 };
 pub use review::{
@@ -49,8 +50,9 @@ pub use review::{
     REVIEWS_LOCK_FILE_NAME, STALE_LOCK_AGE,
 };
 pub use storage::{
-    load_note_from_path, note_json_path, note_md_path, notes_dir, safe_note_stem, save_note,
-    save_note_json, scan_recent_note_json_files, NotesStorageError, STARTUP_RETRY_MAX_AGE,
+    load_note_from_path, load_previous_note, note_json_path, note_md_path, notes_dir,
+    safe_note_stem, save_note, save_note_json, scan_recent_note_json_files, NotesStorageError,
+    PREVIOUS_NOTE_MAX_AGE_MS, STARTUP_RETRY_MAX_AGE,
 };
 
 use exporter::{flush_pending_export_with_cache, CliCache, ExportOutcome};

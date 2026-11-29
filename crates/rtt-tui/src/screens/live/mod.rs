@@ -685,6 +685,8 @@ impl TuiState {
             UiUpdate::Compose { id, state } => {
                 let _ = self.live.say.apply_compose(id, state);
             }
+            UiUpdate::HistoryOlder { .. } | UiUpdate::PreviousNote(_) | UiUpdate::SaveResult(_) => {
+            }
         }
     }
 

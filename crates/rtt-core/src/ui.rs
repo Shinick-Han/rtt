@@ -136,6 +136,44 @@ pub struct StatsSnapshot {
     pub partial_translation_on: bool,
 }
 
+/// Time range for saving live transcript history to a Markdown file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SaveRange {
+    /// Save entries from the last `N` minutes up to now.
+    LastMinutes(u32),
+    /// Save entries since the last [`UiCommand::ClearLive`] in this run,
+    /// or since the start of this run if never cleared.
+    SinceClear,
+    /// Save entries since local midnight today.
+    Today,
+    /// Save entries with timestamps in `[from, to]` inclusive.
+    Between {
+        /// Inclusive lower bound timestamp.
+        from: Timestamp,
+        /// Inclusive upper bound timestamp.
+        to: Timestamp,
+    },
+}
+
+/// Result of a [`UiCommand::SaveLive`] operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SaveOutcome {
+    /// Transcript lines were written to `path`.
+    Saved {
+        /// Absolute path to the written Markdown file.
+        path: String,
+        /// Number of saved entries.
+        lines: usize,
+    },
+    /// No entries matched the requested range; no file was created.
+    Empty,
+    /// Writing the file failed.
+    Failed {
+        /// User-facing failure message.
+        message: String,
+    },
+}
+
 /// Update message pushed from the pipeline to the UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum UiUpdate {
@@ -171,6 +209,17 @@ pub enum UiUpdate {
         /// Latest translation state.
         state: ComposeState,
     },
+    /// Older history page fetched on demand, ordered oldest first with all `at < before`.
+    HistoryOlder {
+        /// Loaded older entries, ordered oldest first.
+        entries: Vec<LogEntry>,
+        /// True when no older entries remain on disk.
+        reached_start: bool,
+    },
+    /// Read-only snapshot of the most recent previous note from a prior run.
+    PreviousNote(NotesView),
+    /// Result of saving live transcript entries to Markdown.
+    SaveResult(SaveOutcome),
 }
 
 /// User-initiated command sent from the UI to the pipeline.
@@ -194,6 +243,18 @@ pub enum UiCommand {
         id: ComposeId,
         /// User-authored text to translate.
         text: String,
+    },
+    /// Load older persisted history entries strictly older than `before`.
+    LoadOlderHistory {
+        /// Exclusive upper timestamp bound.
+        before: Timestamp,
+        /// Maximum number of entries to return.
+        limit: u32,
+    },
+    /// Save live transcript entries in `range` to a Markdown file.
+    SaveLive {
+        /// Range of entries to save.
+        range: SaveRange,
     },
 }
 
