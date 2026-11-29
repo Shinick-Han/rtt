@@ -1673,21 +1673,39 @@ mod keymap_invariants {
         st
     }
 
-    fn dispatch_lookup(state: &TuiState, key: &KeyEvent) -> Option<&'static keymap::Binding> {
+    fn dispatch_lookup_with<'a>(
+        km: &'a crate::key_config::RuntimeKeymap,
+        state: &TuiState,
+        key: &KeyEvent,
+    ) -> Option<&'a keymap::Binding> {
         let active = state.active_key_context();
         if active == KeyContext::SettingsOverview {
-            keymap::lookup(KeyContext::Global, key)
+            km.lookup(KeyContext::Global, key)
                 .filter(|b| matches!(b.action, Action::NextTab | Action::PrevTab))
-                .or_else(|| keymap::lookup(active, key))
+                .or_else(|| km.lookup(active, key))
         } else if active.inherits_global() {
-            keymap::lookup(KeyContext::Global, key).or_else(|| keymap::lookup(active, key))
+            km.lookup(KeyContext::Global, key)
+                .or_else(|| km.lookup(active, key))
         } else {
-            keymap::lookup(active, key)
+            km.lookup(active, key)
         }
     }
 
-    #[test]
-    fn i1_all_hint_items_exist_in_context_bindings() {
+    fn sample_custom_keymap() -> crate::key_config::RuntimeKeymap {
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert("summary".to_string(), "F12".to_string());
+        overrides.insert("notes".to_string(), "m".to_string());
+        overrides.insert("clear".to_string(), "Ctrl+K".to_string());
+        let res = crate::key_config::RuntimeKeymap::from_overrides(&overrides);
+        assert!(
+            res.notices.is_empty(),
+            "sample custom keymap must have zero notices, got {:?}",
+            res.notices
+        );
+        res.keymap
+    }
+
+    fn assert_i1_for_keymap(label: &str, km: &crate::key_config::RuntimeKeymap) {
         for ctx in ALL_CONTEXTS {
             assert_context_listed(ctx);
             for inner_w in [40usize, 120usize] {
@@ -1698,8 +1716,8 @@ mod keymap_invariants {
                         | HintItem::KeyOnly(id) = *item
                         {
                             assert!(
-                                keymap::find_binding(ctx, id).is_some(),
-                                "I-1 violation: {ctx:?} (width {inner_w}) hint item references missing binding {id:?}"
+                                km.find_binding(ctx, id).is_some(),
+                                "I-1 violation ({label}): {ctx:?} (width {inner_w}) hint item references missing binding {id:?}"
                             );
                         }
                     }
@@ -1714,8 +1732,8 @@ mod keymap_invariants {
                         *item
                     {
                         assert!(
-                            keymap::find_binding(ctx, id).is_some(),
-                            "I-1 violation: frameless {ctx:?} hint item references missing binding {id:?}"
+                            km.find_binding(ctx, id).is_some(),
+                            "I-1 violation ({label}): frameless {ctx:?} hint item references missing binding {id:?}"
                         );
                     }
                 }
@@ -1723,34 +1741,33 @@ mod keymap_invariants {
         }
     }
 
-    #[test]
-    fn i2_no_duplicate_or_overlapping_key_matches_within_context() {
+    fn assert_i2_for_keymap(label: &str, km: &crate::key_config::RuntimeKeymap) {
         for ctx in ALL_CONTEXTS {
-            let table = keymap::bindings(ctx);
+            let table = km.bindings(ctx);
             for (i, a) in table.iter().enumerate() {
                 for b in &table[i + 1..] {
                     assert_ne!(
                         a.id, b.id,
-                        "I-2 violation: duplicate BindingId {:?} in {ctx:?}",
+                        "I-2 violation ({label}): duplicate BindingId {:?} in {ctx:?}",
                         a.id
                     );
                     for km_a in a.keys {
                         for km_b in b.keys {
                             assert_ne!(
                                 km_a, km_b,
-                                "I-2 violation: duplicate KeyMatch {km_a:?} in {ctx:?} between {:?} and {:?}",
+                                "I-2 violation ({label}): duplicate KeyMatch {km_a:?} in {ctx:?} between {:?} and {:?}",
                                 a.id, b.id
                             );
                             let ev_a = sample_key_event(*km_a);
                             assert!(
                                 !km_b.matches(&ev_a),
-                                "I-2 violation: KeyMatch {km_a:?} ({:?}) shadowed/overlapped by {km_b:?} ({:?}) in {ctx:?}",
+                                "I-2 violation ({label}): KeyMatch {km_a:?} ({:?}) shadowed/overlapped by {km_b:?} ({:?}) in {ctx:?}",
                                 a.id, b.id
                             );
                             let ev_b = sample_key_event(*km_b);
                             assert!(
                                 !km_a.matches(&ev_b),
-                                "I-2 violation: KeyMatch {km_b:?} ({:?}) shadowed/overlapped by {km_a:?} ({:?}) in {ctx:?}",
+                                "I-2 violation ({label}): KeyMatch {km_b:?} ({:?}) shadowed/overlapped by {km_a:?} ({:?}) in {ctx:?}",
                                 b.id, a.id
                             );
                         }
@@ -1760,13 +1777,13 @@ mod keymap_invariants {
 
             // Contexts that inherit Global must not collide with Global bindings.
             if ctx.inherits_global() {
-                let global = keymap::bindings(KeyContext::Global);
+                let global = km.bindings(KeyContext::Global);
                 for b in table {
-                    for km in b.keys {
-                        let ev = sample_key_event(*km);
+                    for k in b.keys {
+                        let ev = sample_key_event(*k);
                         assert!(
-                            keymap::lookup(KeyContext::Global, &ev).is_none(),
-                            "I-2 violation: {ctx:?} binding {:?} ({km:?}) collides with Global binding {:?}",
+                            km.lookup(KeyContext::Global, &ev).is_none(),
+                            "I-2 violation ({label}): {ctx:?} binding {:?} ({k:?}) collides with Global binding {:?}",
                             b.id,
                             global
                                 .iter()
@@ -1779,8 +1796,7 @@ mod keymap_invariants {
         }
     }
 
-    #[test]
-    fn i3_clickable_hints_resolve_to_same_binding_in_active_state() {
+    fn assert_i3_for_keymap(label: &str, km: &crate::key_config::RuntimeKeymap) {
         for ctx in ALL_CONTEXTS {
             if ctx == KeyContext::Global {
                 continue;
@@ -1802,23 +1818,24 @@ mod keymap_invariants {
                             else {
                                 continue;
                             };
-                            let binding = keymap::find_binding(ctx, id)
+                            let binding = km
+                                .find_binding(ctx, id)
                                 .unwrap_or_else(|| panic!("missing binding {id:?} in {ctx:?}"));
                             if !binding.clickable {
                                 continue;
                             }
                             let target = binding.click_target().unwrap_or_else(|| {
                                 panic!(
-                                    "I-3 violation: clickable binding {:?} in {ctx:?} has no click_target",
+                                    "I-3 violation ({label}): clickable binding {:?} in {ctx:?} has no click_target",
                                     binding.id
                                 )
                             });
                             let key = key_event_from_hit_target(target);
-                            let resolved = keymap::lookup(active, &key);
+                            let resolved = km.lookup(active, &key);
                             assert_eq!(
                                 resolved.map(|b| b.id),
                                 Some(binding.id),
-                                "I-3 violation: clicking onboarding hint {:?} ({key:?}) in {ctx:?} resolved to {:?}",
+                                "I-3 violation ({label}): clicking onboarding hint {:?} ({key:?}) in {ctx:?} resolved to {:?}",
                                 binding.id,
                                 resolved.map(|b| b.id)
                             );
@@ -1827,7 +1844,8 @@ mod keymap_invariants {
                 }
                 continue;
             }
-            let state = state_for_context(ctx);
+            let mut state = state_for_context(ctx);
+            state.set_keymap(km.clone());
             let mut candidate_sets = vec![
                 keymap::hint_candidates(ctx, 40),
                 keymap::hint_candidates(ctx, 120),
@@ -1846,23 +1864,24 @@ mod keymap_invariants {
                         else {
                             continue;
                         };
-                        let binding = keymap::find_binding(ctx, id)
+                        let binding = km
+                            .find_binding(ctx, id)
                             .unwrap_or_else(|| panic!("missing binding {id:?} in {ctx:?}"));
                         if !binding.clickable {
                             continue;
                         }
                         let target = binding.click_target().unwrap_or_else(|| {
                             panic!(
-                                "I-3 violation: clickable binding {:?} in {ctx:?} has no click_target",
+                                "I-3 violation ({label}): clickable binding {:?} in {ctx:?} has no click_target",
                                 binding.id
                             )
                         });
                         let key = key_event_from_hit_target(target);
-                        let resolved = dispatch_lookup(&state, &key);
+                        let resolved = dispatch_lookup_with(km, &state, &key);
                         assert_eq!(
                             resolved.map(|b| b.id),
                             Some(binding.id),
-                            "I-3 violation: clicking hint {:?} ({key:?}) in {ctx:?} resolved to {:?}",
+                            "I-3 violation ({label}): clicking hint {:?} ({key:?}) in {ctx:?} resolved to {:?}",
                             binding.id,
                             resolved.map(|b| b.id)
                         );
@@ -1870,5 +1889,23 @@ mod keymap_invariants {
                 }
             }
         }
+    }
+
+    #[test]
+    fn i1_all_hint_items_exist_in_context_bindings() {
+        assert_i1_for_keymap("default", &crate::key_config::RuntimeKeymap::new_default());
+        assert_i1_for_keymap("custom", &sample_custom_keymap());
+    }
+
+    #[test]
+    fn i2_no_duplicate_or_overlapping_key_matches_within_context() {
+        assert_i2_for_keymap("default", &crate::key_config::RuntimeKeymap::new_default());
+        assert_i2_for_keymap("custom", &sample_custom_keymap());
+    }
+
+    #[test]
+    fn i3_clickable_hints_resolve_to_same_binding_in_active_state() {
+        assert_i3_for_keymap("default", &crate::key_config::RuntimeKeymap::new_default());
+        assert_i3_for_keymap("custom", &sample_custom_keymap());
     }
 }

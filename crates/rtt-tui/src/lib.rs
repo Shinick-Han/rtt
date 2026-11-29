@@ -13,6 +13,7 @@ pub mod explorer;
 #[cfg(any(test, feature = "testing"))]
 pub mod fake_backend;
 pub mod hit;
+pub mod key_config;
 pub(crate) mod keymap;
 pub mod onboarding;
 pub mod runner;
@@ -40,6 +41,10 @@ pub use fake_backend::{
     FAKE_TICK_STEP_MS,
 };
 pub use hit::{HitMap, HitTarget, MouseInput, MouseTracker, DOUBLE_CLICK_MS, WHEEL_STEP};
+pub use key_config::{
+    format_keys_for_data_dir, format_keys_report, korean_jamo_for_ascii_letter, KeymapLoadResult,
+    RebindableAction, RuntimeKeymap,
+};
 pub use onboarding::{
     format_consent_elapsed, render_onboarding, render_onboarding_in_buffer, ConsentSession,
     FirstRunCaptions, FirstRunOutcome, OnboardingAction, OnboardingState, OnboardingStep,

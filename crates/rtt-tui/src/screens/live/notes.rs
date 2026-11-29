@@ -6,6 +6,7 @@ use rtt_core::{ExportState, NotesView, SummaryState};
 use time::UtcOffset;
 
 use crate::chrome::{render_scrollbar, StyledSpanLine};
+use crate::key_config::RebindableAction;
 use crate::state::{
     format_note_hm, format_review_state, LiveFocus, TuiState, NOTES_EMPTY_DISABLED_TEXT,
     NOTES_EMPTY_ENABLED_TEXT, NOTES_EXPORT_LOCAL_TEXT, NOTES_EXPORT_PENDING_TEXT,
@@ -52,7 +53,15 @@ pub(crate) fn render_notes_content(
         return;
     }
 
-    let mut lines = build_notes_keynotes_lines(&notes, notes_enabled, local_offset, width, theme);
+    let summary_key = state.keymap().active_key_label(RebindableAction::Summary);
+    let mut lines = build_notes_keynotes_lines(
+        &notes,
+        notes_enabled,
+        summary_key,
+        local_offset,
+        width,
+        theme,
+    );
     append_notes_summary_and_review(&mut lines, &notes, local_offset, width, theme);
 
     let total_lines = lines.len();
@@ -168,9 +177,20 @@ fn render_notes_header(
     (cur_y, rem_h)
 }
 
+fn notes_empty_copy(notes_enabled: bool, summary_key: &str) -> String {
+    if notes_enabled {
+        NOTES_EMPTY_ENABLED_TEXT.to_string()
+    } else if summary_key == RebindableAction::Summary.default_key() {
+        NOTES_EMPTY_DISABLED_TEXT.to_string()
+    } else {
+        format!("Live notes are off. Press {summary_key} for a summary.")
+    }
+}
+
 fn build_notes_keynotes_lines(
     notes: &NotesView,
     notes_enabled: bool,
+    summary_key: &str,
     local_offset: UtcOffset,
     width: usize,
     theme: Theme,
@@ -180,12 +200,8 @@ fn build_notes_keynotes_lines(
     let mut lines: Vec<StyledSpanLine> = Vec::new();
 
     if notes.id.is_none() {
-        let empty_copy = if notes_enabled {
-            NOTES_EMPTY_ENABLED_TEXT
-        } else {
-            NOTES_EMPTY_DISABLED_TEXT
-        };
-        for wrapped in wrap_text(empty_copy, width) {
+        let empty_copy = notes_empty_copy(notes_enabled, summary_key);
+        for wrapped in wrap_text(&empty_copy, width) {
             lines.push(vec![(wrapped, muted)]);
         }
         return lines;
@@ -218,12 +234,8 @@ fn build_notes_keynotes_lines(
         && matches!(notes.summary, SummaryState::Idle)
         && matches!(notes.review, rtt_core::ReviewState::Idle)
     {
-        let empty_copy = if notes_enabled {
-            NOTES_EMPTY_ENABLED_TEXT
-        } else {
-            NOTES_EMPTY_DISABLED_TEXT
-        };
-        for wrapped in wrap_text(empty_copy, width) {
+        let empty_copy = notes_empty_copy(notes_enabled, summary_key);
+        for wrapped in wrap_text(&empty_copy, width) {
             lines.push(vec![(wrapped, muted)]);
         }
     }

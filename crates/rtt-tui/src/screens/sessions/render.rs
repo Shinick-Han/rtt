@@ -6,6 +6,7 @@ use ratatui::style::Style;
 
 use crate::chrome::{render_scrollbar, StyledSpanLine};
 use crate::hit::HitTarget;
+use crate::key_config::RebindableAction;
 use crate::state::{format_duration_compact, format_session_datetime, TuiState};
 use crate::wrap::{middle_truncate_path, render_span_line_clipped, truncate_to_width};
 
@@ -94,7 +95,9 @@ pub(crate) fn render_sessions_content(
     let scroll_top = state.sync_session_list_scroll(list_h);
 
     if state.sessions().is_empty() {
-        let empty_msg = truncate_to_width("No sessions · F2 Record · F7 Open file", width);
+        let record_key = state.keymap().active_key_label(RebindableAction::Record);
+        let empty_raw = format!("No sessions · {record_key} Record · F7 Open file");
+        let empty_msg = truncate_to_width(&empty_raw, width);
         buf.set_stringn(text_area.x, cur_y, &empty_msg, width, muted);
         return;
     }

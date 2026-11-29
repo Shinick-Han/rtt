@@ -65,7 +65,7 @@ const B_EXP_CLOSE: BindingId = BindingId::Sessions(SessionsBinding::ExplorerClos
 const SESSIONS_BINDINGS: &[Binding] = &[
     Binding {
         id: B_SESS_FILE,
-        keys: &[KeyMatch::new(KeyCode::F(7), ModMatch::NoCtrlAlt)],
+        keys: &[KeyMatch::new(KeyCode::F(7), ModMatch::NoCtrlAltNoShift)],
         hint_key: "F7",
         hint_label: " File",
         clickable: true,
@@ -137,7 +137,7 @@ const SESSIONS_BINDINGS: &[Binding] = &[
     },
     Binding {
         id: B_SESS_RESUME,
-        keys: &[KeyMatch::new(KeyCode::F(5), ModMatch::NoCtrlAlt)],
+        keys: &[KeyMatch::new(KeyCode::F(5), ModMatch::NoCtrlAltNoShift)],
         hint_key: "F5",
         hint_label: " Resume",
         clickable: true,
@@ -145,7 +145,7 @@ const SESSIONS_BINDINGS: &[Binding] = &[
     },
     Binding {
         id: B_SESS_RENAME,
-        keys: &[KeyMatch::new(KeyCode::F(6), ModMatch::NoCtrlAlt)],
+        keys: &[KeyMatch::new(KeyCode::F(6), ModMatch::NoCtrlAltNoShift)],
         hint_key: "F6",
         hint_label: " Rename",
         clickable: true,

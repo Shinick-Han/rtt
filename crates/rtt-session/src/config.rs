@@ -1,5 +1,6 @@
 //! Resilient configuration loader and writer for `<data_dir>/tui.json` (S-1, S-9, MS-12).
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -53,6 +54,9 @@ pub struct TuiConfig {
     /// Notes pane shown in the Live tab (liveui-plan L-6).
     #[serde(default = "default_true")]
     pub notes_pane: bool,
+    /// Optional custom key bindings overriding the configurable shortcuts (`split-plan` 5.1).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys: BTreeMap<String, String>,
 }
 
 const fn default_record_channels() -> u16 {
@@ -85,6 +89,7 @@ impl Default for TuiConfig {
             target_language: Lang::Ko,
             mouse: true,
             notes_pane: true,
+            keys: BTreeMap::new(),
         }
     }
 }
@@ -204,6 +209,7 @@ pub fn parse_tui_config_str(raw: &str) -> TuiConfigLoadResult {
     );
     parse_bool(obj, "mouse", &mut cfg.mouse, &mut notices);
     parse_bool(obj, "notes_pane", &mut cfg.notes_pane, &mut notices);
+    parse_keys(obj, "keys", &mut cfg.keys, &mut notices);
 
     TuiConfigLoadResult {
         config: cfg,
@@ -423,6 +429,29 @@ fn parse_target_language(
         }
     }
     push_invalid_field_notice(notices, key);
+}
+
+fn parse_keys(
+    obj: &Map<String, Value>,
+    key: &str,
+    target: &mut BTreeMap<String, String>,
+    notices: &mut Vec<String>,
+) {
+    let Some(val) = obj.get(key) else {
+        return;
+    };
+    let Some(map) = val.as_object() else {
+        push_invalid_field_notice(notices, key);
+        return;
+    };
+    for (action, raw) in map {
+        if let Some(spec) = raw.as_str() {
+            target.insert(action.clone(), spec.to_string());
+        } else {
+            log::warn!("tui.json keys.{action} is not a string; ignoring");
+            notices.push(format!("Key setting ignored: {action} (expected a string)"));
+        }
+    }
 }
 
 fn parse_speaker_params(

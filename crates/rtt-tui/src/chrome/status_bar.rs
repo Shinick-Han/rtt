@@ -1,13 +1,15 @@
 //! Outer bottom status bar rendering.
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use rtt_session_core::{CaptionLocaleState, LanguageStatus, MicCaptionsState, MicMode};
 
 use crate::chrome::{render_hit_span_line_clipped, HitStyledSpanLine, StyledSpanLine};
 use crate::hit::{HitMap, HitTarget};
+use crate::key_config::RuntimeKeymap;
+use crate::keymap::{BindingId, GlobalBinding, KeyContext};
+use crate::screens::live::keys::LiveBinding;
 use crate::state::{format_elapsed_hms, format_level_meter, DisplayMode, RecordingBadge};
 use crate::theme::Theme;
 use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width};
@@ -16,10 +18,9 @@ fn build_mode_with_lang_spans(
     mode: DisplayMode,
     languages: &LanguageStatus,
     theme: Theme,
+    mode_hit: Option<HitTarget>,
+    lang_hit: Option<HitTarget>,
 ) -> Option<(HitStyledSpanLine, usize)> {
-    const K_MODE: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(3)));
-    const K_LANG: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(10)));
-
     if mode == DisplayMode::RecordOnly {
         return None;
     }
@@ -44,9 +45,9 @@ fn build_mode_with_lang_spans(
                     .saturating_add(display_width(&lang_text));
                 Some((
                     vec![
-                        (mode_label.to_string(), style, K_MODE),
+                        (mode_label.to_string(), style, mode_hit),
                         (" ".to_string(), style, None),
-                        (lang_text, style, K_LANG),
+                        (lang_text, style, lang_hit),
                     ],
                     w,
                 ))
@@ -58,9 +59,9 @@ fn build_mode_with_lang_spans(
                     .saturating_add(display_width(&lang_text));
                 Some((
                     vec![
-                        (mode_label.to_string(), body, K_MODE),
+                        (mode_label.to_string(), body, mode_hit),
                         (" ".to_string(), body, None),
-                        (lang_text, body, K_LANG),
+                        (lang_text, body, lang_hit),
                     ],
                     w,
                 ))
@@ -78,10 +79,10 @@ fn build_mode_with_lang_spans(
                         .saturating_add(display_width(&p3));
                     Some((
                         vec![
-                            (mode_label.to_string(), body, K_MODE),
+                            (mode_label.to_string(), body, mode_hit),
                             (" ".to_string(), body, None),
-                            (p2, muted, K_LANG),
-                            (p3, body, K_LANG),
+                            (p2, muted, lang_hit),
+                            (p3, body, lang_hit),
                         ],
                         w,
                     ))
@@ -90,9 +91,9 @@ fn build_mode_with_lang_spans(
                     let w = mode_w.saturating_add(1).saturating_add(display_width(&p2));
                     Some((
                         vec![
-                            (mode_label.to_string(), body, K_MODE),
+                            (mode_label.to_string(), body, mode_hit),
                             (" ".to_string(), body, None),
-                            (p2, muted, K_LANG),
+                            (p2, muted, lang_hit),
                         ],
                         w,
                     ))
@@ -111,10 +112,10 @@ fn build_mode_with_lang_spans(
                         .saturating_add(display_width(&p3));
                     Some((
                         vec![
-                            (mode_label.to_string(), body, K_MODE),
+                            (mode_label.to_string(), body, mode_hit),
                             (" ".to_string(), body, None),
-                            (p2, muted, K_LANG),
-                            (p3, body, K_LANG),
+                            (p2, muted, lang_hit),
+                            (p3, body, lang_hit),
                         ],
                         w,
                     ))
@@ -123,9 +124,9 @@ fn build_mode_with_lang_spans(
                     let w = mode_w.saturating_add(1).saturating_add(display_width(&p2));
                     Some((
                         vec![
-                            (mode_label.to_string(), body, K_MODE),
+                            (mode_label.to_string(), body, mode_hit),
                             (" ".to_string(), body, None),
-                            (p2, muted, K_LANG),
+                            (p2, muted, lang_hit),
                         ],
                         w,
                     ))
@@ -145,6 +146,7 @@ pub(crate) struct StatusBarState<'a> {
     pub(crate) mic_captions: &'a MicCaptionsState,
     pub(crate) pending_reviews: usize,
     pub(crate) cost_text: &'a str,
+    pub(crate) keymap: &'a RuntimeKeymap,
 }
 
 type MeasuredSpans = (HitStyledSpanLine, usize);
@@ -189,16 +191,16 @@ fn build_mic_segment(
 fn build_right_entry(
     prefix: &MeasuredSpans,
     mic: Option<(&'static str, Style, usize)>,
+    mic_hit: Option<HitTarget>,
     review: Option<(&str, usize)>,
     cost: Option<(&str, usize)>,
     muted: Style,
 ) -> MeasuredSpans {
-    const K_MIC: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(9)));
     let mut spans = prefix.0.clone();
     let mut w = prefix.1;
     if let Some((mic_label, mic_style, mic_w)) = mic {
         spans.push((" · ".to_string(), muted, None));
-        spans.push((mic_label.to_string(), mic_style, K_MIC));
+        spans.push((mic_label.to_string(), mic_style, mic_hit));
         w = w.saturating_add(3).saturating_add(mic_w);
     }
     if let Some((rev, rev_w)) = review {
@@ -215,7 +217,18 @@ fn build_right_entry(
 }
 
 fn build_right_candidates(bar: &StatusBarState<'_>, theme: Theme) -> StatusRightCandidates {
-    const K_MODE: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(3)));
+    let mode_hit = bar.keymap.click_target(
+        KeyContext::Global,
+        BindingId::Global(GlobalBinding::CycleMode),
+    );
+    let lang_hit = bar.keymap.click_target(
+        KeyContext::LiveIdle,
+        BindingId::Live(LiveBinding::LangPanel),
+    );
+    let mic_hit = bar.keymap.click_target(
+        KeyContext::Global,
+        BindingId::Global(GlobalBinding::CycleMic),
+    );
 
     let body = theme.body();
     let muted = theme.muted();
@@ -223,25 +236,25 @@ fn build_right_candidates(bar: &StatusBarState<'_>, theme: Theme) -> StatusRight
     let mode_w = display_width(mode_label);
     let mic = build_mic_segment(bar.mode, bar.mic_mode, bar.mic_captions, theme)
         .map(|(label, style)| (label, style, display_width(label)));
-    let mode_lang = build_mode_with_lang_spans(bar.mode, bar.languages, theme);
+    let mode_lang = build_mode_with_lang_spans(bar.mode, bar.languages, theme, mode_hit, lang_hit);
     let cost = (bar.cost_text, display_width(bar.cost_text));
     let review_label =
         (bar.pending_reviews > 0).then(|| format!("{} in review", bar.pending_reviews));
     let review = review_label.as_deref().map(|rev| (rev, display_width(rev)));
 
-    let mode_only: MeasuredSpans = (vec![(mode_label.to_string(), body, K_MODE)], mode_w);
+    let mode_only: MeasuredSpans = (vec![(mode_label.to_string(), body, mode_hit)], mode_w);
     let full_with_lang_review = review.and_then(|rev| {
         mode_lang
             .as_ref()
-            .map(|ml| build_right_entry(ml, mic, Some(rev), Some(cost), muted))
+            .map(|ml| build_right_entry(ml, mic, mic_hit, Some(rev), Some(cost), muted))
     });
     let full_with_lang = mode_lang
         .as_ref()
-        .map(|ml| build_right_entry(ml, mic, None, Some(cost), muted));
+        .map(|ml| build_right_entry(ml, mic, mic_hit, None, Some(cost), muted));
     let full_with_review =
-        review.map(|rev| build_right_entry(&mode_only, mic, Some(rev), Some(cost), muted));
-    let full = build_right_entry(&mode_only, mic, None, Some(cost), muted);
-    let no_cost = mic.map(|m| build_right_entry(&mode_only, Some(m), None, None, muted));
+        review.map(|rev| build_right_entry(&mode_only, mic, mic_hit, Some(rev), Some(cost), muted));
+    let full = build_right_entry(&mode_only, mic, mic_hit, None, Some(cost), muted);
+    let no_cost = mic.map(|m| build_right_entry(&mode_only, Some(m), mic_hit, None, None, muted));
 
     StatusRightCandidates {
         has_review: review_label.is_some(),

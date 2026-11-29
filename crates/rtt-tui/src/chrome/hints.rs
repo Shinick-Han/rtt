@@ -8,21 +8,23 @@ use throbber_widgets_tui::{Throbber, WhichUse, BRAILLE_SIX};
 use crate::chrome::ctx::RenderCtx;
 use crate::chrome::StyledSpanLine;
 use crate::hit::{HitMap, HitTarget};
+use crate::key_config::{RuntimeKeymap, DEFAULT_KEYMAP};
 use crate::keymap::{self, HintItem, KeyContext};
 use crate::state::ActiveTab;
 use crate::theme::Theme;
 use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width};
 
 /// Snapshot of state flags used by [`render_bottom_border_hints`].
-pub(crate) struct BorderHintState {
+pub(crate) struct BorderHintState<'a> {
     pub(crate) context: KeyContext,
     pub(crate) active_tab: ActiveTab,
     pub(crate) lang_panel_open: bool,
     pub(crate) settings_subview_open: bool,
+    pub(crate) keymap: &'a RuntimeKeymap,
 }
 
-impl BorderHintState {
-    /// Builds a [`BorderHintState`] for a non-panel/non-subview context.
+impl BorderHintState<'static> {
+    /// Builds a [`BorderHintState`] for a non-panel/non-subview context using default bindings.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn for_context(context: KeyContext, active_tab: ActiveTab) -> Self {
@@ -31,20 +33,25 @@ impl BorderHintState {
             active_tab,
             lang_panel_open: false,
             settings_subview_open: false,
+            keymap: &DEFAULT_KEYMAP,
         }
     }
 }
 
 pub(crate) type HintSegment = (&'static str, bool, Option<HitTarget>);
 
-/// Expands a slice of [`HintItem`]s into renderable [`HintSegment`]s using `keymap::find_binding`.
+/// Expands a slice of [`HintItem`]s into renderable [`HintSegment`]s using `keymap`.
 #[must_use]
-pub(crate) fn expand_hint_items(ctx: KeyContext, items: &[HintItem]) -> Vec<HintSegment> {
+pub(crate) fn expand_hint_items_with(
+    keymap: &RuntimeKeymap,
+    ctx: KeyContext,
+    items: &[HintItem],
+) -> Vec<HintSegment> {
     let mut out = Vec::with_capacity(items.len().saturating_mul(2));
     for &item in items {
         match item {
             HintItem::Full(id) => {
-                if let Some(binding) = keymap::find_binding(ctx, id) {
+                if let Some(binding) = keymap.find_binding(ctx, id) {
                     let target = binding.click_target();
                     out.push((binding.hint_key, true, target));
                     if !binding.hint_label.is_empty() {
@@ -53,7 +60,7 @@ pub(crate) fn expand_hint_items(ctx: KeyContext, items: &[HintItem]) -> Vec<Hint
                 }
             }
             HintItem::WithLabel(id, label) => {
-                if let Some(binding) = keymap::find_binding(ctx, id) {
+                if let Some(binding) = keymap.find_binding(ctx, id) {
                     let target = binding.click_target();
                     out.push((binding.hint_key, true, target));
                     if !label.is_empty() {
@@ -62,7 +69,7 @@ pub(crate) fn expand_hint_items(ctx: KeyContext, items: &[HintItem]) -> Vec<Hint
                 }
             }
             HintItem::KeyOnly(id) => {
-                if let Some(binding) = keymap::find_binding(ctx, id) {
+                if let Some(binding) = keymap.find_binding(ctx, id) {
                     out.push((binding.hint_key, true, binding.click_target()));
                 }
             }
@@ -73,9 +80,16 @@ pub(crate) fn expand_hint_items(ctx: KeyContext, items: &[HintItem]) -> Vec<Hint
     out
 }
 
+/// Expands a slice of [`HintItem`]s using the default static keymap.
+#[must_use]
+pub(crate) fn expand_hint_items(ctx: KeyContext, items: &[HintItem]) -> Vec<HintSegment> {
+    expand_hint_items_with(&DEFAULT_KEYMAP, ctx, items)
+}
+
 /// Selects the first (widest) keymap hint candidate for `ctx` at `inner_w` that fits `max_width`.
 #[must_use]
-pub(crate) fn select_hint_candidate(
+pub(crate) fn select_hint_candidate_with(
+    keymap: &RuntimeKeymap,
     ctx: KeyContext,
     inner_w: usize,
     max_width: usize,
@@ -85,7 +99,7 @@ pub(crate) fn select_hint_candidate(
         return None;
     }
     candidates.iter().find_map(|items| {
-        let segs = expand_hint_items(ctx, items);
+        let segs = expand_hint_items_with(keymap, ctx, items);
         (border_hint_segments_width(&segs) <= max_width).then_some(segs)
     })
 }
@@ -139,16 +153,17 @@ fn render_border_spinner_hints(
     area: Rect,
     trailing_rule: usize,
     max_hint_w: usize,
-    key_ctx: KeyContext,
+    hint_state: &BorderHintState<'_>,
     ctx: &mut RenderCtx<'_>,
     buf: &mut Buffer,
 ) {
     const SPINNER_PREFIX_W: usize = 2;
     let y = area.y;
     let inner_w = usize::from(area.width.saturating_sub(2));
+    let key_ctx = hint_state.context;
     let candidates = keymap::hint_candidates(key_ctx, inner_w);
     let Some(segments) = candidates.iter().find_map(|items| {
-        let segs = expand_hint_items(key_ctx, items);
+        let segs = expand_hint_items_with(hint_state.keymap, key_ctx, items);
         (SPINNER_PREFIX_W.saturating_add(border_hint_segments_width(&segs)) <= max_hint_w)
             .then_some(segs)
     }) else {
@@ -242,7 +257,7 @@ pub(crate) fn register_hint_segment_hits(
 
 pub(crate) fn render_bottom_border_hints(
     area: Rect,
-    hint_state: &BorderHintState,
+    hint_state: &BorderHintState<'_>,
     ctx: &mut RenderCtx<'_>,
     buf: &mut Buffer,
 ) {
@@ -286,18 +301,13 @@ pub(crate) fn render_bottom_border_hints(
     }
 
     if hint_state.context == KeyContext::LiveReplyGenerating {
-        render_border_spinner_hints(
-            area,
-            trailing_rule,
-            max_hint_w,
-            KeyContext::LiveReplyGenerating,
-            ctx,
-            buf,
-        );
+        render_border_spinner_hints(area, trailing_rule, max_hint_w, hint_state, ctx, buf);
         return;
     }
 
-    if let Some(segments) = select_hint_candidate(hint_state.context, inner_w, max_hint_w) {
+    if let Some(segments) =
+        select_hint_candidate_with(hint_state.keymap, hint_state.context, inner_w, max_hint_w)
+    {
         render_border_hint_segments(area, y, trailing_rule, &segments, ctx, buf);
     }
 }
@@ -307,6 +317,7 @@ pub(crate) fn render_frameless_footer(
     area: Rect,
     cost_text: &str,
     key_ctx: KeyContext,
+    keymap: &RuntimeKeymap,
     ctx: &mut RenderCtx<'_>,
     buf: &mut Buffer,
 ) {
@@ -327,7 +338,7 @@ pub(crate) fn render_frameless_footer(
 
     let candidates = keymap::frameless_hint_candidates(key_ctx);
     if key_ctx == KeyContext::LiveReplyGenerating {
-        render_frameless_spinner_hint(area, cost_w, available_for_hint, key_ctx, ctx, buf);
+        render_frameless_spinner_hint(area, cost_w, available_for_hint, key_ctx, keymap, ctx, buf);
         return;
     }
 
@@ -335,7 +346,7 @@ pub(crate) fn render_frameless_footer(
         return;
     };
     if let Some(segments) = candidates.iter().find_map(|items| {
-        let segs = expand_hint_items(key_ctx, items);
+        let segs = expand_hint_items_with(keymap, key_ctx, items);
         (border_hint_segments_width(&segs) <= available_for_hint).then_some(segs)
     }) {
         let hint_w = border_hint_segments_width(&segments);
@@ -343,7 +354,7 @@ pub(crate) fn render_frameless_footer(
         let spans = border_hint_segments_to_spans(&segments, ctx.theme);
         render_span_line_clipped(hint_x, area.y, hint_w, &spans, buf);
     } else {
-        let shortest = expand_hint_items(key_ctx, last);
+        let shortest = expand_hint_items_with(keymap, key_ctx, last);
         let spans = border_hint_segments_to_spans(&shortest, ctx.theme);
         let hint_x = area
             .x
@@ -357,6 +368,7 @@ fn render_frameless_spinner_hint(
     cost_w: usize,
     available_for_hint: usize,
     key_ctx: KeyContext,
+    keymap: &RuntimeKeymap,
     ctx: &mut RenderCtx<'_>,
     buf: &mut Buffer,
 ) {
@@ -365,7 +377,7 @@ fn render_frameless_spinner_hint(
     let candidates = keymap::frameless_hint_candidates(key_ctx);
     let muted = ctx.theme.muted();
     if let Some(segments) = candidates.iter().find_map(|items| {
-        let segs = expand_hint_items(key_ctx, items);
+        let segs = expand_hint_items_with(keymap, key_ctx, items);
         (SPINNER_PREFIX_W.saturating_add(border_hint_segments_width(&segs)) <= available_for_hint)
             .then_some(segs)
     }) {
@@ -401,7 +413,7 @@ fn render_frameless_spinner_hint(
         let shortest_label: String = candidates
             .last()
             .map(|items| {
-                expand_hint_items(key_ctx, items)
+                expand_hint_items_with(keymap, key_ctx, items)
                     .iter()
                     .map(|(text, _, _)| *text)
                     .collect()
