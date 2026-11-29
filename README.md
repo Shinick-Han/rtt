@@ -212,9 +212,9 @@ Mouse input is enabled by default (left click, double-click, and scroll wheel). 
 
 ## Pane sizes
 
-In the `Live` tab, drag the border between panes (`│` between translation and notes on wide terminals with 100+ inner columns, or the horizontal `─ Notes ─` and `─ Say ─` dividers) with the left mouse button to resize them. The layout updates live while dragging and saves once when you release the button; double-click a border to reset that divider back to its default size. Clicking a border does not change pane focus, and holding `Shift`, `Ctrl`, or `Alt` ignores dragging so terminal text selection still works.
+In the `Live` tab, drag the border between panes (`│` between translation and notes on wide terminals with 100+ inner columns, or the horizontal `─ Notes ─` and `─ Say ─` dividers) with the left mouse button to resize them. When a note has a summary or meeting brief, the notes pane splits into separate scrollable key points and summary sub-panes—stacked with a draggable `Summary` divider line on wide terminals, or side by side with a `│` divider on narrower windows—and dragging or double-clicking that divider resizes or resets it too. The layout updates live while dragging and saves once when you release the button; double-click a border to reset that divider back to its default size. Clicking a border does not change pane focus, and holding `Shift`, `Ctrl`, or `Alt` ignores dragging so terminal text selection still works.
 
-Minimum pane sizes are always enforced (translation 30 columns × 6 rows, notes 24 columns × 4 rows, `Say` 3 inner rows). When the terminal window shrinks, percentages are re-applied and clamped without changing your saved values, hiding the notes pane first and then `Say` if translation would fall below 6 rows. Users with `"mouse": false` cannot drag borders, but any saved `layout` percentages still apply.
+Minimum pane sizes are always enforced (translation 30 columns × 6 rows, notes 24 columns × 4 rows, `Say` 3 inner rows; split notes sub-panes keep at least 4 key-point rows and 3 summary rows on wide terminals, or 24 columns each on narrower windows, falling back to a single list when space is tight). When the terminal window shrinks, percentages are re-applied and clamped without changing your saved values, hiding the notes pane first and then `Say` if translation would fall below 6 rows. Users with `"mouse": false` cannot drag borders, but any saved `layout` percentages still apply.
 
 Saved sizes live under `"layout"` in `%LOCALAPPDATA%\RTT\tui.json` as integer percentages (`10`–`90`):
 
@@ -223,6 +223,8 @@ Saved sizes live under `"layout"` in `%LOCALAPPDATA%\RTT\tui.json` as integer pe
 | `notes_width` | Notes pane width in wide side-by-side layout | `40` |
 | `notes_height` | Notes pane height in narrow stacked layout | `35` |
 | `say_height` | `Say` pane height at the bottom of `Live` | `25` |
+| `summary_height` | Summary sub-pane height inside Notes in wide layout | `50` |
+| `summary_width` | Summary sub-pane width inside Notes in narrow layout | `50` |
 
 Example in `%LOCALAPPDATA%\RTT\tui.json`:
 
@@ -231,7 +233,9 @@ Example in `%LOCALAPPDATA%\RTT\tui.json`:
   "layout": {
     "notes_width": 40,
     "notes_height": 35,
-    "say_height": 25
+    "say_height": 25,
+    "summary_height": 50,
+    "summary_width": 50
   }
 }
 ```

@@ -543,6 +543,21 @@ impl TuiState {
         self.live.pending_layout_save.take()
     }
 
+    /// Returns `true` when the currently displayed note (previous note or current note) has a
+    /// non-idle summary or brief review (`notesplit-plan` 3.5).
+    #[must_use]
+    pub fn has_visible_summary(&self) -> bool {
+        let view = if self.is_showing_previous_note() {
+            self.live
+                .previous_note
+                .as_ref()
+                .unwrap_or(&self.live.notes_view)
+        } else {
+            &self.live.notes_view
+        };
+        !matches!(view.summary, SummaryState::Idle) || !matches!(view.review, ReviewState::Idle)
+    }
+
     /// Returns the layout visibility flags passed into [`crate::layout::live_layout`].
     #[must_use]
     pub(crate) fn live_layout_flags(&self) -> LiveLayoutFlags {
@@ -551,7 +566,7 @@ impl TuiState {
             show_say: self.live.say_pane_enabled,
             lang_panel_open: self.is_lang_panel_open() || self.is_save_panel_open(),
             reply_open: self.is_reply_open(),
-            has_summary: false,
+            has_summary: self.has_visible_summary(),
         }
     }
 

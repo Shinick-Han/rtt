@@ -51,6 +51,8 @@ fn layout_valid_values_and_boundaries_parse_cleanly() {
             notes_width: Some(LAYOUT_PCT_MIN),
             notes_height: Some(35),
             say_height: Some(LAYOUT_PCT_MAX),
+            summary_height: None,
+            summary_width: None,
         }
     );
     assert!(!res.config.layout.is_empty());
@@ -156,6 +158,8 @@ fn update_tui_layout_config_preserves_unknown_keys_and_refuses_corrupt_file() {
             notes_width: Some(55),
             notes_height: None,
             say_height: Some(30),
+            summary_height: None,
+            summary_width: None,
         },
     )
     .expect("update layout");
@@ -180,6 +184,8 @@ fn update_tui_layout_config_preserves_unknown_keys_and_refuses_corrupt_file() {
             notes_width: Some(55),
             notes_height: None,
             say_height: Some(30),
+            summary_height: None,
+            summary_width: None,
         }
     );
 
@@ -236,6 +242,8 @@ fn update_tui_layout_config_creates_file_and_omits_empty_layout_key() {
             notes_width: Some(42),
             notes_height: None,
             say_height: None,
+            summary_height: None,
+            summary_width: None,
         },
     )
     .expect("create tui.json");
@@ -261,6 +269,144 @@ fn update_tui_layout_config_creates_file_and_omits_empty_layout_key() {
     let reloaded = load_tui_config(&dir);
     assert!(reloaded.notices.is_empty());
     assert_eq!(reloaded.config.layout.say_height, Some(28));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn summary_layout_keys_parse_validate_persist_and_preserve_unknown_keys() {
+    let valid = parse_tui_config_str(
+        r#"{
+            "layout": {
+                "notes_width": 40,
+                "summary_height": 10,
+                "summary_width": 90,
+                "future_split_key": "keep"
+            }
+        }"#,
+    );
+    assert!(valid.notices.is_empty(), "notices: {:?}", valid.notices);
+    assert_eq!(
+        valid.config.layout,
+        TuiLayoutConfig {
+            notes_width: Some(40),
+            notes_height: None,
+            say_height: None,
+            summary_height: Some(LAYOUT_PCT_MIN),
+            summary_width: Some(LAYOUT_PCT_MAX),
+        }
+    );
+    assert!(!valid.config.layout.is_empty());
+
+    let invalid = parse_tui_config_str(
+        r#"{
+            "layout": {
+                "notes_width": 45,
+                "summary_height": 9,
+                "summary_width": 91
+            }
+        }"#,
+    );
+    assert_eq!(invalid.config.layout.notes_width, Some(45));
+    assert_eq!(invalid.config.layout.summary_height, None);
+    assert_eq!(invalid.config.layout.summary_width, None);
+    assert_eq!(
+        invalid.notices,
+        vec![
+            "Layout setting ignored: summary_height = 9 (expected 10\u{2013}90)",
+            "Layout setting ignored: summary_width = 91 (expected 10\u{2013}90)",
+        ]
+    );
+
+    let wrong_types = parse_tui_config_str(
+        r#"{
+            "layout": {
+                "summary_height": "half",
+                "summary_width": 50.5
+            }
+        }"#,
+    );
+    assert!(wrong_types.config.layout.is_empty());
+    assert_eq!(
+        wrong_types.notices,
+        vec![
+            "Layout setting ignored: summary_height = \"half\" (expected 10\u{2013}90)",
+            "Layout setting ignored: summary_width = 50.5 (expected 10\u{2013}90)",
+        ]
+    );
+
+    let dir = temp_dir("summary_layout_roundtrip");
+    let path = dir.join("tui.json");
+    fs::write(
+        &path,
+        r#"{
+  "mouse": true,
+  "unknown_top": 123,
+  "layout": {
+    "unknown_sub": "stay",
+    "say_height": 25
+  }
+}
+"#,
+    )
+    .expect("seed tui.json");
+
+    let updated = update_tui_layout_config(
+        &dir,
+        &TuiLayoutConfig {
+            say_height: Some(25),
+            summary_height: Some(62),
+            summary_width: Some(44),
+            ..TuiLayoutConfig::default()
+        },
+    )
+    .expect("update summary layout");
+    assert!(updated);
+
+    let raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
+    assert_eq!(raw["unknown_top"], 123);
+    assert_eq!(raw["layout"]["unknown_sub"], "stay");
+    assert_eq!(raw["layout"]["say_height"], 25);
+    assert_eq!(raw["layout"]["summary_height"], 62);
+    assert_eq!(raw["layout"]["summary_width"], 44);
+
+    let loaded = load_tui_config(&dir);
+    assert!(loaded.notices.is_empty());
+    assert_eq!(loaded.config.layout.summary_height, Some(62));
+    assert_eq!(loaded.config.layout.summary_width, Some(44));
+
+    // Resetting only summary_height removes it while keeping summary_width and unknown keys.
+    let reset_one = update_tui_layout_config(
+        &dir,
+        &TuiLayoutConfig {
+            say_height: Some(25),
+            summary_height: None,
+            summary_width: Some(44),
+            ..TuiLayoutConfig::default()
+        },
+    )
+    .expect("reset summary_height");
+    assert!(reset_one);
+    let raw_reset: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
+    assert!(raw_reset["layout"].get("summary_height").is_none());
+    assert_eq!(raw_reset["layout"]["summary_width"], 44);
+    assert_eq!(raw_reset["layout"]["unknown_sub"], "stay");
+
+    // Corrupt tui.json must not be overwritten.
+    let corrupt = "{broken";
+    fs::write(&path, corrupt).expect("write corrupt");
+    let refused = update_tui_layout_config(
+        &dir,
+        &TuiLayoutConfig {
+            summary_height: Some(55),
+            ..TuiLayoutConfig::default()
+        },
+    )
+    .expect("corrupt returns Ok(false)");
+    assert!(!refused);
+    assert_eq!(fs::read_to_string(&path).expect("read corrupt"), corrupt);
 
     let _ = fs::remove_dir_all(&dir);
 }

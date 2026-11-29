@@ -24,7 +24,7 @@ pub const LAYOUT_PCT_MIN: u8 = 10;
 /// Maximum allowed pane size percentage in `<data_dir>/tui.json` (`say-plan` 3.5).
 pub const LAYOUT_PCT_MAX: u8 = 90;
 
-/// Persisted Live tab pane size percentages from `<data_dir>/tui.json` (`say-plan` 3.5).
+/// Persisted Live tab pane size percentages from `<data_dir>/tui.json` (`say-plan` 3.5, `notesplit-plan` 3.3).
 ///
 /// Each field is `None` when not customized (or reset to default), allowing the layout
 /// engine to preserve exact default pane sizing until the user drags a splitter.
@@ -39,13 +39,23 @@ pub struct TuiLayoutConfig {
     /// Say pane height percentage (`10..=90`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub say_height: Option<u8>,
+    /// Summary sub-pane height percentage inside Notes in wide layout (`10..=90`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_height: Option<u8>,
+    /// Summary sub-pane width percentage inside Notes in narrow layout (`10..=90`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_width: Option<u8>,
 }
 
 impl TuiLayoutConfig {
     /// Returns `true` when no pane size override is set.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.notes_width.is_none() && self.notes_height.is_none() && self.say_height.is_none()
+        self.notes_width.is_none()
+            && self.notes_height.is_none()
+            && self.say_height.is_none()
+            && self.summary_height.is_none()
+            && self.summary_width.is_none()
     }
 }
 
@@ -335,6 +345,8 @@ pub fn update_tui_layout_config(
     set_or_remove_layout_pct(&mut layout_map, "notes_width", layout.notes_width);
     set_or_remove_layout_pct(&mut layout_map, "notes_height", layout.notes_height);
     set_or_remove_layout_pct(&mut layout_map, "say_height", layout.say_height);
+    set_or_remove_layout_pct(&mut layout_map, "summary_height", layout.summary_height);
+    set_or_remove_layout_pct(&mut layout_map, "summary_width", layout.summary_width);
 
     if !layout_map.is_empty() {
         root.insert("layout".to_string(), Value::Object(layout_map));
@@ -564,6 +576,8 @@ fn parse_layout(
     parse_layout_pct(map, "notes_width", &mut target.notes_width, notices);
     parse_layout_pct(map, "notes_height", &mut target.notes_height, notices);
     parse_layout_pct(map, "say_height", &mut target.say_height, notices);
+    parse_layout_pct(map, "summary_height", &mut target.summary_height, notices);
+    parse_layout_pct(map, "summary_width", &mut target.summary_width, notices);
 }
 
 fn parse_layout_pct(
