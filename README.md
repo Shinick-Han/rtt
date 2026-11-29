@@ -61,6 +61,12 @@ Model prices and cost estimates are resolved from the OpenRouter model list (Ope
 
 Press `F10` (or open the `Settings` tab) to change `Caption language` and `Translate to`. The default target language is `Korean`. Additional caption languages appear after you install their speech language pack in Windows Settings.
 
+## Say
+
+The `Say` pane at the bottom of the `Live` tab lets you type what you want to say in your own language (`Translate to`, default `Korean`) and translate it into the conversation language (`Caption language`, defaulting to `English` when unset or matching your language).
+
+Press `i` (or click the `Say` pane) to focus the input line, type a sentence (up to 500 characters), and press `Enter` to translate it into a natural spoken line. While focused in `Say`, all letter and number keys type into the input line (use `←` / `→` / `Home` / `End` to move the cursor, `Backspace` / `Delete` to edit, `Ctrl+U` to clear the line, `↑` / `↓` or the mouse wheel to scroll the list, and `Esc` to return to the translation pane). Global function keys such as `F2` (Record), `F3` (Mode), `F8` (Summary), and `F9` (Mic) remain active. Click any translated line in the `Say` list to copy it to the clipboard. The `Say` list keeps up to 30 recent items in memory for the current run and is not saved to notes or session transcripts (usage and cost are still included in daily stats).
+
 ## Notes
 
 While captions run in `Translate` mode with an API key, RTT periodically extracts live key points into the notes pane inside the `Live` tab (every 2 minutes by default once at least 5 new closed sentences arrive, or every 40 new sentences). Clearing the live view (`Ctrl+L`) also summarizes an ending note automatically when it has at least 20 sentences and no summary yet (`notes_auto_summary`). Configure `Live notes`, `Notes model` (defaults to `Same as translation`), and `Export to` under `Settings` -> `Notes`.
@@ -124,6 +130,7 @@ It prints one line per merged, rejected, or failed brief followed by `pending <n
 | `F9` | Switch mic mode (`Mic off` / `Mic record` / `Mic transcribe`) |
 | `F10` | Open the language panel (`Caption language` and `Translate to`) |
 | `n` | Show or hide the `Live` notes pane |
+| `i` | Focus the `Live` Say pane to type and translate what you want to say |
 | `←` / `→` | Switch scroll focus between the `Live` translation and notes panes |
 | `Ctrl+L` | Clear the `Live` screen |
 | `↑` / `↓` / `PgUp` / `PgDn` / `End` | Scroll the focused pane and return to the latest line (`Home` jumps to the top in notes) |
@@ -131,7 +138,7 @@ It prints one line per merged, rejected, or failed brief followed by `pending <n
 
 ## Keys
 
-You can rebind 9 live and global actions in `%LOCALAPPDATA%\RTT\tui.json` under `"keys"`:
+You can rebind 10 live and global actions in `%LOCALAPPDATA%\RTT\tui.json` under `"keys"`:
 
 | Action | Description | Default |
 |---|---|---|
@@ -144,6 +151,7 @@ You can rebind 9 live and global actions in `%LOCALAPPDATA%\RTT\tui.json` under 
 | `clear` | Clear the `Live` screen | `Ctrl+L` |
 | `notes` | Show or hide the `Live` notes pane | `n` |
 | `reply` | Request or retry reply suggestions | `Enter` |
+| `say` | Focus the `Live` Say pane | `i` |
 
 Supported key names (case-insensitive): `F1`–`F12`, `Shift+F1`–`Shift+F12`, `Ctrl+<letter>`, and a single ASCII letter or digit (`m`, `7`). Rebinding to a letter automatically adds the matching Korean 2-beolsik IME key on the same physical key, and the previous default key (along with its IME alias) is unbound. Entries with an unknown action name, an unsupported key, or a key that collides with another binding in any active context (including two custom entries that collide with each other) are ignored and reported as a startup notice.
 

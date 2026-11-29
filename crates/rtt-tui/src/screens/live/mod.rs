@@ -6,6 +6,7 @@ pub(crate) mod mouse;
 pub(crate) mod notes;
 pub(crate) mod render;
 pub(crate) mod reply;
+pub(crate) mod say;
 #[cfg(test)]
 mod tests;
 
@@ -13,8 +14,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use rtt_core::{
-    EntryState, ExportState, NotesView, ReplyState, ReviewState, ReviewStatus, SentenceId,
-    SummaryState, UiCommand, UiUpdate,
+    ComposeId, EntryState, ExportState, NotesView, ReplyState, ReviewState, ReviewStatus,
+    SentenceId, SummaryState, UiCommand, UiUpdate,
 };
 use rtt_session_core::{CaptionLocaleState, LanguageStatus};
 use rtt_uicommon::format::{
@@ -23,6 +24,7 @@ use rtt_uicommon::format::{
 use rtt_uicommon::history::{HistoryIndex, UpsertAction};
 use throbber_widgets_tui::ThrobberState;
 
+use crate::screens::live::say::{SayEntry, SayState};
 use crate::state::{AlertLine, LangPanelState, LiveFocus, TuiState, SPINNER_TICK_INTERVAL};
 
 /// Live screen state (transcript rows, reply dock, scroll state, F10 language panel, notes pane).
@@ -65,7 +67,10 @@ pub(crate) struct LiveScreen {
     pub(crate) notes_pane_temp_shown: bool,
     pub(crate) notes_pane_rendered: Option<bool>,
     pub(crate) pending_notes_pane_save: Option<bool>,
+    pub(crate) say_pane_enabled: bool,
+    pub(crate) say_pane_rendered: Option<bool>,
     pub(crate) live_focus: LiveFocus,
+    pub(crate) say: SayState,
 }
 
 impl Default for LiveScreen {
@@ -110,7 +115,10 @@ impl LiveScreen {
             notes_pane_temp_shown: false,
             notes_pane_rendered: None,
             pending_notes_pane_save: None,
+            say_pane_enabled: false,
+            say_pane_rendered: None,
             live_focus: LiveFocus::Translation,
+            say: SayState::new(),
         }
     }
 }
@@ -188,7 +196,9 @@ impl TuiState {
         self.live.notes_pane = visible;
         if !visible {
             self.live.notes_pane_temp_shown = false;
-            self.live.live_focus = LiveFocus::Translation;
+            if self.live.live_focus == LiveFocus::Notes {
+                self.live.live_focus = LiveFocus::Translation;
+            }
         }
     }
 
@@ -225,30 +235,66 @@ impl TuiState {
 
     /// Records whether the latest frame actually rendered the Live notes pane (L-3, L-4, L-7, L-10).
     ///
-    /// Resets [`LiveFocus`] to [`LiveFocus::Translation`] whenever the pane is hidden.
+    /// Resets [`LiveFocus::Notes`] to [`LiveFocus::Translation`] whenever the notes pane is hidden.
     pub(crate) fn set_notes_pane_rendered(&mut self, rendered: bool) {
         self.live.notes_pane_rendered = Some(rendered);
-        if !rendered {
+        if !rendered && self.live.live_focus == LiveFocus::Notes {
             self.live.live_focus = LiveFocus::Translation;
         }
     }
 
-    /// Returns the effective focus inside the Live tab (always `Translation` if notes are hidden, L-7).
+    /// Returns whether the Live Say pane is enabled for rendering (defaults to `false` in M1
+    /// until M2 switches `render_framed_live` over to `live_layout`).
     #[must_use]
-    pub fn live_focus(&self) -> LiveFocus {
-        if self.is_notes_pane_visible() {
-            self.live.live_focus
-        } else {
-            LiveFocus::Translation
+    pub fn say_pane_enabled(&self) -> bool {
+        self.live.say_pane_enabled
+    }
+
+    /// Enables or disables rendering the Live Say pane (`say-plan` M1 gate).
+    ///
+    /// Resets [`LiveFocus::Say`] to [`LiveFocus::Translation`] when disabled.
+    pub fn set_say_pane_enabled(&mut self, enabled: bool) {
+        self.live.say_pane_enabled = enabled;
+        if !enabled && self.live.live_focus == LiveFocus::Say {
+            self.live.live_focus = LiveFocus::Translation;
         }
     }
 
-    /// Updates the focused pane inside the Live tab (`LiveFocus::Notes` ignored when hidden, L-7).
+    /// Returns `true` when the Live Say pane is currently visible on screen (`say-plan` 3.4).
+    #[must_use]
+    pub fn is_say_pane_visible(&self) -> bool {
+        self.live.say_pane_enabled && self.live.say_pane_rendered.unwrap_or(true)
+    }
+
+    /// Records whether the latest frame actually rendered the Live Say pane.
+    ///
+    /// Resets [`LiveFocus::Say`] to [`LiveFocus::Translation`] whenever the Say pane is hidden.
+    pub(crate) fn set_say_pane_rendered(&mut self, rendered: bool) {
+        self.live.say_pane_rendered = Some(rendered);
+        if !rendered && self.live.live_focus == LiveFocus::Say {
+            self.live.live_focus = LiveFocus::Translation;
+        }
+    }
+
+    /// Returns the effective focus inside the Live tab (falls back to `Translation` when the
+    /// focused pane is hidden, L-7, `say-plan` 3.4).
+    #[must_use]
+    pub fn live_focus(&self) -> LiveFocus {
+        match self.live.live_focus {
+            LiveFocus::Translation => LiveFocus::Translation,
+            LiveFocus::Notes if self.is_notes_pane_visible() => LiveFocus::Notes,
+            LiveFocus::Say if self.is_say_pane_visible() => LiveFocus::Say,
+            _ => LiveFocus::Translation,
+        }
+    }
+
+    /// Updates the focused pane inside the Live tab (hidden panes fall back to `Translation`).
     pub fn set_live_focus(&mut self, focus: LiveFocus) -> bool {
-        let target = if focus == LiveFocus::Notes && !self.is_notes_pane_visible() {
-            LiveFocus::Translation
-        } else {
-            focus
+        let target = match focus {
+            LiveFocus::Translation => LiveFocus::Translation,
+            LiveFocus::Notes if self.is_notes_pane_visible() => LiveFocus::Notes,
+            LiveFocus::Say if self.is_say_pane_visible() => LiveFocus::Say,
+            _ => LiveFocus::Translation,
         };
         let changed = self.live.live_focus != target;
         self.live.live_focus = target;
@@ -261,7 +307,9 @@ impl TuiState {
         if self.should_show_notes_pane() {
             self.live.notes_pane = false;
             self.live.notes_pane_temp_shown = false;
-            self.live.live_focus = LiveFocus::Translation;
+            if self.live.live_focus == LiveFocus::Notes {
+                self.live.live_focus = LiveFocus::Translation;
+            }
         } else {
             self.live.notes_pane = true;
             // When Live notes is Off and empty, temp_shown reveals the N-C2 notice (L-6).
@@ -270,6 +318,68 @@ impl TuiState {
         }
         self.live.pending_notes_pane_save = Some(self.live.notes_pane);
         true
+    }
+
+    /// Returns the Say translation history entries (oldest first, max 30, `say-plan` 3.4).
+    #[must_use]
+    pub fn say_entries(&self) -> &[SayEntry] {
+        &self.live.say.entries
+    }
+
+    /// Returns the current unsent text in the Say input buffer.
+    #[must_use]
+    pub fn say_input(&self) -> &str {
+        &self.live.say.input
+    }
+
+    /// Returns the editing cursor byte offset inside [`Self::say_input`].
+    #[must_use]
+    pub fn say_cursor_byte(&self) -> usize {
+        self.live.say.cursor_byte
+    }
+
+    /// Returns the terminal `(x, y)` cursor position set during the last render while Say is focused.
+    #[must_use]
+    pub fn say_cursor_position(&self) -> Option<(u16, u16)> {
+        self.live.say.cursor_pos
+    }
+
+    /// Clears the cached Say cursor position (called before each frame draw).
+    pub(crate) fn clear_say_cursor_position(&mut self) {
+        self.live.say.cursor_pos = None;
+    }
+
+    /// Returns the [`ComposeId`] currently showing `"Copied"`, if any.
+    #[must_use]
+    pub fn say_copied_id(&self) -> Option<ComposeId> {
+        self.live.say.copied_id
+    }
+
+    /// Returns whether the Say list viewport is currently following the newest entry.
+    #[must_use]
+    pub fn is_say_following(&self) -> bool {
+        self.live.say.follow
+    }
+
+    /// Returns the current top scroll line offset of the Say list.
+    #[must_use]
+    pub fn say_scroll_top(&self) -> usize {
+        self.live.say.scroll_top
+    }
+
+    /// Scrolls the Say entry list upward by `delta` rows.
+    pub fn say_scroll_up(&mut self, delta: usize) -> bool {
+        self.live.say.scroll_up(delta)
+    }
+
+    /// Scrolls the Say entry list downward by `delta` rows.
+    pub fn say_scroll_down(&mut self, delta: usize) -> bool {
+        self.live.say.scroll_down(delta)
+    }
+
+    /// Inserts a plain character into the Say input buffer (K-4 free-text path).
+    pub(crate) fn handle_say_char(&mut self, ch: char) -> (bool, crate::state::TuiAction) {
+        (self.live.say.insert_char(ch), crate::state::TuiAction::None)
     }
 
     /// Takes a pending `notes_pane` value to persist into `tui.json`, if toggled via `n` (L-6).
@@ -483,7 +593,9 @@ impl TuiState {
             UiUpdate::ReviewStatus(status) => {
                 self.live.review_status = status;
             }
-            UiUpdate::Compose { .. } => {}
+            UiUpdate::Compose { id, state } => {
+                let _ = self.live.say.apply_compose(id, state);
+            }
         }
     }
 

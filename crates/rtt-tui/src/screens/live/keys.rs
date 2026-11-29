@@ -26,6 +26,7 @@ pub(crate) enum LiveBinding {
     ReplyCopy3,
     CloseReply,
     NotesPane,
+    Say,
     FocusTranslation,
     FocusNotes,
     ScrollLineUp,
@@ -34,6 +35,17 @@ pub(crate) enum LiveBinding {
     ScrollPageDown,
     Home,
     End,
+    SaySubmit,
+    SayExit,
+    SayCursorLeft,
+    SayCursorRight,
+    SayCursorHome,
+    SayCursorEnd,
+    SayBackspace,
+    SayDelete,
+    SayClearLine,
+    SayScrollUp,
+    SayScrollDown,
     LangClose,
     LangPrevRow,
     LangNextRow,
@@ -49,6 +61,12 @@ const B_CLOSE_REPLY: BindingId = BindingId::Live(LiveBinding::CloseReply);
 const B_F10_LANG: BindingId = BindingId::Live(LiveBinding::LangPanel);
 const B_CTRL_L_CLEAR: BindingId = BindingId::Live(LiveBinding::Clear);
 const B_N_NOTES: BindingId = BindingId::Live(LiveBinding::NotesPane);
+const B_I_SAY: BindingId = BindingId::Live(LiveBinding::Say);
+const B_SAY_SUBMIT: BindingId = BindingId::Live(LiveBinding::SaySubmit);
+const B_SAY_EXIT: BindingId = BindingId::Live(LiveBinding::SayExit);
+const B_SAY_CLEAR_LINE: BindingId = BindingId::Live(LiveBinding::SayClearLine);
+const B_SAY_SCROLL_UP: BindingId = BindingId::Live(LiveBinding::SayScrollUp);
+const B_SAY_SCROLL_DOWN: BindingId = BindingId::Live(LiveBinding::SayScrollDown);
 const B_LANG_PREV_ROW: BindingId = BindingId::Live(LiveBinding::LangPrevRow);
 const B_LANG_NEXT_ROW: BindingId = BindingId::Live(LiveBinding::LangNextRow);
 const B_LANG_PREV_VAL: BindingId = BindingId::Live(LiveBinding::LangPrevValue);
@@ -110,6 +128,21 @@ const BINDING_NOTES_PANE: Binding = Binding {
     hint_label: " Notes",
     clickable: true,
     action: Action::ToggleNotesPane,
+};
+
+const BINDING_SAY: Binding = Binding {
+    id: B_I_SAY,
+    keys: &[
+        KeyMatch::new(KeyCode::Char('i'), ModMatch::NoCtrlAlt),
+        KeyMatch::new(KeyCode::Char('I'), ModMatch::NoCtrlAlt),
+        // hangul-ok-begin: Korean IME key alias for i (say-plan 3.4)
+        KeyMatch::new(KeyCode::Char('ㅑ'), ModMatch::NoCtrlAlt),
+        // hangul-ok-end
+    ],
+    hint_key: "i",
+    hint_label: " Say",
+    clickable: true,
+    action: Action::Focus(LiveFocus::Say),
 };
 
 const BINDING_FOCUS_TRANSLATION: Binding = Binding {
@@ -197,6 +230,7 @@ const LIVE_IDLE_BINDINGS: &[Binding] = &[
         action: Action::Reply,
     },
     BINDING_NOTES_PANE,
+    BINDING_SAY,
     BINDING_FOCUS_TRANSLATION,
     BINDING_FOCUS_NOTES,
     BINDING_SCROLL_LINE_UP,
@@ -244,6 +278,7 @@ const LIVE_REPLY_OPEN_BINDINGS: &[Binding] = &[
         action: Action::Copy(2),
     },
     BINDING_NOTES_PANE,
+    BINDING_SAY,
     Binding {
         id: B_CLOSE_REPLY,
         keys: &[KeyMatch::new(KeyCode::Esc, ModMatch::Any)],
@@ -265,6 +300,7 @@ const LIVE_REPLY_GENERATING_BINDINGS: &[Binding] = &[
     BINDING_CLEAR,
     BINDING_LANG_PANEL,
     BINDING_NOTES_PANE,
+    BINDING_SAY,
     BINDING_FOCUS_TRANSLATION,
     BINDING_FOCUS_NOTES,
     BINDING_SCROLL_LINE_UP,
@@ -273,6 +309,107 @@ const LIVE_REPLY_GENERATING_BINDINGS: &[Binding] = &[
     BINDING_SCROLL_PAGE_DOWN,
     BINDING_HOME,
     BINDING_END,
+];
+
+/// Bindings active in [`KeyContext::LiveSay`] (`say-plan` 3.4).
+///
+/// Plain character keys are intentionally absent so all letters, digits, and Korean IME input
+/// flow into the Say input buffer outside keymap bindings.
+const LIVE_SAY_BINDINGS: &[Binding] = &[
+    Binding {
+        id: B_SAY_SUBMIT,
+        keys: &[KeyMatch::new(KeyCode::Enter, ModMatch::NoCtrlAlt)],
+        hint_key: "Enter",
+        hint_label: " Send",
+        clickable: true,
+        action: Action::SaySubmit,
+    },
+    Binding {
+        id: B_SAY_EXIT,
+        keys: &[KeyMatch::new(KeyCode::Esc, ModMatch::Any)],
+        hint_key: "Esc",
+        hint_label: " Back",
+        clickable: true,
+        action: Action::Focus(LiveFocus::Translation),
+    },
+    Binding {
+        id: BindingId::Live(LiveBinding::SayCursorLeft),
+        keys: &[KeyMatch::new(KeyCode::Left, ModMatch::NoCtrlAlt)],
+        hint_key: "←",
+        hint_label: "",
+        clickable: false,
+        action: Action::SayCursorLeft,
+    },
+    Binding {
+        id: BindingId::Live(LiveBinding::SayCursorRight),
+        keys: &[KeyMatch::new(KeyCode::Right, ModMatch::NoCtrlAlt)],
+        hint_key: "→",
+        hint_label: "",
+        clickable: false,
+        action: Action::SayCursorRight,
+    },
+    Binding {
+        id: BindingId::Live(LiveBinding::SayCursorHome),
+        keys: &[KeyMatch::new(KeyCode::Home, ModMatch::NoCtrlAlt)],
+        hint_key: "Home",
+        hint_label: "",
+        clickable: false,
+        action: Action::SayCursorHome,
+    },
+    Binding {
+        id: BindingId::Live(LiveBinding::SayCursorEnd),
+        keys: &[KeyMatch::new(KeyCode::End, ModMatch::NoCtrlAlt)],
+        hint_key: "End",
+        hint_label: "",
+        clickable: false,
+        action: Action::SayCursorEnd,
+    },
+    Binding {
+        id: BindingId::Live(LiveBinding::SayBackspace),
+        keys: &[KeyMatch::new(KeyCode::Backspace, ModMatch::NoCtrlAlt)],
+        hint_key: "Backspace",
+        hint_label: "",
+        clickable: false,
+        action: Action::SayBackspace,
+    },
+    Binding {
+        id: BindingId::Live(LiveBinding::SayDelete),
+        keys: &[KeyMatch::new(KeyCode::Delete, ModMatch::NoCtrlAlt)],
+        hint_key: "Del",
+        hint_label: "",
+        clickable: false,
+        action: Action::SayDelete,
+    },
+    Binding {
+        id: B_SAY_CLEAR_LINE,
+        keys: &[
+            KeyMatch::new(KeyCode::Char('u'), ModMatch::CtrlNoAlt),
+            KeyMatch::new(KeyCode::Char('U'), ModMatch::CtrlNoAlt),
+            // hangul-ok-begin: Korean IME key alias for Ctrl+U (say-plan 3.4)
+            KeyMatch::new(KeyCode::Char('ㅕ'), ModMatch::CtrlNoAlt),
+            // hangul-ok-end
+        ],
+        hint_key: "Ctrl+U",
+        hint_label: " Clear",
+        clickable: true,
+        action: Action::SayClearLine,
+    },
+    Binding {
+        id: B_SAY_SCROLL_UP,
+        keys: &[KeyMatch::new(KeyCode::Up, ModMatch::NoCtrlAlt)],
+        hint_key: "↑",
+        hint_label: "",
+        clickable: true,
+        action: Action::SayScrollUp,
+    },
+    Binding {
+        id: B_SAY_SCROLL_DOWN,
+        keys: &[KeyMatch::new(KeyCode::Down, ModMatch::NoCtrlAlt)],
+        hint_key: "↓",
+        hint_label: "",
+        clickable: true,
+        action: Action::SayScrollDown,
+    },
 ];
 
 /// Bindings active in [`KeyContext::LangPanel`].
@@ -571,6 +708,37 @@ const LIVE_RECORD_ONLY_FRAMELESS_HINTS: HintCandidates = &[
     &[HintItem::Full(B_Q_QUIT)],
 ];
 
+const LIVE_SAY_HINTS: HintCandidates = &[
+    &[
+        HintItem::Full(B_SAY_SUBMIT),
+        HintItem::Sep,
+        HintItem::KeyOnly(B_SAY_SCROLL_UP),
+        HintItem::KeyOnly(B_SAY_SCROLL_DOWN),
+        HintItem::Text(" Scroll"),
+        HintItem::Sep,
+        HintItem::Full(B_SAY_CLEAR_LINE),
+        HintItem::Sep,
+        HintItem::Full(B_SAY_EXIT),
+    ],
+    &[
+        HintItem::Full(B_SAY_SUBMIT),
+        HintItem::Sep,
+        HintItem::Full(B_SAY_CLEAR_LINE),
+        HintItem::Sep,
+        HintItem::Full(B_SAY_EXIT),
+    ],
+    &[
+        HintItem::Full(B_SAY_SUBMIT),
+        HintItem::Sep,
+        HintItem::Full(B_SAY_EXIT),
+    ],
+    &[
+        HintItem::KeyOnly(B_SAY_SUBMIT),
+        HintItem::Sep,
+        HintItem::KeyOnly(B_SAY_EXIT),
+    ],
+];
+
 const LANG_PANEL_FRAMELESS_HINTS: HintCandidates = &[
     &[
         HintItem::Full(B_LANG_APPLY),
@@ -591,6 +759,7 @@ pub(crate) fn bindings(ctx: KeyContext) -> &'static [Binding] {
         KeyContext::LiveIdle | KeyContext::LiveRecordOnly => LIVE_IDLE_BINDINGS,
         KeyContext::LiveReplyOpen => LIVE_REPLY_OPEN_BINDINGS,
         KeyContext::LiveReplyGenerating => LIVE_REPLY_GENERATING_BINDINGS,
+        KeyContext::LiveSay => LIVE_SAY_BINDINGS,
         KeyContext::LangPanel => LANG_PANEL_BINDINGS,
         _ => &[],
     }
@@ -606,6 +775,7 @@ pub(crate) fn hint_candidates(ctx: KeyContext, inner_w: usize) -> HintCandidates
         KeyContext::LiveRecordOnly => LIVE_RECORD_ONLY_HINTS_NARROW,
         KeyContext::LiveReplyOpen => LIVE_REPLY_OPEN_HINTS,
         KeyContext::LiveReplyGenerating => LIVE_REPLY_GENERATING_HINTS,
+        KeyContext::LiveSay => LIVE_SAY_HINTS,
         KeyContext::LangPanel => LANG_PANEL_HINTS,
         _ => &[],
     }
@@ -729,6 +899,22 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
         }
         Action::LangPanelCycle(forward) => (state.cycle_lang_panel_value(forward), TuiAction::None),
         Action::ApplyLangPanel => state.apply_lang_panel(),
+        Action::SaySubmit => {
+            if let Some((id, text)) = state.live.say.submit() {
+                (true, TuiAction::Command(UiCommand::Compose { id, text }))
+            } else {
+                (false, TuiAction::None)
+            }
+        }
+        Action::SayCursorLeft => (state.live.say.move_left(), TuiAction::None),
+        Action::SayCursorRight => (state.live.say.move_right(), TuiAction::None),
+        Action::SayCursorHome => (state.live.say.move_home(), TuiAction::None),
+        Action::SayCursorEnd => (state.live.say.move_end(), TuiAction::None),
+        Action::SayBackspace => (state.live.say.backspace(), TuiAction::None),
+        Action::SayDelete => (state.live.say.delete(), TuiAction::None),
+        Action::SayClearLine => (state.live.say.clear_line(), TuiAction::None),
+        Action::SayScrollUp => (state.live.say.scroll_up(1), TuiAction::None),
+        Action::SayScrollDown => (state.live.say.scroll_down(1), TuiAction::None),
         _ => (false, TuiAction::None),
     }
 }

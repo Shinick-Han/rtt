@@ -28,6 +28,43 @@ impl TuiState {
                 ..
             } => (self.set_live_focus(LiveFocus::Notes), TuiAction::None),
 
+            MouseInput::Click {
+                target: HitTarget::SayPane,
+                ..
+            }
+            | MouseInput::DoubleClick {
+                target: HitTarget::SayPane,
+                ..
+            } => (self.set_live_focus(LiveFocus::Say), TuiAction::None),
+
+            MouseInput::Click {
+                target: HitTarget::SayEntry(idx),
+                ..
+            }
+            | MouseInput::DoubleClick {
+                target: HitTarget::SayEntry(idx),
+                ..
+            } => {
+                if let Some(text) = self.live.say.copy_entry(idx, now) {
+                    (true, TuiAction::CopyToClipboard(text))
+                } else {
+                    (self.set_live_focus(LiveFocus::Say), TuiAction::None)
+                }
+            }
+
+            MouseInput::Wheel {
+                target: HitTarget::SayPane | HitTarget::SayEntry(_),
+                down,
+            } => {
+                // Scroll Say entry list under pointer without changing focus.
+                let changed = if down {
+                    self.say_scroll_down(WHEEL_STEP)
+                } else {
+                    self.say_scroll_up(WHEEL_STEP)
+                };
+                (changed, TuiAction::None)
+            }
+
             MouseInput::Wheel {
                 target: HitTarget::LivePane,
                 down,

@@ -35,13 +35,15 @@ pub enum RebindableAction {
     Notes,
     /// Request or retry reply suggestions (`Enter`).
     Reply,
+    /// Focus the Live Say pane (`i`).
+    Say,
 }
 
 impl RebindableAction {
     /// Total number of configurable actions.
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 10;
 
-    /// All configurable actions in display order (`split-plan` 5.1).
+    /// All configurable actions in display order (`split-plan` 5.1, `say-plan` 3.4).
     pub const ALL: [Self; Self::COUNT] = [
         Self::Record,
         Self::Mode,
@@ -52,6 +54,7 @@ impl RebindableAction {
         Self::Clear,
         Self::Notes,
         Self::Reply,
+        Self::Say,
     ];
 
     /// Canonical action name used in `tui.json`'s `"keys"` object.
@@ -67,6 +70,7 @@ impl RebindableAction {
             Self::Clear => "clear",
             Self::Notes => "notes",
             Self::Reply => "reply",
+            Self::Say => "say",
         }
     }
 
@@ -83,6 +87,7 @@ impl RebindableAction {
             Self::Clear => "Ctrl+L",
             Self::Notes => "n",
             Self::Reply => "Enter",
+            Self::Say => "i",
         }
     }
 
@@ -99,6 +104,7 @@ impl RebindableAction {
             "clear" => Some(Self::Clear),
             "notes" => Some(Self::Notes),
             "reply" => Some(Self::Reply),
+            "say" => Some(Self::Say),
             _ => None,
         }
     }
@@ -114,6 +120,7 @@ impl RebindableAction {
             Self::Clear => 6,
             Self::Notes => 7,
             Self::Reply => 8,
+            Self::Say => 9,
         }
     }
 
@@ -135,6 +142,7 @@ impl RebindableAction {
             BindingId::Live(LiveBinding::Clear) => Some(Self::Clear),
             BindingId::Live(LiveBinding::NotesPane) => Some(Self::Notes),
             BindingId::Live(LiveBinding::Reply | LiveBinding::RetryReply) => Some(Self::Reply),
+            BindingId::Live(LiveBinding::Say) => Some(Self::Say),
             _ => None,
         }
     }
@@ -146,6 +154,7 @@ impl RebindableAction {
             KeyContext::LiveRecordOnly,
             KeyContext::LiveReplyOpen,
             KeyContext::LiveReplyGenerating,
+            KeyContext::LiveSay,
             KeyContext::Sessions,
             KeyContext::Player,
         ];
@@ -161,7 +170,7 @@ impl RebindableAction {
             Self::Record | Self::Mode | Self::NewSession | Self::Summary | Self::Mic => {
                 GLOBAL_INHERITORS
             }
-            Self::Language | Self::Clear | Self::Notes => LIVE_ALL,
+            Self::Language | Self::Clear | Self::Notes | Self::Say => LIVE_ALL,
             Self::Reply => LIVE_REPLY,
         }
     }
@@ -195,6 +204,7 @@ impl RebindableAction {
                 BindingId::Live(LiveBinding::NotesPane),
             ),
             Self::Reply => (KeyContext::LiveIdle, BindingId::Live(LiveBinding::Reply)),
+            Self::Say => (KeyContext::LiveIdle, BindingId::Live(LiveBinding::Say)),
         };
         keymap::find_binding(ctx, id).map_or(&[], |b| b.keys)
     }
@@ -210,6 +220,7 @@ impl RebindableAction {
             Self::Clear => "Clear",
             Self::Notes => "Notes",
             Self::Reply => "Reply",
+            Self::Say => "Say",
         }
     }
 }

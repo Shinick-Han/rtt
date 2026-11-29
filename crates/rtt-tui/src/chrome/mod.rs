@@ -22,6 +22,7 @@ use crate::current_renderer::CurrentSentenceRenderer;
 use crate::hit::{HitMap, HitTarget};
 use crate::screens::live::notes::render_notes_content;
 use crate::screens::live::render::render_live_content;
+use crate::screens::live::say::{render_say_content, say_border_label};
 use crate::screens::player::render::render_player_content;
 use crate::screens::sessions::render::render_sessions_content;
 use crate::screens::settings::render::{render_settings_tab_with_ctx, SettingsTabView};
@@ -58,6 +59,7 @@ pub fn render_tui<R: CurrentSentenceRenderer>(
     current_renderer: &R,
 ) {
     state.hit_map_mut().clear();
+    state.clear_say_cursor_position();
     let area = frame.area();
     if area.width >= MIN_FRAMED_WIDTH && area.height >= MIN_FRAMED_HEIGHT {
         render_framed(frame, state, current_renderer);
@@ -217,6 +219,12 @@ fn render_framed<R: CurrentSentenceRenderer>(
             *state.settings_tab_mut() = settings_tab;
         }
     }
+
+    if active_tab == ActiveTab::Live {
+        if let Some((cx, cy)) = state.say_cursor_position() {
+            frame.set_cursor_position((cx, cy));
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -251,17 +259,97 @@ fn render_framed_live<R: CurrentSentenceRenderer>(
     current_renderer: &R,
     buf: &mut Buffer,
 ) {
-    // LIVEUI M1 (L-2..L-7): side-by-side when frame inner width >= 100, stacked below 100.
-    let wants_notes = state.should_show_notes_pane();
-    if interior.inner_w >= 100 {
-        if wants_notes {
-            render_framed_live_side_by_side(interior, state, current_renderer, buf);
-        } else {
-            render_framed_live_only(interior, state, current_renderer, buf);
+    // Temporary M1 placement (`say-plan` 3.4 & 4): fixed 6 rows (1 divider + 5 interior) at the
+    // bottom of Live when Translation keeps at least 6 rows. Replaced by `live_layout` in M2.
+    const TEMP_SAY_INNER_H: u16 = 5;
+    const TEMP_SAY_TOTAL_H: u16 = TEMP_SAY_INNER_H + 1;
+    const MIN_LIVE_H_WITH_SAY: u16 = 6;
+
+    let show_say = state.say_pane_enabled()
+        && interior.content_h >= TEMP_SAY_TOTAL_H.saturating_add(MIN_LIVE_H_WITH_SAY);
+    let upper = if show_say {
+        FramedInterior {
+            content_h: interior.content_h.saturating_sub(TEMP_SAY_TOTAL_H),
+            ..interior
         }
     } else {
-        render_framed_live_stacked(interior, wants_notes, state, current_renderer, buf);
+        interior
+    };
+
+    // LIVEUI M1 (L-2..L-7): side-by-side when frame inner width >= 100, stacked below 100.
+    let wants_notes = state.should_show_notes_pane();
+    if upper.inner_w >= 100 {
+        if wants_notes {
+            render_framed_live_side_by_side(upper, state, current_renderer, buf);
+        } else {
+            render_framed_live_only(upper, state, current_renderer, buf);
+        }
+    } else {
+        render_framed_live_stacked(upper, wants_notes, state, current_renderer, buf);
     }
+
+    if !show_say {
+        state.set_say_pane_rendered(false);
+        return;
+    }
+
+    let sep_y = interior.content_y.saturating_add(upper.content_h);
+    let sep_w = usize::from(interior.inner_w);
+    let theme = state.theme();
+    let rule = theme.rule();
+    state.set_say_pane_rendered(true);
+    let say_focused = state.live_focus() == LiveFocus::Say;
+    if sep_w > 0 {
+        buf.set_stringn(
+            interior.left_x.saturating_add(1),
+            sep_y,
+            "─".repeat(sep_w),
+            sep_w,
+            rule,
+        );
+        let full_label = say_border_label(state.language_status());
+        let label = if sep_w >= display_width(&full_label).saturating_add(2) {
+            full_label
+        } else {
+            " Say ".to_string()
+        };
+        let label_w = display_width(&label);
+        if sep_w >= label_w.saturating_add(2) {
+            let label_style = if say_focused {
+                theme.primary_bold()
+            } else {
+                theme.muted()
+            };
+            buf.set_stringn(
+                interior.left_x.saturating_add(2),
+                sep_y,
+                &label,
+                label_w,
+                label_style,
+            );
+        }
+    }
+    state.hit_map_mut().push(
+        Rect::new(
+            interior.left_x.saturating_add(1),
+            sep_y,
+            interior.inner_w,
+            TEMP_SAY_TOTAL_H,
+        ),
+        HitTarget::SayPane,
+    );
+    let say_y = sep_y.saturating_add(1);
+    render_say_content(
+        Rect::new(
+            interior.content_x,
+            say_y,
+            interior.content_w,
+            TEMP_SAY_INNER_H,
+        ),
+        Rect::new(interior.sb_x, say_y, 1, TEMP_SAY_INNER_H),
+        state,
+        buf,
+    );
 }
 
 fn render_framed_live_only<R: CurrentSentenceRenderer>(
@@ -456,6 +544,7 @@ fn render_frameless_live<R: CurrentSentenceRenderer>(
     current_renderer: &R,
 ) {
     state.set_notes_pane_rendered(false);
+    state.set_say_pane_rendered(false);
     let area = frame.area();
     let footer_spacer_h: u16 = u16::from(area.height >= MIN_HEIGHT_FOR_FOOTER_SPACER);
     if area.width <= 2 || area.height == 0 {
