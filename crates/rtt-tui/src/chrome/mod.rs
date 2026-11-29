@@ -23,6 +23,7 @@ use crate::layout::{live_layout, NotesSplit, Splitter};
 use crate::screens::live::notes::render_notes_content;
 use crate::screens::live::render::render_live_content;
 use crate::screens::live::say::{render_say_content, say_border_label};
+use crate::screens::live::timeline_bar::render_timeline_bar;
 use crate::screens::player::render::render_player_content;
 use crate::screens::sessions::render::render_sessions_content;
 use crate::screens::settings::render::render_settings_popup;
@@ -307,7 +308,12 @@ fn render_framed_live<R: CurrentSentenceRenderer>(
         render_say_content(pane_text_rect(say_rect), pane_sb_rect(say_rect), state, buf);
     }
 
-    // 4. Draggable pane splitters (registered last so border clicks never focus adjacent panes).
+    // 4. Bottom timeline bar (if visible, `timeline-plan` T-1).
+    if let Some(timeline_rect) = layout.timeline {
+        render_timeline_bar(timeline_rect, state, buf);
+    }
+
+    // 5. Draggable pane splitters (registered last so border clicks never focus adjacent panes).
     for &(rect, splitter) in &layout.splitters {
         render_live_splitter(rect, splitter, state, buf);
         state

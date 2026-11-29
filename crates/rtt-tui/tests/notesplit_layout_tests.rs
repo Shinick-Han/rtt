@@ -657,22 +657,22 @@ fn w1_notesplit_boundary_positions_and_drag_math_capture_120x30_and_80x24() {
         ..LiveLayoutFlags::default()
     };
 
-    // Wide 120x30 -> framed interior 118x27.
+    // Wide 120x30 -> framed interior 118x27 (timeline takes y=27, body=26, Say=6+1 -> upper_h=19).
     let int_120x30 = Rect::new(1, 1, 118, 27);
     let l_wide_50 = live_layout(int_120x30, &PaneSizes::default(), flags_summary);
     let notes_wide = l_wide_50.notes.expect("wide notes");
     let ns_wide_50 = l_wide_50.notes_split.expect("wide notes_split");
     assert_wide_split_partition(notes_wide, ns_wide_50);
-    assert_eq!(notes_wide, Rect::new(72, 1, 47, 20));
-    assert_eq!(ns_wide_50.keynotes, Rect::new(72, 1, 47, 10));
-    assert_eq!(ns_wide_50.summary, Some(Rect::new(72, 11, 47, 10)));
+    assert_eq!(notes_wide, Rect::new(72, 1, 47, 19));
+    assert_eq!(ns_wide_50.keynotes, Rect::new(72, 1, 47, 9));
+    assert_eq!(ns_wide_50.summary, Some(Rect::new(72, 10, 47, 10)));
     assert_eq!(
         l_wide_50.splitter_rect(Splitter::SummaryHeight),
-        Some(Rect::new(72, 11, 47, 1))
+        Some(Rect::new(72, 10, 47, 1))
     );
 
-    // Drag to y=7 -> raw_h = 21 - 7 = 14 -> 70%.
-    let pct_70 = drag_splitter_pct(
+    // Drag to y=7 -> raw_h = 20 - 7 = 13 -> cells_to_pct(13, 19) = 68%.
+    let pct_68 = drag_splitter_pct(
         Splitter::SummaryHeight,
         int_120x30,
         &PaneSizes::default(),
@@ -681,23 +681,23 @@ fn w1_notesplit_boundary_positions_and_drag_math_capture_120x30_and_80x24() {
         7,
     )
     .expect("pct at y=7");
-    assert_eq!(pct_70, 70);
-    let prefs_70 = PaneSizes::from_optional(None, None, None, Some(pct_70), None);
-    let l_wide_70 = live_layout(int_120x30, &prefs_70, flags_summary);
+    assert_eq!(pct_68, 68);
+    let prefs_68 = PaneSizes::from_optional(None, None, None, Some(pct_68), None);
+    let l_wide_68 = live_layout(int_120x30, &prefs_68, flags_summary);
     assert_eq!(
-        l_wide_70.splitter_rect(Splitter::SummaryHeight),
+        l_wide_68.splitter_rect(Splitter::SummaryHeight),
         Some(Rect::new(72, 7, 47, 1))
     );
     assert_eq!(
-        l_wide_70.notes_split.unwrap().keynotes,
+        l_wide_68.notes_split.unwrap().keynotes,
         Rect::new(72, 1, 47, 6)
     );
     assert_eq!(
-        l_wide_70.notes_split.unwrap().summary,
-        Some(Rect::new(72, 7, 47, 14))
+        l_wide_68.notes_split.unwrap().summary,
+        Some(Rect::new(72, 7, 47, 13))
     );
 
-    // Drag past top edge (y=0) clamps keynotes to MIN_KEYNOTES_SUB_HEIGHT (4) -> summary 16 (80%).
+    // Drag past top edge (y=0) clamps keynotes to MIN_KEYNOTES_SUB_HEIGHT (4) -> summary 15 (79%).
     let pct_top = drag_splitter_pct(
         Splitter::SummaryHeight,
         int_120x30,
@@ -707,9 +707,9 @@ fn w1_notesplit_boundary_positions_and_drag_math_capture_120x30_and_80x24() {
         0,
     )
     .expect("clamped top pct");
-    assert_eq!(pct_top, 80);
+    assert_eq!(pct_top, 79);
 
-    // Drag past bottom edge (y=25) clamps summary to MIN_NOTES_SUB_HEIGHT (3) -> 15%.
+    // Drag past bottom edge (y=25) clamps summary to MIN_NOTES_SUB_HEIGHT (3) -> 16%.
     let pct_bot = drag_splitter_pct(
         Splitter::SummaryHeight,
         int_120x30,
@@ -719,21 +719,21 @@ fn w1_notesplit_boundary_positions_and_drag_math_capture_120x30_and_80x24() {
         25,
     )
     .expect("clamped bottom pct");
-    assert_eq!(pct_bot, 15);
+    assert_eq!(pct_bot, 16);
 
-    // Narrow 80x24 -> framed interior 78x21.
+    // Narrow 80x24 -> framed interior 78x21 (timeline at y=21, Say=5+1 -> upper_h=14 -> notes y=10..15).
     let int_80x24 = Rect::new(1, 1, 78, 21);
     let l_narrow_50 = live_layout(int_80x24, &PaneSizes::default(), flags_summary);
     let notes_narrow = l_narrow_50.notes.expect("narrow notes");
     let ns_narrow_50 = l_narrow_50.notes_split.expect("narrow notes_split");
     assert_narrow_split_partition(notes_narrow, ns_narrow_50);
-    assert_eq!(notes_narrow, Rect::new(1, 11, 78, 5));
-    assert_eq!(ns_narrow_50.keynotes, Rect::new(1, 11, 38, 5));
+    assert_eq!(notes_narrow, Rect::new(1, 10, 78, 5));
+    assert_eq!(ns_narrow_50.keynotes, Rect::new(1, 10, 38, 5));
     assert_eq!(
         l_narrow_50.splitter_rect(Splitter::SummaryWidth),
-        Some(Rect::new(39, 11, 1, 5))
+        Some(Rect::new(39, 10, 1, 5))
     );
-    assert_eq!(ns_narrow_50.summary, Some(Rect::new(40, 11, 39, 5)));
+    assert_eq!(ns_narrow_50.summary, Some(Rect::new(40, 10, 39, 5)));
 
     // Drag narrow SummaryWidth to x=30 -> raw_w = 79 - 31 = 48 -> cells_to_pct(48, 77) = 62%.
     let pct_w62 = drag_splitter_pct(
@@ -750,15 +750,15 @@ fn w1_notesplit_boundary_positions_and_drag_math_capture_120x30_and_80x24() {
     let l_narrow_62 = live_layout(int_80x24, &prefs_w62, flags_summary);
     assert_eq!(
         l_narrow_62.splitter_rect(Splitter::SummaryWidth),
-        Some(Rect::new(30, 11, 1, 5))
+        Some(Rect::new(30, 10, 1, 5))
     );
     assert_eq!(
         l_narrow_62.notes_split.unwrap().keynotes,
-        Rect::new(1, 11, 29, 5)
+        Rect::new(1, 10, 29, 5)
     );
     assert_eq!(
         l_narrow_62.notes_split.unwrap().summary,
-        Some(Rect::new(31, 11, 48, 5))
+        Some(Rect::new(31, 10, 48, 5))
     );
 
     // Narrow 52x16 -> framed interior 50x13: notes hidden (upper_h = 9 < 12), no summary splitter.

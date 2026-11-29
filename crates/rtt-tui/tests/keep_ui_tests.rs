@@ -230,8 +230,10 @@ fn w1_scroll_top_requests_older_once_pins_visible_line_and_shows_loading_and_sta
     }
     let buf_before = render_buf(&mut st_clean, 80, 16);
     let top_visible_before = content_row_text(&buf_before, 1);
+    // Rows 1..13 are translation viewport; row 13 is the bottom timeline bar.
     let all_visible_before: Vec<String> =
-        (1..14).map(|y| content_row_text(&buf_before, y)).collect();
+        (1..13).map(|y| content_row_text(&buf_before, y)).collect();
+    assert!(content_row_text(&buf_before, 13).contains("14:00"));
     assert!(
         top_visible_before.contains("현재 문장 01번입니다."),
         "expected row 1 to show first entry before loading older:\n{}",
@@ -301,7 +303,8 @@ fn w1_scroll_top_requests_older_once_pins_visible_line_and_shows_loading_and_sta
     // CRITICAL: After HistoryOlder is prepended, the viewed lines MUST NOT MOVE!
     let buf_after = render_buf(&mut st_clean, 80, 16);
     let top_visible_after = content_row_text(&buf_after, 1);
-    let all_visible_after: Vec<String> = (1..14).map(|y| content_row_text(&buf_after, y)).collect();
+    let all_visible_after: Vec<String> = (1..13).map(|y| content_row_text(&buf_after, y)).collect();
+    assert!(content_row_text(&buf_after, 13).contains("Nov 28"));
     assert_eq!(
         top_visible_after,
         top_visible_before,
@@ -403,8 +406,10 @@ fn w1_history_older_keeps_viewed_line_stationary_in_dialogue_mode_and_mid_scroll
         let _ = st.handle_key(press(KeyCode::Up), t0);
     }
     let buf_before = render_buf(&mut st, 80, 16);
+    // Rows 1..13 are dialogue viewport; row 13 is the bottom timeline bar.
     let visible_rows_before: Vec<String> =
-        (1..14).map(|y| content_row_text(&buf_before, y)).collect();
+        (1..13).map(|y| content_row_text(&buf_before, y)).collect();
+    assert!(content_row_text(&buf_before, 13).contains("15:00"));
 
     let older_base = ts_utc(2026, Month::November, 28, 10, 0, 0).as_millis();
     let older: Vec<LogEntry> = (1..=6)
@@ -425,7 +430,8 @@ fn w1_history_older_keeps_viewed_line_stationary_in_dialogue_mode_and_mid_scroll
 
     let buf_after = render_buf(&mut st, 80, 16);
     let visible_rows_after: Vec<String> =
-        (1..14).map(|y| content_row_text(&buf_after, y)).collect();
+        (1..13).map(|y| content_row_text(&buf_after, y)).collect();
+    assert!(content_row_text(&buf_after, 13).contains("Nov 28"));
     assert_eq!(
         visible_rows_after, visible_rows_before,
         "dialogue viewport shifted after HistoryOlder!"

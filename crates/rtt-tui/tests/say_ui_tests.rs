@@ -474,21 +474,21 @@ fn w3_say_sets_terminal_cursor_position_for_hangul_and_clears_when_unfocused() {
     let _ = render_with_cursor(&mut st, 80, 24);
     assert_eq!(st.say_cursor_position(), None);
 
-    // Focus Say: cursor at (content_x + 2, input_y) = (4, 21) for 80x24.
+    // Focus Say: cursor at (content_x + 2, input_y) = (4, 20) for 80x24 (above 1-row timeline at y=21).
     let _ = st.handle_key(press(KeyCode::Char('i')), t0);
     let (_, pos_empty) = render_with_cursor(&mut st, 80, 24);
-    assert_eq!(st.say_cursor_position(), Some((4, 21)));
-    assert_eq!(pos_empty, Position::new(4, 21));
+    assert_eq!(st.say_cursor_position(), Some((4, 20)));
+    assert_eq!(pos_empty, Position::new(4, 20));
 
     // Type "가나" (width 4) -> cursor advances by 4 cells to x = 8.
     type_str(&mut st, "가나", t0);
     let (_, pos_ko) = render_with_cursor(&mut st, 80, 24);
-    assert_eq!(pos_ko, Position::new(8, 21));
+    assert_eq!(pos_ko, Position::new(8, 20));
 
     // Left arrow moves before '나' (width 2) -> cursor moves back 2 cells to x = 6.
     let _ = st.handle_key(press(KeyCode::Left), t0);
     let (_, pos_mid) = render_with_cursor(&mut st, 80, 24);
-    assert_eq!(pos_mid, Position::new(6, 21));
+    assert_eq!(pos_mid, Position::new(6, 20));
 
     // Esc exits Say -> cursor position cleared.
     let _ = st.handle_key(press(KeyCode::Esc), t0);

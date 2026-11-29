@@ -34,6 +34,9 @@ fn assert_exact_partition(interior: Rect, layout: &LiveLayout) {
     if let Some(r) = layout.say {
         rects.push(r);
     }
+    if let Some(r) = layout.timeline {
+        rects.push(r);
+    }
     for (r, _) in &layout.splitters {
         rects.push(*r);
     }
@@ -99,12 +102,14 @@ fn legacy_notes_dimensions_match_existing_calculation_when_no_user_values() {
     };
 
     // Wide screens: interior.width >= 100 -> notes_w = ((inner_w * 40) / 100).max(36).
+    // With show_say=false and inner_h >= 7, the bottom 1 row is the timeline bar (body_h = inner_h - 1).
     for inner_w in [100u16, 101, 118, 120, 150, 200] {
         for inner_h in [7u16, 12, 21, 29, 50] {
             let interior = Rect::new(1, 1, inner_w, inner_h);
             let layout = live_layout(interior, &defaults, legacy_flags);
             assert_exact_partition(interior, &layout);
 
+            let body_h = inner_h - 1;
             let expected_notes_w = ((usize::from(inner_w) * 40) / 100).max(36) as u16;
             let expected_left_w = inner_w - expected_notes_w - 1;
             let notes = layout.notes.expect("wide notes shown");
@@ -114,23 +119,26 @@ fn legacy_notes_dimensions_match_existing_calculation_when_no_user_values() {
                 "inner_w={inner_w}"
             );
             assert_eq!(layout.say, None);
+            assert_eq!(layout.timeline, Some(Rect::new(1, 1 + body_h, inner_w, 1)));
             assert_eq!(
                 layout.splitter_rect(Splitter::NotesWidth),
-                Some(Rect::new(1 + expected_left_w, 1, 1, inner_h))
+                Some(Rect::new(1 + expected_left_w, 1, 1, body_h))
             );
         }
     }
 
-    // Narrow screens: interior.width < 100 -> notes_h = ((content_h * 35) / 100).clamp(5, 12),
-    // shown iff content_h - (notes_h + 1) >= 6.
+    // Narrow screens: interior.width < 100 -> body_h = inner_h - 1 when inner_h >= 7 (timeline takes 1 row),
+    // notes_h = ((body_h * 35) / 100).clamp(5, 12), shown iff body_h - (notes_h + 1) >= 6.
     for inner_w in [38u16, 50, 78, 99] {
         for inner_h in 6u16..=45 {
             let interior = Rect::new(1, 1, inner_w, inner_h);
             let layout = live_layout(interior, &defaults, legacy_flags);
             assert_exact_partition(interior, &layout);
 
-            let expected_notes_h = ((usize::from(inner_h) * 35) / 100).clamp(5, 12) as u16;
-            let expected_live_h = inner_h.saturating_sub(expected_notes_h + 1);
+            let has_timeline = inner_h >= 7;
+            let body_h = if has_timeline { inner_h - 1 } else { inner_h };
+            let expected_notes_h = ((usize::from(body_h) * 35) / 100).clamp(5, 12) as u16;
+            let expected_live_h = body_h.saturating_sub(expected_notes_h + 1);
             if expected_live_h >= 6 {
                 let notes = layout.notes.expect("narrow notes shown");
                 assert_eq!(notes.height, expected_notes_h, "inner_h={inner_h}");
@@ -144,7 +152,7 @@ fn legacy_notes_dimensions_match_existing_calculation_when_no_user_values() {
                 );
             } else {
                 assert_eq!(layout.notes, None, "inner_h={inner_h}");
-                assert_eq!(layout.translation, interior);
+                assert_eq!(layout.translation, Rect::new(1, 1, inner_w, body_h));
             }
         }
     }
@@ -155,23 +163,24 @@ fn layout_table_wide_narrow_notes_custom_and_minimum_boundaries() {
     let default_prefs = PaneSizes::default();
     let custom_prefs = PaneSizes::from_optional(Some(25), Some(60), Some(30), None, None);
 
-    // 1. Wide 120x32 terminal -> interior 118x29 with Say + Notes (default).
+    // 1. Wide 120x32 terminal -> interior 118x29 with Timeline (y=29) + Say (y=22..29) + Notes (default).
     let int_120x32 = Rect::new(1, 1, 118, 29);
     let l = live_layout(int_120x32, &default_prefs, LiveLayoutFlags::default());
     assert_exact_partition(int_120x32, &l);
-    assert_eq!(l.say, Some(Rect::new(1, 23, 118, 7)));
-    assert_eq!(l.notes, Some(Rect::new(72, 1, 47, 21)));
-    assert_eq!(l.translation, Rect::new(1, 1, 70, 21));
+    assert_eq!(l.timeline, Some(Rect::new(1, 29, 118, 1)));
+    assert_eq!(l.say, Some(Rect::new(1, 22, 118, 7)));
+    assert_eq!(l.notes, Some(Rect::new(72, 1, 47, 20)));
+    assert_eq!(l.translation, Rect::new(1, 1, 70, 20));
     assert_eq!(
         l.splitter_rect(Splitter::NotesWidth),
-        Some(Rect::new(71, 1, 1, 21))
+        Some(Rect::new(71, 1, 1, 20))
     );
     assert_eq!(
         l.splitter_rect(Splitter::SayHeight),
-        Some(Rect::new(1, 22, 118, 1))
+        Some(Rect::new(1, 21, 118, 1))
     );
 
-    // 2. Wide 120x32 with Notes hidden -> Translation full width above Say.
+    // 2. Wide 120x32 with Notes hidden -> Translation full width above Say + Timeline.
     let l_no_notes = live_layout(
         int_120x32,
         &default_prefs,
@@ -182,8 +191,9 @@ fn layout_table_wide_narrow_notes_custom_and_minimum_boundaries() {
     );
     assert_exact_partition(int_120x32, &l_no_notes);
     assert_eq!(l_no_notes.notes, None);
-    assert_eq!(l_no_notes.translation, Rect::new(1, 1, 118, 21));
-    assert_eq!(l_no_notes.say, Some(Rect::new(1, 23, 118, 7)));
+    assert_eq!(l_no_notes.translation, Rect::new(1, 1, 118, 20));
+    assert_eq!(l_no_notes.say, Some(Rect::new(1, 22, 118, 7)));
+    assert_eq!(l_no_notes.timeline, Some(Rect::new(1, 29, 118, 1)));
     assert_eq!(l_no_notes.splitters.len(), 1);
     assert_eq!(l_no_notes.splitters[0].1, Splitter::SayHeight);
 
@@ -194,38 +204,41 @@ fn layout_table_wide_narrow_notes_custom_and_minimum_boundaries() {
     assert_eq!(l_custom_wide.notes.expect("notes").width, 25);
     assert_eq!(l_custom_wide.translation.width, 74);
 
-    // 4. Narrow 80x24 terminal -> interior 78x21 with Say + Notes (default).
+    // 4. Narrow 80x24 terminal -> interior 78x21 with Timeline (y=21) + Say (y=16..21) + Notes (default).
     let int_80x24 = Rect::new(1, 1, 78, 21);
     let l_80 = live_layout(int_80x24, &default_prefs, LiveLayoutFlags::default());
     assert_exact_partition(int_80x24, &l_80);
-    assert_eq!(l_80.say, Some(Rect::new(1, 17, 78, 5)));
+    assert_eq!(l_80.timeline, Some(Rect::new(1, 21, 78, 1)));
+    assert_eq!(l_80.say, Some(Rect::new(1, 16, 78, 5)));
     assert_eq!(
         l_80.notes,
-        Some(Rect::new(1, 11, 78, DEFAULT_NOTES_MIN_HEIGHT))
+        Some(Rect::new(1, 10, 78, DEFAULT_NOTES_MIN_HEIGHT))
     );
-    assert_eq!(l_80.translation, Rect::new(1, 1, 78, 9));
+    assert_eq!(l_80.translation, Rect::new(1, 1, 78, 8));
     assert_eq!(
         l_80.splitter_rect(Splitter::NotesHeight),
-        Some(Rect::new(1, 10, 78, 1))
+        Some(Rect::new(1, 9, 78, 1))
     );
     assert_eq!(
         l_80.splitter_rect(Splitter::SayHeight),
-        Some(Rect::new(1, 16, 78, 1))
+        Some(Rect::new(1, 15, 78, 1))
     );
 
-    // 5. Narrow 52x16 terminal -> interior 50x13: Notes hidden first, Say kept at min 3 rows.
+    // 5. Narrow 52x16 terminal -> interior 50x13: Notes hidden first, Say (min 3) + Timeline kept.
     let int_52x16 = Rect::new(1, 1, 50, 13);
     let l_52 = live_layout(int_52x16, &default_prefs, LiveLayoutFlags::default());
     assert_exact_partition(int_52x16, &l_52);
     assert_eq!(l_52.notes, None);
-    assert_eq!(l_52.say, Some(Rect::new(1, 11, 50, 3)));
-    assert_eq!(l_52.translation, Rect::new(1, 1, 50, 9));
+    assert_eq!(l_52.timeline, Some(Rect::new(1, 13, 50, 1)));
+    assert_eq!(l_52.say, Some(Rect::new(1, 10, 50, 3)));
+    assert_eq!(l_52.translation, Rect::new(1, 1, 50, 8));
 
-    // 6. Height = 10 -> exact minimum for Translation (6) + splitter (1) + Say (3); Notes hidden.
+    // 6. Height = 10 -> exact minimum for Translation (6) + splitter (1) + Say (3); Notes & Timeline hidden.
     let int_h10 = Rect::new(1, 1, 50, 10);
     let l_h10 = live_layout(int_h10, &default_prefs, LiveLayoutFlags::default());
     assert_exact_partition(int_h10, &l_h10);
     assert_eq!(l_h10.notes, None);
+    assert_eq!(l_h10.timeline, None);
     assert_eq!(l_h10.translation.height, MIN_TRANSLATION_HEIGHT);
     assert_eq!(l_h10.say.expect("say fits at h=10").height, MIN_SAY_HEIGHT);
 
@@ -234,6 +247,7 @@ fn layout_table_wide_narrow_notes_custom_and_minimum_boundaries() {
     let l_h9 = live_layout(int_h9, &default_prefs, LiveLayoutFlags::default());
     assert_exact_partition(int_h9, &l_h9);
     assert_eq!(l_h9.notes, None);
+    assert_eq!(l_h9.timeline, None);
     assert_eq!(l_h9.say, None);
     assert_eq!(l_h9.translation, int_h9);
     assert!(l_h9.splitters.is_empty());
@@ -254,17 +268,17 @@ fn layout_table_wide_narrow_notes_custom_and_minimum_boundaries() {
     );
 
     let small_notes_custom = PaneSizes::from_optional(None, Some(10), Some(25), None, None);
-    let int_h15 = Rect::new(1, 1, 78, 15); // say=3+1=4, upper=11 -> custom min 4 fits, default min 5 would not
-    let l_min4 = live_layout(int_h15, &small_notes_custom, LiveLayoutFlags::default());
-    assert_exact_partition(int_h15, &l_min4);
+    let int_h16 = Rect::new(1, 1, 78, 16); // timeline=1, say=3+1=4, upper=11 -> custom min 4 fits, default min 5 would not
+    let l_min4 = live_layout(int_h16, &small_notes_custom, LiveLayoutFlags::default());
+    assert_exact_partition(int_h16, &l_min4);
     assert_eq!(
         l_min4.notes.expect("custom min 4 fits").height,
         MIN_NOTES_HEIGHT
     );
     assert_eq!(l_min4.translation.height, MIN_TRANSLATION_HEIGHT);
-    let l_default_h15 = live_layout(int_h15, &default_prefs, LiveLayoutFlags::default());
+    let l_default_h16 = live_layout(int_h16, &default_prefs, LiveLayoutFlags::default());
     assert_eq!(
-        l_default_h15.notes, None,
+        l_default_h16.notes, None,
         "default legacy min 5 requires upper >= 12"
     );
 }
@@ -880,7 +894,7 @@ fn m2_drag_updates_screen_immediately_and_writes_once_on_release() {
     let mut st = make_m2_live_state();
     assert_eq!(st.live_focus(), LiveFocus::Translation);
 
-    // Initial render at 120x32 (wide: NotesWidth divider at x = 71, SayHeight divider at y = 22).
+    // Initial render at 120x32 (wide: NotesWidth divider at x = 71, SayHeight divider at y = 21 with 1-row timeline at y = 29).
     let buf0 = render_to_buffer(&mut st, 120, 32);
     assert_eq!(buf0[(71, 5)].symbol(), "│");
     assert_eq!(
@@ -888,7 +902,7 @@ fn m2_drag_updates_screen_immediately_and_writes_once_on_release() {
         Some(HitTarget::Splitter(Splitter::NotesWidth))
     );
     assert_eq!(
-        st.hit_map().hit(20, 22),
+        st.hit_map().hit(20, 21),
         Some(HitTarget::Splitter(Splitter::SayHeight))
     );
 
@@ -1145,22 +1159,22 @@ fn m2_live_captures_at_80x24_120x32_and_52x16_and_default_notes_equivalence() {
     assert!(txt120.contains("Say · Korean → English"), "{txt120}");
     assert!(txt120.contains("Let me check real quick."), "{txt120}");
 
-    // 2. 80x24 (narrow): Say takes 5 + 1 = 6 rows (upper_h = 15); Notes height == ((15*35)/100).clamp(5,12) == 5.
+    // 2. 80x24 (narrow): timeline=1, Say takes 5 + 1 = 6 rows (upper_h = 14); Notes height == ((14*35)/100).clamp(5,12) == 5.
     let buf80 = render_to_buffer(&mut st, 80, 24);
     let txt80 = buffer_to_text(&buf80);
     let (_, notes_y) = find_text(&buf80, " Notes ").expect("80x24 Notes divider");
     let (_, say_y) = find_text(&buf80, " Say · Korean → English ").expect("80x24 Say divider");
-    assert_eq!(notes_y, 10, "{txt80}");
-    assert_eq!(say_y, 16, "{txt80}");
+    assert_eq!(notes_y, 9, "{txt80}");
+    assert_eq!(say_y, 15, "{txt80}");
     assert_eq!(say_y - notes_y - 1, 5, "Notes inner height must be 5");
     assert!(txt80.contains("Let me check real quick."), "{txt80}");
 
-    // 3. 52x16 (compact narrow): Notes hidden first, Say kept at min 3 rows (divider y = 10).
+    // 3. 52x16 (compact narrow): Notes hidden first, Say kept at min 3 rows above timeline (divider y = 9).
     let buf52 = render_to_buffer(&mut st, 52, 16);
     let txt52 = buffer_to_text(&buf52);
     assert!(!txt52.contains(" Notes "), "{txt52}");
     let (_, say52_y) = find_text(&buf52, " Say · Korean → English ").expect("52x16 Say divider");
-    assert_eq!(say52_y, 10, "{txt52}");
+    assert_eq!(say52_y, 9, "{txt52}");
     assert!(txt52.contains("Let me check real quick."), "{txt52}");
 
     if std::env::var_os("RTT_PRINT_M2_CAPTURES").is_some() {

@@ -2,11 +2,14 @@
 
 use std::time::Instant;
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 use crate::chrome::scrollbar_scroll_top;
 use crate::hit::{HitTarget, MouseInput, ScrollTarget, WHEEL_STEP};
 use crate::layout::drag_splitter_pct;
+use crate::screens::live::timeline_bar::TimelineDragState;
 use crate::screens::live::ActiveSplitterDrag;
 use crate::selection::{SelectablePane, Selection};
 use crate::state::{ActiveTab, LangPanelRow, LiveFocus, TuiAction, TuiState};
@@ -146,7 +149,9 @@ impl TuiState {
                 };
                 (changed, TuiAction::None)
             }
-            HitTarget::LivePane | HitTarget::Scrollbar(ScrollTarget::Translation) => {
+            HitTarget::LivePane
+            | HitTarget::Scrollbar(ScrollTarget::Translation)
+            | HitTarget::Timeline => {
                 if down {
                     (self.scroll_down(WHEEL_STEP), TuiAction::None)
                 } else {
@@ -584,6 +589,142 @@ impl TuiState {
         })
     }
 
+    /// Intercepts left-button press, drag, and release on the bottom Live timeline bar
+    /// (`timeline-plan` T-5, T-6) without touching existing pane selection or focus.
+    ///
+    /// Returns `None` for wheel events when not dragging (letting normal wheel routing run T-7),
+    /// modified mouse events (preserving Shift+drag terminal selection), and events outside the
+    /// timeline bar when no timeline drag is active.
+    pub(crate) fn try_handle_timeline_mouse(
+        &mut self,
+        ev: MouseEvent,
+    ) -> Option<(bool, TuiAction)> {
+        if ev
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return None;
+        }
+
+        if let Some(mut drag) = self.live.timeline_drag {
+            if self.active_tab != ActiveTab::Live || self.is_settings_open() {
+                self.live.timeline_drag = None;
+                return None;
+            }
+            match ev.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    let prev_x = drag.current_x;
+                    drag.current_x = ev.column;
+                    if ev.column != drag.anchor_x {
+                        drag.moved = true;
+                    }
+                    self.live.timeline_drag = Some(drag);
+                    return Some((drag.moved && prev_x != drag.current_x, TuiAction::None));
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.live.timeline_drag = None;
+                    if drag.moved && drag.current_x != drag.anchor_x {
+                        let Some(layout) = self.live.timeline_bar_layout else {
+                            return Some((false, TuiAction::None));
+                        };
+                        let Some(scale) = self.live.timeline_cache.scale() else {
+                            return Some((false, TuiAction::None));
+                        };
+                        let col_a = layout.screen_x_to_col(drag.anchor_x);
+                        let col_b = layout.screen_x_to_col(drag.current_x);
+                        let range = scale.cell_range_to_time_range(col_a, col_b);
+                        self.live.timeline_range = Some(range);
+                        return Some((true, TuiAction::None));
+                    }
+                    return Some(self.timeline_click_jump(drag.anchor_x));
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    return Some((false, TuiAction::None));
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.live.timeline_drag = None;
+                }
+                _ => return Some((false, TuiAction::None)),
+            }
+        }
+
+        if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
+            && self.hit_map.hit(ev.column, ev.row) == Some(HitTarget::Timeline)
+            && self.modal_allows_target(HitTarget::Timeline)
+        {
+            self.mouse_tracker.reset();
+            if self.live.row_meta.is_empty() || self.live.timeline_bar_layout.is_none() {
+                return Some((false, TuiAction::None));
+            }
+            self.live.timeline_drag = Some(TimelineDragState {
+                anchor_x: ev.column,
+                current_x: ev.column,
+                moved: false,
+            });
+            return Some((false, TuiAction::None));
+        }
+
+        None
+    }
+
+    fn timeline_click_jump(&mut self, x: u16) -> (bool, TuiAction) {
+        let cleared_range = self.live.timeline_range.take().is_some();
+        let Some(layout) = self.live.timeline_bar_layout else {
+            return (cleared_range, TuiAction::None);
+        };
+        if layout.track_w == 0 || self.live.row_meta.is_empty() {
+            return (cleared_range, TuiAction::None);
+        }
+
+        let total = self.live.last_total_lines;
+        let vp_h = self.live.last_viewport_height;
+        let max_scroll = total.saturating_sub(vp_h);
+        let cur_top = if self.live.follow {
+            max_scroll
+        } else {
+            self.live.scroll_top.min(max_scroll)
+        };
+
+        let col = layout.screen_x_to_col(x);
+        let is_now = x >= layout.now_x || col >= usize::from(layout.track_w.saturating_sub(1));
+        if is_now {
+            let delta = max_scroll.saturating_sub(cur_top);
+            let scrolled = self.scroll_down(delta);
+            return (cleared_range || scrolled, TuiAction::None);
+        }
+
+        let Some(target_ts) = self
+            .live
+            .timeline_cache
+            .scale()
+            .map(|scale| scale.cell_to_time(col))
+        else {
+            return (cleared_range, TuiAction::None);
+        };
+        let Some(row_idx) = closest_row_for_timestamp(&self.live.row_meta, target_ts) else {
+            return (cleared_range, TuiAction::None);
+        };
+        let target_line = self.live.row_line_starts.get(row_idx).copied().unwrap_or(0);
+        let target_top = target_line.min(max_scroll);
+
+        if target_top < cur_top {
+            let (scrolled, _) = self.scroll_up_live(cur_top - target_top);
+            if target_top == 0 {
+                let (req_changed, req_action) = self.scroll_up_live(1);
+                return (cleared_range || scrolled || req_changed, req_action);
+            }
+            (cleared_range || scrolled, TuiAction::None)
+        } else if target_top > cur_top {
+            let scrolled = self.scroll_down(target_top - cur_top);
+            (cleared_range || scrolled, TuiAction::None)
+        } else if target_top == 0 && max_scroll > 0 {
+            let (req_changed, req_action) = self.scroll_up_live(1);
+            (cleared_range || req_changed, req_action)
+        } else {
+            (cleared_range, TuiAction::None)
+        }
+    }
+
     fn selectable_pane_for_target(
         &self,
         target: HitTarget,
@@ -613,6 +754,30 @@ const fn is_scrollbar_mouse_input(input: MouseInput) -> bool {
             | MouseInput::ScrollbarDragMove { .. }
             | MouseInput::ScrollbarDragEnd
     )
+}
+
+fn closest_row_for_timestamp(
+    row_meta: &[crate::screens::live::RowMeta],
+    target: rtt_core::Timestamp,
+) -> Option<usize> {
+    if row_meta.is_empty() {
+        return None;
+    }
+    let target_ms = target.as_millis();
+    let idx = row_meta.partition_point(|m| m.at.as_millis() < target_ms);
+    if idx == 0 {
+        return Some(0);
+    }
+    if idx >= row_meta.len() {
+        return Some(row_meta.len() - 1);
+    }
+    let prev_diff = target_ms.abs_diff(row_meta[idx - 1].at.as_millis());
+    let next_diff = row_meta[idx].at.as_millis().abs_diff(target_ms);
+    if prev_diff <= next_diff {
+        Some(idx - 1)
+    } else {
+        Some(idx)
+    }
 }
 
 const fn is_selection_mouse_input(input: MouseInput) -> bool {

@@ -43,6 +43,9 @@ pub const MIN_NOTES_HEIGHT: u16 = 4;
 /// Minimum inner height of the Say pane (2 list rows + 1 input row).
 pub const MIN_SAY_HEIGHT: u16 = 3;
 
+/// Height (in terminal rows) of the bottom Live timeline bar (`timeline-plan` T-1).
+pub const TIMELINE_HEIGHT: u16 = 1;
+
 /// Minimum height of a Notes sub-pane in wide layout (Summary includes its top divider/header row).
 pub const MIN_NOTES_SUB_HEIGHT: u16 = 3;
 
@@ -453,10 +456,11 @@ pub fn live_layout(interior: Rect, prefs: &PaneSizes, flags: LiveLayoutFlags) ->
     }
 
     let mut splitters = Vec::with_capacity(3);
-    let (upper_h, say, say_splitter) = compute_say_slice(interior, prefs, flags.show_say);
+    let (body, timeline) = compute_timeline_slice(interior, flags.show_say);
+    let (upper_h, say, say_splitter) = compute_say_slice(body, prefs, flags.show_say);
 
-    let upper_rect = Rect::new(interior.x, interior.y, interior.width, upper_h);
-    let is_wide = interior.width >= WIDE_LAYOUT_MIN_WIDTH;
+    let upper_rect = Rect::new(body.x, body.y, body.width, upper_h);
+    let is_wide = body.width >= WIDE_LAYOUT_MIN_WIDTH;
     let (translation, notes, notes_splitter) = if is_wide {
         compute_wide_upper(upper_rect, prefs, flags.show_notes)
     } else {
@@ -481,7 +485,7 @@ pub fn live_layout(interior: Rect, prefs: &PaneSizes, flags: LiveLayoutFlags) ->
         notes,
         notes_split: split,
         say,
-        timeline: None,
+        timeline,
         splitters,
     }
 }
@@ -520,25 +524,27 @@ pub fn drag_splitter_pct(
             Some(cells_to_pct(clamped_w, interior.width))
         }
         Splitter::SayHeight => {
+            let (body, _) = compute_timeline_slice(interior, flags.show_say);
             let min_total = MIN_TRANSLATION_HEIGHT
                 .saturating_add(1)
                 .saturating_add(MIN_SAY_HEIGHT);
-            if interior.height < min_total {
+            if body.height < min_total {
                 return None;
             }
-            let max_say_h = interior
+            let max_say_h = body
                 .height
                 .saturating_sub(MIN_TRANSLATION_HEIGHT.saturating_add(1));
-            let bottom_edge = interior.y.saturating_add(interior.height);
+            let bottom_edge = body.y.saturating_add(body.height);
             let raw_h = bottom_edge.saturating_sub(y.saturating_add(1));
             let clamped_h = raw_h.clamp(MIN_SAY_HEIGHT, max_say_h);
-            Some(cells_to_pct(clamped_h, interior.height))
+            Some(cells_to_pct(clamped_h, body.height))
         }
         Splitter::NotesHeight => {
             if interior.width >= WIDE_LAYOUT_MIN_WIDTH {
                 return None;
             }
-            let (upper_h, _, _) = compute_say_slice(interior, prefs, flags.show_say);
+            let (body, _) = compute_timeline_slice(interior, flags.show_say);
+            let (upper_h, _, _) = compute_say_slice(body, prefs, flags.show_say);
             let min_total = MIN_TRANSLATION_HEIGHT
                 .saturating_add(1)
                 .saturating_add(MIN_NOTES_HEIGHT);
@@ -546,7 +552,7 @@ pub fn drag_splitter_pct(
                 return None;
             }
             let max_notes_h = upper_h.saturating_sub(MIN_TRANSLATION_HEIGHT.saturating_add(1));
-            let upper_bottom = interior.y.saturating_add(upper_h);
+            let upper_bottom = body.y.saturating_add(upper_h);
             let raw_h = upper_bottom.saturating_sub(y.saturating_add(1));
             let clamped_h = raw_h.clamp(MIN_NOTES_HEIGHT, max_notes_h);
             Some(cells_to_pct(clamped_h, upper_h))
@@ -555,8 +561,9 @@ pub fn drag_splitter_pct(
             if interior.width < WIDE_LAYOUT_MIN_WIDTH || !flags.has_summary {
                 return None;
             }
-            let (upper_h, _, _) = compute_say_slice(interior, prefs, flags.show_say);
-            let upper = Rect::new(interior.x, interior.y, interior.width, upper_h);
+            let (body, _) = compute_timeline_slice(interior, flags.show_say);
+            let (upper_h, _, _) = compute_say_slice(body, prefs, flags.show_say);
+            let upper = Rect::new(body.x, body.y, body.width, upper_h);
             let (_, Some(notes), _) = compute_wide_upper(upper, prefs, flags.show_notes) else {
                 return None;
             };
@@ -574,8 +581,9 @@ pub fn drag_splitter_pct(
             if interior.width >= WIDE_LAYOUT_MIN_WIDTH || !flags.has_summary {
                 return None;
             }
-            let (upper_h, _, _) = compute_say_slice(interior, prefs, flags.show_say);
-            let upper = Rect::new(interior.x, interior.y, interior.width, upper_h);
+            let (body, _) = compute_timeline_slice(interior, flags.show_say);
+            let (upper_h, _, _) = compute_say_slice(body, prefs, flags.show_say);
+            let upper = Rect::new(body.x, body.y, body.width, upper_h);
             let allow_notes = flags.show_notes && !flags.lang_panel_open && !flags.reply_open;
             let (_, Some(notes), _) = compute_narrow_upper(upper, prefs, allow_notes) else {
                 return None;
@@ -592,6 +600,33 @@ pub fn drag_splitter_pct(
             Some(cells_to_pct(clamped_w, avail_w))
         }
     }
+}
+
+/// Reserves the bottom 1-row timeline bar inside `interior` when height permits (`timeline-plan` T-1).
+///
+/// Hiding priority when vertical space shrinks: Notes first (handled in `compute_narrow_upper`),
+/// then Timeline, then Say.
+fn compute_timeline_slice(interior: Rect, show_say: bool) -> (Rect, Option<Rect>) {
+    let min_needed = if show_say {
+        MIN_TRANSLATION_HEIGHT
+            .saturating_add(1)
+            .saturating_add(MIN_SAY_HEIGHT)
+            .saturating_add(TIMELINE_HEIGHT)
+    } else {
+        MIN_TRANSLATION_HEIGHT.saturating_add(TIMELINE_HEIGHT)
+    };
+    if interior.height < min_needed {
+        return (interior, None);
+    }
+    let body_h = interior.height.saturating_sub(TIMELINE_HEIGHT);
+    let body = Rect::new(interior.x, interior.y, interior.width, body_h);
+    let timeline = Rect::new(
+        interior.x,
+        interior.y.saturating_add(body_h),
+        interior.width,
+        TIMELINE_HEIGHT,
+    );
+    (body, Some(timeline))
 }
 
 fn compute_say_slice(
