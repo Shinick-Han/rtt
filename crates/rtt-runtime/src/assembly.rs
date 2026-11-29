@@ -200,6 +200,9 @@ impl AssembledRuntime {
 
     /// Starts the real `rtt-pipeline` with a shared hot-swappable [`SharedPriceTable`]
     /// (`price-plan` P-8) and a gated, supervised [`CaptionSource`] supervisor.
+    ///
+    /// Honors [`crate::SAVED_DIR_ENV`] (`RTT_SAVED_DIR`) when set to redirect live Markdown
+    /// exports away from `<Documents>\RTT\Saved`.
     pub fn start_gated_with_prices(
         cfg: AssemblyConfig,
         make_source: Box<dyn Fn() -> Box<dyn CaptionSource> + Send>,
@@ -207,10 +210,51 @@ impl AssembledRuntime {
         gate: Arc<SharedEngineGate>,
         shared_prices: SharedPriceTable,
     ) -> io::Result<(Self, UiCommandSink)> {
+        Self::start_gated_inner(
+            cfg,
+            make_source,
+            ui_sink,
+            gate,
+            shared_prices,
+            crate::resolve_saved_dir_override(),
+        )
+    }
+
+    /// Starts the real `rtt-pipeline` and gated supervisor with an explicit destination
+    /// directory for live Markdown exports (`keep-plan` 3.2, 7).
+    pub fn start_gated_with_saved_dir(
+        cfg: AssemblyConfig,
+        make_source: Box<dyn Fn() -> Box<dyn CaptionSource> + Send>,
+        ui_sink: Arc<dyn UiSink>,
+        gate: Arc<SharedEngineGate>,
+        saved_dir: PathBuf,
+    ) -> io::Result<(Self, UiCommandSink)> {
+        let shared_prices = SharedPriceTable::new(cfg.config.prices.clone());
+        Self::start_gated_inner(
+            cfg,
+            make_source,
+            ui_sink,
+            gate,
+            shared_prices,
+            Some(saved_dir),
+        )
+    }
+
+    fn start_gated_inner(
+        cfg: AssemblyConfig,
+        make_source: Box<dyn Fn() -> Box<dyn CaptionSource> + Send>,
+        ui_sink: Arc<dyn UiSink>,
+        gate: Arc<SharedEngineGate>,
+        shared_prices: SharedPriceTable,
+        saved_dir: Option<PathBuf>,
+    ) -> io::Result<(Self, UiCommandSink)> {
         let stop = StopToken::new();
         let pipeline_stop = StopToken::new();
         let session_id = cfg.session_id.unwrap_or_else(generate_session_id);
-        let store = DataStore::with_offset(&cfg.data_dir, session_id, cfg.utc_offset);
+        let mut store = DataStore::with_offset(&cfg.data_dir, session_id, cfg.utc_offset);
+        if let Some(dir) = saved_dir {
+            store = store.with_saved_dir(dir);
+        }
         let review_poll_s = cfg.config.review_poll_s;
         let notes_service = NotesService::start(
             cfg.data_dir.clone(),

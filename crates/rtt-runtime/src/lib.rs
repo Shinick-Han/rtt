@@ -26,6 +26,31 @@ use std::path::PathBuf;
 /// Intended for isolated testing and manual verification without touching the user's live data.
 pub const DATA_DIR_ENV: &str = "RTT_DATA_DIR";
 
+/// Environment variable overriding the default live Markdown save directory
+/// (`<Documents>\RTT\Saved`).
+///
+/// Intended for isolated headless tests so `Documents\RTT\Saved` is never touched.
+pub const SAVED_DIR_ENV: &str = "RTT_SAVED_DIR";
+
+/// Resolves an optional saved-transcripts directory override from [`SAVED_DIR_ENV`].
+#[must_use]
+pub fn resolve_saved_dir_override() -> Option<PathBuf> {
+    let env_override = std::env::var(SAVED_DIR_ENV).ok();
+    resolve_saved_dir_override_from(env_override.as_deref())
+}
+
+/// Pure helper backing [`resolve_saved_dir_override`] for deterministic testing.
+#[must_use]
+pub fn resolve_saved_dir_override_from(env_override: Option<&str>) -> Option<PathBuf> {
+    let raw = env_override?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
 /// Resolves the runtime data directory:
 /// 1. `RTT_DATA_DIR` environment variable if set and non-empty.
 /// 2. `%LOCALAPPDATA%\RTT` via [`rtt_store::default_data_dir`].

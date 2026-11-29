@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 log.workspace = true
 rtt-core.workspace = true
+rtt-notes.workspace = true
 rtt-session-core.workspace = true
 rtt-store.workspace = true
 

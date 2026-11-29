@@ -1,6 +1,7 @@
 //! Runtime loop, thread spawners, synchronous test driver, and public handle for `rtt`.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -46,6 +47,14 @@ pub trait WorkerSpawner: Send + Sync {
     fn spawn_compose(&self, task: Box<dyn FnOnce() + Send + 'static>) {
         self.spawn(WorkerKind::TranslateClosed, task);
     }
+
+    /// Schedules a disk I/O task (older history read or live Markdown export) off the pipeline
+    /// thread (`keep-plan` 3.2).
+    ///
+    /// Defaults to forwarding to [`WorkerSpawner::spawn`] on [`WorkerKind::Notes`].
+    fn spawn_io(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        self.spawn(WorkerKind::Notes, task);
+    }
 }
 
 type WorkerTask = Box<dyn FnOnce() + Send + 'static>;
@@ -63,11 +72,12 @@ pub struct ThreadSpawner {
     reply_tx: WorkerSlot,
     notes_tx: WorkerSlot,
     compose_tx: WorkerSlot,
+    io_tx: WorkerSlot,
     handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl ThreadSpawner {
-    /// Spawns the dedicated worker threads (including 2 concurrent compose workers).
+    /// Spawns the dedicated worker threads (including 2 concurrent compose workers and 1 I/O worker).
     #[must_use]
     pub fn new() -> Self {
         let (closed_tx, closed_rx) = mpsc::channel::<WorkerTask>();
@@ -75,14 +85,16 @@ impl ThreadSpawner {
         let (reply_tx, reply_rx) = mpsc::channel::<WorkerTask>();
         let (notes_tx, notes_rx) = mpsc::channel::<WorkerTask>();
         let (compose_tx, compose_rx) = mpsc::channel::<WorkerTask>();
+        let (io_tx, io_rx) = mpsc::channel::<WorkerTask>();
         let compose_rx = Arc::new(Mutex::new(compose_rx));
 
-        let mut handles = Vec::with_capacity(6);
+        let mut handles = Vec::with_capacity(7);
         for (name, rx) in [
             ("rtt-translate-closed", closed_rx),
             ("rtt-translate-partial", partial_rx),
             ("rtt-reply", reply_rx),
             ("rtt-notes", notes_rx),
+            ("rtt-io", io_rx),
         ] {
             match thread::Builder::new()
                 .name(name.to_string())
@@ -122,6 +134,7 @@ impl ThreadSpawner {
             reply_tx: Mutex::new(Some(reply_tx)),
             notes_tx: Mutex::new(Some(notes_tx)),
             compose_tx: Mutex::new(Some(compose_tx)),
+            io_tx: Mutex::new(Some(io_tx)),
             handles: Mutex::new(handles),
         }
     }
@@ -141,6 +154,9 @@ impl ThreadSpawner {
             guard.take();
         }
         if let Ok(mut guard) = self.compose_tx.lock() {
+            guard.take();
+        }
+        if let Ok(mut guard) = self.io_tx.lock() {
             guard.take();
         }
         if let Ok(mut guard) = self.handles.lock() {
@@ -183,6 +199,16 @@ impl WorkerSpawner for ThreadSpawner {
             }
         }
     }
+
+    fn spawn_io(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        if let Ok(guard) = self.io_tx.lock() {
+            if let Some(ref tx) = *guard {
+                if tx.send(task).is_err() {
+                    log::warn!("worker channel closed for io lane");
+                }
+            }
+        }
+    }
 }
 
 /// Deterministic [`WorkerSpawner`] that executes tasks immediately on the calling thread.
@@ -199,6 +225,7 @@ impl WorkerSpawner for InlineSpawner {
 enum ManualLane {
     Kind(WorkerKind),
     Compose,
+    Io,
 }
 
 type PendingTask = (ManualLane, Box<dyn FnOnce() + Send + 'static>);
@@ -248,6 +275,15 @@ impl ManualSpawner {
             .unwrap_or(0)
     }
 
+    /// Returns the number of queued storage I/O tasks waiting to be run.
+    #[must_use]
+    pub fn pending_io_count(&self) -> usize {
+        self.tasks
+            .lock()
+            .map(|g| g.iter().filter(|(lane, _)| *lane == ManualLane::Io).count())
+            .unwrap_or(0)
+    }
+
     /// Runs the oldest queued task (FIFO). Returns `true` if a task was executed.
     pub fn run_next(&self) -> bool {
         let next = self.tasks.lock().ok().and_then(|mut g| g.pop_front());
@@ -294,6 +330,21 @@ impl ManualSpawner {
         }
     }
 
+    /// Runs the oldest queued storage I/O task. Returns `true` if an I/O task ran.
+    pub fn run_next_io(&self) -> bool {
+        let next = self.tasks.lock().ok().and_then(|mut g| {
+            let pos = g.iter().position(|(lane, _)| *lane == ManualLane::Io)?;
+            g.remove(pos)
+        });
+        match next {
+            Some((_, task)) => {
+                task();
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Runs all currently queued tasks in FIFO order. Returns how many ran.
     pub fn run_all(&self) -> usize {
         let mut ran = 0;
@@ -314,6 +365,12 @@ impl WorkerSpawner for ManualSpawner {
     fn spawn_compose(&self, task: Box<dyn FnOnce() + Send + 'static>) {
         if let Ok(mut guard) = self.tasks.lock() {
             guard.push_back((ManualLane::Compose, task));
+        }
+    }
+
+    fn spawn_io(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        if let Ok(mut guard) = self.tasks.lock() {
+            guard.push_back((ManualLane::Io, task));
         }
     }
 }
@@ -436,6 +493,16 @@ impl PipelineDeps {
     #[must_use]
     pub fn with_languages(mut self, languages: Arc<dyn LanguageView>) -> Self {
         self.languages = languages;
+        self
+    }
+
+    /// Overrides the destination directory used by live Markdown export (`SaveLive`) on the
+    /// attached [`DataStore`], if any.
+    #[must_use]
+    pub fn with_saved_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        if let Some(store) = self.store {
+            self.store = Some(store.with_saved_dir(dir));
+        }
         self
     }
 
@@ -862,6 +929,34 @@ fn dispatch_action(
             }));
             false
         }
+        PipelineAction::LoadOlderHistory {
+            store,
+            before,
+            limit,
+        } => {
+            let tx = tx.clone();
+            spawner.spawn_io(Box::new(move || {
+                let loaded = store.load_older_history(before, limit);
+                let _ = tx.send(PipelineInput::OlderHistoryLoaded {
+                    entries: loaded.entries,
+                    reached_start: loaded.reached_start,
+                });
+            }));
+            false
+        }
+        PipelineAction::SaveLive {
+            store,
+            saved_dir,
+            from,
+            to,
+        } => {
+            let tx = tx.clone();
+            spawner.spawn_io(Box::new(move || {
+                let outcome = store.save_live_range_to(&saved_dir, from, to);
+                let _ = tx.send(PipelineInput::SaveLiveFinished(outcome));
+            }));
+            false
+        }
         PipelineAction::Shutdown => true,
     }
 }
@@ -952,6 +1047,8 @@ fn dispatch_notes_action(
         PipelineAction::StartTranslate { .. }
         | PipelineAction::StartReply { .. }
         | PipelineAction::StartCompose { .. }
+        | PipelineAction::LoadOlderHistory { .. }
+        | PipelineAction::SaveLive { .. }
         | PipelineAction::Shutdown => {}
     }
 }
