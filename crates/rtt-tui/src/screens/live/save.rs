@@ -1,6 +1,6 @@
 //! `Ctrl+S` Live save range selection panel (`keep-plan` 3.4).
 
-use rtt_core::{SaveOutcome, SaveRange};
+use rtt_core::{SaveOutcome, SaveRange, Timestamp};
 
 use crate::chrome::hints::{
     border_hint_segments_to_spans, select_hint_candidate_or_shortest, HintSegment,
@@ -32,34 +32,47 @@ pub struct SavePanelState {
 }
 
 impl SavePanelState {
-    /// Creates a new save panel with the standard range options (`keep-plan` 3.4).
-    ///
-    /// M1 omits the `Selection` row; M2 inserts it at index 0 when a translation selection exists.
+    /// Creates a new save panel with the standard 5 range options (`keep-plan` 3.4).
     #[must_use]
     pub fn new() -> Self {
+        Self::with_selection(None)
+    }
+
+    /// Creates a new save panel, prepending `Selection (N lines)` as the default top option when
+    /// `selection` is `Some((from, to, lines))` (`keep-plan` 3.4).
+    #[must_use]
+    pub fn with_selection(selection: Option<(Timestamp, Timestamp, usize)>) -> Self {
+        let mut options = Vec::with_capacity(6);
+        if let Some((from, to, lines)) = selection {
+            options.push(SaveOption {
+                label: format!("Selection ({lines} lines)"),
+                range: SaveRange::Between { from, to },
+            });
+        }
+        options.extend([
+            SaveOption {
+                label: "Last 10 minutes".to_string(),
+                range: SaveRange::LastMinutes(10),
+            },
+            SaveOption {
+                label: "Last 30 minutes".to_string(),
+                range: SaveRange::LastMinutes(30),
+            },
+            SaveOption {
+                label: "Last hour".to_string(),
+                range: SaveRange::LastMinutes(60),
+            },
+            SaveOption {
+                label: "Since last clear".to_string(),
+                range: SaveRange::SinceClear,
+            },
+            SaveOption {
+                label: "Today".to_string(),
+                range: SaveRange::Today,
+            },
+        ]);
         Self {
-            options: vec![
-                SaveOption {
-                    label: "Last 10 minutes".to_string(),
-                    range: SaveRange::LastMinutes(10),
-                },
-                SaveOption {
-                    label: "Last 30 minutes".to_string(),
-                    range: SaveRange::LastMinutes(30),
-                },
-                SaveOption {
-                    label: "Last hour".to_string(),
-                    range: SaveRange::LastMinutes(60),
-                },
-                SaveOption {
-                    label: "Since last clear".to_string(),
-                    range: SaveRange::SinceClear,
-                },
-                SaveOption {
-                    label: "Today".to_string(),
-                    range: SaveRange::Today,
-                },
-            ],
+            options,
             selected: 0,
         }
     }

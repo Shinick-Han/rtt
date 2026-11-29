@@ -624,7 +624,17 @@ impl TuiState {
         self.live.copied_until = None;
         self.live.lang_panel = None;
         self.live.save_alert = None;
-        self.live.save_panel = Some(SavePanelState::new());
+        let selection_opt = self.selection_time_range().map(|(from, to)| {
+            let lines = self
+                .live
+                .row_meta
+                .iter()
+                .filter(|m| m.at >= from && m.at <= to)
+                .count()
+                .max(1);
+            (from, to, lines)
+        });
+        self.live.save_panel = Some(SavePanelState::with_selection(selection_opt));
         true
     }
 

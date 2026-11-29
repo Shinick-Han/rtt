@@ -12,13 +12,16 @@ use ratatui::crossterm::event::{
 use ratatui::style::{Color, Modifier};
 use ratatui::Terminal;
 use rtt_core::{
-    EntryState, ExportState, Keynote, LogEntry, NoteId, NotesView, ReviewState, SaveOutcome,
-    SaveRange, SentenceId, Speaker, SummaryState, Timestamp, UiCommand, UiUpdate,
+    CaptionLocale, ComposeId, ComposeState, EntryState, ExportState, Keynote, Lang, LogEntry,
+    NoteId, NotesView, ReviewState, SaveOutcome, SaveRange, SentenceId, Speaker, SummaryState,
+    Timestamp, UiCommand, UiUpdate,
 };
+use rtt_session_core::{CaptionLocaleState, LanguageStatus};
 use rtt_tui::{
     display_width, format_keys_report, render_tui, BoldCurrentRenderer, RebindableAction,
-    RuntimeKeymap, Theme, TuiAction, TuiState, HISTORY_EARLIER_DIVIDER, HISTORY_LOADING_TEXT,
-    HISTORY_START_TEXT, NOTES_EXPORT_LOCAL_TEXT, OLDER_HISTORY_PAGE_LIMIT, SAVE_EMPTY_TEXT,
+    RuntimeKeymap, SelectablePane, Theme, TuiAction, TuiState, HISTORY_EARLIER_DIVIDER,
+    HISTORY_LOADING_TEXT, HISTORY_START_TEXT, NOTES_EXPORT_LOCAL_TEXT, OLDER_HISTORY_PAGE_LIMIT,
+    SAVE_EMPTY_TEXT,
 };
 use rtt_uicommon::history::MAX_HISTORY_ENTRIES;
 use time::{Date, Month, PrimitiveDateTime, Time, UtcOffset};
@@ -1169,4 +1172,293 @@ fn w1_save_action_rebinding_conflicts_korean_alias_and_keys_report() {
         swap.keymap.active_key_label(RebindableAction::Clear),
         "Ctrl+S"
     );
+}
+
+fn drag_select(state: &mut TuiState, x0: u16, y0: u16, x1: u16, y1: u16, now: Instant) {
+    let _ = state.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x0,
+            row: y0,
+            modifiers: KeyModifiers::NONE,
+        },
+        now,
+    );
+    let _ = state.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: x1,
+            row: y1,
+            modifiers: KeyModifiers::NONE,
+        },
+        now + Duration::from_millis(20),
+    );
+    let _ = state.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: x1,
+            row: y1,
+            modifiers: KeyModifiers::NONE,
+        },
+        now + Duration::from_millis(40),
+    );
+}
+
+#[test]
+fn w1_m2_save_panel_selection_row_connects_translation_selection_only() {
+    let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Plain);
+    let t0 = Instant::now();
+
+    let ts_old = ts_utc(2026, Month::November, 29, 10, 0, 0);
+    let ts_cur1 = ts_utc(2026, Month::November, 29, 14, 30, 0);
+    let ts_cur2 = ts_utc(2026, Month::November, 29, 14, 31, 0);
+
+    st.apply_update(UiUpdate::HistoryLoaded(vec![
+        mk_entry_at(1, ts_cur1, "First current sentence.", "첫 번째 현재 문장."),
+        mk_entry_at(2, ts_cur2, "Second current sentence.", "두 번째 현재 문장."),
+    ]));
+    st.apply_update(UiUpdate::HistoryOlder {
+        entries: vec![mk_entry_at(
+            1,
+            ts_old,
+            "Earlier morning sentence.",
+            "오전 이전 문장.",
+        )],
+        reached_start: true,
+    });
+    st.apply_update(UiUpdate::PreviousNote(NotesView {
+        id: Some(NoteId("20261129-143605".to_string())),
+        title: "RTT 2026-11-29 14:36".to_string(),
+        lines: 12,
+        keynotes: vec![Keynote {
+            at: ts_utc(2026, Month::November, 29, 14, 36, 0),
+            text: "Confirm rollout schedule with QA.".to_string(),
+        }],
+        updating: false,
+        summary: SummaryState::Idle,
+        review: ReviewState::Idle,
+    }));
+    // Add one Say entry so we can test Say-pane selection too.
+    let _ = st.handle_key(press(KeyCode::Char('i')), t0);
+    for ch in "hello".chars() {
+        let _ = st.handle_key(press(KeyCode::Char(ch)), t0);
+    }
+    let (_, say_cmd) = st.handle_key(press(KeyCode::Enter), t0);
+    assert_eq!(
+        say_cmd,
+        TuiAction::Command(UiCommand::Compose {
+            id: ComposeId(1),
+            text: "hello".to_string(),
+        })
+    );
+    st.apply_update(UiUpdate::Compose {
+        id: ComposeId(1),
+        state: ComposeState::Done {
+            text: "Hello everyone.".to_string(),
+            target: Lang::En,
+        },
+    });
+    let _ = st.handle_key(press(KeyCode::Esc), t0);
+
+    let buf = render_buf(&mut st, 120, 30);
+
+    // 1. Translation selection spanning 3 entries (older + 2 current) -> "Selection (3 lines)" at top & default!
+    let (x_start, y_start) = find_text(&buf, "Earlier morning").expect("older entry");
+    let (x_end, y_end) = find_text(&buf, "Second current").expect("second current entry");
+    drag_select(&mut st, x_start, y_start, x_end + 10, y_end, t0);
+    assert_eq!(
+        st.selection().map(|s| s.pane),
+        Some(SelectablePane::Translation)
+    );
+    assert_eq!(st.selection_time_range(), Some((ts_old, ts_cur2)));
+
+    let (opened, _) = st.handle_key(ctrl('s'), t0 + Duration::from_millis(100));
+    assert!(opened);
+    let panel = st.save_panel().expect("save panel open");
+    assert_eq!(panel.options.len(), 6);
+    assert_eq!(panel.selected, 0);
+    assert_eq!(panel.options[0].label, "Selection (3 lines)");
+    assert_eq!(
+        panel.options[0].range,
+        SaveRange::Between {
+            from: ts_old,
+            to: ts_cur2,
+        }
+    );
+    assert_eq!(panel.options[1].label, "Last 10 minutes");
+
+    let (confirmed, save_act) =
+        st.handle_key(press(KeyCode::Enter), t0 + Duration::from_millis(150));
+    assert!(confirmed);
+    assert_eq!(
+        save_act,
+        TuiAction::Command(UiCommand::SaveLive {
+            range: SaveRange::Between {
+                from: ts_old,
+                to: ts_cur2,
+            }
+        })
+    );
+    st.apply_update(UiUpdate::SaveResult(SaveOutcome::Saved {
+        path: r"C:\tmp\Live.md".to_string(),
+        lines: 3,
+    }));
+
+    // 2. Notes selection -> NO Selection row in save panel (5 options).
+    let (nx, ny) = find_text(&buf, "Confirm rollout").expect("notes keynote");
+    drag_select(
+        &mut st,
+        nx,
+        ny,
+        nx + 14,
+        ny,
+        t0 + Duration::from_millis(300),
+    );
+    assert_eq!(st.selection().map(|s| s.pane), Some(SelectablePane::Notes));
+    assert_eq!(st.selection_time_range(), None);
+    let _ = st.handle_key(ctrl('s'), t0 + Duration::from_millis(400));
+    let notes_panel = st.save_panel().expect("save panel open");
+    assert_eq!(notes_panel.options.len(), 5);
+    assert_eq!(notes_panel.options[0].label, "Last 10 minutes");
+    let _ = st.handle_key(press(KeyCode::Esc), t0 + Duration::from_millis(450));
+
+    // 3. Say selection -> NO Selection row in save panel (5 options).
+    let (sx, sy) = find_text(&buf, "Hello everyone.").expect("say entry");
+    drag_select(
+        &mut st,
+        sx,
+        sy,
+        sx + 10,
+        sy,
+        t0 + Duration::from_millis(600),
+    );
+    assert_eq!(st.selection().map(|s| s.pane), Some(SelectablePane::Say));
+    assert_eq!(st.selection_time_range(), None);
+    let _ = st.handle_key(ctrl('s'), t0 + Duration::from_millis(700));
+    let say_panel = st.save_panel().expect("save panel open");
+    assert_eq!(say_panel.options.len(), 5);
+    assert_eq!(say_panel.options[0].label, "Last 10 minutes");
+    let _ = st.handle_key(press(KeyCode::Esc), t0 + Duration::from_millis(750));
+}
+
+#[test]
+fn w1_m2_live_captures_at_80x24_and_120x30_older_previous_note_save_and_selection() {
+    let make_keep_state = || {
+        let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+        st.set_language_status(LanguageStatus {
+            caption: CaptionLocaleState::Set(CaptionLocale::EnUs),
+            installed: vec![CaptionLocale::EnUs, CaptionLocale::KoKr],
+            target: Lang::Ko,
+        });
+        st.apply_update(UiUpdate::Stats(rtt_core::StatsSnapshot {
+            today_usd: 0.04,
+            partial_translation_on: true,
+            ..Default::default()
+        }));
+        st.apply_update(UiUpdate::HistoryLoaded(vec![
+            mk_entry_at(
+                1,
+                ts_utc(2026, Month::November, 29, 14, 36, 5),
+                "That's a great point about the build.",
+                "빌드에 대해 좋은 지적이에요.",
+            ),
+            mk_entry_at(
+                2,
+                ts_utc(2026, Month::November, 29, 14, 36, 12),
+                "Let's ship the release after tests pass.",
+                "테스트가 통과하면 릴리스를 내보내죠.",
+            ),
+        ]));
+        st.apply_update(UiUpdate::HistoryOlder {
+            entries: vec![mk_entry_at(
+                1,
+                ts_utc(2026, Month::November, 29, 10, 15, 0),
+                "Morning standup check completed.",
+                "오전 스탠드업 점검을 마쳤습니다.",
+            )],
+            reached_start: true,
+        });
+        st.apply_update(UiUpdate::PreviousNote(NotesView {
+            id: Some(NoteId("20261129-143605".to_string())),
+            title: "RTT 2026-11-29 14:36".to_string(),
+            lines: 18,
+            keynotes: vec![
+                Keynote {
+                    at: ts_utc(2026, Month::November, 29, 14, 36, 0),
+                    text: "Release checklist approved for 0.10.0.".to_string(),
+                },
+                Keynote {
+                    at: ts_utc(2026, Month::November, 29, 14, 42, 0),
+                    text: "Keep history scrollback capped at 20,000 rows.".to_string(),
+                },
+            ],
+            updating: false,
+            summary: SummaryState::Idle,
+            review: ReviewState::Idle,
+        }));
+        st
+    };
+
+    let print = std::env::var_os("RTT_PRINT_KEEP_CAPTURES").is_some();
+    let t0 = Instant::now();
+
+    for (w, h) in [(120u16, 30u16), (80, 24)] {
+        // Scene A: Older history + Earlier divider + Previous note
+        let mut st = make_keep_state();
+        let buf_a = render_buf(&mut st, w, h);
+        let text_a = buffer_text(&buf_a);
+        assert!(
+            text_a.contains(HISTORY_EARLIER_DIVIDER),
+            "{w}x{h}:\n{text_a}"
+        );
+        assert!(
+            text_a.contains("Previous note · Nov 29 14:36"),
+            "{w}x{h}:\n{text_a}"
+        );
+        if print {
+            println!("=== SCENE_A_{w}x{h} ===");
+            println!("{text_a}");
+        }
+
+        // Scene B: Translation selection highlight + Save panel open with Selection (2 lines)
+        let (x1, y1) = find_text(&buf_a, "That's a great").expect("line 1");
+        let (x2, y2) = find_text(&buf_a, "Let's ship").expect("line 2");
+        drag_select(&mut st, x1, y1, x2 + 12, y2, t0);
+        let buf_sel = render_buf(&mut st, w, h);
+        // Verify selection highlight style is applied in Translation pane.
+        let sel_bg = Theme::Dark.selected().bg.expect("dark selected bg");
+        let mut selected_rows: Vec<(u16, u16, u16)> = Vec::new();
+        for y in 0..h {
+            let xs: Vec<u16> = (0..w).filter(|&x| buf_sel[(x, y)].bg == sel_bg).collect();
+            if let (Some(&first), Some(&last)) = (xs.first(), xs.last()) {
+                selected_rows.push((y, first, last));
+            }
+        }
+        assert!(
+            !selected_rows.is_empty(),
+            "expected highlighted selection at {w}x{h}"
+        );
+        if print {
+            println!("=== SCENE_SEL_{w}x{h} ===");
+            println!("selected_rows(y, x_start..=x_end) = {selected_rows:?}");
+            println!("{}", buffer_text(&buf_sel));
+        }
+
+        let _ = st.handle_key(ctrl('s'), t0 + Duration::from_millis(100));
+        let buf_save = render_buf(&mut st, w, h);
+        let text_save = buffer_text(&buf_save);
+        assert!(
+            text_save.contains("Selection (2 lines)"),
+            "{w}x{h}:\n{text_save}"
+        );
+        assert!(
+            text_save.contains("Last 10 minutes"),
+            "{w}x{h}:\n{text_save}"
+        );
+        assert!(text_save.contains("Today"), "{w}x{h}:\n{text_save}");
+        if print {
+            println!("=== SCENE_SAVE_{w}x{h} ===");
+            println!("{text_save}");
+        }
+    }
 }

@@ -350,3 +350,203 @@ Generated via `ratatui::TestBackend` with synthetic text only (zero windows, zer
              Translate English→Korean · Today $0.04
 ```
 
+
+## 5. Live — Keep (Older History, Previous Note, Selection Highlight, Save Panel)
+
+Added in `0.10.0` (W1 M2) via `w1_m2_live_captures_at_80x24_and_120x30_older_previous_note_save_and_selection` in `crates/rtt-tui/tests/keep_ui_tests.rs`.
+
+### Live — Older History, Earlier Divider, and Previous Note (120x30)
+
+```text
+╭ Live · Sessions · Settings ──────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                      │ Previous note · Nov 29 14:36                  │
+│                                                                      │                                               │
+│                                                                      │ 14:36  Release checklist approved for 0.10.0. │
+│                                                                      │ 14:42  Keep history scrollback capped at      │
+│                                                                      │        20,000 rows.                           │
+│                                                                      │                                               │
+│                                                                      │                                               │
+│                                                                      │                                               │
+│ Start of saved history                                               │                                               │
+│                                                                      │                                               │
+│ 오전 스탠드업 점검을 마쳤습니다.                                     │                                               │
+│ Morning standup check completed.                                     │                                               │
+│                                                                      │                                               │
+│ ── Earlier ──                                                        │                                               │
+│                                                                      │                                               │
+│ 빌드에 대해 좋은 지적이에요.                                         │                                               │
+│ That's a great point about the build.                                │                                               │
+│                                                                      │                                               │
+│ 테스트가 통과하면 릴리스를 내보내죠.                                 │                                               │
+│ Let's ship the release after tests pass.                             │                                               │
+│─ Say · Korean → English ─────────────────────────────────────────────────────────────────────────────────────────────│
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│ i  Type what you want to say in Korean, Enter to translate                                                           │
+╰─────────────────── Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear · F8 Summary · n Notes ─╯
+                                                                                 Translate English→Korean · Today $0.04
+```
+
+### Live — Older History, Earlier Divider, and Previous Note (80x24)
+
+```text
+╭ Live · Sessions · Settings ──────────────────────────────────────────────────╮
+│ Morning standup check completed.                                             │
+│                                                                              │
+│ ── Earlier ──                                                                │
+│                                                                              │
+│ 빌드에 대해 좋은 지적이에요.                                                 │
+│ That's a great point about the build.                                        │
+│                                                                              │
+│ 테스트가 통과하면 릴리스를 내보내죠.                                         │
+│ Let's ship the release after tests pass.                                     │
+│─ Notes ──────────────────────────────────────────────────────────────────────│
+│ Previous note · Nov 29 14:36                                                 │
+│                                                                              │
+│ 14:36  Release checklist approved for 0.10.0.                                │
+│ 14:42  Keep history scrollback capped at 20,000 rows.                        │
+│                                                                              │
+│─ Say · Korean → English ─────────────────────────────────────────────────────│
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│ i  Type what you want to say in Korean, Enter to translate                   │
+╰── Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear ─╯
+                                         Translate English→Korean · Today $0.04
+```
+
+### Live — Translation Pane Selection Highlight (120x30)
+
+Verified `Theme::Dark.selected()` background (`#37373d`) cells in the Translation pane: `(y=17, x=2..=38)`, `(y=19, x=2..=37)`, `(y=20, x=2..=14)` covering `"That's a great point about the build."` through `"Let's ship th"`.
+
+```text
+╭ Live · Sessions · Settings ──────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                      │ Previous note · Nov 29 14:36                  │
+│                                                                      │                                               │
+│                                                                      │ 14:36  Release checklist approved for 0.10.0. │
+│                                                                      │ 14:42  Keep history scrollback capped at      │
+│                                                                      │        20,000 rows.                           │
+│                                                                      │                                               │
+│                                                                      │                                               │
+│                                                                      │                                               │
+│ Start of saved history                                               │                                               │
+│                                                                      │                                               │
+│ 오전 스탠드업 점검을 마쳤습니다.                                     │                                               │
+│ Morning standup check completed.                                     │                                               │
+│                                                                      │                                               │
+│ ── Earlier ──                                                        │                                               │
+│                                                                      │                                               │
+│ 빌드에 대해 좋은 지적이에요.                                         │                                               │
+│ That's a great point about the build.                                │                                               │
+│                                                                      │                                               │
+│ 테스트가 통과하면 릴리스를 내보내죠.                                 │                                               │
+│ Let's ship the release after tests pass.                             │                                               │
+│─ Say · Korean → English ─────────────────────────────────────────────────────────────────────────────────────────────│
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│ i  Type what you want to say in Korean, Enter to translate                                                           │
+╰─────────────────── Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear · F8 Summary · n Notes ─╯
+                                                                                 Translate English→Korean · Today $0.04
+```
+
+### Live — Translation Pane Selection Highlight (80x24)
+
+Verified `Theme::Dark.selected()` background (`#37373d`) cells in the Translation pane: `(y=6, x=2..=38)`, `(y=8, x=2..=37)`, `(y=9, x=2..=14)` covering `"That's a great point about the build."` through `"Let's ship th"`.
+
+```text
+╭ Live · Sessions · Settings ──────────────────────────────────────────────────╮
+│ Morning standup check completed.                                             │
+│                                                                              │
+│ ── Earlier ──                                                                │
+│                                                                              │
+│ 빌드에 대해 좋은 지적이에요.                                                 │
+│ That's a great point about the build.                                        │
+│                                                                              │
+│ 테스트가 통과하면 릴리스를 내보내죠.                                         │
+│ Let's ship the release after tests pass.                                     │
+│─ Notes ──────────────────────────────────────────────────────────────────────│
+│ Previous note · Nov 29 14:36                                                 │
+│                                                                              │
+│ 14:36  Release checklist approved for 0.10.0.                                │
+│ 14:42  Keep history scrollback capped at 20,000 rows.                        │
+│                                                                              │
+│─ Say · Korean → English ─────────────────────────────────────────────────────│
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│ i  Type what you want to say in Korean, Enter to translate                   │
+╰── Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear ─╯
+                                         Translate English→Korean · Today $0.04
+```
+
+### Live — Save Panel Open with Selection (120x30)
+
+```text
+╭ Live · Sessions · Settings ──────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                      │ Previous note · Nov 29 14:36                  │
+│ 오전 스탠드업 점검을 마쳤습니다.                                     │                                               │
+│ Morning standup check completed.                                     │ 14:36  Release checklist approved for 0.10.0. │
+│                                                                      │ 14:42  Keep history scrollback capped at      │
+│ ── Earlier ──                                                        │        20,000 rows.                           │
+│                                                                      │                                               │
+│ 빌드에 대해 좋은 지적이에요.                                         │                                               │
+│ That's a great point about the build.                                │                                               │
+│                                                                      │                                               │
+│ 테스트가 통과하면 릴리스를 내보내죠.                                 │                                               │
+│ Let's ship the release after tests pass.                             │                                               │
+│ ─ Save ───────────────────────────────────────────────────────────── │                                               │
+│ > Selection (2 lines)                                                │                                               │
+│   Last 10 minutes                                                    │                                               │
+│   Last 30 minutes                                                    │                                               │
+│   Last hour                                                          │                                               │
+│   Since last clear                                                   │                                               │
+│   Today                                                              │                                               │
+│                                                                      │                                               │
+│ ↑↓ Move · Enter Save · Esc Close                                     │                                               │
+│─ Say · Korean → English ─────────────────────────────────────────────────────────────────────────────────────────────│
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│ i  Type what you want to say in Korean, Enter to translate                                                           │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+                                                                                 Translate English→Korean · Today $0.04
+```
+
+### Live — Save Panel Open with Selection (80x24)
+
+```text
+╭ Live · Sessions · Settings ──────────────────────────────────────────────────╮
+│                                                                              │
+│ 빌드에 대해 좋은 지적이에요.                                                 │
+│ That's a great point about the build.                                        │
+│                                                                              │
+│ 테스트가 통과하면 릴리스를 내보내죠.                                         │
+│ Let's ship the release after tests pass.                                     │
+│ ─ Save ───────────────────────────────────────────────────────────────────── │
+│ > Selection (2 lines)                                                        │
+│   Last 10 minutes                                                            │
+│   Last 30 minutes                                                            │
+│   Last hour                                                                  │
+│   Since last clear                                                           │
+│   Today                                                                      │
+│                                                                              │
+│ ↑↓ Move · Enter Save · Esc Close                                             │
+│─ Say · Korean → English ─────────────────────────────────────────────────────│
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│ i  Type what you want to say in Korean, Enter to translate                   │
+╰──────────────────────────────────────────────────────────────────────────────╯
+                                         Translate English→Korean · Today $0.04
+```

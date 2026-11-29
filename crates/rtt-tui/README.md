@@ -49,7 +49,10 @@ cargo run -p rtt-tui --release --example tui-demo -- --exit-after-ms 60000
 | `Enter`, `Space`, `r`, `R` | Request reply suggestions for recent captions (ignored while generating) |
 | Global hotkey (`config.hotkey`, default `ctrl+alt+r`) | Same as above; shows `Hotkey registration failed` if registration fails |
 | `1`, `2`, `3` | Copy the selected reply to the clipboard and briefly show `Copied` |
-| `Esc` | Close the reply panel or active overlay |
+| `Ctrl+C` | Copy the selected text in the `Live` translation, notes, or Say list pane (exits only in text-input screens such as first-run setup, API key entry, Say input, and session rename) |
+| `Ctrl+V` | Paste clipboard text into the `Live` Say input line |
+| `Ctrl+S` | Open the `Live` save panel to export transcript lines to Markdown |
+| `Esc` | Clear active text selection, or close the reply panel or active overlay |
 | `F2` | Start or stop recording |
 | `F3` | Switch mode (`Translate` / `Transcribe` / `Record only`) |
 | `F9` | Switch mic mode (`Mic off` / `Mic record` / `Mic transcribe`) |
@@ -57,9 +60,9 @@ cargo run -p rtt-tui --release --example tui-demo -- --exit-after-ms 60000
 | `Ctrl+L` | Clear the `Live` screen |
 | `↑`, `↓`, `PgUp`, `PgDn` | Scroll history (pauses auto-follow when scrolling up) |
 | `End` | Jump to the latest line and re-enable auto-follow |
-| `q`, `Q`, `Ctrl+C` | Quit |
+| `q`, `Q` | Quit |
 
-Mouse capture is not enabled so native terminal drag-select and copy continue to work.
+Mouse capture is enabled by default for clicks, scroll wheel, border resizing, and pane-local drag selection; hold `Shift` and drag to use native terminal text selection, or set `"mouse": false` in `tui.json`.
 
 ## UI notes
 
