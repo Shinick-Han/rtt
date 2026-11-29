@@ -970,3 +970,293 @@ fn render_hint_spans(
         hit_map.push(Rect::new(hx, y, hw, 1), ht);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::crossterm::event::KeyEventState;
+    use rtt_core::{ModelInfo, ModelKind, Provider};
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(ch: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+    }
+
+    fn key_with_kind(code: KeyCode, kind: KeyEventKind) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    fn render_buf(state: &mut OnboardingState, width: u16, height: u16) -> Buffer {
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        render_onboarding_in_buffer(area, state, &mut buf);
+        buf
+    }
+
+    fn row_text(buf: &Buffer, y: u16) -> String {
+        let mut row = String::new();
+        let mut x = 0u16;
+        while x < buf.area.width {
+            let sym = buf[(x, y)].symbol();
+            let w = display_width(sym).max(1) as u16;
+            row.push_str(sym);
+            x = x.saturating_add(w);
+        }
+        row.trim_end().to_string()
+    }
+
+    fn all_text(buf: &Buffer) -> String {
+        (0..buf.area.height)
+            .map(|y| row_text(buf, y))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn missing_step_esc_advances_to_api_key_and_records_notice() {
+        let t0 = Instant::now();
+        let mut state =
+            OnboardingState::new(LiveCaptionsAvailability::Missing, false, Theme::Plain, t0);
+        assert_eq!(
+            state.handle_key(press(KeyCode::Char('x')), t0),
+            (false, OnboardingAction::None)
+        );
+
+        let (changed, action) = state.handle_key(press(KeyCode::Esc), t0);
+        assert!(changed);
+        assert_eq!(action, OnboardingAction::None);
+        assert!(matches!(state.step(), OnboardingStep::ApiKey(_)));
+
+        // Skipping API key preserves record_only and MISSING_LIVE_CAPTIONS_NOTICE.
+        let (changed, action) = state.handle_key(press(KeyCode::Esc), t0);
+        assert!(changed);
+        assert_eq!(action, OnboardingAction::None);
+        assert_eq!(
+            state.outcome(),
+            Some(&FirstRunOutcome::Proceed {
+                record_only: true,
+                startup_notices: vec![MISSING_LIVE_CAPTIONS_NOTICE.to_string()],
+            })
+        );
+    }
+
+    #[test]
+    fn consent_waiting_ignores_enter_while_closed_and_error_reopen_on_enter() {
+        let t0 = Instant::now();
+        let mut state = OnboardingState::new(
+            LiveCaptionsAvailability::NeedsConsent,
+            false,
+            Theme::Plain,
+            t0,
+        );
+
+        // WaitingForUser: Enter must be ignored.
+        assert_eq!(
+            state.handle_key(press(KeyCode::Enter), t0),
+            (false, OnboardingAction::None)
+        );
+        let wait_buf = render_buf(&mut state, 80, 12);
+        let wait_bottom = row_text(&wait_buf, 11);
+        assert!(
+            wait_bottom.contains("Esc Skip (record only this run)"),
+            "got: {wait_bottom}"
+        );
+        assert!(!wait_bottom.contains("Reopen"), "got: {wait_bottom}");
+
+        // Closed: Enter reopens and restarts consent timers.
+        let t1 = t0 + Duration::from_secs(3);
+        let _ = state.on_consent_progress(ConsentProgress::Closed, t1);
+        let closed_buf = render_buf(&mut state, 80, 12);
+        let closed_text = all_text(&closed_buf);
+        assert!(
+            closed_text.contains("Live Captions window was closed."),
+            "got:\n{closed_text}"
+        );
+        assert!(
+            closed_text.contains("Enter Reopen   Esc Skip (record only this run)"),
+            "got:\n{closed_text}"
+        );
+
+        let (changed, action) = state.handle_key(press(KeyCode::Enter), t1);
+        assert!(changed);
+        assert_eq!(action, OnboardingAction::StartConsent);
+        assert!(matches!(
+            state.step(),
+            OnboardingStep::LiveCaptionsConsent {
+                progress: ConsentProgress::WaitingForUser,
+                error: None,
+                ..
+            }
+        ));
+
+        // Start error also shows error line, Reopen hint, and allows Enter to retry.
+        state.on_consent_start_error("launch failed".to_string());
+        let err_buf = render_buf(&mut state, 80, 12);
+        let err_text = all_text(&err_buf);
+        assert!(err_text.contains("launch failed"), "got:\n{err_text}");
+        assert!(
+            err_text.contains("Enter Reopen   Esc Skip (record only this run)"),
+            "got:\n{err_text}"
+        );
+        let (changed, action) = state.handle_key(press(KeyCode::Enter), t1);
+        assert!(changed);
+        assert_eq!(action, OnboardingAction::StartConsent);
+    }
+
+    #[test]
+    fn api_key_narrow_hints_fallback_and_busy_esc_cancels_backend() {
+        let t0 = Instant::now();
+        let mut state =
+            OnboardingState::new(LiveCaptionsAvailability::Ready, false, Theme::Plain, t0);
+
+        // Wide enough for full hint: "Enter OK   Esc Start without key (transcription only)" (53 cols + 2 padding).
+        let wide_buf = render_buf(&mut state, 60, 12);
+        let wide_bottom = row_text(&wide_buf, 11);
+        assert!(
+            wide_bottom.contains("Enter OK   Esc Start without key (transcription only)"),
+            "got: {wide_bottom}"
+        );
+
+        // Narrower than 53 inner cols falls back to compact label while keeping Esc clickable across key+label.
+        let narrow_buf = render_buf(&mut state, 48, 12);
+        let narrow_bottom = row_text(&narrow_buf, 11);
+        assert!(
+            narrow_bottom.contains("Enter OK   Esc Skip (transcription only)"),
+            "got: {narrow_bottom}"
+        );
+        let esc_hits: Vec<Rect> = state
+            .hit_map()
+            .entries()
+            .iter()
+            .filter_map(|&(rect, target)| (target == HitTarget::Key(KeyCode::Esc)).then_some(rect))
+            .collect();
+        assert_eq!(
+            esc_hits.len(),
+            1,
+            "Esc key + compact label should merge into one HitTarget"
+        );
+        assert!(
+            esc_hits[0].width > 3,
+            "merged Esc hit rect should cover label too, got {:?}",
+            esc_hits[0]
+        );
+
+        // Key repeat/release filtering: Release ignored, Backspace repeat allowed, Enter repeat ignored.
+        assert!(state.handle_paste("sk-test"));
+        assert_eq!(
+            state.handle_key(key_with_kind(KeyCode::Char('a'), KeyEventKind::Release), t0),
+            (false, OnboardingAction::None)
+        );
+        assert_eq!(
+            state.handle_key(key_with_kind(KeyCode::Enter, KeyEventKind::Repeat), t0),
+            (false, OnboardingAction::None)
+        );
+        assert_eq!(
+            state.handle_key(key_with_kind(KeyCode::Backspace, KeyEventKind::Repeat), t0),
+            (true, OnboardingAction::None)
+        );
+
+        // Busy ApiKey + Esc: KeyInputState clears busy before returning Cancel, so onboarding proceeds with None.
+        let _ = state.apply_settings_update(&SettingsUpdate::Busy(SettingsTask::Listing), t0);
+        let (changed, action) = state.handle_key(press(KeyCode::Esc), t0);
+        assert!(changed);
+        assert_eq!(action, OnboardingAction::None);
+        assert!(matches!(
+            state.outcome(),
+            Some(FirstRunOutcome::Proceed { .. })
+        ));
+    }
+
+    #[test]
+    fn model_select_esc_returns_to_api_key_and_done_ignores_non_ctrl_c() {
+        let t0 = Instant::now();
+        let mut state =
+            OnboardingState::new(LiveCaptionsAvailability::Ready, false, Theme::Plain, t0);
+        let _ = state.apply_settings_update(
+            &SettingsUpdate::Models {
+                provider: Provider::OpenAi,
+                last4: "1234".to_string(),
+                pending: true,
+                chat: vec![
+                    ModelInfo {
+                        id: "gpt-alpha".to_string(),
+                        kind: ModelKind::Chat,
+                        price: None,
+                        suggested: true,
+                    },
+                    ModelInfo {
+                        id: "gpt-beta".to_string(),
+                        kind: ModelKind::Chat,
+                        price: None,
+                        suggested: false,
+                    },
+                ],
+                speech: Vec::new(),
+            },
+            t0,
+        );
+        assert!(matches!(state.step(), OnboardingStep::ModelSelect(_)));
+
+        // Navigation + filter typing work through OnboardingState::handle_key.
+        assert_eq!(
+            state.handle_key(press(KeyCode::Down), t0),
+            (true, OnboardingAction::None)
+        );
+        assert_eq!(
+            state.handle_key(press(KeyCode::Char('b')), t0),
+            (true, OnboardingAction::None)
+        );
+        assert_eq!(
+            state.handle_key(ctrl('u'), t0),
+            (true, OnboardingAction::None)
+        );
+
+        // Esc returns to ApiKey and cancels backend.
+        let (changed, action) = state.handle_key(press(KeyCode::Esc), t0);
+        assert!(changed);
+        assert_eq!(action, OnboardingAction::Settings(SettingsCommand::Cancel));
+        assert!(matches!(state.step(), OnboardingStep::ApiKey(_)));
+
+        // Advance to Done via Esc, then verify regular keys are ignored while Ctrl+C still quits.
+        let _ = state.handle_key(press(KeyCode::Esc), t0);
+        assert!(matches!(state.step(), OnboardingStep::Done(_)));
+        assert_eq!(
+            state.handle_key(press(KeyCode::Enter), t0),
+            (false, OnboardingAction::None)
+        );
+        assert_eq!(
+            state.handle_key(ctrl('c'), t0),
+            (true, OnboardingAction::Quit)
+        );
+        assert_eq!(state.outcome(), Some(&FirstRunOutcome::Quit));
+    }
+
+    #[test]
+    fn render_respects_tiny_area_short_height_and_mouse_disabled() {
+        let t0 = Instant::now();
+        let mut state =
+            OnboardingState::new(LiveCaptionsAvailability::Missing, false, Theme::Plain, t0);
+
+        // Width <= 2 renders nothing and clears hit_map.
+        let _ = render_buf(&mut state, 2, 10);
+        assert!(state.hit_map().entries().is_empty());
+
+        // Short height (< 8) starts title on row 0 instead of row 1.
+        let short_buf = render_buf(&mut state, 60, 6);
+        assert_eq!(row_text(&short_buf, 0).trim(), "Live Captions unavailable");
+        assert!(!state.hit_map().entries().is_empty());
+
+        // Mouse disabled clears hit_map after rendering.
+        state.set_mouse_enabled(false);
+        let _ = render_buf(&mut state, 60, 12);
+        assert!(state.hit_map().entries().is_empty());
+    }
+}

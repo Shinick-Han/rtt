@@ -1058,4 +1058,232 @@ mod tests {
         assert!(!scheduler.poll(&mut backend, &mut state, t0 + Duration::from_secs(5)));
         assert!(scheduler.next_deadline().is_none());
     }
+
+    #[test]
+    fn apply_onboarding_action_covers_consent_settings_and_quit_paths() {
+        use crate::fake_backend::{FakeFirstRunCaptions, FakeSettingsBackend};
+        use rtt_runtime::app::{ConsentProgress, LiveCaptionsAvailability};
+        use std::sync::atomic::Ordering;
+
+        let t0 = Instant::now();
+        let mut first_run = FakeFirstRunCaptions::new(LiveCaptionsAvailability::NeedsConsent)
+            .with_consent_steps(vec![ConsentProgress::WaitingForUser]);
+        let finish_counter = first_run.finish_counter();
+        let mut settings = FakeSettingsBackend::without_key();
+        let mut state = OnboardingState::new(
+            LiveCaptionsAvailability::NeedsConsent,
+            false,
+            Theme::Plain,
+            t0,
+        );
+        let mut consent_session: Option<Box<dyn ConsentSession>> = None;
+
+        // None does nothing.
+        assert_eq!(
+            apply_onboarding_action(
+                OnboardingAction::None,
+                &mut first_run,
+                &mut settings,
+                &mut state,
+                &mut consent_session,
+            ),
+            None
+        );
+        assert!(consent_session.is_none());
+
+        // StartConsent opens session; a second StartConsent finishes the old one first.
+        assert_eq!(
+            apply_onboarding_action(
+                OnboardingAction::StartConsent,
+                &mut first_run,
+                &mut settings,
+                &mut state,
+                &mut consent_session,
+            ),
+            None
+        );
+        assert!(consent_session.is_some());
+        assert_eq!(finish_counter.load(Ordering::SeqCst), 0);
+
+        assert_eq!(
+            apply_onboarding_action(
+                OnboardingAction::StartConsent,
+                &mut first_run,
+                &mut settings,
+                &mut state,
+                &mut consent_session,
+            ),
+            None
+        );
+        assert!(consent_session.is_some());
+        assert_eq!(finish_counter.load(Ordering::SeqCst), 1);
+
+        // Settings forwards command.
+        assert_eq!(
+            apply_onboarding_action(
+                OnboardingAction::Settings(SettingsCommand::Refresh),
+                &mut first_run,
+                &mut settings,
+                &mut state,
+                &mut consent_session,
+            ),
+            None
+        );
+        assert_eq!(settings.commands(), &[SettingsCommand::Refresh]);
+
+        // Quit finishes active consent session, sends SettingsCommand::Cancel, and returns Quit.
+        assert_eq!(
+            apply_onboarding_action(
+                OnboardingAction::Quit,
+                &mut first_run,
+                &mut settings,
+                &mut state,
+                &mut consent_session,
+            ),
+            Some(FirstRunOutcome::Quit)
+        );
+        assert!(consent_session.is_none());
+        assert_eq!(finish_counter.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            settings.commands(),
+            &[SettingsCommand::Refresh, SettingsCommand::Cancel]
+        );
+
+        // StartConsent error records error on state without storing a session.
+        let mut failing_first_run =
+            FakeFirstRunCaptions::new(LiveCaptionsAvailability::NeedsConsent)
+                .with_start_error("spawn error");
+        let mut err_state = OnboardingState::new(
+            LiveCaptionsAvailability::NeedsConsent,
+            false,
+            Theme::Plain,
+            t0,
+        );
+        assert_eq!(
+            apply_onboarding_action(
+                OnboardingAction::StartConsent,
+                &mut failing_first_run,
+                &mut settings,
+                &mut err_state,
+                &mut consent_session,
+            ),
+            None
+        );
+        assert!(consent_session.is_none());
+        assert!(matches!(
+            err_state.step(),
+            crate::onboarding::OnboardingStep::LiveCaptionsConsent {
+                progress: ConsentProgress::Closed,
+                error: Some(ref msg),
+                ..
+            } if msg == "spawn error"
+        ));
+    }
+
+    #[test]
+    fn apply_tui_action_routes_commands_sessions_and_settings_in_order() {
+        use crate::fake_backend::FakeSettingsBackend;
+
+        let mut backend = FakeSessionBackend::new_demo();
+        let mut settings = FakeSettingsBackend::with_stored_key();
+        let mut state = TuiState::new(UtcOffset::UTC);
+        let _ = state.apply_session_updates(backend.snapshot());
+
+        let sent_cmds: Arc<Mutex<Vec<UiCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_cmds_clone = Arc::clone(&sent_cmds);
+        let on_command: UiCommandSink = Box::new(move |cmd| {
+            sent_cmds_clone.lock().unwrap().push(cmd);
+        });
+
+        let mut dirty = false;
+        let mut should_quit = false;
+
+        apply_tui_action(
+            TuiAction::None,
+            &mut state,
+            &mut backend,
+            &mut settings,
+            &on_command,
+            &mut dirty,
+            &mut should_quit,
+        );
+        assert!(!dirty && !should_quit);
+
+        apply_tui_action(
+            TuiAction::Command(UiCommand::RequestSummary),
+            &mut state,
+            &mut backend,
+            &mut settings,
+            &on_command,
+            &mut dirty,
+            &mut should_quit,
+        );
+        assert!(!should_quit);
+        assert_eq!(*sent_cmds.lock().unwrap(), vec![UiCommand::RequestSummary]);
+
+        apply_tui_action(
+            TuiAction::Session(SessionCommand::ToggleRecording),
+            &mut state,
+            &mut backend,
+            &mut settings,
+            &on_command,
+            &mut dirty,
+            &mut should_quit,
+        );
+        assert!(dirty);
+        assert!(state.recording_badge().is_some());
+
+        dirty = false;
+        apply_tui_action(
+            TuiAction::Settings(SettingsCommand::Refresh),
+            &mut state,
+            &mut backend,
+            &mut settings,
+            &on_command,
+            &mut dirty,
+            &mut should_quit,
+        );
+        assert_eq!(settings.commands(), &[SettingsCommand::Refresh]);
+
+        apply_tui_action(
+            TuiAction::CommandAndSession(UiCommand::Quit, SessionCommand::ToggleRecording),
+            &mut state,
+            &mut backend,
+            &mut settings,
+            &on_command,
+            &mut dirty,
+            &mut should_quit,
+        );
+        assert!(should_quit);
+        assert!(dirty);
+        assert!(state.recording_badge().is_none());
+        assert_eq!(
+            *sent_cmds.lock().unwrap(),
+            vec![UiCommand::RequestSummary, UiCommand::Quit]
+        );
+    }
+
+    #[test]
+    fn persist_notes_pane_config_writes_valid_and_preserves_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "rtt-runner-pin-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        persist_notes_pane_config(&dir, false);
+        let loaded = load_tui_config(&dir);
+        assert!(!loaded.config.notes_pane);
+        assert!(loaded.notices.is_empty());
+
+        let corrupt = "{ not valid json";
+        std::fs::write(dir.join("tui.json"), corrupt).expect("write corrupt tui.json");
+        persist_notes_pane_config(&dir, true);
+        let after = std::fs::read_to_string(dir.join("tui.json")).expect("read tui.json");
+        assert_eq!(after, corrupt, "corrupt tui.json must never be overwritten");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
