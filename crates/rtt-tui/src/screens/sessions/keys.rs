@@ -6,8 +6,25 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rtt_session_core::SessionCommand;
 
 use crate::explorer::{AudioFileExplorer, ExplorerAction};
+use crate::keymap::{Binding, HintCandidates, KeyContext};
 use crate::screens::sessions::{PendingTrash, RenameInput};
 use crate::state::{TuiAction, TuiState, TRASH_CONFIRM_DURATION};
+
+/// Sessions/rename/explorer binding identifiers (populated by W2 in M1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionsBinding {}
+
+/// Returns Sessions/rename/explorer bindings for `ctx` (populated by W2 in M1).
+#[must_use]
+pub(crate) fn bindings(_ctx: KeyContext) -> &'static [Binding] {
+    &[]
+}
+
+/// Returns Sessions/rename/explorer hint candidates for `ctx` (populated by W2 in M1).
+#[must_use]
+pub(crate) fn hint_candidates(_ctx: KeyContext, _inner_w: usize) -> HintCandidates {
+    &[]
+}
 
 impl TuiState {
     pub(crate) fn handle_rename_key(&mut self, key: KeyEvent) -> (bool, TuiAction) {

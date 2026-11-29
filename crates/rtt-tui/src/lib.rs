@@ -13,6 +13,7 @@ pub mod explorer;
 #[cfg(any(test, feature = "testing"))]
 pub mod fake_backend;
 pub mod hit;
+pub(crate) mod keymap;
 pub mod onboarding;
 pub mod runner;
 pub(crate) mod screens;

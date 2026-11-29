@@ -6,13 +6,98 @@ use ratatui::layout::Rect;
 use ratatui::widgets::StatefulWidget;
 use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 
+use crate::chrome::ctx::RenderCtx;
 use crate::chrome::StyledSpanLine;
 use crate::hit::{HitMap, HitTarget};
+use crate::keymap::{self, HintItem, KeyContext};
 use crate::state::{ActiveTab, DisplayMode};
 use crate::theme::Theme;
 use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width};
 
+/// Snapshot of state flags used by [`render_bottom_border_hints`].
+pub(crate) struct BorderHintState {
+    pub(crate) context: KeyContext,
+    pub(crate) active_tab: ActiveTab,
+    pub(crate) display_mode: DisplayMode,
+    pub(crate) lang_panel_open: bool,
+    pub(crate) reply_open: bool,
+    pub(crate) reply_generating: bool,
+    pub(crate) rename_active: bool,
+    pub(crate) explorer_open: bool,
+    pub(crate) settings_subview_open: bool,
+}
+
 pub(crate) type HintSegment = (&'static str, bool, Option<HitTarget>);
+
+/// Expands a slice of [`HintItem`]s into renderable [`HintSegment`]s using `keymap::find_binding`.
+#[must_use]
+pub(crate) fn expand_hint_items(ctx: KeyContext, items: &[HintItem]) -> Vec<HintSegment> {
+    let mut out = Vec::with_capacity(items.len().saturating_mul(2));
+    for &item in items {
+        match item {
+            HintItem::Full(id) => {
+                if let Some(binding) = keymap::find_binding(ctx, id) {
+                    let target = binding.click_target();
+                    out.push((binding.hint_key, true, target));
+                    if !binding.hint_label.is_empty() {
+                        out.push((binding.hint_label, false, target));
+                    }
+                }
+            }
+            HintItem::KeyOnly(id) => {
+                if let Some(binding) = keymap::find_binding(ctx, id) {
+                    out.push((binding.hint_key, true, binding.click_target()));
+                }
+            }
+            HintItem::Sep => out.push((" · ", false, None)),
+            HintItem::Text(text) => out.push((text, false, None)),
+        }
+    }
+    out
+}
+
+/// Selects the first (widest) keymap hint candidate for `ctx` at `inner_w` that fits `max_width`.
+///
+/// Returns `None` when `ctx` has no keymap candidates yet (legacy fallback) or none fits.
+#[must_use]
+pub(crate) fn select_hint_candidate(
+    ctx: KeyContext,
+    inner_w: usize,
+    max_width: usize,
+) -> Option<Vec<HintSegment>> {
+    let candidates = keymap::hint_candidates(ctx, inner_w);
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.iter().find_map(|items| {
+        let segs = expand_hint_items(ctx, items);
+        (border_hint_segments_width(&segs) <= max_width).then_some(segs)
+    })
+}
+
+fn render_border_hint_segments(
+    area: Rect,
+    y: u16,
+    trailing_rule: usize,
+    segments: &[HintSegment],
+    ctx: &mut RenderCtx<'_>,
+    buf: &mut Buffer,
+) {
+    let rule = ctx.theme.rule();
+    let hint_w = border_hint_segments_width(segments);
+    let padded_w = hint_w.saturating_add(2);
+    let start_x = area
+        .x
+        .saturating_add(area.width.saturating_sub(1 + trailing_rule as u16))
+        .saturating_sub(padded_w as u16);
+
+    let mut spans: StyledSpanLine = Vec::with_capacity(segments.len() + 2);
+    spans.push((" ".to_string(), rule));
+    spans.extend(border_hint_segments_to_spans(segments, ctx.theme));
+    spans.push((" ".to_string(), rule));
+    render_span_line_clipped(start_x, y, padded_w, &spans, buf);
+    register_hint_segment_hits(start_x.saturating_add(1), y, hint_w, segments, ctx.hit_map);
+}
 
 pub(crate) fn border_hint_segments_width(segments: &[HintSegment]) -> usize {
     segments
@@ -70,25 +155,16 @@ pub(crate) fn register_hint_segment_hits(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_bottom_border_hints(
     area: Rect,
-    active_tab: ActiveTab,
-    display_mode: DisplayMode,
-    lang_panel_open: bool,
-    reply_open: bool,
-    reply_generating: bool,
-    rename_active: bool,
-    explorer_open: bool,
-    settings_subview_open: bool,
-    theme: Theme,
-    throbber_state: &mut ThrobberState,
-    hit_map: &mut HitMap,
+    hint_state: &BorderHintState,
+    ctx: &mut RenderCtx<'_>,
     buf: &mut Buffer,
 ) {
     if area.width < 2 || area.height == 0 {
         return;
     }
+    let theme = ctx.theme;
     let rule = theme.rule();
     let muted = theme.muted();
     let y = area.y;
@@ -119,12 +195,32 @@ pub(crate) fn render_bottom_border_hints(
         return;
     }
 
+    let active_tab = hint_state.active_tab;
+    let display_mode = hint_state.display_mode;
+    let lang_panel_open = hint_state.lang_panel_open;
+    let reply_open = hint_state.reply_open;
+    let reply_generating = hint_state.reply_generating;
+    let rename_active = hint_state.rename_active;
+    let explorer_open = hint_state.explorer_open;
+    let settings_subview_open = hint_state.settings_subview_open;
+
     if (active_tab == ActiveTab::Live && lang_panel_open)
         || (active_tab == ActiveTab::Settings && settings_subview_open)
     {
         // F10 language panel and Settings sub-views display their own key hints inside the pane.
         return;
     }
+
+    // Keymap-backed contexts render directly from their `HintCandidates` table (screens-plan 4.1).
+    if !keymap::hint_candidates(hint_state.context, inner_w).is_empty() {
+        if let Some(segments) = select_hint_candidate(hint_state.context, inner_w, max_hint_w) {
+            render_border_hint_segments(area, y, trailing_rule, &segments, ctx, buf);
+        }
+        return;
+    }
+
+    let throbber_state = &mut *ctx.throbber;
+    let hit_map = &mut *ctx.hit_map;
 
     const K_ENTER: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Enter));
     const K_ESC: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Esc));
@@ -308,124 +404,7 @@ pub(crate) fn render_bottom_border_hints(
                 ("Tab", true, K_TAB),
             ],
         ],
-        ActiveTab::Live if inner_w >= 100 => &[
-            &[
-                ("Enter", true, K_ENTER),
-                (" Reply", false, K_ENTER),
-                (" · ", false, None),
-                ("F2", true, K_F2),
-                (" Record", false, K_F2),
-                (" · ", false, None),
-                ("F9", true, K_F9),
-                (" Mic", false, K_F9),
-                (" · ", false, None),
-                ("Tab", true, K_TAB),
-                (" Next tab", false, K_TAB),
-                (" · ", false, None),
-                ("F10", true, K_F10),
-                (" Lang", false, K_F10),
-                (" · ", false, None),
-                ("Ctrl+L", true, K_CTRL_L),
-                (" Clear", false, K_CTRL_L),
-                (" · ", false, None),
-                ("F8", true, K_F8),
-                (" Summary", false, K_F8),
-                (" · ", false, None),
-                ("n", true, K_N),
-                (" Notes", false, K_N),
-            ],
-            &[
-                ("Enter", true, K_ENTER),
-                (" Reply", false, K_ENTER),
-                (" · ", false, None),
-                ("F2", true, K_F2),
-                (" Record", false, K_F2),
-                (" · ", false, None),
-                ("F9", true, K_F9),
-                (" Mic", false, K_F9),
-                (" · ", false, None),
-                ("Tab", true, K_TAB),
-                (" Next tab", false, K_TAB),
-                (" · ", false, None),
-                ("F10", true, K_F10),
-                (" Lang", false, K_F10),
-                (" · ", false, None),
-                ("Ctrl+L", true, K_CTRL_L),
-                (" Clear", false, K_CTRL_L),
-            ],
-        ],
-        ActiveTab::Live => &[
-            &[
-                ("Enter", true, K_ENTER),
-                (" Reply", false, K_ENTER),
-                (" · ", false, None),
-                ("F2", true, K_F2),
-                (" Record", false, K_F2),
-                (" · ", false, None),
-                ("F9", true, K_F9),
-                (" Mic", false, K_F9),
-                (" · ", false, None),
-                ("Tab", true, K_TAB),
-                (" Next tab", false, K_TAB),
-                (" · ", false, None),
-                ("F10", true, K_F10),
-                (" Lang", false, K_F10),
-                (" · ", false, None),
-                ("Ctrl+L", true, K_CTRL_L),
-                (" Clear", false, K_CTRL_L),
-            ],
-            &[
-                ("Enter", true, K_ENTER),
-                (" Reply", false, K_ENTER),
-                (" · ", false, None),
-                ("F2", true, K_F2),
-                (" Record", false, K_F2),
-                (" · ", false, None),
-                ("F9", true, K_F9),
-                (" Mic", false, K_F9),
-                (" · ", false, None),
-                ("Tab", true, K_TAB),
-                (" Next tab", false, K_TAB),
-                (" · ", false, None),
-                ("F10", true, K_F10),
-                (" Lang", false, K_F10),
-            ],
-            &[
-                ("Enter", true, K_ENTER),
-                (" Reply", false, K_ENTER),
-                (" · ", false, None),
-                ("F2", true, K_F2),
-                (" Record", false, K_F2),
-                (" · ", false, None),
-                ("F9", true, K_F9),
-                (" Mic", false, K_F9),
-                (" · ", false, None),
-                ("Tab", true, K_TAB),
-                (" Next tab", false, K_TAB),
-            ],
-            &[
-                ("Enter", true, K_ENTER),
-                (" Reply", false, K_ENTER),
-                (" · ", false, None),
-                ("F2", true, K_F2),
-                (" Record", false, K_F2),
-                (" · ", false, None),
-                ("Tab", true, K_TAB),
-                (" Next tab", false, K_TAB),
-            ],
-            &[
-                ("Enter", true, K_ENTER),
-                (" Reply", false, K_ENTER),
-                (" · ", false, None),
-                ("Tab", true, K_TAB),
-                (" Next tab", false, K_TAB),
-            ],
-            &[
-                ("Enter", true, K_ENTER),
-                (" · ", false, None),
-                ("Tab", true, K_TAB),
-            ],
-        ],
+        ActiveTab::Live => &[],
         ActiveTab::Sessions if rename_active => &[
             &[
                 ("Enter", true, K_ENTER),

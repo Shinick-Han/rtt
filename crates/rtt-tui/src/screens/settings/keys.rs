@@ -6,11 +6,28 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rtt_core::{Lang, ModelPurpose, NotesExport};
 use rtt_session_core::{SessionCommand, SettingsCommand};
 
+use crate::keymap::{Binding, HintCandidates, KeyContext};
 use crate::screens::settings::{
     DestinationPickerAction, KeyInputAction, KeyInputState, ModelPickerAction,
     ReviewDbPickerAction, ReviewMenuAction, ReviewMenuState, SettingsRow, SettingsSubView,
 };
 use crate::state::{AlertLine, LangPanelRow, TuiAction, TuiState, SPINNER_TICK_INTERVAL};
+
+/// Settings screen and sub-view binding identifiers (populated by W3 in M1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsBinding {}
+
+/// Returns Settings bindings for `ctx` (populated by W3 in M1).
+#[must_use]
+pub(crate) fn bindings(_ctx: KeyContext) -> &'static [Binding] {
+    &[]
+}
+
+/// Returns Settings hint candidates for `ctx` (populated by W3 in M1).
+#[must_use]
+pub(crate) fn hint_candidates(_ctx: KeyContext, _inner_w: usize) -> HintCandidates {
+    &[]
+}
 
 impl TuiState {
     pub(crate) fn handle_settings_key(&mut self, key: KeyEvent, now: Instant) -> (bool, TuiAction) {

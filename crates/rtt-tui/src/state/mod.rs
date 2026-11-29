@@ -27,6 +27,7 @@ use time::{OffsetDateTime, UtcOffset};
 
 use crate::explorer::AudioFileExplorer;
 use crate::hit::{HitMap, HitTarget, MouseInput, MouseTracker};
+use crate::keymap::{self, Action, KeyContext};
 use crate::screens::live::LiveScreen;
 use crate::screens::player::PlayerScreen;
 use crate::screens::sessions::SessionsScreen;
@@ -1913,6 +1914,102 @@ impl TuiState {
         }
     }
 
+    /// Returns the primary active [`KeyContext`] in resolution order (`screens-plan` section 2 & A-2).
+    #[must_use]
+    pub(crate) fn active_key_context(&self) -> KeyContext {
+        if self.sessions.rename_input.is_some() {
+            return KeyContext::SessionsRename;
+        }
+        if self.sessions.explorer.is_some() {
+            return KeyContext::Explorer;
+        }
+        if self.live.lang_panel.is_some() {
+            return KeyContext::LangPanel;
+        }
+        match self.active_tab {
+            ActiveTab::Settings => match &self.settings.sub_view {
+                SettingsSubView::Overview => KeyContext::SettingsOverview,
+                SettingsSubView::KeyInput(_) => KeyContext::SettingsKeyInput,
+                SettingsSubView::LoadingModels { .. } | SettingsSubView::ModelPicker(_) => {
+                    KeyContext::SettingsModelPicker
+                }
+                SettingsSubView::LangEdit { .. } => KeyContext::SettingsLangEdit,
+                SettingsSubView::LoadingDestinations | SettingsSubView::DestinationPicker(_) => {
+                    KeyContext::SettingsDestinationPicker
+                }
+                SettingsSubView::ReviewMenu(_) => KeyContext::SettingsReviewMenu,
+                SettingsSubView::LoadingReviewDatabases { .. }
+                | SettingsSubView::ReviewDbPicker(_) => KeyContext::SettingsReviewDbPicker,
+            },
+            ActiveTab::Live => {
+                if self.live.reply_generating {
+                    KeyContext::LiveReplyGenerating
+                } else if self.live.reply_open {
+                    KeyContext::LiveReplyOpen
+                } else if self.display_mode == DisplayMode::RecordOnly {
+                    KeyContext::LiveRecordOnly
+                } else {
+                    KeyContext::LiveIdle
+                }
+            }
+            ActiveTab::Sessions => KeyContext::Sessions,
+            ActiveTab::Player => KeyContext::Player,
+        }
+    }
+
+    fn perform_global(&mut self, action: Action) -> (bool, TuiAction) {
+        match action {
+            Action::PrevTab => (self.cycle_tab(false), TuiAction::None),
+            Action::NextTab => (self.cycle_tab(true), TuiAction::None),
+            Action::ToggleRecording => {
+                self.session_alert = None;
+                self.lang_alert_active = false;
+                self.sessions.pending_trash = None;
+                (false, TuiAction::Session(SessionCommand::ToggleRecording))
+            }
+            Action::CycleMode => {
+                self.session_alert = None;
+                self.lang_alert_active = false;
+                (false, TuiAction::Session(SessionCommand::CycleMode))
+            }
+            Action::NewSession => {
+                self.session_alert = None;
+                self.lang_alert_active = false;
+                self.sessions.pending_trash = None;
+                let keep_from = self.clear_live();
+                (
+                    true,
+                    TuiAction::CommandAndSession(
+                        UiCommand::ClearLive { keep_from },
+                        SessionCommand::NewSession,
+                    ),
+                )
+            }
+            Action::RequestSummary => {
+                // L-8: F8 requests a summary, temporarily shows the notes pane for this run
+                // (without saving notes_pane), re-engages notes follow, keeps focus unchanged,
+                // and switches to Live from Sessions/Playback.
+                self.sessions.pending_trash = None;
+                let switched = self.active_tab != ActiveTab::Live;
+                self.active_tab = ActiveTab::Live;
+                let revealed = !self.should_show_notes_pane();
+                self.live.notes_pane_temp_shown = true;
+                let followed = self.notes_scroll_end();
+                (
+                    switched || revealed || followed,
+                    TuiAction::Command(UiCommand::RequestSummary),
+                )
+            }
+            Action::CycleMic => {
+                self.session_alert = None;
+                self.lang_alert_active = false;
+                (false, TuiAction::Session(SessionCommand::CycleMic))
+            }
+            Action::Quit => (false, TuiAction::Command(UiCommand::Quit)),
+            _ => (false, TuiAction::None),
+        }
+    }
+
     /// Handles a keyboard event according to docs/tui-plan.md 3.5 and docs/session-plan.md U-6.
     ///
     /// Returns `(changed, action)` where `changed` indicates whether the screen needs redrawing.
@@ -1944,112 +2041,62 @@ impl TuiState {
             return (false, TuiAction::Command(UiCommand::Quit));
         }
 
-        // Inline rename input captures all keys until Enter / Esc (U-6).
-        if self.sessions.rename_input.is_some() {
-            return self.handle_rename_key(key);
-        }
-
-        // File explorer overlay captures all keys until file selected or Esc (U-9).
-        if self.sessions.explorer.is_some() {
-            return self.handle_explorer_key(key);
-        }
-
-        // F10 language panel captures all keys except Ctrl+C (U-L1, T-3).
-        if self.live.lang_panel.is_some() {
-            return self.handle_lang_panel_key(key);
-        }
-
-        // Settings tab (U-4, U-7): Ctrl+C already handled above; sub-views capture all keys,
-        // and overview ignores unrelated shortcuts (F2..F10, q) while allowing Tab/Shift+Tab.
-        if self.active_tab == ActiveTab::Settings {
-            if self.settings.captures_all_keys() {
+        let primary = self.active_key_context();
+        match primary {
+            // Inline rename input captures all keys until Enter / Esc (U-6).
+            KeyContext::SessionsRename => return self.handle_rename_key(key),
+            // File explorer overlay captures all keys until file selected or Esc (U-9).
+            KeyContext::Explorer => return self.handle_explorer_key(key),
+            // F10 language panel captures all keys except Ctrl+C (U-L1, T-3).
+            KeyContext::LangPanel => return self.handle_lang_panel_key(key),
+            // Settings sub-views capture all keys (U-4, U-7).
+            KeyContext::SettingsKeyInput
+            | KeyContext::SettingsModelPicker
+            | KeyContext::SettingsDestinationPicker
+            | KeyContext::SettingsReviewMenu
+            | KeyContext::SettingsReviewDbPicker
+            | KeyContext::SettingsLangEdit => return self.handle_settings_key(key, now),
+            // Settings overview ignores unrelated global shortcuts (F2..F10, q) while allowing Tab/Shift+Tab.
+            KeyContext::SettingsOverview => {
+                if let Some(binding) = keymap::lookup(KeyContext::Global, &key) {
+                    if matches!(binding.action, Action::NextTab | Action::PrevTab) {
+                        return self.perform_global(binding.action);
+                    }
+                }
                 return self.handle_settings_key(key, now);
             }
-            let no_ctrl_alt = !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-            match key.code {
-                KeyCode::BackTab if no_ctrl_alt => {
-                    return (self.cycle_tab(false), TuiAction::None);
-                }
-                KeyCode::Tab if no_ctrl_alt => {
-                    let forward = !key.modifiers.contains(KeyModifiers::SHIFT);
-                    return (self.cycle_tab(forward), TuiAction::None);
-                }
-                _ => return self.handle_settings_key(key, now),
-            }
+            KeyContext::Global
+            | KeyContext::LiveIdle
+            | KeyContext::LiveRecordOnly
+            | KeyContext::LiveReplyOpen
+            | KeyContext::LiveReplyGenerating
+            | KeyContext::Sessions
+            | KeyContext::Player => {}
+        }
+
+        // Global keys (U-6): Tab / Shift+Tab, F2, F3, F4, F8, F9, q/Q/Korean IME q-key alias.
+        if let Some(binding) = keymap::lookup(KeyContext::Global, &key) {
+            return self.perform_global(binding.action);
         }
 
         let no_ctrl_alt = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
 
-        // Global keys (U-6): Tab / Shift+Tab, F2, F3, F4, q/Q/Korean IME q-key alias.
-        match key.code {
-            KeyCode::BackTab if no_ctrl_alt => {
-                return (self.cycle_tab(false), TuiAction::None);
+        match primary {
+            KeyContext::LiveIdle => {
+                if let Some(binding) = keymap::lookup(KeyContext::LiveIdle, &key) {
+                    crate::screens::live::keys::perform(self, binding.action, now)
+                } else {
+                    (false, TuiAction::None)
+                }
             }
-            KeyCode::Tab if no_ctrl_alt => {
-                let forward = !key.modifiers.contains(KeyModifiers::SHIFT);
-                return (self.cycle_tab(forward), TuiAction::None);
-            }
-            KeyCode::F(2) if no_ctrl_alt => {
-                self.session_alert = None;
-                self.lang_alert_active = false;
-                self.sessions.pending_trash = None;
-                return (false, TuiAction::Session(SessionCommand::ToggleRecording));
-            }
-            KeyCode::F(3) if no_ctrl_alt => {
-                self.session_alert = None;
-                self.lang_alert_active = false;
-                return (false, TuiAction::Session(SessionCommand::CycleMode));
-            }
-            KeyCode::F(4) if no_ctrl_alt => {
-                self.session_alert = None;
-                self.lang_alert_active = false;
-                self.sessions.pending_trash = None;
-                let keep_from = self.clear_live();
-                return (
-                    true,
-                    TuiAction::CommandAndSession(
-                        UiCommand::ClearLive { keep_from },
-                        SessionCommand::NewSession,
-                    ),
-                );
-            }
-            KeyCode::F(8) if no_ctrl_alt => {
-                // L-8: F8 requests a summary, temporarily shows the notes pane for this run
-                // (without saving notes_pane), re-engages notes follow, keeps focus unchanged,
-                // and switches to Live from Sessions/Playback.
-                self.sessions.pending_trash = None;
-                let switched = self.active_tab != ActiveTab::Live;
-                self.active_tab = ActiveTab::Live;
-                let revealed = !self.should_show_notes_pane();
-                self.live.notes_pane_temp_shown = true;
-                let followed = self.notes_scroll_end();
-                return (
-                    switched || revealed || followed,
-                    TuiAction::Command(UiCommand::RequestSummary),
-                );
-            }
-            KeyCode::F(9) if no_ctrl_alt => {
-                self.session_alert = None;
-                self.lang_alert_active = false;
-                return (false, TuiAction::Session(SessionCommand::CycleMic));
-            }
-            // hangul-ok-begin: Korean IME key alias for q (B-3)
-            KeyCode::Char('q' | 'Q' | 'ㅂ') if no_ctrl_alt => {
-                // hangul-ok-end
-                return (false, TuiAction::Command(UiCommand::Quit));
-            }
-            _ => {}
-        }
-
-        match self.active_tab {
-            ActiveTab::Live => self.handle_live_key(key, no_ctrl_alt, now),
-            ActiveTab::Sessions => self.handle_sessions_key(key, no_ctrl_alt, now),
-            ActiveTab::Player => self.handle_player_key(key, no_ctrl_alt),
-            ActiveTab::Settings => self.handle_settings_key(key, now),
+            KeyContext::LiveRecordOnly
+            | KeyContext::LiveReplyOpen
+            | KeyContext::LiveReplyGenerating => self.handle_live_key(key, no_ctrl_alt, now),
+            KeyContext::Sessions => self.handle_sessions_key(key, no_ctrl_alt, now),
+            KeyContext::Player => self.handle_player_key(key, no_ctrl_alt),
+            _ => (false, TuiAction::None),
         }
     }
 

@@ -1,8 +1,11 @@
 //! Shared outer frame, tab bar, bottom hints, status bar, and common draw helpers.
 
+pub(crate) mod ctx;
 pub(crate) mod hints;
 pub(crate) mod status_bar;
 pub(crate) mod tabs;
+
+use std::time::Instant;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -11,7 +14,8 @@ use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, Stateful
 use ratatui::Frame;
 use rtt_runtime::APP_VERSION;
 
-use crate::chrome::hints::{render_bottom_border_hints, render_frameless_footer};
+use crate::chrome::ctx::RenderCtx;
+use crate::chrome::hints::{render_bottom_border_hints, render_frameless_footer, BorderHintState};
 use crate::chrome::status_bar::render_status_bar;
 use crate::chrome::tabs::render_top_border_tabs;
 use crate::current_renderer::CurrentSentenceRenderer;
@@ -102,26 +106,28 @@ fn render_framed<R: CurrentSentenceRenderer>(
 
     // 3. Bottom border with right-aligned key hints (U-1, R4-4, U-L3, onboard U-4, M-5).
     let mode = state.display_mode();
-    let lang_panel_open = state.is_lang_panel_open();
-    let reply_open = state.is_reply_open();
-    let reply_generating = state.is_reply_generating();
-    let rename_active = state.rename_buffer().is_some();
-    let explorer_open = state.is_explorer_open();
-    let settings_subview_open = state.settings_tab().captures_all_keys();
+    let hint_state = BorderHintState {
+        context: state.active_key_context(),
+        active_tab,
+        display_mode: mode,
+        lang_panel_open: state.is_lang_panel_open(),
+        reply_open: state.is_reply_open(),
+        reply_generating: state.is_reply_generating(),
+        rename_active: state.rename_buffer().is_some(),
+        explorer_open: state.is_explorer_open(),
+        settings_subview_open: state.settings_tab().captures_all_keys(),
+    };
     let (throbber_state, hit_map) = state.throbber_and_hit_map_mut();
+    let mut render_ctx = RenderCtx {
+        theme,
+        hit_map,
+        throbber: throbber_state,
+        now: Instant::now(),
+    };
     render_bottom_border_hints(
         Rect::new(left_x, bottom_border_y, area.width, 1),
-        active_tab,
-        mode,
-        lang_panel_open,
-        reply_open,
-        reply_generating,
-        rename_active,
-        explorer_open,
-        settings_subview_open,
-        theme,
-        throbber_state,
-        hit_map,
+        &hint_state,
+        &mut render_ctx,
         buf,
     );
 
