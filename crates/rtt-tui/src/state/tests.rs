@@ -5,8 +5,8 @@ use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
 use ratatui::Terminal;
 use rtt_core::{
-    CaptionLocale, EntryState, Lang, LogEntry, ReplyOutput, ReplyPair, ReplySet, SentenceId,
-    SourceStatus, Timestamp, UiCommand, UiUpdate, Usage,
+    CaptionLocale, EntryState, Lang, LogEntry, ReplyOutput, ReplyPair, ReplySet, ReplyState,
+    SentenceId, SourceStatus, Timestamp, UiCommand, UiUpdate, Usage,
 };
 use rtt_session_core::{
     CaptionLocaleState, LanguageStatus, Level, MicCaptionsState, MicMode, RecordingStatus,

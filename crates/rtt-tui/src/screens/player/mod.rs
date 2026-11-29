@@ -122,4 +122,65 @@ impl TuiState {
         self.player.status = status;
         changed || !was_open
     }
+
+    /// Returns whether the audio player tab is open and visible in the top border (U-2).
+    #[must_use]
+    pub fn is_player_open(&self) -> bool {
+        self.player.open
+    }
+
+    /// Sets whether the audio player is open. Closing while on the Player tab switches to Sessions.
+    pub fn set_player_open(&mut self, open: bool) {
+        self.player.open = open;
+        if !open && self.active_tab == ActiveTab::Player {
+            self.active_tab = ActiveTab::Sessions;
+        }
+    }
+
+    /// Returns the current [`PlayerStatus`] pushed by `SessionUpdate::Player`.
+    #[must_use]
+    pub fn player_status(&self) -> &PlayerStatus {
+        &self.player.status
+    }
+
+    /// Returns the transcript lines loaded for the open player session.
+    #[must_use]
+    pub fn player_transcript(&self) -> &[TranscriptLine] {
+        &self.player.transcript
+    }
+
+    /// Returns whether the player transcript view is currently following `current_line`.
+    #[must_use]
+    pub fn is_player_following(&self) -> bool {
+        self.player.follow
+    }
+
+    /// Returns the currently selected transcript line index in the Player screen.
+    #[must_use]
+    pub fn player_selected(&self) -> usize {
+        self.player.selected
+    }
+
+    /// Updates Player transcript scroll geometry so the focused line range stays inside the viewport.
+    pub(crate) fn sync_player_scroll(
+        &mut self,
+        total_lines: usize,
+        viewport_height: usize,
+        focus_range: Option<(usize, usize)>,
+    ) -> usize {
+        if viewport_height == 0 || total_lines == 0 {
+            self.player.scroll_top = 0;
+            return 0;
+        }
+        let max_scroll = total_lines.saturating_sub(viewport_height);
+        if let Some((start, end)) = focus_range {
+            if start < self.player.scroll_top {
+                self.player.scroll_top = start;
+            } else if end > self.player.scroll_top.saturating_add(viewport_height) {
+                self.player.scroll_top = end.saturating_sub(viewport_height);
+            }
+        }
+        self.player.scroll_top = self.player.scroll_top.min(max_scroll);
+        self.player.scroll_top
+    }
 }
