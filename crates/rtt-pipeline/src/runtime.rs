@@ -39,34 +39,45 @@ pub enum WorkerKind {
 pub trait WorkerSpawner: Send + Sync {
     /// Schedules `task` on the lane identified by `kind`.
     fn spawn(&self, kind: WorkerKind, task: Box<dyn FnOnce() + Send + 'static>);
+
+    /// Schedules a Say compose task on the compose lane (`say-plan` C-2).
+    ///
+    /// Defaults to forwarding to [`WorkerSpawner::spawn`] on [`WorkerKind::TranslateClosed`].
+    fn spawn_compose(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        self.spawn(WorkerKind::TranslateClosed, task);
+    }
 }
 
 type WorkerTask = Box<dyn FnOnce() + Send + 'static>;
 type WorkerSlot = Mutex<Option<Sender<WorkerTask>>>;
 
-/// Production [`WorkerSpawner`] backed by 4 dedicated OS threads (closed, partial, reply, notes).
+/// Production [`WorkerSpawner`] backed by dedicated OS threads (closed, partial, reply, notes,
+/// plus 2 concurrent compose workers).
 ///
-/// Keeping one dedicated thread per lane preserves HTTP keep-alive connections inside `rtt-llm`
-/// while ensuring partial translation, closed translation, reply generation, and notes never
-/// block one another (R5, N-E3).
+/// Keeping dedicated threads per lane preserves HTTP keep-alive connections inside `rtt-llm`
+/// while ensuring partial translation, closed translation, reply generation, notes, and Say
+/// compose requests never block one another (R5, N-E3, `say-plan` C-2).
 pub struct ThreadSpawner {
     closed_tx: WorkerSlot,
     partial_tx: WorkerSlot,
     reply_tx: WorkerSlot,
     notes_tx: WorkerSlot,
+    compose_tx: WorkerSlot,
     handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl ThreadSpawner {
-    /// Spawns the four dedicated worker threads.
+    /// Spawns the dedicated worker threads (including 2 concurrent compose workers).
     #[must_use]
     pub fn new() -> Self {
         let (closed_tx, closed_rx) = mpsc::channel::<WorkerTask>();
         let (partial_tx, partial_rx) = mpsc::channel::<WorkerTask>();
         let (reply_tx, reply_rx) = mpsc::channel::<WorkerTask>();
         let (notes_tx, notes_rx) = mpsc::channel::<WorkerTask>();
+        let (compose_tx, compose_rx) = mpsc::channel::<WorkerTask>();
+        let compose_rx = Arc::new(Mutex::new(compose_rx));
 
-        let mut handles = Vec::with_capacity(4);
+        let mut handles = Vec::with_capacity(6);
         for (name, rx) in [
             ("rtt-translate-closed", closed_rx),
             ("rtt-translate-partial", partial_rx),
@@ -84,12 +95,33 @@ impl ThreadSpawner {
                 Err(err) => log::error!("failed to spawn worker thread {name}: {err}"),
             }
         }
+        for name in ["rtt-compose-1", "rtt-compose-2"] {
+            let rx = Arc::clone(&compose_rx);
+            match thread::Builder::new()
+                .name(name.to_string())
+                .spawn(move || loop {
+                    let next = {
+                        let Ok(guard) = rx.lock() else {
+                            break;
+                        };
+                        guard.recv()
+                    };
+                    match next {
+                        Ok(task) => task(),
+                        Err(_) => break,
+                    }
+                }) {
+                Ok(h) => handles.push(h),
+                Err(err) => log::error!("failed to spawn worker thread {name}: {err}"),
+            }
+        }
 
         Self {
             closed_tx: Mutex::new(Some(closed_tx)),
             partial_tx: Mutex::new(Some(partial_tx)),
             reply_tx: Mutex::new(Some(reply_tx)),
             notes_tx: Mutex::new(Some(notes_tx)),
+            compose_tx: Mutex::new(Some(compose_tx)),
             handles: Mutex::new(handles),
         }
     }
@@ -106,6 +138,9 @@ impl ThreadSpawner {
             guard.take();
         }
         if let Ok(mut guard) = self.notes_tx.lock() {
+            guard.take();
+        }
+        if let Ok(mut guard) = self.compose_tx.lock() {
             guard.take();
         }
         if let Ok(mut guard) = self.handles.lock() {
@@ -138,6 +173,16 @@ impl WorkerSpawner for ThreadSpawner {
             }
         }
     }
+
+    fn spawn_compose(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        if let Ok(guard) = self.compose_tx.lock() {
+            if let Some(ref tx) = *guard {
+                if tx.send(task).is_err() {
+                    log::warn!("worker channel closed for compose lane");
+                }
+            }
+        }
+    }
 }
 
 /// Deterministic [`WorkerSpawner`] that executes tasks immediately on the calling thread.
@@ -150,7 +195,13 @@ impl WorkerSpawner for InlineSpawner {
     }
 }
 
-type PendingTask = (WorkerKind, Box<dyn FnOnce() + Send + 'static>);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManualLane {
+    Kind(WorkerKind),
+    Compose,
+}
+
+type PendingTask = (ManualLane, Box<dyn FnOnce() + Send + 'static>);
 
 /// Deterministic [`WorkerSpawner`] that queues tasks for explicit step-by-step execution in tests.
 #[derive(Default)]
@@ -171,6 +222,32 @@ impl ManualSpawner {
         self.tasks.lock().map(|g| g.len()).unwrap_or(0)
     }
 
+    /// Returns the number of queued tasks belonging to `kind`.
+    #[must_use]
+    pub fn pending_count_of(&self, kind: WorkerKind) -> usize {
+        self.tasks
+            .lock()
+            .map(|g| {
+                g.iter()
+                    .filter(|(lane, _)| *lane == ManualLane::Kind(kind))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Returns the number of queued Say compose tasks waiting to be run.
+    #[must_use]
+    pub fn pending_compose_count(&self) -> usize {
+        self.tasks
+            .lock()
+            .map(|g| {
+                g.iter()
+                    .filter(|(lane, _)| *lane == ManualLane::Compose)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
     /// Runs the oldest queued task (FIFO). Returns `true` if a task was executed.
     pub fn run_next(&self) -> bool {
         let next = self.tasks.lock().ok().and_then(|mut g| g.pop_front());
@@ -186,7 +263,26 @@ impl ManualSpawner {
     /// Runs the oldest queued task belonging to `kind`. Returns `true` if a matching task ran.
     pub fn run_next_of(&self, kind: WorkerKind) -> bool {
         let next = self.tasks.lock().ok().and_then(|mut g| {
-            let pos = g.iter().position(|(k, _)| *k == kind)?;
+            let pos = g
+                .iter()
+                .position(|(lane, _)| *lane == ManualLane::Kind(kind))?;
+            g.remove(pos)
+        });
+        match next {
+            Some((_, task)) => {
+                task();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Runs the oldest queued Say compose task. Returns `true` if a compose task ran.
+    pub fn run_next_compose(&self) -> bool {
+        let next = self.tasks.lock().ok().and_then(|mut g| {
+            let pos = g
+                .iter()
+                .position(|(lane, _)| *lane == ManualLane::Compose)?;
             g.remove(pos)
         });
         match next {
@@ -211,7 +307,13 @@ impl ManualSpawner {
 impl WorkerSpawner for ManualSpawner {
     fn spawn(&self, kind: WorkerKind, task: Box<dyn FnOnce() + Send + 'static>) {
         if let Ok(mut guard) = self.tasks.lock() {
-            guard.push_back((kind, task));
+            guard.push_back((ManualLane::Kind(kind), task));
+        }
+    }
+
+    fn spawn_compose(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        if let Ok(mut guard) = self.tasks.lock() {
+            guard.push_back((ManualLane::Compose, task));
         }
     }
 }
@@ -734,6 +836,43 @@ fn dispatch_action(
             );
             false
         }
+        action @ (PipelineAction::StartKeynotes { .. }
+        | PipelineAction::StartSummary { .. }
+        | PipelineAction::StartBrief { .. }) => {
+            dispatch_notes_action(action, tx, note_taker, spawner);
+            false
+        }
+        PipelineAction::StartCompose {
+            job_id,
+            compose_id,
+            attempt,
+            request,
+            cancel,
+        } => {
+            let translator = Arc::clone(translator);
+            let tx = tx.clone();
+            spawner.spawn_compose(Box::new(move || {
+                let outcome = translator.compose(&request, &cancel);
+                let _ = tx.send(PipelineInput::ComposeResult {
+                    job_id,
+                    compose_id,
+                    attempt,
+                    outcome,
+                });
+            }));
+            false
+        }
+        PipelineAction::Shutdown => true,
+    }
+}
+
+fn dispatch_notes_action(
+    action: PipelineAction,
+    tx: &Sender<PipelineInput>,
+    note_taker: &Arc<dyn NoteTaker>,
+    spawner: &dyn WorkerSpawner,
+) {
+    match action {
         PipelineAction::StartKeynotes {
             job_id,
             note_id,
@@ -757,7 +896,6 @@ fn dispatch_action(
                     });
                 }),
             );
-            false
         }
         PipelineAction::StartSummary {
             job_id,
@@ -791,7 +929,6 @@ fn dispatch_action(
                     });
                 }),
             );
-            false
         }
         PipelineAction::StartBrief {
             job_id,
@@ -811,8 +948,10 @@ fn dispatch_action(
                     });
                 }),
             );
-            false
         }
-        PipelineAction::Shutdown => true,
+        PipelineAction::StartTranslate { .. }
+        | PipelineAction::StartReply { .. }
+        | PipelineAction::StartCompose { .. }
+        | PipelineAction::Shutdown => {}
     }
 }

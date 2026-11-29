@@ -4,9 +4,9 @@
 use std::sync::{Arc, RwLock};
 
 use rtt_core::{
-    BriefOutput, BriefRequest, CancelToken, KeynoteOutput, KeynoteRequest, LlmAvailability,
-    LlmError, NoteTaker, ReplyOutput, ReplyRequest, ReplySuggester, SummaryOutput, SummaryRequest,
-    TranslateOutput, TranslateRequest, Translator,
+    BriefOutput, BriefRequest, CancelToken, ComposeRequest, KeynoteOutput, KeynoteRequest,
+    LlmAvailability, LlmError, NoteTaker, ReplyOutput, ReplyRequest, ReplySuggester, SummaryOutput,
+    SummaryRequest, TranslateOutput, TranslateRequest, Translator,
 };
 
 use crate::OpenAiClient;
@@ -57,6 +57,17 @@ impl Translator for LlmSwitch {
             return Err(LlmError::MissingKey);
         };
         client.translate(req, cancel)
+    }
+
+    fn compose(
+        &self,
+        req: &ComposeRequest,
+        cancel: &CancelToken,
+    ) -> Result<TranslateOutput, LlmError> {
+        let Some(client) = self.current() else {
+            return Err(LlmError::MissingKey);
+        };
+        client.compose(req, cancel)
     }
 }
 

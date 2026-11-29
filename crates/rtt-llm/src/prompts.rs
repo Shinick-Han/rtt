@@ -11,6 +11,22 @@ pub const SUMMARY_SYSTEM_TEMPLATE: &str = include_str!("../prompts/summary_syste
 /// System prompt template for structured JSON meeting briefs (`prompts/brief_system.txt`, R-L1).
 pub const BRIEF_SYSTEM_TEMPLATE: &str = include_str!("../prompts/brief_system.txt");
 
+/// System prompt template for translating what the user wants to say (`prompts/compose_system.txt`, C-2).
+pub const COMPOSE_SYSTEM_TEMPLATE: &str = include_str!("../prompts/compose_system.txt");
+
+/// Builds the Say compose system prompt for `(source, target)` (`say-plan` 3.3, C-2).
+#[must_use]
+pub fn compose_system_prompt(source: Lang, target: Lang) -> String {
+    let style_hint = target
+        .style_hint()
+        .map_or_else(String::new, |hint| format!(" {hint}"));
+    COMPOSE_SYSTEM_TEMPLATE
+        .trim_end()
+        .replace("{source}", source.english_name())
+        .replace("{target}", target.english_name())
+        .replace("{style_hint}", &style_hint)
+}
+
 /// Builds the live keynotes system prompt for `target` language (`notes-plan` N-L2).
 #[must_use]
 pub fn keynotes_system_prompt(target: Lang) -> String {

@@ -269,4 +269,69 @@ mod tests {
         assert!(json.contains("\"lang\":\"zh-Hans\""));
         assert_eq!(serde_json::from_str::<LogEntry>(&json).unwrap(), with_lang);
     }
+
+    #[test]
+    fn say_compose_contract_types_roundtrip_and_default_translator_compose_delegates() {
+        let id = ComposeId(1);
+        assert_eq!(id.next(), ComposeId(2));
+        assert_eq!(id.to_string(), "1");
+
+        let cmd = UiCommand::Compose {
+            id,
+            text: "잠깐만 기다려 줘".to_string(),
+        };
+        let cmd_json = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(serde_json::from_str::<UiCommand>(&cmd_json).unwrap(), cmd);
+
+        for state in [
+            ComposeState::Translating,
+            ComposeState::Done {
+                text: "Hold on a sec.".to_string(),
+                target: Lang::En,
+            },
+            ComposeState::Failed {
+                message: "No API key.".to_string(),
+            },
+        ] {
+            let upd = UiUpdate::Compose { id, state };
+            let upd_json = serde_json::to_string(&upd).unwrap();
+            assert_eq!(serde_json::from_str::<UiUpdate>(&upd_json).unwrap(), upd);
+        }
+
+        let req = ComposeRequest {
+            text: "잠깐만".to_string(),
+            context: vec!["Ready?".to_string()],
+            source: Lang::Ko,
+            target: Lang::En,
+        };
+        let req_json = serde_json::to_string(&req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ComposeRequest>(&req_json).unwrap(),
+            req
+        );
+
+        struct FallbackTranslator;
+        impl Translator for FallbackTranslator {
+            fn translate(
+                &self,
+                req: &TranslateRequest,
+                _cancel: &CancelToken,
+            ) -> Result<TranslateOutput, LlmError> {
+                assert_eq!(req.id, SentenceId(0));
+                assert!(req.context.is_empty());
+                assert_eq!(req.source, Some(Lang::Ko));
+                assert_eq!(req.target, Lang::En);
+                Ok(TranslateOutput {
+                    text: format!("fallback:{}", req.text),
+                    usage: Usage::default(),
+                    latency_ms: 1,
+                })
+            }
+        }
+
+        let out = FallbackTranslator
+            .compose(&req, &CancelToken::new())
+            .expect("default compose delegates to translate");
+        assert_eq!(out.text, "fallback:잠깐만");
+    }
 }
