@@ -935,7 +935,11 @@ fn append_notes_summary_and_review(
 
 /// Renders Markdown summary lines for the Notes tab (`notes-plan` N-U2):
 /// `#` headings are bold with leading `#` markers hidden; bullet/list lines keep their markers.
-fn build_notes_markdown_lines(markdown: &str, width: usize, theme: Theme) -> Vec<StyledSpanLine> {
+pub(crate) fn build_notes_markdown_lines(
+    markdown: &str,
+    width: usize,
+    theme: Theme,
+) -> Vec<StyledSpanLine> {
     let primary_bold = theme.primary_bold();
     let body = theme.body();
     let mut out: Vec<StyledSpanLine> = Vec::new();

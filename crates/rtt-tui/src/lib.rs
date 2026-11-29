@@ -16,6 +16,8 @@ pub mod hit;
 pub mod key_config;
 pub(crate) mod keymap;
 pub mod layout;
+#[cfg(test)]
+mod markdown_golden_tests;
 pub mod onboarding;
 pub mod runner;
 pub(crate) mod screens;

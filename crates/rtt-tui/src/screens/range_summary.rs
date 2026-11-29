@@ -383,7 +383,11 @@ const fn month_abbrev(month: Month) -> &'static str {
 }
 
 /// Renders Markdown summary lines using the same heading/bullet rules as the Live Notes summary pane.
-fn build_markdown_lines(markdown: &str, width: usize, theme: Theme) -> Vec<StyledSpanLine> {
+pub(crate) fn build_markdown_lines(
+    markdown: &str,
+    width: usize,
+    theme: Theme,
+) -> Vec<StyledSpanLine> {
     let primary_bold = theme.primary_bold();
     let body = theme.body();
     let mut out: Vec<StyledSpanLine> = Vec::new();

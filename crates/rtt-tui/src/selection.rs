@@ -1250,7 +1250,11 @@ fn append_notes_summary_selectable(
     }
 }
 
-fn append_notes_markdown_selectable(out: &mut SelectableLines, markdown: &str, width: usize) {
+pub(crate) fn append_notes_markdown_selectable(
+    out: &mut SelectableLines,
+    markdown: &str,
+    width: usize,
+) {
     let start_len = out.len();
     for raw_line in markdown.lines() {
         let trimmed = raw_line.trim_end().trim_start();
