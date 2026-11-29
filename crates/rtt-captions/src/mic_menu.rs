@@ -29,12 +29,13 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetSystemMetrics, GetWindowLongW, GetWindowPlacement, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetWindowLongW, SetWindowPlacement,
-    ShowWindow, GWL_EXSTYLE, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_KEYDOWN, WM_KEYUP, WPF_SETMINPOSITION, WS_EX_TOOLWINDOW,
+    IsIconic, IsWindowVisible, PostMessageW, SetWindowLongW, SetWindowPlacement, ShowWindow,
+    GWL_EXSTYLE, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+    WINDOWPLACEMENT, WM_KEYDOWN, WM_KEYUP, WPF_SETMINPOSITION, WS_EX_TOOLWINDOW,
 };
 
 use crate::controller::ControllerError;
+use crate::uia::is_hwnd_alive;
 
 const VK_ESCAPE: usize = 0x1B;
 const MAX_TREE_DEPTH: usize = 16;
@@ -1042,14 +1043,6 @@ fn send_escape(hwnd: HWND) {
         let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, vk, LPARAM(0));
         let _ = PostMessageW(Some(hwnd), WM_KEYUP, vk, LPARAM(0));
     }
-}
-
-fn is_hwnd_alive(hwnd: HWND) -> bool {
-    if hwnd.0.is_null() {
-        return false;
-    }
-    // SAFETY: `IsWindow` safely validates any HWND without side effects.
-    unsafe { IsWindow(Some(hwnd)).as_bool() }
 }
 
 fn window_pid(hwnd: HWND) -> u32 {

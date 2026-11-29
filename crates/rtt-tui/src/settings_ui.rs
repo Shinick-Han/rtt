@@ -23,7 +23,9 @@ use crate::hit::{HitMap, HitTarget};
 use crate::render::SCROLLBAR_THUMB_SYMBOL;
 use crate::state::{AlertLine, LangPanelRow, TRASH_CONFIRM_DURATION};
 use crate::theme::Theme;
-use crate::wrap::{display_width, middle_truncate_path, truncate_to_width, wrap_text};
+use crate::wrap::{
+    display_width, middle_truncate_path, render_span_line_clipped, truncate_to_width, wrap_text,
+};
 
 /// All providers selectable with `←`/`→` in the key input provider picker (`onboard-plan` U-2).
 pub const ALL_PROVIDERS: [Provider; 7] = [
@@ -1747,28 +1749,6 @@ impl SettingsTabState {
 
 type StyledSpanLine = Vec<(String, Style)>;
 type HitSpanLine = Vec<(String, Style, Option<HitTarget>)>;
-
-fn render_span_line_clipped(
-    x: u16,
-    y: u16,
-    max_width: usize,
-    spans: &[(String, Style)],
-    buf: &mut Buffer,
-) {
-    let mut cursor = 0usize;
-    for (text, style) in spans {
-        if cursor >= max_width {
-            break;
-        }
-        let rem = max_width.saturating_sub(cursor);
-        let clipped = truncate_to_width(text, rem);
-        let w = display_width(&clipped);
-        if w > 0 {
-            buf.set_stringn(x.saturating_add(cursor as u16), y, &clipped, w, *style);
-            cursor = cursor.saturating_add(w);
-        }
-    }
-}
 
 fn render_span_line_clipped_with_hits(
     x: u16,

@@ -27,8 +27,8 @@ use crate::state::{
 };
 use crate::theme::Theme;
 use crate::wrap::{
-    dialogue_item_width, display_width, middle_truncate_path, truncate_to_width,
-    wrap_right_aligned, wrap_text,
+    dialogue_item_width, display_width, middle_truncate_path, render_span_line_clipped,
+    truncate_to_width, wrap_right_aligned, wrap_text,
 };
 
 const MAX_RAW_ALERT_LINES: usize = 3;
@@ -2629,28 +2629,6 @@ fn render_styled_lines(area: Rect, lines: &[(String, Style)], buf: &mut Buffer) 
     for (idx, (text, style)) in lines.iter().take(usize::from(area.height)).enumerate() {
         let y = area.y.saturating_add(idx as u16);
         buf.set_stringn(area.x, y, text, usize::from(area.width), *style);
-    }
-}
-
-fn render_span_line_clipped(
-    x: u16,
-    y: u16,
-    max_width: usize,
-    spans: &[(String, Style)],
-    buf: &mut Buffer,
-) {
-    let mut cursor = 0usize;
-    for (text, style) in spans {
-        if cursor >= max_width {
-            break;
-        }
-        let rem = max_width.saturating_sub(cursor);
-        let clipped = truncate_to_width(text, rem);
-        let w = display_width(&clipped);
-        if w > 0 {
-            buf.set_stringn(x.saturating_add(cursor as u16), y, &clipped, w, *style);
-            cursor = cursor.saturating_add(w);
-        }
     }
 }
 
