@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
+use crate::layout::Splitter;
 use crate::state::{ActiveTab, LangPanelRow};
 
 /// Maximum elapsed time between two clicks on the same target to count as a double-click (M-2).
@@ -47,6 +48,8 @@ pub enum HitTarget {
     SettingsRow(usize),
     /// Row index inside a model or export destination picker (or onboarding model picker).
     PickerRow(usize),
+    /// Draggable pane border splitter in the Live tab (`say-plan` 3.5).
+    Splitter(Splitter),
 }
 
 /// Frame-scoped registry of clickable/scrollable screen rectangles (`liveui-plan` M-4).
@@ -131,16 +134,37 @@ pub enum MouseInput {
         /// `true` when scrolling down, `false` when scrolling up.
         down: bool,
     },
+    /// Left-button press on a pane border [`Splitter`] beginning a drag (`say-plan` 3.5).
+    DragStart {
+        /// Splitter border being dragged.
+        splitter: Splitter,
+        /// Column coordinate where the drag started.
+        x: u16,
+        /// Row coordinate where the drag started.
+        y: u16,
+    },
+    /// Pointer movement while dragging a splitter (continues even outside the splitter rect).
+    DragMove {
+        /// Current column coordinate.
+        x: u16,
+        /// Current row coordinate.
+        y: u16,
+    },
+    /// Left-button release ending an active splitter drag.
+    DragEnd,
 }
 
 impl MouseInput {
-    /// Returns the [`HitTarget`] associated with this mouse gesture.
+    /// Returns the [`HitTarget`] associated with this mouse gesture, or `None` for
+    /// drag continuation/completion gestures (`DragMove`, `DragEnd`).
     #[must_use]
-    pub const fn target(self) -> HitTarget {
+    pub const fn target(self) -> Option<HitTarget> {
         match self {
             Self::Click { target, .. }
             | Self::DoubleClick { target, .. }
-            | Self::Wheel { target, .. } => target,
+            | Self::Wheel { target, .. } => Some(target),
+            Self::DragStart { splitter, .. } => Some(HitTarget::Splitter(splitter)),
+            Self::DragMove { .. } | Self::DragEnd => None,
         }
     }
 }
@@ -153,29 +177,41 @@ struct LastClick {
     at: Instant,
 }
 
-/// Turns raw crossterm [`MouseEvent`]s into [`MouseInput`] gestures (M-2, double-click timing).
+/// Turns raw crossterm [`MouseEvent`]s into [`MouseInput`] gestures (M-2, double-click timing,
+/// splitter drag tracking).
 #[derive(Debug, Default)]
 pub struct MouseTracker {
     last_click: Option<LastClick>,
+    active_drag: Option<Splitter>,
 }
 
 impl MouseTracker {
-    /// Creates a fresh mouse tracker with no recorded prior click.
+    /// Creates a fresh mouse tracker with no recorded prior click or active drag.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Clears recorded double-click history.
+    /// Clears recorded double-click history and any in-progress splitter drag.
     pub fn reset(&mut self) {
         self.last_click = None;
+        self.active_drag = None;
     }
 
-    /// Classifies `ev` against `map` at timestamp `now` according to M-2 rules:
+    /// Returns the splitter currently being dragged, if any.
+    #[must_use]
+    pub const fn active_drag(&self) -> Option<Splitter> {
+        self.active_drag
+    }
+
+    /// Classifies `ev` against `map` at timestamp `now` according to M-2 and `say-plan` 3.5 rules:
     /// - Ignores any event with `Shift`, `Ctrl`, or `Alt` modifiers held.
-    /// - Ignores right/middle buttons, button release, drag, move, and horizontal scroll.
-    /// - Promotes a second left-click on the same target within [`DOUBLE_CLICK_MS`] and ±1 cell
-    ///   (in both x and y) to [`MouseInput::DoubleClick`].
+    /// - Ignores right/middle buttons, hover moves, horizontal scroll, and non-drag release/drag.
+    /// - Pressing left button on [`HitTarget::Splitter`] emits [`MouseInput::DragStart`] and
+    ///   tracks subsequent left-button drags (even outside the splitter rect) as
+    ///   [`MouseInput::DragMove`] until left-button release emits [`MouseInput::DragEnd`].
+    /// - Promotes a second left-click on the same target (including splitters when not dragged)
+    ///   within [`DOUBLE_CLICK_MS`] and ±1 cell (in both x and y) to [`MouseInput::DoubleClick`].
     pub fn classify(&mut self, ev: MouseEvent, map: &HitMap, now: Instant) -> Option<MouseInput> {
         if ev
             .modifiers
@@ -186,6 +222,7 @@ impl MouseTracker {
 
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                self.active_drag = None;
                 let Some(target) = map.hit(ev.column, ev.row) else {
                     self.last_click = None;
                     return None;
@@ -213,21 +250,54 @@ impl MouseTracker {
                     y: ev.row,
                     at: now,
                 });
+                if let HitTarget::Splitter(splitter) = target {
+                    self.active_drag = Some(splitter);
+                    return Some(MouseInput::DragStart {
+                        splitter,
+                        x: ev.column,
+                        y: ev.row,
+                    });
+                }
                 Some(MouseInput::Click {
                     target,
                     x: ev.column,
                     y: ev.row,
                 })
             }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.active_drag.is_some() {
+                    self.last_click = None;
+                    Some(MouseInput::DragMove {
+                        x: ev.column,
+                        y: ev.row,
+                    })
+                } else {
+                    None
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.active_drag.take().is_some() {
+                    Some(MouseInput::DragEnd)
+                } else {
+                    None
+                }
+            }
             MouseEventKind::ScrollUp => {
+                if self.active_drag.is_some() {
+                    return None;
+                }
                 map.hit(ev.column, ev.row).map(|target| MouseInput::Wheel {
                     target,
                     down: false,
                 })
             }
-            MouseEventKind::ScrollDown => map
-                .hit(ev.column, ev.row)
-                .map(|target| MouseInput::Wheel { target, down: true }),
+            MouseEventKind::ScrollDown => {
+                if self.active_drag.is_some() {
+                    return None;
+                }
+                map.hit(ev.column, ev.row)
+                    .map(|target| MouseInput::Wheel { target, down: true })
+            }
             _ => None,
         }
     }

@@ -1,6 +1,10 @@
 //! Unit tests for pure Live-tab pane layout (`say-plan` 3.5 & 6 W1-M1).
 
+use std::time::{Duration, Instant};
+
+use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use rtt_tui::hit::{HitMap, HitTarget, MouseInput, MouseTracker, DOUBLE_CLICK_MS};
 use rtt_tui::layout::{
     drag_splitter_pct, live_layout, LiveLayout, LiveLayoutFlags, PaneSizes, Splitter,
     DEFAULT_NOTES_HEIGHT_PCT, DEFAULT_NOTES_MAX_HEIGHT, DEFAULT_NOTES_MIN_HEIGHT,
@@ -350,4 +354,427 @@ fn drag_splitter_pct_and_reset_round_trip() {
     assert!(prefs.is_custom(Splitter::NotesWidth));
     assert!(prefs.is_custom(Splitter::SayHeight));
     assert_eq!(prefs.to_optional(), (Some(pct_w), None, Some(pct_say)));
+}
+
+fn mouse_ev(kind: MouseEventKind, x: u16, y: u16, modifiers: KeyModifiers) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column: x,
+        row: y,
+        modifiers,
+    }
+}
+
+#[test]
+fn splitter_drag_press_move_outside_release_and_wheel_suppression() {
+    let mut map = HitMap::new();
+    map.push(Rect::new(1, 1, 70, 21), HitTarget::LivePane);
+    map.push(
+        Rect::new(71, 1, 1, 21),
+        HitTarget::Splitter(Splitter::NotesWidth),
+    );
+    map.push(Rect::new(72, 1, 47, 21), HitTarget::NotesPane);
+    map.push(
+        Rect::new(1, 22, 118, 1),
+        HitTarget::Splitter(Splitter::SayHeight),
+    );
+
+    let mut tracker = MouseTracker::new();
+    let t0 = Instant::now();
+
+    // Drag/Up before pressing a splitter are ignored.
+    assert_eq!(
+        tracker.classify(
+            mouse_ev(
+                MouseEventKind::Drag(MouseButton::Left),
+                71,
+                5,
+                KeyModifiers::NONE
+            ),
+            &map,
+            t0,
+        ),
+        None
+    );
+    assert_eq!(
+        tracker.classify(
+            mouse_ev(
+                MouseEventKind::Up(MouseButton::Left),
+                71,
+                5,
+                KeyModifiers::NONE
+            ),
+            &map,
+            t0,
+        ),
+        None
+    );
+
+    // Press on splitter starts drag.
+    let start = tracker.classify(
+        mouse_ev(
+            MouseEventKind::Down(MouseButton::Left),
+            71,
+            10,
+            KeyModifiers::NONE,
+        ),
+        &map,
+        t0,
+    );
+    assert_eq!(
+        start,
+        Some(MouseInput::DragStart {
+            splitter: Splitter::NotesWidth,
+            x: 71,
+            y: 10,
+        })
+    );
+    assert_eq!(
+        start.and_then(MouseInput::target),
+        Some(HitTarget::Splitter(Splitter::NotesWidth))
+    );
+    assert_eq!(tracker.active_drag(), Some(Splitter::NotesWidth));
+
+    // Move inside NotesPane (outside splitter rect) and completely outside HitMap still yields DragMove.
+    let m1 = tracker.classify(
+        mouse_ev(
+            MouseEventKind::Drag(MouseButton::Left),
+            85,
+            10,
+            KeyModifiers::NONE,
+        ),
+        &map,
+        t0 + Duration::from_millis(15),
+    );
+    assert_eq!(m1, Some(MouseInput::DragMove { x: 85, y: 10 }));
+    assert_eq!(m1.and_then(MouseInput::target), None);
+
+    let m2 = tracker.classify(
+        mouse_ev(
+            MouseEventKind::Drag(MouseButton::Left),
+            0,
+            0,
+            KeyModifiers::NONE,
+        ),
+        &map,
+        t0 + Duration::from_millis(30),
+    );
+    assert_eq!(m2, Some(MouseInput::DragMove { x: 0, y: 0 }));
+
+    // Wheel during drag is ignored.
+    assert_eq!(
+        tracker.classify(
+            mouse_ev(MouseEventKind::ScrollDown, 10, 5, KeyModifiers::NONE),
+            &map,
+            t0 + Duration::from_millis(35),
+        ),
+        None
+    );
+
+    // Release outside splitter ends drag.
+    let end = tracker.classify(
+        mouse_ev(
+            MouseEventKind::Up(MouseButton::Left),
+            0,
+            0,
+            KeyModifiers::NONE,
+        ),
+        &map,
+        t0 + Duration::from_millis(50),
+    );
+    assert_eq!(end, Some(MouseInput::DragEnd));
+    assert_eq!(end.and_then(MouseInput::target), None);
+    assert_eq!(tracker.active_drag(), None);
+
+    // Subsequent drag/up after release are ignored again.
+    assert_eq!(
+        tracker.classify(
+            mouse_ev(
+                MouseEventKind::Drag(MouseButton::Left),
+                60,
+                10,
+                KeyModifiers::NONE
+            ),
+            &map,
+            t0 + Duration::from_millis(60),
+        ),
+        None
+    );
+    assert_eq!(
+        tracker.classify(
+            mouse_ev(
+                MouseEventKind::Up(MouseButton::Left),
+                60,
+                10,
+                KeyModifiers::NONE
+            ),
+            &map,
+            t0 + Duration::from_millis(65),
+        ),
+        None
+    );
+}
+
+#[test]
+fn splitter_double_click_triggers_and_drag_does_not_misfire_double_click() {
+    let mut map = HitMap::new();
+    map.push(
+        Rect::new(1, 22, 118, 1),
+        HitTarget::Splitter(Splitter::SayHeight),
+    );
+
+    let mut tracker = MouseTracker::new();
+    let t0 = Instant::now();
+
+    // First click (down + up, no drag move).
+    assert_eq!(
+        tracker.classify(
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                40,
+                22,
+                KeyModifiers::NONE
+            ),
+            &map,
+            t0,
+        ),
+        Some(MouseInput::DragStart {
+            splitter: Splitter::SayHeight,
+            x: 40,
+            y: 22,
+        })
+    );
+    assert_eq!(
+        tracker.classify(
+            mouse_ev(
+                MouseEventKind::Up(MouseButton::Left),
+                40,
+                22,
+                KeyModifiers::NONE
+            ),
+            &map,
+            t0 + Duration::from_millis(40),
+        ),
+        Some(MouseInput::DragEnd)
+    );
+
+    // Second click within DOUBLE_CLICK_MS and +-1 cell -> DoubleClick (and no active drag).
+    assert_eq!(
+        tracker.classify(
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                41,
+                22,
+                KeyModifiers::NONE
+            ),
+            &map,
+            t0 + Duration::from_millis(DOUBLE_CLICK_MS),
+        ),
+        Some(MouseInput::DoubleClick {
+            target: HitTarget::Splitter(Splitter::SayHeight),
+            x: 41,
+            y: 22,
+        })
+    );
+    assert_eq!(tracker.active_drag(), None);
+    assert_eq!(
+        tracker.classify(
+            mouse_ev(
+                MouseEventKind::Up(MouseButton::Left),
+                41,
+                22,
+                KeyModifiers::NONE
+            ),
+            &map,
+            t0 + Duration::from_millis(DOUBLE_CLICK_MS + 20),
+        ),
+        None
+    );
+
+    // Dragging away and back to start must clear last_click so an immediate next press is DragStart.
+    let t1 = t0 + Duration::from_millis(900);
+    assert_eq!(
+        tracker.classify(
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                40,
+                22,
+                KeyModifiers::NONE
+            ),
+            &map,
+            t1,
+        ),
+        Some(MouseInput::DragStart {
+            splitter: Splitter::SayHeight,
+            x: 40,
+            y: 22,
+        })
+    );
+    assert_eq!(
+        tracker.classify(
+            mouse_ev(
+                MouseEventKind::Drag(MouseButton::Left),
+                40,
+                20,
+                KeyModifiers::NONE
+            ),
+            &map,
+            t1 + Duration::from_millis(20),
+        ),
+        Some(MouseInput::DragMove { x: 40, y: 20 })
+    );
+    assert_eq!(
+        tracker.classify(
+            mouse_ev(
+                MouseEventKind::Up(MouseButton::Left),
+                40,
+                22,
+                KeyModifiers::NONE
+            ),
+            &map,
+            t1 + Duration::from_millis(40),
+        ),
+        Some(MouseInput::DragEnd)
+    );
+    assert_eq!(
+        tracker.classify(
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                40,
+                22,
+                KeyModifiers::NONE
+            ),
+            &map,
+            t1 + Duration::from_millis(100),
+        ),
+        Some(MouseInput::DragStart {
+            splitter: Splitter::SayHeight,
+            x: 40,
+            y: 22,
+        })
+    );
+}
+
+#[test]
+fn splitter_modifiers_ignored_and_reset_clears_drag() {
+    let mut map = HitMap::new();
+    map.push(
+        Rect::new(71, 1, 1, 21),
+        HitTarget::Splitter(Splitter::NotesWidth),
+    );
+    map.push(Rect::new(1, 1, 70, 21), HitTarget::LivePane);
+
+    let mut tracker = MouseTracker::new();
+    let t0 = Instant::now();
+
+    for mods in [
+        KeyModifiers::SHIFT,
+        KeyModifiers::CONTROL,
+        KeyModifiers::ALT,
+        KeyModifiers::SHIFT | KeyModifiers::ALT,
+    ] {
+        assert_eq!(
+            tracker.classify(
+                mouse_ev(MouseEventKind::Down(MouseButton::Left), 71, 5, mods),
+                &map,
+                t0,
+            ),
+            None
+        );
+        assert_eq!(tracker.active_drag(), None);
+    }
+
+    // Start a real drag, then verify modifier-held Drag/Up are ignored and reset clears drag.
+    assert!(matches!(
+        tracker.classify(
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                71,
+                5,
+                KeyModifiers::NONE
+            ),
+            &map,
+            t0,
+        ),
+        Some(MouseInput::DragStart {
+            splitter: Splitter::NotesWidth,
+            ..
+        })
+    ));
+    assert_eq!(
+        tracker.classify(
+            mouse_ev(
+                MouseEventKind::Drag(MouseButton::Left),
+                60,
+                5,
+                KeyModifiers::SHIFT
+            ),
+            &map,
+            t0 + Duration::from_millis(10),
+        ),
+        None
+    );
+    assert_eq!(
+        tracker.classify(
+            mouse_ev(
+                MouseEventKind::Up(MouseButton::Left),
+                60,
+                5,
+                KeyModifiers::SHIFT
+            ),
+            &map,
+            t0 + Duration::from_millis(20),
+        ),
+        None
+    );
+    assert_eq!(tracker.active_drag(), Some(Splitter::NotesWidth));
+
+    tracker.reset();
+    assert_eq!(tracker.active_drag(), None);
+    assert_eq!(
+        tracker.classify(
+            mouse_ev(
+                MouseEventKind::Drag(MouseButton::Left),
+                50,
+                5,
+                KeyModifiers::NONE
+            ),
+            &map,
+            t0 + Duration::from_millis(30),
+        ),
+        None
+    );
+
+    // Missed Up recovery: starting a drag and then clicking LivePane clears drag cleanly.
+    assert!(matches!(
+        tracker.classify(
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                71,
+                5,
+                KeyModifiers::NONE
+            ),
+            &map,
+            t0 + Duration::from_millis(40),
+        ),
+        Some(MouseInput::DragStart { .. })
+    ));
+    assert_eq!(
+        tracker.classify(
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                10,
+                5,
+                KeyModifiers::NONE
+            ),
+            &map,
+            t0 + Duration::from_millis(50),
+        ),
+        Some(MouseInput::Click {
+            target: HitTarget::LivePane,
+            x: 10,
+            y: 5,
+        })
+    );
+    assert_eq!(tracker.active_drag(), None);
 }
