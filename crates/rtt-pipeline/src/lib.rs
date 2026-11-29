@@ -9,6 +9,7 @@
 pub mod cost;
 pub mod engine;
 pub mod notes;
+pub mod range_summary;
 pub mod runtime;
 pub mod speaker;
 
@@ -24,6 +25,9 @@ pub use notes::{
     format_summary_saved_notice, AUTO_SUMMARY_MIN_LINES, KEYNOTE_EXISTING_LIMIT,
     KEYNOTE_FAILURE_NOTICE_THRESHOLD, KEYNOTE_FAST_NEW_LINES, KEYNOTE_MIN_NEW_LINES,
     MAX_NOTES_ERROR_CHARS, NO_CAPTIONS_TO_SUMMARIZE_MESSAGE, NO_SAVED_CAPTIONS_FOR_NOTE_MESSAGE,
+};
+pub use range_summary::{
+    format_range_summary_title, EMPTY_RANGE_SUMMARY_MESSAGE, HISTORY_OFF_RANGE_SUMMARY_MESSAGE,
 };
 pub use runtime::{
     spawn_pipeline, spawn_pipeline_gated, spawn_pipeline_with_prices, spawn_pipeline_with_speaker,
