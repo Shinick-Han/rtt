@@ -283,3 +283,127 @@ fn progress_bar_seek_ms_endpoints_midpoints_and_clamping() {
     // Large duration_ms never overflows and never exceeds duration_ms.
     assert_eq!(progress_bar_seek_ms(22, 2, 21, u64::MAX), Some(u64::MAX));
 }
+
+fn row_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
+    let mut row = String::new();
+    let mut x = 0u16;
+    while x < buf.area.width {
+        let sym = buf[(x, y)].symbol();
+        let w = crate::wrap::display_width(sym).max(1) as u16;
+        row.push_str(sym);
+        x = x.saturating_add(w);
+    }
+    row
+}
+
+#[test]
+fn player_hints_pin_all_candidates_and_click_targets() {
+    use crate::chrome::ctx::RenderCtx;
+    use crate::chrome::hints::{render_bottom_border_hints, BorderHintState};
+    use crate::fake_backend::FakeSessionBackend;
+    use crate::hit::{HitMap, HitTarget};
+    use crate::keymap::KeyContext;
+    use crate::state::DisplayMode;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use rtt_session_core::{SessionBackend, SessionId};
+    use throbber_widgets_tui::ThrobberState;
+
+    let mut backend = FakeSessionBackend::new_demo();
+    let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+    let _ = st.apply_session_updates(backend.snapshot());
+    let _ = st.apply_session_updates(backend.handle(SessionCommand::OpenSession(SessionId(
+        "20261125-143000".to_string(),
+    ))));
+    assert_eq!(st.active_tab(), ActiveTab::Player);
+
+    // 1. Wide (w=60): full candidate with Seek text and 5 distinct click targets.
+    let buf_wide = render_to_buffer(&mut st, 60, 14);
+    assert_eq!(
+        row_text(&buf_wide, 12),
+        "╰────────── Space Play · ←→ Seek · Enter Jump · Esc Close ─╯"
+    );
+    let hits_wide: Vec<HitTarget> = st
+        .hit_map()
+        .entries()
+        .iter()
+        .filter(|(r, _)| r.y == 12)
+        .map(|(_, t)| *t)
+        .collect();
+    assert_eq!(
+        hits_wide,
+        vec![
+            HitTarget::Key(KeyCode::Char(' ')),
+            HitTarget::Key(KeyCode::Left),
+            HitTarget::Key(KeyCode::Right),
+            HitTarget::Key(KeyCode::Enter),
+            HitTarget::Key(KeyCode::Esc),
+        ]
+    );
+    let seek_x = find_substr_x(&buf_wide, 12, "Seek").expect("Seek label");
+    assert_eq!(
+        st.hit_map().hit(seek_x, 12),
+        None,
+        "'Seek' text must not be clickable"
+    );
+
+    // 2. Medium (w=40): drops Seek & Enter Jump.
+    let buf_med = render_to_buffer(&mut st, 40, 14);
+    assert_eq!(
+        row_text(&buf_med, 12),
+        "╰──────── Space Play · ←→ · Esc Close ─╯"
+    );
+    let hits_med: Vec<HitTarget> = st
+        .hit_map()
+        .entries()
+        .iter()
+        .filter(|(r, _)| r.y == 12)
+        .map(|(_, t)| *t)
+        .collect();
+    assert_eq!(
+        hits_med,
+        vec![
+            HitTarget::Key(KeyCode::Char(' ')),
+            HitTarget::Key(KeyCode::Left),
+            HitTarget::Key(KeyCode::Right),
+            HitTarget::Key(KeyCode::Esc),
+        ]
+    );
+
+    // 3. Narrow (w=24): shortest candidate `Space · Esc`.
+    let area = Rect::new(0, 0, 24, 1);
+    let mut buf_narrow = Buffer::empty(area);
+    let mut hm_narrow = HitMap::default();
+    let mut throbber = ThrobberState::default();
+    let mut ctx = RenderCtx {
+        theme: Theme::Dark,
+        hit_map: &mut hm_narrow,
+        throbber: &mut throbber,
+        now: Instant::now(),
+    };
+    render_bottom_border_hints(
+        area,
+        &BorderHintState {
+            context: KeyContext::Player,
+            active_tab: ActiveTab::Player,
+            display_mode: DisplayMode::Translate,
+            lang_panel_open: false,
+            reply_open: false,
+            reply_generating: false,
+            rename_active: false,
+            explorer_open: false,
+            settings_subview_open: false,
+        },
+        &mut ctx,
+        &mut buf_narrow,
+    );
+    assert_eq!(row_text(&buf_narrow, 0), "╰──────── Space · Esc ─╯");
+    let hits_narrow: Vec<HitTarget> = hm_narrow.entries().iter().map(|(_, t)| *t).collect();
+    assert_eq!(
+        hits_narrow,
+        vec![
+            HitTarget::Key(KeyCode::Char(' ')),
+            HitTarget::Key(KeyCode::Esc),
+        ]
+    );
+}

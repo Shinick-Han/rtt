@@ -261,3 +261,219 @@ fn s3b_sessions_and_player_never_panic_across_five_sizes_and_three_themes() {
         }
     }
 }
+
+fn row_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
+    let mut row = String::new();
+    let mut x = 0u16;
+    while x < buf.area.width {
+        let sym = buf[(x, y)].symbol();
+        let w = crate::wrap::display_width(sym).max(1) as u16;
+        row.push_str(sym);
+        x = x.saturating_add(w);
+    }
+    row
+}
+
+fn render_hints_only(
+    width: u16,
+    hint_state: &crate::chrome::hints::BorderHintState,
+) -> (ratatui::buffer::Buffer, crate::hit::HitMap) {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use throbber_widgets_tui::ThrobberState;
+
+    let area = Rect::new(0, 0, width, 1);
+    let mut buf = Buffer::empty(area);
+    let mut hit_map = crate::hit::HitMap::default();
+    let mut throbber = ThrobberState::default();
+    let mut ctx = crate::chrome::ctx::RenderCtx {
+        theme: Theme::Dark,
+        hit_map: &mut hit_map,
+        throbber: &mut throbber,
+        now: Instant::now(),
+    };
+    crate::chrome::hints::render_bottom_border_hints(area, hint_state, &mut ctx, &mut buf);
+    (buf, hit_map)
+}
+
+#[test]
+fn sessions_rename_explorer_hints_pin_all_candidates_and_click_targets() {
+    use crate::chrome::hints::BorderHintState;
+    use crate::fake_backend::FakeSessionBackend;
+    use crate::hit::HitTarget;
+    use crate::keymap::KeyContext;
+    use crate::state::DisplayMode;
+    use rtt_session_core::SessionBackend;
+
+    let backend = FakeSessionBackend::new_demo();
+    let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Dark);
+    let _ = st.apply_session_updates(backend.snapshot());
+    st.set_active_tab(ActiveTab::Sessions);
+
+    // 1. Sessions: wide (w=80), medium (w=52), and narrow (w=30).
+    let buf_wide = render_to_buffer(&mut st, 80, 12);
+    assert_eq!(
+        row_text(&buf_wide, 10),
+        "╰────────────────── Enter Open · F5 Resume · F6 Rename · Del Delete · F7 File ─╯"
+    );
+    let hits_wide: Vec<HitTarget> = st
+        .hit_map()
+        .entries()
+        .iter()
+        .filter(|(r, _)| r.y == 10)
+        .map(|(_, t)| *t)
+        .collect();
+    assert_eq!(
+        hits_wide,
+        vec![
+            HitTarget::Key(KeyCode::Enter),
+            HitTarget::Key(KeyCode::F(5)),
+            HitTarget::Key(KeyCode::F(6)),
+            HitTarget::Key(KeyCode::Delete),
+            HitTarget::Key(KeyCode::F(7)),
+        ]
+    );
+
+    let buf_med = render_to_buffer(&mut st, 52, 12);
+    assert_eq!(
+        row_text(&buf_med, 10),
+        "╰─────────────── Enter Open · F5 Resume · F7 File ─╯"
+    );
+
+    let (buf_narrow, hm_narrow) = render_hints_only(
+        30,
+        &BorderHintState {
+            context: KeyContext::Sessions,
+            active_tab: ActiveTab::Sessions,
+            display_mode: DisplayMode::Translate,
+            lang_panel_open: false,
+            reply_open: false,
+            reply_generating: false,
+            rename_active: false,
+            explorer_open: false,
+            settings_subview_open: false,
+        },
+    );
+    assert_eq!(row_text(&buf_narrow, 0), "╰────────── Enter · F7 File ─╯");
+    let hits_narrow: Vec<HitTarget> = hm_narrow.entries().iter().map(|(_, t)| *t).collect();
+    assert_eq!(
+        hits_narrow,
+        vec![
+            HitTarget::Key(KeyCode::Enter),
+            HitTarget::Key(KeyCode::F(7))
+        ]
+    );
+
+    // 2. SessionsRename: wide (w=60) and narrow (w=24).
+    let t0 = Instant::now();
+    let _ = st.handle_key(press(KeyCode::F(6)), t0);
+    assert!(st.rename_buffer().is_some());
+
+    let buf_ren = render_to_buffer(&mut st, 60, 12);
+    assert_eq!(
+        row_text(&buf_ren, 10),
+        "╰───────────────────────────── Enter Confirm · Esc Cancel ─╯"
+    );
+    let hits_ren: Vec<HitTarget> = st
+        .hit_map()
+        .entries()
+        .iter()
+        .filter(|(r, _)| r.y == 10)
+        .map(|(_, t)| *t)
+        .collect();
+    assert_eq!(
+        hits_ren,
+        vec![HitTarget::Key(KeyCode::Enter), HitTarget::Key(KeyCode::Esc)]
+    );
+
+    let (buf_ren_narrow, hm_ren_narrow) = render_hints_only(
+        24,
+        &BorderHintState {
+            context: KeyContext::SessionsRename,
+            active_tab: ActiveTab::Sessions,
+            display_mode: DisplayMode::Translate,
+            lang_panel_open: false,
+            reply_open: false,
+            reply_generating: false,
+            rename_active: true,
+            explorer_open: false,
+            settings_subview_open: false,
+        },
+    );
+    assert_eq!(row_text(&buf_ren_narrow, 0), "╰──────── Enter · Esc ─╯");
+    let hits_ren_narrow: Vec<HitTarget> = hm_ren_narrow.entries().iter().map(|(_, t)| *t).collect();
+    assert_eq!(
+        hits_ren_narrow,
+        vec![HitTarget::Key(KeyCode::Enter), HitTarget::Key(KeyCode::Esc)]
+    );
+
+    let _ = st.handle_key(press(KeyCode::Esc), t0);
+
+    // 3. Explorer: wide (w=60), medium (w=40), and narrow (w=24).
+    let _ = st.handle_key(press(KeyCode::F(7)), t0);
+    assert!(st.is_explorer_open());
+
+    let buf_exp_wide = render_to_buffer(&mut st, 60, 12);
+    assert_eq!(
+        row_text(&buf_exp_wide, 10),
+        "╰────────────── Enter Open · ← Up · F8 Drives · Esc Close ─╯"
+    );
+    let hits_exp_wide: Vec<HitTarget> = st
+        .hit_map()
+        .entries()
+        .iter()
+        .filter(|(r, _)| r.y == 10)
+        .map(|(_, t)| *t)
+        .collect();
+    assert_eq!(
+        hits_exp_wide,
+        vec![
+            HitTarget::Key(KeyCode::Enter),
+            HitTarget::Key(KeyCode::Left),
+            HitTarget::Key(KeyCode::F(8)),
+            HitTarget::Key(KeyCode::Esc),
+        ]
+    );
+
+    let buf_exp_med = render_to_buffer(&mut st, 40, 12);
+    assert_eq!(
+        row_text(&buf_exp_med, 10),
+        "╰─────── Enter Open · F8 Drives · Esc ─╯"
+    );
+    let hits_exp_med: Vec<HitTarget> = st
+        .hit_map()
+        .entries()
+        .iter()
+        .filter(|(r, _)| r.y == 10)
+        .map(|(_, t)| *t)
+        .collect();
+    assert_eq!(
+        hits_exp_med,
+        vec![
+            HitTarget::Key(KeyCode::Enter),
+            HitTarget::Key(KeyCode::F(8)),
+            HitTarget::Key(KeyCode::Esc),
+        ]
+    );
+
+    let (buf_exp_narrow, hm_exp_narrow) = render_hints_only(
+        24,
+        &BorderHintState {
+            context: KeyContext::Explorer,
+            active_tab: ActiveTab::Sessions,
+            display_mode: DisplayMode::Translate,
+            lang_panel_open: false,
+            reply_open: false,
+            reply_generating: false,
+            rename_active: false,
+            explorer_open: true,
+            settings_subview_open: false,
+        },
+    );
+    assert_eq!(row_text(&buf_exp_narrow, 0), "╰──────── Enter · Esc ─╯");
+    let hits_exp_narrow: Vec<HitTarget> = hm_exp_narrow.entries().iter().map(|(_, t)| *t).collect();
+    assert_eq!(
+        hits_exp_narrow,
+        vec![HitTarget::Key(KeyCode::Enter), HitTarget::Key(KeyCode::Esc)]
+    );
+}
