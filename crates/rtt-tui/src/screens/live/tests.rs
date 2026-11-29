@@ -1654,3 +1654,201 @@ fn lang_t8_f10_panel_styling_and_single_installed_pack_hint() {
         "40 cols:\n{text_40}"
     );
 }
+
+#[test]
+fn m1_golden_live_reply_generating_framed_and_frameless() {
+    let mut st = TuiState::with_theme(UtcOffset::UTC, Theme::Plain);
+    st.apply_update(UiUpdate::Reply(ReplyState::Generating {
+        text: String::new(),
+    }));
+
+    // Framed 80x12: bottom border shows spinner + "Suggesting… · q Quit"
+    let buf_80 = render_to_buffer(&mut st, 80, 12);
+    let text_80 = buffer_to_text(&buf_80);
+    let border_80 = text_80.lines().nth(10).unwrap_or("");
+    let sym0 = BRAILLE_SIX.symbols[0];
+    assert_eq!(
+        border_80,
+        format!(
+            "╰───────────────────────────────────────────────────── {sym0} Suggesting… · q Quit ─╯"
+        )
+    );
+    assert!(
+        st.hit_map()
+            .hit(find_substr_x(&buf_80, 10, "q Quit").expect("q Quit x"), 10)
+            == Some(crate::hit::HitTarget::Key(KeyCode::Char('q'))),
+        "q Quit must be clickable on LiveReplyGenerating bottom border"
+    );
+
+    // Framed 40x12: still fits spinner + "Suggesting… · q Quit" (23 cols <= 35 max_hint_w)
+    let buf_40 = render_to_buffer(&mut st, 40, 12);
+    let border_40 = buffer_to_text(&buf_40)
+        .lines()
+        .nth(10)
+        .unwrap_or("")
+        .to_string();
+    assert_eq!(
+        border_40,
+        format!("╰───────────── {sym0} Suggesting… · q Quit ─╯")
+    );
+
+    // Frameless 38x8: footer shows cost on left and spinner + "Suggesting… · q Quit" on right
+    let buf_38 = render_to_buffer(&mut st, 38, 8);
+    let footer_38 = buffer_to_text(&buf_38)
+        .lines()
+        .nth(7)
+        .unwrap_or("")
+        .to_string();
+    assert_eq!(
+        footer_38,
+        format!(" Today $0.00   {sym0} Suggesting… · q Quit")
+    );
+
+    // Frameless 30x8: narrows to spinner + "Suggesting…"
+    let buf_30 = render_to_buffer(&mut st, 30, 8);
+    let footer_30 = buffer_to_text(&buf_30)
+        .lines()
+        .nth(7)
+        .unwrap_or("")
+        .to_string();
+    assert_eq!(footer_30, format!(" Today $0.00    {sym0} Suggesting…"));
+}
+
+#[test]
+fn m1_golden_live_record_only_reply_open_lang_panel_and_frameless_footers() {
+    let t0 = Instant::now();
+
+    // 1. LiveRecordOnly framed wide (110x12) + narrow (80x12) + frameless (38x8)
+    let mut st_rec = TuiState::with_theme(UtcOffset::UTC, Theme::Plain);
+    st_rec.set_display_mode(DisplayMode::RecordOnly);
+
+    let buf_rec_110 = render_to_buffer(&mut st_rec, 110, 12);
+    let border_rec_110 = buffer_to_text(&buf_rec_110)
+        .lines()
+        .nth(10)
+        .unwrap_or("")
+        .to_string();
+    assert_eq!(
+        border_rec_110,
+        "╰─────────────────────── F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear · F8 Summary · n Notes ─╯"
+    );
+
+    let buf_rec_80 = render_to_buffer(&mut st_rec, 80, 12);
+    let border_rec_80 = buffer_to_text(&buf_rec_80)
+        .lines()
+        .nth(10)
+        .unwrap_or("")
+        .to_string();
+    assert_eq!(
+        border_rec_80,
+        "╰──────────────── F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear ─╯"
+    );
+
+    let buf_rec_38 = render_to_buffer(&mut st_rec, 38, 8);
+    let footer_rec_38 = buffer_to_text(&buf_rec_38)
+        .lines()
+        .nth(7)
+        .unwrap_or("")
+        .to_string();
+    assert_eq!(footer_rec_38, " Today $0.00       F2 Record · q Quit");
+
+    // 2. LiveReplyOpen framed (80x14) + frameless (38x8)
+    let mut st_rep = TuiState::with_theme(UtcOffset::UTC, Theme::Plain);
+    st_rep.apply_update(UiUpdate::Reply(ReplyState::Done(sample_replies())));
+
+    let buf_rep_80 = render_to_buffer(&mut st_rep, 80, 14);
+    let border_rep_80 = buffer_to_text(&buf_rep_80)
+        .lines()
+        .nth(12)
+        .unwrap_or("")
+        .to_string();
+    assert_eq!(
+        border_rep_80,
+        "╰───────────────────────────────────────── 1-3 Copy · Enter Retry · Esc Close ─╯"
+    );
+    assert_eq!(
+        st_rep.hit_map().hit(
+            find_substr_x(&buf_rep_80, 12, "1-3 Copy").expect("1-3 Copy x"),
+            12
+        ),
+        None
+    );
+    assert_eq!(
+        st_rep.hit_map().hit(
+            find_substr_x(&buf_rep_80, 12, "Enter Retry").expect("Enter Retry x"),
+            12
+        ),
+        Some(crate::hit::HitTarget::Key(KeyCode::Enter))
+    );
+    assert_eq!(
+        st_rep.hit_map().hit(
+            find_substr_x(&buf_rep_80, 12, "Esc Close").expect("Esc Close x"),
+            12
+        ),
+        Some(crate::hit::HitTarget::Key(KeyCode::Esc))
+    );
+
+    let buf_rep_38 = render_to_buffer(&mut st_rep, 38, 8);
+    let footer_rep_38 = buffer_to_text(&buf_rep_38)
+        .lines()
+        .nth(7)
+        .unwrap_or("")
+        .to_string();
+    assert_eq!(footer_rep_38, " Today $0.00   1-3 Copy · Enter · Esc");
+
+    // 3. LangPanel framed (80x14) + frameless (38x8)
+    let mut st_lang = TuiState::with_theme(UtcOffset::UTC, Theme::Plain);
+    let _ = st_lang.apply_session_update(SessionUpdate::Languages(LanguageStatus {
+        caption: CaptionLocaleState::Set(CaptionLocale::EnUs),
+        installed: vec![CaptionLocale::EnUs, CaptionLocale::JaJp],
+        target: Lang::Ko,
+    }));
+    let _ = st_lang.handle_key(KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE), t0);
+
+    let buf_lang_80 = render_to_buffer(&mut st_lang, 80, 14);
+    let text_lang_80 = buffer_to_text(&buf_lang_80);
+    let border_lang_80 = text_lang_80.lines().nth(12).unwrap_or("");
+    assert_eq!(
+        border_lang_80,
+        "╰──────────────────────────────────────────────────────────────────────────────╯"
+    );
+    assert!(
+        text_lang_80.contains("↑↓ Move · ←→ Change · Enter Apply · Esc Close"),
+        "LangPanel inner hint line:\n{text_lang_80}"
+    );
+    let hint_y = (0..buf_lang_80.area.height)
+        .find(|&y| find_substr_x(&buf_lang_80, y, "↑↓ Move").is_some())
+        .expect("LangPanel hint row");
+    assert_eq!(
+        st_lang.hit_map().hit(
+            find_substr_x(&buf_lang_80, hint_y, "Enter Apply").expect("Enter Apply x"),
+            hint_y
+        ),
+        Some(crate::hit::HitTarget::Key(KeyCode::Enter))
+    );
+    assert_eq!(
+        st_lang.hit_map().hit(
+            find_substr_x(&buf_lang_80, hint_y, "Esc Close").expect("Esc Close x"),
+            hint_y
+        ),
+        Some(crate::hit::HitTarget::Key(KeyCode::Esc))
+    );
+
+    let buf_lang_38 = render_to_buffer(&mut st_lang, 38, 8);
+    let footer_lang_38 = buffer_to_text(&buf_lang_38)
+        .lines()
+        .nth(7)
+        .unwrap_or("")
+        .to_string();
+    assert_eq!(footer_lang_38, " Today $0.00  Enter Apply · Esc Close");
+
+    // 4. LiveIdle frameless (38x8)
+    let mut st_idle = TuiState::with_theme(UtcOffset::UTC, Theme::Plain);
+    let buf_idle_38 = render_to_buffer(&mut st_idle, 38, 8);
+    let footer_idle_38 = buffer_to_text(&buf_idle_38)
+        .lines()
+        .nth(7)
+        .unwrap_or("")
+        .to_string();
+    assert_eq!(footer_idle_38, " Today $0.00     Enter Reply · q Quit");
+}

@@ -7,7 +7,7 @@ use crate::screens::live::keys::LiveBinding;
 use crate::screens::player::keys::PlayerBinding;
 use crate::screens::sessions::keys::SessionsBinding;
 use crate::screens::settings::keys::SettingsBinding;
-use crate::state::LiveFocus;
+use crate::state::{LangPanelRow, LiveFocus};
 
 /// Modifier matching rule for a [`KeyMatch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,12 +137,17 @@ pub(crate) enum Action {
     ClearLive,
     OpenLangPanel,
     Reply,
+    Copy(usize),
+    Close,
     ToggleNotesPane,
     Focus(LiveFocus),
     ScrollUp(ScrollStep),
     ScrollDown(ScrollStep),
     Home,
     End,
+    LangPanelRow(LangPanelRow),
+    LangPanelCycle(bool),
+    ApplyLangPanel,
 
     // Sessions / Rename / Explorer / Player actions
     OpenExplorer,       // W2
@@ -200,7 +205,6 @@ pub(crate) enum HintItem {
     /// Renders `" · "` (muted, non-clickable).
     Sep,
     /// Fixed muted text (non-clickable), e.g. `"Suggesting…"` or `" Seek"`.
-    #[allow(dead_code)] // Used by M1 contexts (LiveReplyGenerating, Player, SettingsOverview).
     Text(&'static str),
 }
 
@@ -371,6 +375,12 @@ pub(crate) fn hint_candidates(ctx: KeyContext, inner_w: usize) -> HintCandidates
             crate::screens::settings::keys::hint_candidates(ctx, inner_w)
         }
     }
+}
+
+/// Returns the ordered frameless narrow-window footer hint candidates for `ctx`.
+#[must_use]
+pub(crate) fn frameless_hint_candidates(ctx: KeyContext) -> HintCandidates {
+    crate::screens::live::keys::frameless_hint_candidates(ctx)
 }
 
 /// Looks up the first [`Binding`] in `ctx` whose `keys` match `key`.

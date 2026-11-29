@@ -1957,6 +1957,22 @@ impl TuiState {
         }
     }
 
+    /// Returns the Live [`KeyContext`] used by the narrow frameless footer (ignores active tab).
+    #[must_use]
+    pub(crate) fn frameless_live_key_context(&self) -> KeyContext {
+        if self.live.lang_panel.is_some() {
+            KeyContext::LangPanel
+        } else if self.live.reply_generating {
+            KeyContext::LiveReplyGenerating
+        } else if self.live.reply_open {
+            KeyContext::LiveReplyOpen
+        } else if self.display_mode == DisplayMode::RecordOnly {
+            KeyContext::LiveRecordOnly
+        } else {
+            KeyContext::LiveIdle
+        }
+    }
+
     fn perform_global(&mut self, action: Action) -> (bool, TuiAction) {
         match action {
             Action::PrevTab => (self.cycle_tab(false), TuiAction::None),
@@ -2048,7 +2064,12 @@ impl TuiState {
             // File explorer overlay captures all keys until file selected or Esc (U-9).
             KeyContext::Explorer => return self.handle_explorer_key(key),
             // F10 language panel captures all keys except Ctrl+C (U-L1, T-3).
-            KeyContext::LangPanel => return self.handle_lang_panel_key(key),
+            KeyContext::LangPanel => {
+                if let Some(binding) = keymap::lookup(KeyContext::LangPanel, &key) {
+                    return crate::screens::live::keys::perform(self, binding.action, now);
+                }
+                return (false, TuiAction::None);
+            }
             // Settings sub-views capture all keys (U-4, U-7).
             KeyContext::SettingsKeyInput
             | KeyContext::SettingsModelPicker
@@ -2084,16 +2105,16 @@ impl TuiState {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
 
         match primary {
-            KeyContext::LiveIdle => {
-                if let Some(binding) = keymap::lookup(KeyContext::LiveIdle, &key) {
+            KeyContext::LiveIdle
+            | KeyContext::LiveRecordOnly
+            | KeyContext::LiveReplyOpen
+            | KeyContext::LiveReplyGenerating => {
+                if let Some(binding) = keymap::lookup(primary, &key) {
                     crate::screens::live::keys::perform(self, binding.action, now)
                 } else {
                     (false, TuiAction::None)
                 }
             }
-            KeyContext::LiveRecordOnly
-            | KeyContext::LiveReplyOpen
-            | KeyContext::LiveReplyGenerating => self.handle_live_key(key, no_ctrl_alt, now),
             KeyContext::Sessions => self.handle_sessions_key(key, no_ctrl_alt, now),
             KeyContext::Player => self.handle_player_key(key, no_ctrl_alt),
             _ => (false, TuiAction::None),

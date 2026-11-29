@@ -2,7 +2,8 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use rtt_core::{ExportState, SummaryState};
+use rtt_core::{ExportState, NotesView, SummaryState};
+use time::UtcOffset;
 
 use crate::chrome::{render_scrollbar, StyledSpanLine};
 use crate::state::{
@@ -29,17 +30,66 @@ pub(crate) fn render_notes_content(
     }
 
     let width = usize::from(text_area.width);
-    let primary_bold = theme.primary_bold();
-    let body = theme.body();
-    let muted = theme.muted();
-    let rule = theme.rule();
-    let danger = theme.danger();
-
     let local_offset = state.local_offset();
     let notes_enabled = state.settings_status().notes_enabled;
     let notes_focused = state.live_focus() == LiveFocus::Notes;
     let notes = state.notes_view().clone();
     let export_state = state.notes_export().clone();
+
+    let (cur_y, rem_h) = render_notes_header(
+        text_area,
+        side_by_side,
+        &notes,
+        &export_state,
+        notes_focused,
+        theme,
+        buf,
+    );
+
+    let list_h = usize::from(rem_h);
+    if list_h == 0 {
+        state.sync_notes_scroll_metrics(0, 0);
+        return;
+    }
+
+    let mut lines = build_notes_keynotes_lines(&notes, notes_enabled, local_offset, width, theme);
+    append_notes_summary_and_review(&mut lines, &notes, local_offset, width, theme);
+
+    let total_lines = lines.len();
+    let scroll_top = state.sync_notes_scroll_metrics(total_lines, list_h);
+
+    for (row_offset, spans) in lines.iter().skip(scroll_top).take(list_h).enumerate() {
+        let y = cur_y.saturating_add(row_offset as u16);
+        if !spans.is_empty() {
+            render_span_line_clipped(text_area.x, y, width, spans, buf);
+        }
+    }
+
+    if total_lines > list_h {
+        render_scrollbar(
+            Rect::new(sb_area.x, cur_y, 1, rem_h),
+            total_lines,
+            list_h,
+            scroll_top,
+            theme,
+            buf,
+        );
+    }
+}
+
+fn render_notes_header(
+    text_area: Rect,
+    side_by_side: bool,
+    notes: &NotesView,
+    export_state: &ExportState,
+    notes_focused: bool,
+    theme: Theme,
+    buf: &mut Buffer,
+) -> (u16, u16) {
+    let width = usize::from(text_area.width);
+    let primary_bold = theme.primary_bold();
+    let body = theme.body();
+    let muted = theme.muted();
 
     let mut cur_y = text_area.y;
     let mut rem_h = text_area.height;
@@ -63,7 +113,7 @@ pub(crate) fn render_notes_content(
         ];
         let left_w = display_width(&notes.title).saturating_add(display_width(&count_label));
 
-        let export_label = match &export_state {
+        let export_label = match export_state {
             ExportState::Local => NOTES_EXPORT_LOCAL_TEXT.to_string(),
             ExportState::Saved { target } => format!("Saved to {target}"),
             ExportState::Pending { .. } => NOTES_EXPORT_PENDING_TEXT.to_string(),
@@ -115,12 +165,18 @@ pub(crate) fn render_notes_content(
         }
     }
 
-    let list_h = usize::from(rem_h);
-    if list_h == 0 {
-        state.sync_notes_scroll_metrics(0, 0);
-        return;
-    }
+    (cur_y, rem_h)
+}
 
+fn build_notes_keynotes_lines(
+    notes: &NotesView,
+    notes_enabled: bool,
+    local_offset: UtcOffset,
+    width: usize,
+    theme: Theme,
+) -> Vec<StyledSpanLine> {
+    let body = theme.body();
+    let muted = theme.muted();
     let mut lines: Vec<StyledSpanLine> = Vec::new();
 
     if notes.id.is_none() {
@@ -132,44 +188,59 @@ pub(crate) fn render_notes_content(
         for wrapped in wrap_text(empty_copy, width) {
             lines.push(vec![(wrapped, muted)]);
         }
-    } else {
-        // Keynotes: "HH:MM  text" (timestamp muted, body wrapped with hanging indent).
-        for kn in &notes.keynotes {
-            let hm = format_note_hm(kn.at, local_offset);
-            let prefix = format!("{hm}  ");
-            let prefix_w = display_width(&prefix);
-            let indent_w = if width > prefix_w + 4 { prefix_w } else { 0 };
-            let text_w = width.saturating_sub(indent_w).max(1);
-            let wrapped = wrap_text(&kn.text, text_w);
-            if wrapped.is_empty() {
-                lines.push(vec![(prefix, muted)]);
-            } else {
-                for (idx, chunk) in wrapped.into_iter().enumerate() {
-                    if idx == 0 {
-                        lines.push(vec![(prefix.clone(), muted), (chunk, body)]);
-                    } else if indent_w > 0 {
-                        lines.push(vec![(" ".repeat(indent_w), muted), (chunk, body)]);
-                    } else {
-                        lines.push(vec![(chunk, body)]);
-                    }
+        return lines;
+    }
+
+    // Keynotes: "HH:MM  text" (timestamp muted, body wrapped with hanging indent).
+    for kn in &notes.keynotes {
+        let hm = format_note_hm(kn.at, local_offset);
+        let prefix = format!("{hm}  ");
+        let prefix_w = display_width(&prefix);
+        let indent_w = if width > prefix_w + 4 { prefix_w } else { 0 };
+        let text_w = width.saturating_sub(indent_w).max(1);
+        let wrapped = wrap_text(&kn.text, text_w);
+        if wrapped.is_empty() {
+            lines.push(vec![(prefix, muted)]);
+        } else {
+            for (idx, chunk) in wrapped.into_iter().enumerate() {
+                if idx == 0 {
+                    lines.push(vec![(prefix.clone(), muted), (chunk, body)]);
+                } else if indent_w > 0 {
+                    lines.push(vec![(" ".repeat(indent_w), muted), (chunk, body)]);
+                } else {
+                    lines.push(vec![(chunk, body)]);
                 }
             }
         }
+    }
 
-        if notes.keynotes.is_empty()
-            && matches!(notes.summary, SummaryState::Idle)
-            && matches!(notes.review, rtt_core::ReviewState::Idle)
-        {
-            let empty_copy = if notes_enabled {
-                NOTES_EMPTY_ENABLED_TEXT
-            } else {
-                NOTES_EMPTY_DISABLED_TEXT
-            };
-            for wrapped in wrap_text(empty_copy, width) {
-                lines.push(vec![(wrapped, muted)]);
-            }
+    if notes.keynotes.is_empty()
+        && matches!(notes.summary, SummaryState::Idle)
+        && matches!(notes.review, rtt_core::ReviewState::Idle)
+    {
+        let empty_copy = if notes_enabled {
+            NOTES_EMPTY_ENABLED_TEXT
+        } else {
+            NOTES_EMPTY_DISABLED_TEXT
+        };
+        for wrapped in wrap_text(empty_copy, width) {
+            lines.push(vec![(wrapped, muted)]);
         }
     }
+
+    lines
+}
+
+fn append_notes_summary_and_review(
+    lines: &mut Vec<StyledSpanLine>,
+    notes: &NotesView,
+    local_offset: UtcOffset,
+    width: usize,
+    theme: Theme,
+) {
+    let muted = theme.muted();
+    let rule = theme.rule();
+    let danger = theme.danger();
 
     // Summary section (idle / generating / done / failed).
     match &notes.summary {
@@ -222,27 +293,6 @@ pub(crate) fn render_notes_content(
         for wrapped in wrap_text(&review_text, width) {
             lines.push(vec![(wrapped, review_style)]);
         }
-    }
-
-    let total_lines = lines.len();
-    let scroll_top = state.sync_notes_scroll_metrics(total_lines, list_h);
-
-    for (row_offset, spans) in lines.iter().skip(scroll_top).take(list_h).enumerate() {
-        let y = cur_y.saturating_add(row_offset as u16);
-        if !spans.is_empty() {
-            render_span_line_clipped(text_area.x, y, width, spans, buf);
-        }
-    }
-
-    if total_lines > list_h {
-        render_scrollbar(
-            Rect::new(sb_area.x, cur_y, 1, rem_h),
-            total_lines,
-            list_h,
-            scroll_top,
-            theme,
-            buf,
-        );
     }
 }
 
