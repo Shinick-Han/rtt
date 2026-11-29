@@ -18,6 +18,37 @@ static CONFIG_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Default caption latency offset subtracted from recording/playback timeline (ms).
 pub const DEFAULT_CAPTION_LATENCY_MS: u64 = 1_500;
 
+/// Minimum allowed pane size percentage in `<data_dir>/tui.json` (`say-plan` 3.5).
+pub const LAYOUT_PCT_MIN: u8 = 10;
+
+/// Maximum allowed pane size percentage in `<data_dir>/tui.json` (`say-plan` 3.5).
+pub const LAYOUT_PCT_MAX: u8 = 90;
+
+/// Persisted Live tab pane size percentages from `<data_dir>/tui.json` (`say-plan` 3.5).
+///
+/// Each field is `None` when not customized (or reset to default), allowing the layout
+/// engine to preserve exact default pane sizing until the user drags a splitter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TuiLayoutConfig {
+    /// Notes pane width percentage in wide side-by-side layout (`10..=90`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_width: Option<u8>,
+    /// Notes pane height percentage in narrow stacked layout (`10..=90`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_height: Option<u8>,
+    /// Say pane height percentage (`10..=90`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub say_height: Option<u8>,
+}
+
+impl TuiLayoutConfig {
+    /// Returns `true` when no pane size override is set.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.notes_width.is_none() && self.notes_height.is_none() && self.say_height.is_none()
+    }
+}
+
 /// Persisted TUI session preferences loaded from `<data_dir>/tui.json` (S-9, MS-12).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TuiConfig {
@@ -57,6 +88,9 @@ pub struct TuiConfig {
     /// Optional custom key bindings overriding the configurable shortcuts (`split-plan` 5.1).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub keys: BTreeMap<String, String>,
+    /// Optional persisted Live tab pane size percentages (`say-plan` 3.5).
+    #[serde(default, skip_serializing_if = "TuiLayoutConfig::is_empty")]
+    pub layout: TuiLayoutConfig,
 }
 
 const fn default_record_channels() -> u16 {
@@ -90,6 +124,7 @@ impl Default for TuiConfig {
             mouse: true,
             notes_pane: true,
             keys: BTreeMap::new(),
+            layout: TuiLayoutConfig::default(),
         }
     }
 }
@@ -210,6 +245,7 @@ pub fn parse_tui_config_str(raw: &str) -> TuiConfigLoadResult {
     parse_bool(obj, "mouse", &mut cfg.mouse, &mut notices);
     parse_bool(obj, "notes_pane", &mut cfg.notes_pane, &mut notices);
     parse_keys(obj, "keys", &mut cfg.keys, &mut notices);
+    parse_layout(obj, "layout", &mut cfg.layout, &mut notices);
 
     TuiConfigLoadResult {
         config: cfg,
@@ -257,6 +293,64 @@ pub fn update_tui_config_key(
     map.insert(key.to_string(), value);
     write_tui_json_value(data_dir, &Value::Object(map))?;
     Ok(true)
+}
+
+/// Updates the `layout` section inside `<data_dir>/tui.json` while preserving all other
+/// top-level keys and any unknown keys inside `layout` (`say-plan` 3.5).
+///
+/// Fields set to `None` are removed so resetting a splitter returns it to default sizing.
+/// When no keys remain in `layout`, the top-level `layout` key is omitted.
+/// Returns `Ok(true)` if the file was updated, or `Ok(false)` without overwriting if an
+/// existing `tui.json` is corrupt or not a JSON object.
+pub fn update_tui_layout_config(
+    data_dir: &Path,
+    layout: &TuiLayoutConfig,
+) -> Result<bool, SessionError> {
+    let path = data_dir.join("tui.json");
+    let mut root = match fs::read_to_string(&path) {
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(Value::Object(obj)) => obj,
+            Ok(_) => {
+                log::warn!("tui.json root is not a JSON object; refusing to overwrite");
+                return Ok(false);
+            }
+            Err(_) => {
+                log::warn!("tui.json is corrupt; refusing to overwrite");
+                return Ok(false);
+            }
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => Map::new(),
+        Err(source) => {
+            return Err(SessionError::Io {
+                op: "read(tui.json)",
+                source,
+            });
+        }
+    };
+
+    let mut layout_map = match root.remove("layout") {
+        Some(Value::Object(existing)) => existing,
+        _ => Map::new(),
+    };
+    set_or_remove_layout_pct(&mut layout_map, "notes_width", layout.notes_width);
+    set_or_remove_layout_pct(&mut layout_map, "notes_height", layout.notes_height);
+    set_or_remove_layout_pct(&mut layout_map, "say_height", layout.say_height);
+
+    if !layout_map.is_empty() {
+        root.insert("layout".to_string(), Value::Object(layout_map));
+    }
+
+    write_tui_json_value(data_dir, &Value::Object(root))?;
+    Ok(true)
+}
+
+fn set_or_remove_layout_pct(map: &mut Map<String, Value>, field: &str, value: Option<u8>) {
+    if let Some(pct) = value {
+        let clamped = pct.clamp(LAYOUT_PCT_MIN, LAYOUT_PCT_MAX);
+        map.insert(field.to_string(), Value::from(clamped));
+    } else {
+        map.remove(field);
+    }
 }
 
 fn write_tui_json_value(data_dir: &Path, value: &Value) -> Result<(), SessionError> {
@@ -451,6 +545,46 @@ fn parse_keys(
             log::warn!("tui.json keys.{action} is not a string; ignoring");
             notices.push(format!("Key setting ignored: {action} (expected a string)"));
         }
+    }
+}
+
+fn parse_layout(
+    obj: &Map<String, Value>,
+    key: &str,
+    target: &mut TuiLayoutConfig,
+    notices: &mut Vec<String>,
+) {
+    let Some(val) = obj.get(key) else {
+        return;
+    };
+    let Some(map) = val.as_object() else {
+        push_invalid_field_notice(notices, key);
+        return;
+    };
+    parse_layout_pct(map, "notes_width", &mut target.notes_width, notices);
+    parse_layout_pct(map, "notes_height", &mut target.notes_height, notices);
+    parse_layout_pct(map, "say_height", &mut target.say_height, notices);
+}
+
+fn parse_layout_pct(
+    map: &Map<String, Value>,
+    field: &str,
+    target: &mut Option<u8>,
+    notices: &mut Vec<String>,
+) {
+    let Some(val) = map.get(field) else {
+        return;
+    };
+    if let Some(n) = val
+        .as_u64()
+        .filter(|&n| n >= u64::from(LAYOUT_PCT_MIN) && n <= u64::from(LAYOUT_PCT_MAX))
+    {
+        *target = Some(n as u8);
+    } else {
+        log::warn!("tui.json layout.{field} is invalid ({val}); using default");
+        notices.push(format!(
+            "Layout setting ignored: {field} = {val} (expected {LAYOUT_PCT_MIN}\u{2013}{LAYOUT_PCT_MAX})"
+        ));
     }
 }
 
