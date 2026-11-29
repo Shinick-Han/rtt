@@ -433,6 +433,99 @@ pub(crate) enum NoteCallEffect {
     Error,
 }
 
+/// Shared runtime dispatch context passed from [`crate::PipelineEngine`] to [`NotesManager`].
+pub(crate) struct NotesDispatchCtx<'a> {
+    pub(crate) now: Timestamp,
+    pub(crate) llm_available: bool,
+    pub(crate) target: Lang,
+    pub(crate) alloc_job_id: &'a mut dyn FnMut() -> u64,
+    pub(crate) ui: &'a dyn UiSink,
+    pub(crate) actions: &'a mut Vec<PipelineAction>,
+}
+
+/// Dispatch context for [`NotesManager::on_brief_result`].
+pub(crate) struct BriefDispatchCtx<'a> {
+    pub(crate) now: Timestamp,
+    pub(crate) alloc_job_id: &'a mut dyn FnMut() -> u64,
+    pub(crate) ui: &'a dyn UiSink,
+    pub(crate) actions: &'a mut Vec<PipelineAction>,
+}
+
+/// Payload for [`NotesManager::on_keynotes_result`].
+pub(crate) struct KeynotesResultInput {
+    pub(crate) job_id: u64,
+    pub(crate) note_id: NoteId,
+    pub(crate) batch_end_seq: u64,
+    pub(crate) last_line_at: Timestamp,
+    pub(crate) outcome: Result<KeynoteOutput, LlmError>,
+}
+
+/// Payload for [`NotesManager::on_summary_result`].
+pub(crate) struct SummaryResultInput {
+    pub(crate) job_id: u64,
+    pub(crate) note_id: NoteId,
+    pub(crate) auto: bool,
+    pub(crate) title: String,
+    pub(crate) outcome: Result<SummaryOutput, LlmError>,
+}
+
+/// Payload for [`NotesManager::on_brief_result`].
+pub(crate) struct BriefResultInput {
+    pub(crate) job_id: u64,
+    pub(crate) note_id: NoteId,
+    pub(crate) outcome: Result<BriefOutput, LlmError>,
+}
+
+fn schedule_or_supersede_brief(
+    note_id: &NoteId,
+    in_flight_brief: &mut Option<InFlightBrief>,
+    pending_brief: &mut Option<BriefRequest>,
+    brief_req: BriefRequest,
+    alloc_job_id: &mut dyn FnMut() -> u64,
+    actions: &mut Vec<PipelineAction>,
+) {
+    if let Some(ref mut active_brief) = *in_flight_brief {
+        // R-E1: Never run two briefs concurrently for the same note;
+        // discard the older result and queue the fresh request.
+        active_brief.superseded = true;
+        *pending_brief = Some(brief_req);
+    } else {
+        let brief_job_id = alloc_job_id();
+        *in_flight_brief = Some(InFlightBrief {
+            job_id: brief_job_id,
+            superseded: false,
+        });
+        actions.push(PipelineAction::StartBrief {
+            job_id: brief_job_id,
+            note_id: note_id.clone(),
+            request: brief_req,
+        });
+    }
+}
+
+fn dispatch_pending_brief(
+    note_id: &NoteId,
+    in_flight_brief: &mut Option<InFlightBrief>,
+    pending_brief: &mut Option<BriefRequest>,
+    alloc_job_id: &mut dyn FnMut() -> u64,
+    actions: &mut Vec<PipelineAction>,
+) -> bool {
+    if let Some(next_req) = pending_brief.take() {
+        let next_id = alloc_job_id();
+        *in_flight_brief = Some(InFlightBrief {
+            job_id: next_id,
+            superseded: false,
+        });
+        actions.push(PipelineAction::StartBrief {
+            job_id: next_id,
+            note_id: note_id.clone(),
+            request: next_req,
+        });
+        return true;
+    }
+    false
+}
+
 /// Encapsulated notes state machine driven by [`crate::PipelineEngine`] (N-E1).
 pub(crate) struct NotesManager {
     note_sink: Arc<dyn NoteSink>,
@@ -507,18 +600,12 @@ impl NotesManager {
     }
 
     /// Checks whether an automatic keynote update should be dispatched (3.2).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn maybe_dispatch_keynotes(
         &mut self,
-        now: Timestamp,
         translation_enabled: bool,
-        llm_available: bool,
-        target: Lang,
-        alloc_job_id: &mut dyn FnMut() -> u64,
-        ui: &dyn UiSink,
-        actions: &mut Vec<PipelineAction>,
+        ctx: NotesDispatchCtx<'_>,
     ) {
-        if !self.settings.snapshot().enabled || !translation_enabled || !llm_available {
+        if !self.settings.snapshot().enabled || !translation_enabled || !ctx.llm_available {
             return;
         }
         let Some(ref mut note) = self.current else {
@@ -533,7 +620,7 @@ impl NotesManager {
             return;
         }
 
-        let elapsed = now.saturating_elapsed_ms(note.last_keynote_ref_at);
+        let elapsed = ctx.now.saturating_elapsed_ms(note.last_keynote_ref_at);
         let interval_due = elapsed >= self.interval_ms;
         // After a failure, retry on the next interval rather than spinning immediately on >= 40 lines.
         let fast_due = note.consecutive_keynote_failures == 0 && unsent >= KEYNOTE_FAST_NEW_LINES;
@@ -541,22 +628,23 @@ impl NotesManager {
             return;
         }
 
-        let Some((request, batch_end_seq, last_line_at)) = note.build_keynote_batch(target) else {
+        let Some((request, batch_end_seq, last_line_at)) = note.build_keynote_batch(ctx.target)
+        else {
             return;
         };
 
-        let job_id = alloc_job_id();
+        let job_id = (ctx.alloc_job_id)();
         let cancel = CancelToken::new();
-        note.last_keynote_ref_at = now;
+        note.last_keynote_ref_at = ctx.now;
         note.in_flight_keynotes = Some(InFlightJob {
             job_id,
             cancel: cancel.clone(),
         });
         let note_id = note.id.clone();
 
-        self.push_current_view_now(now, ui);
+        self.push_current_view_now(ctx.now, ctx.ui);
 
-        actions.push(PipelineAction::StartKeynotes {
+        ctx.actions.push(PipelineAction::StartKeynotes {
             job_id,
             note_id,
             batch_end_seq,
@@ -567,15 +655,7 @@ impl NotesManager {
     }
 
     /// Handles `UiCommand::RequestSummary` (F8, 3.3).
-    pub(crate) fn on_request_summary(
-        &mut self,
-        now: Timestamp,
-        llm_available: bool,
-        target: Lang,
-        alloc_job_id: &mut dyn FnMut() -> u64,
-        ui: &dyn UiSink,
-        actions: &mut Vec<PipelineAction>,
-    ) {
+    pub(crate) fn on_request_summary(&mut self, ctx: NotesDispatchCtx<'_>) {
         // Ignore F8 while a summary for the current note is already in flight.
         if self
             .current
@@ -585,15 +665,15 @@ impl NotesManager {
             return;
         }
 
-        if !llm_available {
+        if !ctx.llm_available {
             let failed = SummaryState::Failed {
                 message: MISSING_KEY_REPLY_MESSAGE.to_string(),
             };
             if let Some(ref mut note) = self.current {
                 note.summary = failed;
-                self.push_current_view_now(now, ui);
+                self.push_current_view_now(ctx.now, ctx.ui);
             } else {
-                ui.send(UiUpdate::Notes(NotesView {
+                ctx.ui.send(UiUpdate::Notes(NotesView {
                     summary: failed,
                     ..NotesView::default()
                 }));
@@ -602,7 +682,7 @@ impl NotesManager {
         }
 
         let Some(ref mut note) = self.current else {
-            ui.send(UiUpdate::Notes(NotesView {
+            ctx.ui.send(UiUpdate::Notes(NotesView {
                 summary: SummaryState::Failed {
                     message: NO_CAPTIONS_TO_SUMMARIZE_MESSAGE.to_string(),
                 },
@@ -615,13 +695,13 @@ impl NotesManager {
             note.summary = SummaryState::Failed {
                 message: NO_CAPTIONS_TO_SUMMARIZE_MESSAGE.to_string(),
             };
-            self.push_current_view_now(now, ui);
+            self.push_current_view_now(ctx.now, ctx.ui);
             return;
         }
 
-        let job_id = alloc_job_id();
+        let job_id = (ctx.alloc_job_id)();
         let cancel = CancelToken::new();
-        let request = note.build_summary_request(target);
+        let request = note.build_summary_request(ctx.target);
         let note_id = note.id.clone();
         let title = note.title.clone();
 
@@ -638,9 +718,9 @@ impl NotesManager {
             pending_delta: None,
         });
 
-        self.push_current_view_now(now, ui);
+        self.push_current_view_now(ctx.now, ctx.ui);
 
-        actions.push(PipelineAction::StartSummary {
+        ctx.actions.push(PipelineAction::StartSummary {
             job_id,
             note_id,
             auto: false,
@@ -651,29 +731,21 @@ impl NotesManager {
     }
 
     /// Handles `UiCommand::ClearLive` (3.3, N-E5).
-    pub(crate) fn on_clear_live(
-        &mut self,
-        now: Timestamp,
-        llm_available: bool,
-        target: Lang,
-        alloc_job_id: &mut dyn FnMut() -> u64,
-        ui: &dyn UiSink,
-        actions: &mut Vec<PipelineAction>,
-    ) {
+    pub(crate) fn on_clear_live(&mut self, ctx: NotesDispatchCtx<'_>) {
         if let Some(note) = self.current.take() {
             let auto_enabled = self.settings.snapshot().auto_summary;
             let should_auto_summarize = auto_enabled
                 && note.total_lines >= AUTO_SUMMARY_MIN_LINES
                 && !note.has_summary
                 && note.in_flight_summary.is_none()
-                && llm_available;
+                && ctx.llm_available;
 
             let brief_lines = note.build_brief_lines();
             let summary_job = if should_auto_summarize {
-                let job_id = alloc_job_id();
+                let job_id = (ctx.alloc_job_id)();
                 let cancel = CancelToken::new();
-                let request = note.build_summary_request(target);
-                actions.push(PipelineAction::StartSummary {
+                let request = note.build_summary_request(ctx.target);
+                ctx.actions.push(PipelineAction::StartSummary {
                     job_id,
                     note_id: note.id.clone(),
                     auto: true,
@@ -697,7 +769,7 @@ impl NotesManager {
                 ended_emitted: note.ended_emitted,
                 keynotes: note.keynotes,
                 brief_lines,
-                target,
+                target: ctx.target,
                 in_flight_keynotes: note.in_flight_keynotes,
                 in_flight_summary: summary_job,
                 in_flight_brief: note.in_flight_brief,
@@ -713,22 +785,25 @@ impl NotesManager {
 
         // N-E5: Immediately emit an empty NotesView for the new segment.
         self.lines_ui_dirty = false;
-        self.last_lines_ui_sent_at = Some(now);
-        ui.send(UiUpdate::Notes(NotesView::default()));
+        self.last_lines_ui_sent_at = Some(ctx.now);
+        ctx.ui.send(UiUpdate::Notes(NotesView::default()));
     }
 
     /// Handles a completed keynote request (N-E3, N-E7, 3.2).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_keynotes_result(
         &mut self,
-        job_id: u64,
-        note_id: NoteId,
-        batch_end_seq: u64,
-        last_line_at: Timestamp,
-        outcome: Result<KeynoteOutput, LlmError>,
+        result: KeynotesResultInput,
         now: Timestamp,
         ui: &dyn UiSink,
     ) -> NoteCallEffect {
+        let KeynotesResultInput {
+            job_id,
+            note_id,
+            batch_end_seq,
+            last_line_at,
+            outcome,
+        } = result;
+
         // 1. Check if this matches the currently active note.
         let matches_current = self.current.as_ref().is_some_and(|n| {
             n.id == note_id
@@ -736,55 +811,14 @@ impl NotesManager {
                     .as_ref()
                     .is_some_and(|j| j.job_id == job_id)
         });
-
         if matches_current {
-            let Some(ref mut note) = self.current else {
-                return NoteCallEffect::None;
-            };
-            note.in_flight_keynotes = None;
-
-            let effect = match outcome {
-                Ok(output) => {
-                    note.consecutive_keynote_failures = 0;
-                    if batch_end_seq > note.sent_up_to_seq {
-                        note.sent_up_to_seq = batch_end_seq;
-                    }
-                    let new_items: Vec<Keynote> = output
-                        .items
-                        .into_iter()
-                        .map(|text| Keynote {
-                            at: last_line_at,
-                            text,
-                        })
-                        .collect();
-                    if !new_items.is_empty() {
-                        note.emit_started_if_needed(self.note_sink.as_ref());
-                        note.keynotes.extend(new_items.clone());
-                        self.note_sink.send(NoteEvent::Keynotes {
-                            id: note.id.clone(),
-                            items: new_items,
-                        });
-                    }
-                    NoteCallEffect::Usage(output.usage)
-                }
-                Err(LlmError::Cancelled) => NoteCallEffect::None,
-                Err(LlmError::MissingKey) => NoteCallEffect::MissingKey,
-                Err(err) => {
-                    note.consecutive_keynote_failures =
-                        note.consecutive_keynote_failures.saturating_add(1);
-                    log::warn!(
-                        "keynotes update failed (consecutive={}): {err}",
-                        note.consecutive_keynote_failures
-                    );
-                    if note.consecutive_keynote_failures == KEYNOTE_FAILURE_NOTICE_THRESHOLD {
-                        ui.send(UiUpdate::Notice(format_notes_update_error_notice(&err)));
-                    }
-                    NoteCallEffect::Error
-                }
-            };
-
-            self.push_current_view_now(now, ui);
-            return effect;
+            return self.apply_current_keynotes_result(
+                batch_end_seq,
+                last_line_at,
+                outcome,
+                now,
+                ui,
+            );
         }
 
         // 2. Otherwise check ended notes still awaiting a late keynote result (N-E3).
@@ -794,48 +828,114 @@ impl NotesManager {
                     .as_ref()
                     .is_some_and(|j| j.job_id == job_id)
         }) {
-            let effect = {
-                let ending = &mut self.ending[pos];
-                ending.in_flight_keynotes = None;
-                let eff = match outcome {
-                    Ok(output) => {
-                        let new_items: Vec<Keynote> = output
-                            .items
-                            .into_iter()
-                            .map(|text| Keynote {
-                                at: last_line_at,
-                                text,
-                            })
-                            .collect();
-                        if !new_items.is_empty() {
-                            ending.emit_started_if_needed(self.note_sink.as_ref());
-                            ending.keynotes.extend(new_items.clone());
-                            self.note_sink.send(NoteEvent::Keynotes {
-                                id: ending.id.clone(),
-                                items: new_items,
-                            });
-                        }
-                        NoteCallEffect::Usage(output.usage)
-                    }
-                    Err(LlmError::Cancelled) => NoteCallEffect::None,
-                    Err(LlmError::MissingKey) => NoteCallEffect::MissingKey,
-                    Err(err) => {
-                        log::warn!("late keynotes update for ended note failed: {err}");
-                        NoteCallEffect::Error
-                    }
-                };
-                if !ending.has_pending_jobs() {
-                    ending.emit_ended_if_needed(self.note_sink.as_ref());
-                }
-                eff
-            };
-            if !self.ending[pos].has_pending_jobs() {
-                self.ending.remove(pos);
-            }
-            return effect;
+            return self.apply_ending_keynotes_result(pos, last_line_at, outcome);
         }
 
         NoteCallEffect::None
+    }
+
+    fn apply_current_keynotes_result(
+        &mut self,
+        batch_end_seq: u64,
+        last_line_at: Timestamp,
+        outcome: Result<KeynoteOutput, LlmError>,
+        now: Timestamp,
+        ui: &dyn UiSink,
+    ) -> NoteCallEffect {
+        let Some(ref mut note) = self.current else {
+            return NoteCallEffect::None;
+        };
+        note.in_flight_keynotes = None;
+
+        let effect = match outcome {
+            Ok(output) => {
+                note.consecutive_keynote_failures = 0;
+                if batch_end_seq > note.sent_up_to_seq {
+                    note.sent_up_to_seq = batch_end_seq;
+                }
+                let new_items: Vec<Keynote> = output
+                    .items
+                    .into_iter()
+                    .map(|text| Keynote {
+                        at: last_line_at,
+                        text,
+                    })
+                    .collect();
+                if !new_items.is_empty() {
+                    note.emit_started_if_needed(self.note_sink.as_ref());
+                    note.keynotes.extend(new_items.clone());
+                    self.note_sink.send(NoteEvent::Keynotes {
+                        id: note.id.clone(),
+                        items: new_items,
+                    });
+                }
+                NoteCallEffect::Usage(output.usage)
+            }
+            Err(LlmError::Cancelled) => NoteCallEffect::None,
+            Err(LlmError::MissingKey) => NoteCallEffect::MissingKey,
+            Err(err) => {
+                note.consecutive_keynote_failures =
+                    note.consecutive_keynote_failures.saturating_add(1);
+                log::warn!(
+                    "keynotes update failed (consecutive={}): {err}",
+                    note.consecutive_keynote_failures
+                );
+                if note.consecutive_keynote_failures == KEYNOTE_FAILURE_NOTICE_THRESHOLD {
+                    ui.send(UiUpdate::Notice(format_notes_update_error_notice(&err)));
+                }
+                NoteCallEffect::Error
+            }
+        };
+
+        self.push_current_view_now(now, ui);
+        effect
+    }
+
+    fn apply_ending_keynotes_result(
+        &mut self,
+        pos: usize,
+        last_line_at: Timestamp,
+        outcome: Result<KeynoteOutput, LlmError>,
+    ) -> NoteCallEffect {
+        let effect = {
+            let ending = &mut self.ending[pos];
+            ending.in_flight_keynotes = None;
+            let eff = match outcome {
+                Ok(output) => {
+                    let new_items: Vec<Keynote> = output
+                        .items
+                        .into_iter()
+                        .map(|text| Keynote {
+                            at: last_line_at,
+                            text,
+                        })
+                        .collect();
+                    if !new_items.is_empty() {
+                        ending.emit_started_if_needed(self.note_sink.as_ref());
+                        ending.keynotes.extend(new_items.clone());
+                        self.note_sink.send(NoteEvent::Keynotes {
+                            id: ending.id.clone(),
+                            items: new_items,
+                        });
+                    }
+                    NoteCallEffect::Usage(output.usage)
+                }
+                Err(LlmError::Cancelled) => NoteCallEffect::None,
+                Err(LlmError::MissingKey) => NoteCallEffect::MissingKey,
+                Err(err) => {
+                    log::warn!("late keynotes update for ended note failed: {err}");
+                    NoteCallEffect::Error
+                }
+            };
+            if !ending.has_pending_jobs() {
+                ending.emit_ended_if_needed(self.note_sink.as_ref());
+            }
+            eff
+        };
+        if !self.ending[pos].has_pending_jobs() {
+            self.ending.remove(pos);
+        }
+        effect
     }
 
     /// Handles a streaming summary delta (throttled to 100 ms, N-E4).
@@ -876,21 +976,19 @@ impl NotesManager {
     }
 
     /// Handles a completed summary request (N-E3, N-E5, N-E7, 3.3, `review-plan` 4.4 / R-E1).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_summary_result(
         &mut self,
-        job_id: u64,
-        note_id: NoteId,
-        auto: bool,
-        title: String,
-        outcome: Result<SummaryOutput, LlmError>,
-        now: Timestamp,
-        llm_available: bool,
-        target: Lang,
-        alloc_job_id: &mut dyn FnMut() -> u64,
-        ui: &dyn UiSink,
-        actions: &mut Vec<PipelineAction>,
+        result: SummaryResultInput,
+        ctx: NotesDispatchCtx<'_>,
     ) -> NoteCallEffect {
+        let SummaryResultInput {
+            job_id,
+            note_id,
+            auto,
+            title,
+            outcome,
+        } = result;
+
         // 1. Check current note.
         let matches_current = self.current.as_ref().is_some_and(|n| {
             n.id == note_id
@@ -898,78 +996,8 @@ impl NotesManager {
                     .as_ref()
                     .is_some_and(|j| j.job_id == job_id)
         });
-
         if matches_current {
-            let review_enabled = self.settings.snapshot().review;
-            let Some(ref mut note) = self.current else {
-                return NoteCallEffect::None;
-            };
-            note.in_flight_summary = None;
-
-            let effect = match outcome {
-                Ok(output) => {
-                    note.has_summary = true;
-                    note.emit_started_if_needed(self.note_sink.as_ref());
-                    self.note_sink.send(NoteEvent::Summary {
-                        id: note.id.clone(),
-                        at: now,
-                        markdown: output.markdown.clone(),
-                    });
-                    note.last_done_summary = Some((now, output.markdown.clone()));
-                    note.summary = SummaryState::Done {
-                        at: now,
-                        markdown: output.markdown.clone(),
-                    };
-                    if review_enabled && llm_available {
-                        let brief_req = note.build_brief_request(output.markdown, target);
-                        note.review = ReviewState::Drafting;
-                        if let Some(ref mut active_brief) = note.in_flight_brief {
-                            // R-E1: Never run two briefs concurrently for the same note;
-                            // discard the older result and queue the fresh request.
-                            active_brief.superseded = true;
-                            note.pending_brief = Some(brief_req);
-                        } else {
-                            let brief_job_id = alloc_job_id();
-                            note.in_flight_brief = Some(InFlightBrief {
-                                job_id: brief_job_id,
-                                superseded: false,
-                            });
-                            actions.push(PipelineAction::StartBrief {
-                                job_id: brief_job_id,
-                                note_id: note.id.clone(),
-                                request: brief_req,
-                            });
-                        }
-                    }
-                    NoteCallEffect::Usage(output.usage)
-                }
-                Err(LlmError::Cancelled) => {
-                    note.summary = match &note.last_done_summary {
-                        Some((at, md)) => SummaryState::Done {
-                            at: *at,
-                            markdown: md.clone(),
-                        },
-                        None => SummaryState::Idle,
-                    };
-                    NoteCallEffect::None
-                }
-                Err(LlmError::MissingKey) => {
-                    note.summary = SummaryState::Failed {
-                        message: MISSING_KEY_REPLY_MESSAGE.to_string(),
-                    };
-                    NoteCallEffect::MissingKey
-                }
-                Err(err) => {
-                    log::warn!("summary failed: {err}");
-                    note.summary = SummaryState::Failed {
-                        message: format_notes_error(&err),
-                    };
-                    NoteCallEffect::Error
-                }
-            };
-
-            self.push_current_view_now(now, ui);
-            return effect;
+            return self.apply_current_summary_result(outcome, ctx);
         }
 
         // 2. Check ending notes (e.g., ClearLive auto-summary or late F8 summary, N-E3 / N-E5).
@@ -979,74 +1007,147 @@ impl NotesManager {
                     .as_ref()
                     .is_some_and(|j| j.job_id == job_id)
         }) {
-            let review_enabled = self.settings.snapshot().review;
-            let effect = {
-                let ending = &mut self.ending[pos];
-                ending.in_flight_summary = None;
-                let eff = match outcome {
-                    Ok(output) => {
-                        ending.emit_started_if_needed(self.note_sink.as_ref());
-                        self.note_sink.send(NoteEvent::Summary {
-                            id: ending.id.clone(),
-                            at: now,
-                            markdown: output.markdown.clone(),
-                        });
-                        if auto {
-                            ui.send(UiUpdate::Notice(format_summary_saved_notice(&title)));
-                        }
-                        if review_enabled && llm_available {
-                            let brief_req = ending.build_brief_request(output.markdown);
-                            if let Some(ref mut active_brief) = ending.in_flight_brief {
-                                active_brief.superseded = true;
-                                ending.pending_brief = Some(brief_req);
-                            } else {
-                                let brief_job_id = alloc_job_id();
-                                ending.in_flight_brief = Some(InFlightBrief {
-                                    job_id: brief_job_id,
-                                    superseded: false,
-                                });
-                                actions.push(PipelineAction::StartBrief {
-                                    job_id: brief_job_id,
-                                    note_id: ending.id.clone(),
-                                    request: brief_req,
-                                });
-                            }
-                        }
-                        NoteCallEffect::Usage(output.usage)
-                    }
-                    Err(LlmError::Cancelled) => NoteCallEffect::None,
-                    Err(LlmError::MissingKey) => NoteCallEffect::MissingKey,
-                    Err(err) => {
-                        log::warn!("summary for ended note failed: {err}");
-                        NoteCallEffect::Error
-                    }
-                };
-                if !ending.has_pending_jobs() {
-                    ending.emit_ended_if_needed(self.note_sink.as_ref());
-                }
-                eff
-            };
-            if !self.ending[pos].has_pending_jobs() {
-                self.ending.remove(pos);
-            }
-            return effect;
+            return self.apply_ending_summary_result(pos, auto, &title, outcome, ctx);
         }
 
         NoteCallEffect::None
     }
 
+    fn apply_current_summary_result(
+        &mut self,
+        outcome: Result<SummaryOutput, LlmError>,
+        ctx: NotesDispatchCtx<'_>,
+    ) -> NoteCallEffect {
+        let review_enabled = self.settings.snapshot().review;
+        let Some(ref mut note) = self.current else {
+            return NoteCallEffect::None;
+        };
+        note.in_flight_summary = None;
+
+        let effect = match outcome {
+            Ok(output) => {
+                note.has_summary = true;
+                note.emit_started_if_needed(self.note_sink.as_ref());
+                self.note_sink.send(NoteEvent::Summary {
+                    id: note.id.clone(),
+                    at: ctx.now,
+                    markdown: output.markdown.clone(),
+                });
+                note.last_done_summary = Some((ctx.now, output.markdown.clone()));
+                note.summary = SummaryState::Done {
+                    at: ctx.now,
+                    markdown: output.markdown.clone(),
+                };
+                if review_enabled && ctx.llm_available {
+                    let brief_req = note.build_brief_request(output.markdown, ctx.target);
+                    note.review = ReviewState::Drafting;
+                    schedule_or_supersede_brief(
+                        &note.id,
+                        &mut note.in_flight_brief,
+                        &mut note.pending_brief,
+                        brief_req,
+                        ctx.alloc_job_id,
+                        ctx.actions,
+                    );
+                }
+                NoteCallEffect::Usage(output.usage)
+            }
+            Err(LlmError::Cancelled) => {
+                note.summary = match &note.last_done_summary {
+                    Some((at, md)) => SummaryState::Done {
+                        at: *at,
+                        markdown: md.clone(),
+                    },
+                    None => SummaryState::Idle,
+                };
+                NoteCallEffect::None
+            }
+            Err(LlmError::MissingKey) => {
+                note.summary = SummaryState::Failed {
+                    message: MISSING_KEY_REPLY_MESSAGE.to_string(),
+                };
+                NoteCallEffect::MissingKey
+            }
+            Err(err) => {
+                log::warn!("summary failed: {err}");
+                note.summary = SummaryState::Failed {
+                    message: format_notes_error(&err),
+                };
+                NoteCallEffect::Error
+            }
+        };
+
+        self.push_current_view_now(ctx.now, ctx.ui);
+        effect
+    }
+
+    fn apply_ending_summary_result(
+        &mut self,
+        pos: usize,
+        auto: bool,
+        title: &str,
+        outcome: Result<SummaryOutput, LlmError>,
+        ctx: NotesDispatchCtx<'_>,
+    ) -> NoteCallEffect {
+        let review_enabled = self.settings.snapshot().review;
+        let effect = {
+            let ending = &mut self.ending[pos];
+            ending.in_flight_summary = None;
+            let eff = match outcome {
+                Ok(output) => {
+                    ending.emit_started_if_needed(self.note_sink.as_ref());
+                    self.note_sink.send(NoteEvent::Summary {
+                        id: ending.id.clone(),
+                        at: ctx.now,
+                        markdown: output.markdown.clone(),
+                    });
+                    if auto {
+                        ctx.ui
+                            .send(UiUpdate::Notice(format_summary_saved_notice(title)));
+                    }
+                    if review_enabled && ctx.llm_available {
+                        let brief_req = ending.build_brief_request(output.markdown);
+                        schedule_or_supersede_brief(
+                            &ending.id,
+                            &mut ending.in_flight_brief,
+                            &mut ending.pending_brief,
+                            brief_req,
+                            ctx.alloc_job_id,
+                            ctx.actions,
+                        );
+                    }
+                    NoteCallEffect::Usage(output.usage)
+                }
+                Err(LlmError::Cancelled) => NoteCallEffect::None,
+                Err(LlmError::MissingKey) => NoteCallEffect::MissingKey,
+                Err(err) => {
+                    log::warn!("summary for ended note failed: {err}");
+                    NoteCallEffect::Error
+                }
+            };
+            if !ending.has_pending_jobs() {
+                ending.emit_ended_if_needed(self.note_sink.as_ref());
+            }
+            eff
+        };
+        if !self.ending[pos].has_pending_jobs() {
+            self.ending.remove(pos);
+        }
+        effect
+    }
+
     /// Handles a completed meeting brief request (`review-plan` 4.4, R-E1).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_brief_result(
         &mut self,
-        job_id: u64,
-        note_id: NoteId,
-        outcome: Result<BriefOutput, LlmError>,
-        now: Timestamp,
-        alloc_job_id: &mut dyn FnMut() -> u64,
-        ui: &dyn UiSink,
-        actions: &mut Vec<PipelineAction>,
+        result: BriefResultInput,
+        ctx: BriefDispatchCtx<'_>,
     ) -> NoteCallEffect {
+        let BriefResultInput {
+            job_id,
+            note_id,
+            outcome,
+        } = result;
+
         // 1. Check current note.
         let matches_current = self.current.as_ref().is_some_and(|n| {
             n.id == note_id
@@ -1054,68 +1155,8 @@ impl NotesManager {
                     .as_ref()
                     .is_some_and(|j| j.job_id == job_id)
         });
-
         if matches_current {
-            let Some(ref mut note) = self.current else {
-                return NoteCallEffect::None;
-            };
-            let superseded = note.in_flight_brief.take().is_some_and(|j| j.superseded);
-
-            if superseded {
-                if let Some(next_req) = note.pending_brief.take() {
-                    let next_id = alloc_job_id();
-                    note.in_flight_brief = Some(InFlightBrief {
-                        job_id: next_id,
-                        superseded: false,
-                    });
-                    note.review = ReviewState::Drafting;
-                    actions.push(PipelineAction::StartBrief {
-                        job_id: next_id,
-                        note_id: note.id.clone(),
-                        request: next_req,
-                    });
-                }
-                return NoteCallEffect::None;
-            }
-
-            let (effect, push_ui) = match outcome {
-                Ok(brief) => {
-                    if brief.is_empty() {
-                        note.review = ReviewState::Empty;
-                        (NoteCallEffect::None, true)
-                    } else {
-                        note.emit_started_if_needed(self.note_sink.as_ref());
-                        self.note_sink.send(NoteEvent::Brief {
-                            id: note.id.clone(),
-                            at: now,
-                            brief,
-                        });
-                        (NoteCallEffect::None, false)
-                    }
-                }
-                Err(LlmError::Cancelled) => {
-                    note.review = ReviewState::Idle;
-                    (NoteCallEffect::None, true)
-                }
-                Err(LlmError::MissingKey) => {
-                    note.review = ReviewState::Failed {
-                        message: MISSING_KEY_REPLY_MESSAGE.to_string(),
-                    };
-                    (NoteCallEffect::MissingKey, true)
-                }
-                Err(err) => {
-                    log::warn!("brief generation failed: {err}");
-                    note.review = ReviewState::Failed {
-                        message: format_notes_error(&err),
-                    };
-                    (NoteCallEffect::Error, true)
-                }
-            };
-
-            if push_ui {
-                self.push_current_view_now(now, ui);
-            }
-            return effect;
+            return self.apply_current_brief_result(outcome, ctx);
         }
 
         // 2. Check ending notes (e.g., ClearLive happened while brief was in flight, 4.4).
@@ -1125,58 +1166,125 @@ impl NotesManager {
                     .as_ref()
                     .is_some_and(|j| j.job_id == job_id)
         }) {
-            let effect = {
-                let ending = &mut self.ending[pos];
-                let superseded = ending.in_flight_brief.take().is_some_and(|j| j.superseded);
-
-                let eff = if superseded {
-                    if let Some(next_req) = ending.pending_brief.take() {
-                        let next_id = alloc_job_id();
-                        ending.in_flight_brief = Some(InFlightBrief {
-                            job_id: next_id,
-                            superseded: false,
-                        });
-                        actions.push(PipelineAction::StartBrief {
-                            job_id: next_id,
-                            note_id: ending.id.clone(),
-                            request: next_req,
-                        });
-                    }
-                    NoteCallEffect::None
-                } else {
-                    match outcome {
-                        Ok(brief) => {
-                            if !brief.is_empty() {
-                                ending.emit_started_if_needed(self.note_sink.as_ref());
-                                self.note_sink.send(NoteEvent::Brief {
-                                    id: ending.id.clone(),
-                                    at: now,
-                                    brief,
-                                });
-                            }
-                            NoteCallEffect::None
-                        }
-                        Err(LlmError::Cancelled) => NoteCallEffect::None,
-                        Err(LlmError::MissingKey) => NoteCallEffect::MissingKey,
-                        Err(err) => {
-                            log::warn!("brief for ended note failed: {err}");
-                            NoteCallEffect::Error
-                        }
-                    }
-                };
-
-                if !ending.has_pending_jobs() {
-                    ending.emit_ended_if_needed(self.note_sink.as_ref());
-                }
-                eff
-            };
-            if !self.ending[pos].has_pending_jobs() {
-                self.ending.remove(pos);
-            }
-            return effect;
+            return self.apply_ending_brief_result(pos, outcome, ctx);
         }
 
         NoteCallEffect::None
+    }
+
+    fn apply_current_brief_result(
+        &mut self,
+        outcome: Result<BriefOutput, LlmError>,
+        ctx: BriefDispatchCtx<'_>,
+    ) -> NoteCallEffect {
+        let Some(ref mut note) = self.current else {
+            return NoteCallEffect::None;
+        };
+        let superseded = note.in_flight_brief.take().is_some_and(|j| j.superseded);
+
+        if superseded {
+            if dispatch_pending_brief(
+                &note.id,
+                &mut note.in_flight_brief,
+                &mut note.pending_brief,
+                ctx.alloc_job_id,
+                ctx.actions,
+            ) {
+                note.review = ReviewState::Drafting;
+            }
+            return NoteCallEffect::None;
+        }
+
+        let (effect, push_ui) = match outcome {
+            Ok(brief) => {
+                if brief.is_empty() {
+                    note.review = ReviewState::Empty;
+                    (NoteCallEffect::None, true)
+                } else {
+                    note.emit_started_if_needed(self.note_sink.as_ref());
+                    self.note_sink.send(NoteEvent::Brief {
+                        id: note.id.clone(),
+                        at: ctx.now,
+                        brief,
+                    });
+                    (NoteCallEffect::None, false)
+                }
+            }
+            Err(LlmError::Cancelled) => {
+                note.review = ReviewState::Idle;
+                (NoteCallEffect::None, true)
+            }
+            Err(LlmError::MissingKey) => {
+                note.review = ReviewState::Failed {
+                    message: MISSING_KEY_REPLY_MESSAGE.to_string(),
+                };
+                (NoteCallEffect::MissingKey, true)
+            }
+            Err(err) => {
+                log::warn!("brief generation failed: {err}");
+                note.review = ReviewState::Failed {
+                    message: format_notes_error(&err),
+                };
+                (NoteCallEffect::Error, true)
+            }
+        };
+
+        if push_ui {
+            self.push_current_view_now(ctx.now, ctx.ui);
+        }
+        effect
+    }
+
+    fn apply_ending_brief_result(
+        &mut self,
+        pos: usize,
+        outcome: Result<BriefOutput, LlmError>,
+        ctx: BriefDispatchCtx<'_>,
+    ) -> NoteCallEffect {
+        let effect = {
+            let ending = &mut self.ending[pos];
+            let superseded = ending.in_flight_brief.take().is_some_and(|j| j.superseded);
+
+            let eff = if superseded {
+                dispatch_pending_brief(
+                    &ending.id,
+                    &mut ending.in_flight_brief,
+                    &mut ending.pending_brief,
+                    ctx.alloc_job_id,
+                    ctx.actions,
+                );
+                NoteCallEffect::None
+            } else {
+                match outcome {
+                    Ok(brief) => {
+                        if !brief.is_empty() {
+                            ending.emit_started_if_needed(self.note_sink.as_ref());
+                            self.note_sink.send(NoteEvent::Brief {
+                                id: ending.id.clone(),
+                                at: ctx.now,
+                                brief,
+                            });
+                        }
+                        NoteCallEffect::None
+                    }
+                    Err(LlmError::Cancelled) => NoteCallEffect::None,
+                    Err(LlmError::MissingKey) => NoteCallEffect::MissingKey,
+                    Err(err) => {
+                        log::warn!("brief for ended note failed: {err}");
+                        NoteCallEffect::Error
+                    }
+                }
+            };
+
+            if !ending.has_pending_jobs() {
+                ending.emit_ended_if_needed(self.note_sink.as_ref());
+            }
+            eff
+        };
+        if !self.ending[pos].has_pending_jobs() {
+            self.ending.remove(pos);
+        }
+        effect
     }
 
     /// Flushes throttled summary deltas (100 ms) and line-count updates (1 s) on tick (N-E4).
@@ -1256,5 +1364,582 @@ impl NotesManager {
             None => NotesView::default(),
         };
         ui.send(UiUpdate::Notes(view));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtt_core::BriefOutput;
+    use rtt_testkit::RecordingUiSink;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct RecordingNoteSink {
+        events: Mutex<Vec<NoteEvent>>,
+    }
+
+    impl RecordingNoteSink {
+        fn events(&self) -> Vec<NoteEvent> {
+            self.events.lock().expect("lock").clone()
+        }
+    }
+
+    impl NoteSink for RecordingNoteSink {
+        fn send(&self, event: NoteEvent) {
+            self.events.lock().expect("lock").push(event);
+        }
+    }
+
+    fn kst() -> UtcOffset {
+        UtcOffset::from_whole_seconds(9 * 3600).expect("kst")
+    }
+
+    fn ts(ms: i64) -> Timestamp {
+        Timestamp::from_millis(1_700_000_000_000 + ms)
+    }
+
+    fn make_manager(review: bool) -> (NotesManager, Arc<RecordingNoteSink>, RecordingUiSink) {
+        let mut mgr = NotesManager::new(60, kst());
+        let sink = Arc::new(RecordingNoteSink::default());
+        mgr.set_note_sink(sink.clone());
+        mgr.set_settings(SharedNotesSettings::new(NotesSettings {
+            enabled: true,
+            auto_summary: false,
+            export: NotesExport::Off,
+            review,
+        }));
+        (mgr, sink, RecordingUiSink::new())
+    }
+
+    fn latest_notes_view(ui: &RecordingUiSink) -> NotesView {
+        ui.updates()
+            .into_iter()
+            .rev()
+            .find_map(|u| match u {
+                UiUpdate::Notes(v) => Some(v),
+                _ => None,
+            })
+            .expect("notes view")
+    }
+
+    #[test]
+    fn pin_on_summary_result_current_cancelled_restores_previous_or_idle_and_missing_key() {
+        let (mut mgr, _sink, ui) = make_manager(false);
+        mgr.record_closed_sentence(SentenceId(1), ts(0), ts(0), None, "Hello.", &ui);
+        let note_id = mgr.current.as_ref().expect("current").id.clone();
+
+        let mut next_id = 10u64;
+        let mut alloc = || {
+            next_id += 1;
+            next_id
+        };
+        let mut actions = Vec::new();
+        mgr.on_request_summary(NotesDispatchCtx {
+            now: ts(100),
+            llm_available: true,
+            target: Lang::Ko,
+            alloc_job_id: &mut alloc,
+            ui: &ui,
+            actions: &mut actions,
+        });
+        let job1 = mgr
+            .current
+            .as_ref()
+            .expect("current")
+            .in_flight_summary
+            .as_ref()
+            .expect("summary job")
+            .job_id;
+
+        // 1. Cancelled with no previous summary -> Idle.
+        let eff = mgr.on_summary_result(
+            SummaryResultInput {
+                job_id: job1,
+                note_id: note_id.clone(),
+                auto: false,
+                title: "t".to_string(),
+                outcome: Err(LlmError::Cancelled),
+            },
+            NotesDispatchCtx {
+                now: ts(200),
+                llm_available: true,
+                target: Lang::Ko,
+                alloc_job_id: &mut alloc,
+                ui: &ui,
+                actions: &mut actions,
+            },
+        );
+        assert!(matches!(eff, NoteCallEffect::None));
+        assert_eq!(latest_notes_view(&ui).summary, SummaryState::Idle);
+
+        // 2. Complete one summary so `last_done_summary` is populated.
+        mgr.on_request_summary(NotesDispatchCtx {
+            now: ts(300),
+            llm_available: true,
+            target: Lang::Ko,
+            alloc_job_id: &mut alloc,
+            ui: &ui,
+            actions: &mut actions,
+        });
+        let job2 = mgr
+            .current
+            .as_ref()
+            .expect("current")
+            .in_flight_summary
+            .as_ref()
+            .expect("summary job")
+            .job_id;
+        let eff = mgr.on_summary_result(
+            SummaryResultInput {
+                job_id: job2,
+                note_id: note_id.clone(),
+                auto: false,
+                title: "t".to_string(),
+                outcome: Ok(SummaryOutput {
+                    markdown: "first summary".to_string(),
+                    usage: Usage::default(),
+                }),
+            },
+            NotesDispatchCtx {
+                now: ts(400),
+                llm_available: true,
+                target: Lang::Ko,
+                alloc_job_id: &mut alloc,
+                ui: &ui,
+                actions: &mut actions,
+            },
+        );
+        assert!(matches!(eff, NoteCallEffect::Usage(_)));
+
+        // 3. Start another summary and cancel it -> restores previous Done summary.
+        mgr.on_request_summary(NotesDispatchCtx {
+            now: ts(500),
+            llm_available: true,
+            target: Lang::Ko,
+            alloc_job_id: &mut alloc,
+            ui: &ui,
+            actions: &mut actions,
+        });
+        let job3 = mgr
+            .current
+            .as_ref()
+            .expect("current")
+            .in_flight_summary
+            .as_ref()
+            .expect("summary job")
+            .job_id;
+        let eff = mgr.on_summary_result(
+            SummaryResultInput {
+                job_id: job3,
+                note_id: note_id.clone(),
+                auto: false,
+                title: "t".to_string(),
+                outcome: Err(LlmError::Cancelled),
+            },
+            NotesDispatchCtx {
+                now: ts(600),
+                llm_available: true,
+                target: Lang::Ko,
+                alloc_job_id: &mut alloc,
+                ui: &ui,
+                actions: &mut actions,
+            },
+        );
+        assert!(matches!(eff, NoteCallEffect::None));
+        assert_eq!(
+            latest_notes_view(&ui).summary,
+            SummaryState::Done {
+                at: ts(400),
+                markdown: "first summary".to_string(),
+            }
+        );
+
+        // 4. MissingKey -> Failed with MISSING_KEY_REPLY_MESSAGE and MissingKey effect.
+        mgr.on_request_summary(NotesDispatchCtx {
+            now: ts(700),
+            llm_available: true,
+            target: Lang::Ko,
+            alloc_job_id: &mut alloc,
+            ui: &ui,
+            actions: &mut actions,
+        });
+        let job4 = mgr
+            .current
+            .as_ref()
+            .expect("current")
+            .in_flight_summary
+            .as_ref()
+            .expect("summary job")
+            .job_id;
+        let eff = mgr.on_summary_result(
+            SummaryResultInput {
+                job_id: job4,
+                note_id,
+                auto: false,
+                title: "t".to_string(),
+                outcome: Err(LlmError::MissingKey),
+            },
+            NotesDispatchCtx {
+                now: ts(800),
+                llm_available: true,
+                target: Lang::Ko,
+                alloc_job_id: &mut alloc,
+                ui: &ui,
+                actions: &mut actions,
+            },
+        );
+        assert!(matches!(eff, NoteCallEffect::MissingKey));
+        assert_eq!(
+            latest_notes_view(&ui).summary,
+            SummaryState::Failed {
+                message: MISSING_KEY_REPLY_MESSAGE.to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn pin_on_summary_result_ending_supersedes_brief_and_handles_missing_key_and_cancel() {
+        let (mut mgr, sink, ui) = make_manager(true);
+        let mut next_id = 100u64;
+        let mut alloc = || {
+            next_id += 1;
+            next_id
+        };
+
+        // Ending note #1: auto summary finishes while a brief is already in flight -> supersedes brief.
+        let id1 = NoteId("20261129-100000".to_string());
+        mgr.ending.push(EndingNote {
+            id: id1.clone(),
+            title: "Ended 1".to_string(),
+            started_at: ts(0),
+            started_emitted: false,
+            ended_emitted: false,
+            keynotes: Vec::new(),
+            brief_lines: Vec::new(),
+            target: Lang::Ko,
+            in_flight_keynotes: None,
+            in_flight_summary: Some(InFlightJob {
+                job_id: 1,
+                cancel: CancelToken::new(),
+            }),
+            in_flight_brief: Some(InFlightBrief {
+                job_id: 2,
+                superseded: false,
+            }),
+            pending_brief: None,
+        });
+
+        let mut actions = Vec::new();
+        let eff = mgr.on_summary_result(
+            SummaryResultInput {
+                job_id: 1,
+                note_id: id1.clone(),
+                auto: true,
+                title: "Ended 1".to_string(),
+                outcome: Ok(SummaryOutput {
+                    markdown: "auto md".to_string(),
+                    usage: Usage::default(),
+                }),
+            },
+            NotesDispatchCtx {
+                now: ts(100),
+                llm_available: true,
+                target: Lang::Ko,
+                alloc_job_id: &mut alloc,
+                ui: &ui,
+                actions: &mut actions,
+            },
+        );
+        assert!(matches!(eff, NoteCallEffect::Usage(_)));
+        assert!(actions.is_empty());
+        assert_eq!(mgr.ending.len(), 1);
+        assert!(
+            mgr.ending[0]
+                .in_flight_brief
+                .as_ref()
+                .expect("brief")
+                .superseded
+        );
+        assert!(mgr.ending[0].pending_brief.is_some());
+        assert!(ui.updates().iter().any(|u| matches!(
+            u,
+            UiUpdate::Notice(msg) if msg == &format_summary_saved_notice("Ended 1")
+        )));
+        assert!(sink
+            .events()
+            .iter()
+            .any(|e| matches!(e, NoteEvent::Summary { id, .. } if *id == id1)));
+        assert!(!sink
+            .events()
+            .iter()
+            .any(|e| matches!(e, NoteEvent::Ended { id } if *id == id1)));
+
+        // Ending note #2: MissingKey on summary emits Ended (since started) and removes ending note.
+        let id2 = NoteId("20261129-100001".to_string());
+        mgr.ending.push(EndingNote {
+            id: id2.clone(),
+            title: "Ended 2".to_string(),
+            started_at: ts(0),
+            started_emitted: true,
+            ended_emitted: false,
+            keynotes: Vec::new(),
+            brief_lines: Vec::new(),
+            target: Lang::Ko,
+            in_flight_keynotes: None,
+            in_flight_summary: Some(InFlightJob {
+                job_id: 3,
+                cancel: CancelToken::new(),
+            }),
+            in_flight_brief: None,
+            pending_brief: None,
+        });
+        let eff = mgr.on_summary_result(
+            SummaryResultInput {
+                job_id: 3,
+                note_id: id2.clone(),
+                auto: false,
+                title: "Ended 2".to_string(),
+                outcome: Err(LlmError::MissingKey),
+            },
+            NotesDispatchCtx {
+                now: ts(200),
+                llm_available: true,
+                target: Lang::Ko,
+                alloc_job_id: &mut alloc,
+                ui: &ui,
+                actions: &mut actions,
+            },
+        );
+        assert!(matches!(eff, NoteCallEffect::MissingKey));
+        assert!(!mgr.ending.iter().any(|n| n.id == id2));
+        assert!(sink
+            .events()
+            .iter()
+            .any(|e| matches!(e, NoteEvent::Ended { id } if *id == id2)));
+
+        // Ending note #3: Cancelled on summary emits Ended and returns None.
+        let id3 = NoteId("20261129-100002".to_string());
+        mgr.ending.push(EndingNote {
+            id: id3.clone(),
+            title: "Ended 3".to_string(),
+            started_at: ts(0),
+            started_emitted: true,
+            ended_emitted: false,
+            keynotes: Vec::new(),
+            brief_lines: Vec::new(),
+            target: Lang::Ko,
+            in_flight_keynotes: None,
+            in_flight_summary: Some(InFlightJob {
+                job_id: 4,
+                cancel: CancelToken::new(),
+            }),
+            in_flight_brief: None,
+            pending_brief: None,
+        });
+        let eff = mgr.on_summary_result(
+            SummaryResultInput {
+                job_id: 4,
+                note_id: id3.clone(),
+                auto: false,
+                title: "Ended 3".to_string(),
+                outcome: Err(LlmError::Cancelled),
+            },
+            NotesDispatchCtx {
+                now: ts(300),
+                llm_available: true,
+                target: Lang::Ko,
+                alloc_job_id: &mut alloc,
+                ui: &ui,
+                actions: &mut actions,
+            },
+        );
+        assert!(matches!(eff, NoteCallEffect::None));
+        assert!(!mgr.ending.iter().any(|n| n.id == id3));
+        assert!(sink
+            .events()
+            .iter()
+            .any(|e| matches!(e, NoteEvent::Ended { id } if *id == id3)));
+    }
+
+    #[test]
+    fn pin_on_brief_result_current_and_ending_superseded_cancel_and_missing_key() {
+        let (mut mgr, sink, ui) = make_manager(true);
+        mgr.record_closed_sentence(SentenceId(1), ts(0), ts(0), None, "Hello.", &ui);
+        let note_id = mgr.current.as_ref().expect("current").id.clone();
+
+        let mut next_id = 200u64;
+        let mut alloc = || {
+            next_id += 1;
+            next_id
+        };
+        let mut actions = Vec::new();
+
+        // Current note: Cancelled -> ReviewState::Idle.
+        mgr.current.as_mut().expect("current").in_flight_brief = Some(InFlightBrief {
+            job_id: 10,
+            superseded: false,
+        });
+        let eff = mgr.on_brief_result(
+            BriefResultInput {
+                job_id: 10,
+                note_id: note_id.clone(),
+                outcome: Err(LlmError::Cancelled),
+            },
+            BriefDispatchCtx {
+                now: ts(100),
+                alloc_job_id: &mut alloc,
+                ui: &ui,
+                actions: &mut actions,
+            },
+        );
+        assert!(matches!(eff, NoteCallEffect::None));
+        assert_eq!(latest_notes_view(&ui).review, ReviewState::Idle);
+
+        // Current note: MissingKey -> ReviewState::Failed(MISSING_KEY_REPLY_MESSAGE) + MissingKey effect.
+        mgr.current.as_mut().expect("current").in_flight_brief = Some(InFlightBrief {
+            job_id: 11,
+            superseded: false,
+        });
+        let eff = mgr.on_brief_result(
+            BriefResultInput {
+                job_id: 11,
+                note_id,
+                outcome: Err(LlmError::MissingKey),
+            },
+            BriefDispatchCtx {
+                now: ts(200),
+                alloc_job_id: &mut alloc,
+                ui: &ui,
+                actions: &mut actions,
+            },
+        );
+        assert!(matches!(eff, NoteCallEffect::MissingKey));
+        assert_eq!(
+            latest_notes_view(&ui).review,
+            ReviewState::Failed {
+                message: MISSING_KEY_REPLY_MESSAGE.to_string(),
+            }
+        );
+
+        // Ending note: superseded brief dispatches pending_brief; then MissingKey finishes and emits Ended.
+        let end_id = NoteId("20261129-110000".to_string());
+        mgr.ending.push(EndingNote {
+            id: end_id.clone(),
+            title: "Ended Brief".to_string(),
+            started_at: ts(0),
+            started_emitted: true,
+            ended_emitted: false,
+            keynotes: Vec::new(),
+            brief_lines: Vec::new(),
+            target: Lang::Ko,
+            in_flight_keynotes: None,
+            in_flight_summary: None,
+            in_flight_brief: Some(InFlightBrief {
+                job_id: 20,
+                superseded: true,
+            }),
+            pending_brief: Some(BriefRequest {
+                title: "Ended Brief".to_string(),
+                target: Lang::Ko,
+                summary_markdown: "next".to_string(),
+                keynotes: Vec::new(),
+                lines: Vec::new(),
+            }),
+        });
+        let eff = mgr.on_brief_result(
+            BriefResultInput {
+                job_id: 20,
+                note_id: end_id.clone(),
+                outcome: Ok(BriefOutput {
+                    decisions: vec!["stale".to_string()],
+                    ..BriefOutput::default()
+                }),
+            },
+            BriefDispatchCtx {
+                now: ts(300),
+                alloc_job_id: &mut alloc,
+                ui: &ui,
+                actions: &mut actions,
+            },
+        );
+        assert!(matches!(eff, NoteCallEffect::None));
+        assert_eq!(actions.len(), 1);
+        let next_job = match &actions[0] {
+            PipelineAction::StartBrief {
+                job_id,
+                note_id,
+                request,
+            } => {
+                assert_eq!(*note_id, end_id);
+                assert_eq!(request.summary_markdown, "next");
+                *job_id
+            }
+            other => panic!("expected StartBrief, got {other:?}"),
+        };
+        assert_eq!(mgr.ending.len(), 1);
+        assert!(!sink
+            .events()
+            .iter()
+            .any(|e| matches!(e, NoteEvent::Brief { .. })));
+
+        let eff = mgr.on_brief_result(
+            BriefResultInput {
+                job_id: next_job,
+                note_id: end_id.clone(),
+                outcome: Err(LlmError::MissingKey),
+            },
+            BriefDispatchCtx {
+                now: ts(400),
+                alloc_job_id: &mut alloc,
+                ui: &ui,
+                actions: &mut actions,
+            },
+        );
+        assert!(matches!(eff, NoteCallEffect::MissingKey));
+        assert!(mgr.ending.is_empty());
+        assert!(sink
+            .events()
+            .iter()
+            .any(|e| matches!(e, NoteEvent::Ended { id } if *id == end_id)));
+
+        // Ending note: Timeout -> Error + Ended.
+        let end_id2 = NoteId("20261129-110001".to_string());
+        mgr.ending.push(EndingNote {
+            id: end_id2.clone(),
+            title: "Ended Brief 2".to_string(),
+            started_at: ts(0),
+            started_emitted: true,
+            ended_emitted: false,
+            keynotes: Vec::new(),
+            brief_lines: Vec::new(),
+            target: Lang::Ko,
+            in_flight_keynotes: None,
+            in_flight_summary: None,
+            in_flight_brief: Some(InFlightBrief {
+                job_id: 30,
+                superseded: false,
+            }),
+            pending_brief: None,
+        });
+        let eff = mgr.on_brief_result(
+            BriefResultInput {
+                job_id: 30,
+                note_id: end_id2.clone(),
+                outcome: Err(LlmError::Timeout),
+            },
+            BriefDispatchCtx {
+                now: ts(500),
+                alloc_job_id: &mut alloc,
+                ui: &ui,
+                actions: &mut actions,
+            },
+        );
+        assert!(matches!(eff, NoteCallEffect::Error));
+        assert!(mgr.ending.is_empty());
+        assert!(sink
+            .events()
+            .iter()
+            .any(|e| matches!(e, NoteEvent::Ended { id } if *id == end_id2)));
     }
 }

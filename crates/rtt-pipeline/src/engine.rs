@@ -15,7 +15,10 @@ use rtt_core::{
 use rtt_session_core::{CaptureSource, MicCaptionsState};
 use rtt_store::{local_date_string, DataStore, UtcOffset};
 
-use crate::notes::{NoteCallEffect, NotesManager};
+use crate::notes::{
+    BriefDispatchCtx, BriefResultInput, KeynotesResultInput, NoteCallEffect, NotesDispatchCtx,
+    NotesManager, SummaryResultInput,
+};
 use crate::speaker::{attribution_window, judge, SpeakerAttribution};
 use crate::CostMeter;
 
@@ -1217,14 +1220,14 @@ impl PipelineEngine {
             *next_job_id = next_job_id.saturating_add(1);
             *next_job_id
         };
-        self.notes.on_clear_live(
+        self.notes.on_clear_live(NotesDispatchCtx {
             now,
             llm_available,
             target,
-            &mut alloc,
-            self.ui.as_ref(),
+            alloc_job_id: &mut alloc,
+            ui: self.ui.as_ref(),
             actions,
-        );
+        });
     }
 
     fn on_request_summary(&mut self, actions: &mut Vec<PipelineAction>) {
@@ -1239,14 +1242,14 @@ impl PipelineEngine {
             *next_job_id = next_job_id.saturating_add(1);
             *next_job_id
         };
-        self.notes.on_request_summary(
+        self.notes.on_request_summary(NotesDispatchCtx {
             now,
             llm_available,
             target,
-            &mut alloc,
-            self.ui.as_ref(),
+            alloc_job_id: &mut alloc,
+            ui: self.ui.as_ref(),
             actions,
-        );
+        });
     }
 
     fn maybe_dispatch_notes_keynotes(&mut self, actions: &mut Vec<PipelineAction>) {
@@ -1260,13 +1263,15 @@ impl PipelineEngine {
             *next_job_id
         };
         self.notes.maybe_dispatch_keynotes(
-            now,
             translation_enabled,
-            llm_available,
-            target,
-            &mut alloc,
-            self.ui.as_ref(),
-            actions,
+            NotesDispatchCtx {
+                now,
+                llm_available,
+                target,
+                alloc_job_id: &mut alloc,
+                ui: self.ui.as_ref(),
+                actions,
+            },
         );
     }
 
@@ -1280,11 +1285,13 @@ impl PipelineEngine {
     ) {
         let now = self.clock.now();
         let effect = self.notes.on_keynotes_result(
-            job_id,
-            note_id,
-            batch_end_seq,
-            last_line_at,
-            outcome,
+            KeynotesResultInput {
+                job_id,
+                note_id,
+                batch_end_seq,
+                last_line_at,
+                outcome,
+            },
             now,
             self.ui.as_ref(),
         );
@@ -1315,17 +1322,21 @@ impl PipelineEngine {
             *next_job_id
         };
         let effect = self.notes.on_summary_result(
-            job_id,
-            note_id,
-            auto,
-            title,
-            outcome,
-            now,
-            llm_available,
-            target,
-            &mut alloc,
-            self.ui.as_ref(),
-            actions,
+            SummaryResultInput {
+                job_id,
+                note_id,
+                auto,
+                title,
+                outcome,
+            },
+            NotesDispatchCtx {
+                now,
+                llm_available,
+                target,
+                alloc_job_id: &mut alloc,
+                ui: self.ui.as_ref(),
+                actions,
+            },
         );
         self.apply_note_call_effect(effect, now);
     }
@@ -1344,13 +1355,17 @@ impl PipelineEngine {
             *next_job_id
         };
         let effect = self.notes.on_brief_result(
-            job_id,
-            note_id,
-            outcome,
-            now,
-            &mut alloc,
-            self.ui.as_ref(),
-            actions,
+            BriefResultInput {
+                job_id,
+                note_id,
+                outcome,
+            },
+            BriefDispatchCtx {
+                now,
+                alloc_job_id: &mut alloc,
+                ui: self.ui.as_ref(),
+                actions,
+            },
         );
         self.apply_note_call_effect(effect, now);
     }
