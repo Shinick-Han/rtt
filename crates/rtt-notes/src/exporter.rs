@@ -13,7 +13,7 @@ use time::UtcOffset;
 
 use crate::cli::{
     find_cli, format_cli_run_error, is_disallowed_wrapper, parse_json_cli_output,
-    sanitize_error_message, CliError, CliKind, CliRunner, ParsedCliFailure, CLI_TIMEOUT,
+    sanitize_error_message, CliError, CliKind, CliOutput, CliRunner, ParsedCliFailure, CLI_TIMEOUT,
 };
 use crate::format::{filename_safe_title, next_export_chunk, NoteRecord, OBSIDIAN_MAX_CHUNK_CHARS};
 
@@ -349,9 +349,7 @@ where
                 runner,
                 cli_cache.as_deref_mut(),
             ) else {
-                let msg = PROBLEM_OBSIDIAN_NOT_FOUND.to_string();
-                record.export.last_error = Some(msg.clone());
-                return ExportOutcome::Failed(msg);
+                return fail_export(record, PROBLEM_OBSIDIAN_NOT_FOUND.to_string());
             };
             let mut spawn_failed = false;
             let mut ctx = ExportRunCtx {
@@ -388,9 +386,7 @@ where
             let Some(bin) =
                 resolve_cli(CliKind::Notion, path_var, runner, cli_cache.as_deref_mut())
             else {
-                let msg = PROBLEM_NOTION_NOT_FOUND.to_string();
-                record.export.last_error = Some(msg.clone());
-                return ExportOutcome::Failed(msg);
+                return fail_export(record, PROBLEM_NOTION_NOT_FOUND.to_string());
             };
             let mut spawn_failed = false;
             let mut ctx = ExportRunCtx {
@@ -409,6 +405,42 @@ where
             outcome
         }
     }
+}
+
+fn cli_run_failure(label: &str, err: &CliError, spawn_failed: &mut bool) -> String {
+    if matches!(err, CliError::Spawn(_)) {
+        *spawn_failed = true;
+    }
+    format_cli_run_error(label, err)
+}
+
+fn cli_json_result(
+    label: &str,
+    res: Result<CliOutput, CliError>,
+    spawn_failed: &mut bool,
+) -> Result<Value, String> {
+    match res {
+        Ok(out) => parse_json_cli_output(label, &out).map_err(|fail| fail.message),
+        Err(err) => Err(cli_run_failure(label, &err, spawn_failed)),
+    }
+}
+
+fn commit_export_chunk<F: FnMut(&NoteRecord)>(
+    record: &mut NoteRecord,
+    next: (usize, usize, usize),
+    on_progress: &mut F,
+) {
+    record.export.exported_blocks = next.0;
+    record.export.exported_items_in_block = next.1;
+    record.export.exported_summary_chars = next.2;
+    record.export.last_error = None;
+    record.normalize_export_cursor();
+    on_progress(record);
+}
+
+fn fail_export(record: &mut NoteRecord, msg: String) -> ExportOutcome {
+    record.export.last_error = Some(msg.clone());
+    ExportOutcome::Failed(msg)
 }
 
 fn flush_obsidian<F>(
@@ -438,46 +470,32 @@ where
                 rel_path,
                 chunk,
             ];
-            match ctx.runner.run(ctx.bin, &args, timeout) {
-                Ok(out) => match parse_json_cli_output("obsidian notes append", &out) {
-                    Ok(_) => {
-                        record.export.exported_blocks = next_blocks;
-                        record.export.exported_items_in_block = next_items;
-                        record.export.exported_summary_chars = next_summary_chars;
-                        record.export.last_error = None;
-                        record.normalize_export_cursor();
-                        on_progress(record);
-                    }
-                    Err(fail) => {
-                        record.export.last_error = Some(fail.message.clone());
-                        return ExportOutcome::Failed(fail.message);
-                    }
-                },
-                Err(err) => {
-                    if matches!(err, CliError::Spawn(_)) {
-                        *ctx.spawn_failed = true;
-                    }
-                    let msg = format_cli_run_error("obsidian notes append", &err);
-                    record.export.last_error = Some(msg.clone());
-                    return ExportOutcome::Failed(msg);
+            match cli_json_result(
+                "obsidian notes append",
+                ctx.runner.run(ctx.bin, &args, timeout),
+                ctx.spawn_failed,
+            ) {
+                Ok(_) => {
+                    commit_export_chunk(
+                        record,
+                        (next_blocks, next_items, next_summary_chars),
+                        on_progress,
+                    );
                 }
+                Err(msg) => return fail_export(record, msg),
             }
         } else {
             match obsidian_create_with_collision_retry(&record.title, &chunk, target, ctx) {
                 Ok(rel_path) => {
                     record.export.remote_handle = Some(rel_path);
-                    record.export.exported_blocks = next_blocks;
-                    record.export.exported_items_in_block = next_items;
-                    record.export.exported_summary_chars = next_summary_chars;
-                    record.export.last_error = None;
-                    record.normalize_export_cursor();
-                    on_progress(record);
+                    commit_export_chunk(
+                        record,
+                        (next_blocks, next_items, next_summary_chars),
+                        on_progress,
+                    );
                 }
                 Err(CreateError::DeadlineReached) => return ExportOutcome::DeadlineReached,
-                Err(CreateError::Failed(msg)) => {
-                    record.export.last_error = Some(msg.clone());
-                    return ExportOutcome::Failed(msg);
-                }
+                Err(CreateError::Failed(msg)) => return fail_export(record, msg),
             }
         }
     }
@@ -530,10 +548,11 @@ fn obsidian_create_with_collision_retry(
         }
 
         let output = ctx.runner.run(ctx.bin, &args, timeout).map_err(|err| {
-            if matches!(err, CliError::Spawn(_)) {
-                *ctx.spawn_failed = true;
-            }
-            CreateError::Failed(format_cli_run_error("obsidian notes create", &err))
+            CreateError::Failed(cli_run_failure(
+                "obsidian notes create",
+                &err,
+                ctx.spawn_failed,
+            ))
         })?;
 
         match parse_json_cli_output("obsidian notes create", &output) {
@@ -610,11 +629,7 @@ where
 
         let tmp = match TempMarkdownFile::create(&chunk) {
             Ok(t) => t,
-            Err(err) => {
-                let msg = sanitize_error_message(&err.to_string());
-                record.export.last_error = Some(msg.clone());
-                return ExportOutcome::Failed(msg);
-            }
+            Err(err) => return fail_export(record, sanitize_error_message(&err.to_string())),
         };
         let tmp_str = tmp.path().to_string_lossy().into_owned();
 
@@ -630,29 +645,15 @@ where
             ];
             let res = ctx.runner.run(ctx.bin, &args, timeout);
             drop(tmp);
-            match res {
-                Ok(out) => match parse_json_cli_output("notion pages append", &out) {
-                    Ok(_) => {
-                        record.export.exported_blocks = next_blocks;
-                        record.export.exported_items_in_block = next_items;
-                        record.export.exported_summary_chars = next_summary_chars;
-                        record.export.last_error = None;
-                        record.normalize_export_cursor();
-                        on_progress(record);
-                    }
-                    Err(fail) => {
-                        record.export.last_error = Some(fail.message.clone());
-                        return ExportOutcome::Failed(fail.message);
-                    }
-                },
-                Err(err) => {
-                    if matches!(err, CliError::Spawn(_)) {
-                        *ctx.spawn_failed = true;
-                    }
-                    let msg = format_cli_run_error("notion pages append", &err);
-                    record.export.last_error = Some(msg.clone());
-                    return ExportOutcome::Failed(msg);
+            match cli_json_result("notion pages append", res, ctx.spawn_failed) {
+                Ok(_) => {
+                    commit_export_chunk(
+                        record,
+                        (next_blocks, next_items, next_summary_chars),
+                        on_progress,
+                    );
                 }
+                Err(msg) => return fail_export(record, msg),
             }
         } else {
             let args = vec![
@@ -668,32 +669,18 @@ where
             ];
             let res = ctx.runner.run(ctx.bin, &args, timeout);
             drop(tmp);
-            match res {
-                Ok(out) => match parse_json_cli_output("notion pages create", &out) {
-                    Ok(val) => {
-                        let handle =
-                            extract_notion_handle(&val).unwrap_or_else(|| record.title.clone());
-                        record.export.remote_handle = Some(handle);
-                        record.export.exported_blocks = next_blocks;
-                        record.export.exported_items_in_block = next_items;
-                        record.export.exported_summary_chars = next_summary_chars;
-                        record.export.last_error = None;
-                        record.normalize_export_cursor();
-                        on_progress(record);
-                    }
-                    Err(fail) => {
-                        record.export.last_error = Some(fail.message.clone());
-                        return ExportOutcome::Failed(fail.message);
-                    }
-                },
-                Err(err) => {
-                    if matches!(err, CliError::Spawn(_)) {
-                        *ctx.spawn_failed = true;
-                    }
-                    let msg = format_cli_run_error("notion pages create", &err);
-                    record.export.last_error = Some(msg.clone());
-                    return ExportOutcome::Failed(msg);
+            match cli_json_result("notion pages create", res, ctx.spawn_failed) {
+                Ok(val) => {
+                    let handle =
+                        extract_notion_handle(&val).unwrap_or_else(|| record.title.clone());
+                    record.export.remote_handle = Some(handle);
+                    commit_export_chunk(
+                        record,
+                        (next_blocks, next_items, next_summary_chars),
+                        on_progress,
+                    );
                 }
+                Err(msg) => return fail_export(record, msg),
             }
         }
     }
@@ -861,15 +848,12 @@ fn mutate_obsidian_item(
         rel_path.to_string(),
     ];
 
-    let output = ctx.runner.run(ctx.bin, &args, timeout).map_err(|err| {
-        if matches!(err, CliError::Spawn(_)) {
-            *ctx.spawn_failed = true;
-        }
-        format_cli_run_error("obsidian notes replace", &err)
-    })?;
-    parse_json_cli_output("obsidian notes replace", &output)
-        .map(|_| ())
-        .map_err(|fail| fail.message)
+    cli_json_result(
+        "obsidian notes replace",
+        ctx.runner.run(ctx.bin, &args, timeout),
+        ctx.spawn_failed,
+    )
+    .map(|_| ())
 }
 
 fn mutate_notion_item(
@@ -909,15 +893,12 @@ fn mutate_notion_item(
         ),
     };
 
-    let output = ctx.runner.run(ctx.bin, &args, timeout).map_err(|err| {
-        if matches!(err, CliError::Spawn(_)) {
-            *ctx.spawn_failed = true;
-        }
-        format_cli_run_error(cmd_label, &err)
-    })?;
-    parse_json_cli_output(cmd_label, &output)
-        .map(|_| ())
-        .map_err(|fail| fail.message)
+    cli_json_result(
+        cmd_label,
+        ctx.runner.run(ctx.bin, &args, timeout),
+        ctx.spawn_failed,
+    )
+    .map(|_| ())
 }
 
 fn find_unique_notion_list_block(
@@ -947,14 +928,11 @@ fn find_unique_notion_list_block(
         args.push("--".to_string());
         args.push(page_id.to_string());
 
-        let output = ctx.runner.run(ctx.bin, &args, timeout).map_err(|err| {
-            if matches!(err, CliError::Spawn(_)) {
-                *ctx.spawn_failed = true;
-            }
-            format_cli_run_error("notion blocks list", &err)
-        })?;
-        let val =
-            parse_json_cli_output("notion blocks list", &output).map_err(|fail| fail.message)?;
+        let val = cli_json_result(
+            "notion blocks list",
+            ctx.runner.run(ctx.bin, &args, timeout),
+            ctx.spawn_failed,
+        )?;
 
         collect_matching_notion_blocks(&val, old_line, old_content, &mut matches)?;
         if matches.len() > 1 {
@@ -1328,3 +1306,6 @@ mod tests {
         assert!(cache.get(CliKind::Notion, &path_var).is_none());
     }
 }
+
+#[cfg(test)]
+mod pin_tests;
