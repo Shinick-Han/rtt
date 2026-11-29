@@ -14,9 +14,6 @@ use crate::state::{LangPanelRow, LiveFocus};
 /// Modifier matching rule for a [`KeyMatch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModMatch {
-    /// No modifiers at all (`KeyModifiers::NONE`).
-    #[allow(dead_code)]
-    None,
     /// Neither Control nor Alt is held (Shift allowed).
     NoCtrlAlt,
     /// Neither Control, Alt, nor Shift is held.
@@ -34,7 +31,6 @@ impl ModMatch {
     #[must_use]
     pub(crate) const fn matches(self, mods: KeyModifiers) -> bool {
         match self {
-            Self::None => mods.is_empty(),
             Self::NoCtrlAlt => !mods.intersects(KeyModifiers::CONTROL.union(KeyModifiers::ALT)),
             Self::NoCtrlAltNoShift => !mods.intersects(
                 KeyModifiers::CONTROL
@@ -79,7 +75,7 @@ impl KeyMatch {
         match self.mods {
             ModMatch::CtrlNoAlt => HitTarget::KeyWith(self.code, KeyModifiers::CONTROL),
             ModMatch::ShiftNoCtrlAlt => HitTarget::KeyWith(self.code, KeyModifiers::SHIFT),
-            ModMatch::None | ModMatch::NoCtrlAlt | ModMatch::NoCtrlAltNoShift | ModMatch::Any => {
+            ModMatch::NoCtrlAlt | ModMatch::NoCtrlAltNoShift | ModMatch::Any => {
                 HitTarget::Key(self.code)
             }
         }

@@ -591,9 +591,7 @@ fn settings_keymap_invariants_i1_i2_i3() {
         let mods = match km.mods {
             ModMatch::CtrlNoAlt => KeyModifiers::CONTROL,
             ModMatch::ShiftNoCtrlAlt => KeyModifiers::SHIFT,
-            ModMatch::None | ModMatch::NoCtrlAlt | ModMatch::NoCtrlAltNoShift | ModMatch::Any => {
-                KeyModifiers::NONE
-            }
+            ModMatch::NoCtrlAlt | ModMatch::NoCtrlAltNoShift | ModMatch::Any => KeyModifiers::NONE,
         };
         KeyEvent::new(km.code, mods)
     };

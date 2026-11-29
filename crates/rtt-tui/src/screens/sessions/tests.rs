@@ -290,7 +290,6 @@ fn render_hints_only(
         theme: Theme::Dark,
         hit_map: &mut hit_map,
         throbber: &mut throbber,
-        now: Instant::now(),
     };
     crate::chrome::hints::render_bottom_border_hints(area, hint_state, &mut ctx, &mut buf);
     (buf, hit_map)

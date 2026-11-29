@@ -62,7 +62,8 @@ const MICROPHONE_ERROR_TIP_AID: &str = "MicrophoneErrorTip";
 /// Temporary reveal strategy when the Live Captions window is hidden/minimized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum RevealStrategy {
-    #[allow(dead_code)]
+    /// Alternative dropped from the default in P-1 measurement; constructed in tests only.
+    #[cfg_attr(not(test), allow(dead_code))]
     Restore,
     #[default]
     Offscreen,

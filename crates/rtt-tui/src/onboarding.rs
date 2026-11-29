@@ -1049,7 +1049,6 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
         theme: state.theme,
         hit_map: &mut state.hit_map,
         throbber: &mut state.throbber_state,
-        now: Instant::now(),
     };
 
     match &mut state.step {
