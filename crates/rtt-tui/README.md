@@ -56,6 +56,8 @@ cargo run -p rtt-tui --release --example tui-demo -- --exit-after-ms 60000
 | `Esc` | Clear active text selection, or close the reply panel or active overlay |
 | `F2` | Start or stop recording |
 | `F3` | Switch mode (`Translate` / `Transcribe` / `Record only`) |
+| `F8` | Summarize the current note in the `Live` notes pane |
+| `Shift+F8` | Summarize the selected translation lines or timeline range in a popup, or reopen/close the range summary popup |
 | `F9` | Switch mic mode (`Mic off` / `Mic record` / `Mic transcribe`) |
 | `F10` | Open the language panel (`Caption language` and `Translate to`) |
 | `Ctrl+L` | Clear the `Live` screen |

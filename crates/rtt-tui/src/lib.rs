@@ -79,6 +79,9 @@ pub use screens::live::say::{
 pub use screens::live::{
     HISTORY_EARLIER_DIVIDER, HISTORY_LOADING_TEXT, HISTORY_START_TEXT, OLDER_HISTORY_PAGE_LIMIT,
 };
+pub use screens::range_summary::{
+    compute_range_summary_popup_rect, format_range_summary_header, RANGE_SUMMARY_EMPTY_NOTICE,
+};
 pub use screens::settings::{
     compute_dropdown_rect, compute_settings_popup_rect, format_model_price, format_probe_seconds,
     format_review_setting_value, render_destination_picker, render_dropdown, render_key_input_rows,
