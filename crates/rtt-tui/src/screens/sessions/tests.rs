@@ -302,7 +302,6 @@ fn sessions_rename_explorer_hints_pin_all_candidates_and_click_targets() {
     use crate::fake_backend::FakeSessionBackend;
     use crate::hit::HitTarget;
     use crate::keymap::KeyContext;
-    use crate::state::DisplayMode;
     use rtt_session_core::SessionBackend;
 
     let backend = FakeSessionBackend::new_demo();
@@ -342,17 +341,7 @@ fn sessions_rename_explorer_hints_pin_all_candidates_and_click_targets() {
 
     let (buf_narrow, hm_narrow) = render_hints_only(
         30,
-        &BorderHintState {
-            context: KeyContext::Sessions,
-            active_tab: ActiveTab::Sessions,
-            display_mode: DisplayMode::Translate,
-            lang_panel_open: false,
-            reply_open: false,
-            reply_generating: false,
-            rename_active: false,
-            explorer_open: false,
-            settings_subview_open: false,
-        },
+        &BorderHintState::for_context(KeyContext::Sessions, ActiveTab::Sessions),
     );
     assert_eq!(row_text(&buf_narrow, 0), "╰────────── Enter · F7 File ─╯");
     let hits_narrow: Vec<HitTarget> = hm_narrow.entries().iter().map(|(_, t)| *t).collect();
@@ -388,17 +377,7 @@ fn sessions_rename_explorer_hints_pin_all_candidates_and_click_targets() {
 
     let (buf_ren_narrow, hm_ren_narrow) = render_hints_only(
         24,
-        &BorderHintState {
-            context: KeyContext::SessionsRename,
-            active_tab: ActiveTab::Sessions,
-            display_mode: DisplayMode::Translate,
-            lang_panel_open: false,
-            reply_open: false,
-            reply_generating: false,
-            rename_active: true,
-            explorer_open: false,
-            settings_subview_open: false,
-        },
+        &BorderHintState::for_context(KeyContext::SessionsRename, ActiveTab::Sessions),
     );
     assert_eq!(row_text(&buf_ren_narrow, 0), "╰──────── Enter · Esc ─╯");
     let hits_ren_narrow: Vec<HitTarget> = hm_ren_narrow.entries().iter().map(|(_, t)| *t).collect();
@@ -458,17 +437,7 @@ fn sessions_rename_explorer_hints_pin_all_candidates_and_click_targets() {
 
     let (buf_exp_narrow, hm_exp_narrow) = render_hints_only(
         24,
-        &BorderHintState {
-            context: KeyContext::Explorer,
-            active_tab: ActiveTab::Sessions,
-            display_mode: DisplayMode::Translate,
-            lang_panel_open: false,
-            reply_open: false,
-            reply_generating: false,
-            rename_active: false,
-            explorer_open: true,
-            settings_subview_open: false,
-        },
+        &BorderHintState::for_context(KeyContext::Explorer, ActiveTab::Sessions),
     );
     assert_eq!(row_text(&buf_exp_narrow, 0), "╰──────── Enter · Esc ─╯");
     let hits_exp_narrow: Vec<HitTarget> = hm_exp_narrow.entries().iter().map(|(_, t)| *t).collect();

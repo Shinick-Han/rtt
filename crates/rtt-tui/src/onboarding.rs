@@ -14,10 +14,12 @@ use rtt_runtime::app::{ConsentProgress, LiveCaptionsAvailability};
 use rtt_session_core::{SettingsCommand, SettingsTask, SettingsUpdate};
 use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 
+use crate::chrome::ctx::RenderCtx;
 use crate::hit::{HitMap, HitTarget, MouseInput, MouseTracker, WHEEL_STEP};
+use crate::screens::settings::model_picker::render_model_picker_with_ctx;
 use crate::screens::settings::{
-    render_key_input_rows, render_model_picker, KeyInputAction, KeyInputState, ModelPickerAction,
-    ModelPickerState, ModelPickerUpdateResult,
+    render_key_input_rows, KeyInputAction, KeyInputState, ModelPickerAction, ModelPickerState,
+    ModelPickerUpdateResult,
 };
 use crate::state::SPINNER_TICK_INTERVAL;
 use crate::theme::Theme;
@@ -884,14 +886,18 @@ pub fn render_onboarding_in_buffer(area: Rect, state: &mut OnboardingState, buf:
             if y < bottom_y {
                 let picker_h = bottom_y.saturating_sub(y);
                 let sb_x = area.x.saturating_add(area.width.saturating_sub(1));
-                render_model_picker(
+                let mut render_ctx = RenderCtx {
+                    theme,
+                    hit_map: &mut state.hit_map,
+                    throbber: &mut state.throbber_state,
+                    now: Instant::now(),
+                };
+                render_model_picker_with_ctx(
                     Rect::new(x, y, w, picker_h),
                     Some(Rect::new(sb_x, y, 1, picker_h)),
                     picker,
                     false,
-                    theme,
-                    &mut state.throbber_state,
-                    &mut state.hit_map,
+                    &mut render_ctx,
                     buf,
                 );
             }

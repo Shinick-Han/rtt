@@ -24,7 +24,7 @@ use crate::screens::live::notes::render_notes_content;
 use crate::screens::live::render::render_live_content;
 use crate::screens::player::render::render_player_content;
 use crate::screens::sessions::render::render_sessions_content;
-use crate::screens::settings::render::render_settings_tab_content;
+use crate::screens::settings::render::{render_settings_tab_with_ctx, SettingsTabView};
 use crate::state::{ActiveTab, AlertLine, LiveFocus, TuiState};
 use crate::theme::Theme;
 use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width, wrap_text};
@@ -109,12 +109,7 @@ fn render_framed<R: CurrentSentenceRenderer>(
     let hint_state = BorderHintState {
         context: state.active_key_context(),
         active_tab,
-        display_mode: mode,
         lang_panel_open: state.is_lang_panel_open(),
-        reply_open: state.is_reply_open(),
-        reply_generating: state.is_reply_generating(),
-        rename_active: state.rename_buffer().is_some(),
-        explorer_open: state.is_explorer_open(),
         settings_subview_open: state.settings_tab().captures_all_keys(),
     };
     let (throbber_state, hit_map) = state.throbber_and_hit_map_mut();
@@ -192,18 +187,25 @@ fn render_framed<R: CurrentSentenceRenderer>(
             let status = state.settings_status().clone();
             let exe_path = state.exe_path_display().to_string();
             let mut settings_tab = state.settings_tab().clone();
+            let view = SettingsTabView {
+                status: &status,
+                languages: &languages,
+                app_version: APP_VERSION,
+                exe_path_display: &exe_path,
+            };
             let (throbber_state, hit_map) = state.throbber_and_hit_map_mut();
-            render_settings_tab_content(
+            let mut render_ctx = RenderCtx {
+                theme,
+                hit_map,
+                throbber: throbber_state,
+                now: Instant::now(),
+            };
+            render_settings_tab_with_ctx(
                 interior.text_rect(),
                 interior.sb_rect(),
                 &mut settings_tab,
-                &status,
-                &languages,
-                APP_VERSION,
-                &exe_path,
-                theme,
-                throbber_state,
-                hit_map,
+                &view,
+                &mut render_ctx,
                 buf,
             );
             *state.settings_tab_mut() = settings_tab;

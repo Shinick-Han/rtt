@@ -90,11 +90,8 @@ impl KeyMatch {
 pub(crate) enum BindingId {
     Global(GlobalBinding),
     Live(LiveBinding),
-    #[allow(dead_code)] // Populated by W2 in M1.
     Sessions(SessionsBinding),
-    #[allow(dead_code)] // Populated by W2 in M1.
     Player(PlayerBinding),
-    #[allow(dead_code)] // Populated by W3 in M1.
     Settings(SettingsBinding),
 }
 

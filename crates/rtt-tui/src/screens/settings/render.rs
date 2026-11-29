@@ -149,7 +149,7 @@ pub(crate) fn render_spinner_line(
 }
 
 /// Renders the Settings tab content (`onboard-plan` U-4, `notes-plan` N-U5/N-U6, `review-plan` R-19) inside the frame content area.
-// Thin public adapter preserving `lib.rs` P-1 signature until M2 updates external callers (`chrome/mod.rs`).
+// Thin public adapter preserving the `lib.rs` P-1 signature (internal callers use `render_settings_tab_with_ctx`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_settings_tab_content(
     text_area: Rect,

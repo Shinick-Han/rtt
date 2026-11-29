@@ -303,7 +303,6 @@ fn player_hints_pin_all_candidates_and_click_targets() {
     use crate::fake_backend::FakeSessionBackend;
     use crate::hit::{HitMap, HitTarget};
     use crate::keymap::KeyContext;
-    use crate::state::DisplayMode;
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use rtt_session_core::{SessionBackend, SessionId};
@@ -383,17 +382,7 @@ fn player_hints_pin_all_candidates_and_click_targets() {
     };
     render_bottom_border_hints(
         area,
-        &BorderHintState {
-            context: KeyContext::Player,
-            active_tab: ActiveTab::Player,
-            display_mode: DisplayMode::Translate,
-            lang_panel_open: false,
-            reply_open: false,
-            reply_generating: false,
-            rename_active: false,
-            explorer_open: false,
-            settings_subview_open: false,
-        },
+        &BorderHintState::for_context(KeyContext::Player, ActiveTab::Player),
         &mut ctx,
         &mut buf_narrow,
     );
