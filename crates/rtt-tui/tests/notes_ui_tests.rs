@@ -180,34 +180,28 @@ fn nt9_tab_order_and_f8_behavior_including_ignored_contexts() {
     let mut sess_backend = FakeSessionBackend::new_demo();
     let _ = st.apply_session_updates(sess_backend.snapshot());
 
-    // L-1: Exact tab order with and without Playback (Notes merged into Live).
-    assert_eq!(
-        st.visible_tabs(),
-        &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Settings]
-    );
+    // L-1 / setpop 3.1: Exact tab order with and without Playback (Settings is a popup trigger).
+    assert_eq!(st.visible_tabs(), &[ActiveTab::Live, ActiveTab::Sessions]);
     let top_no_player = render_tui_text(&mut st, 52, 16)
         .lines()
         .next()
         .unwrap_or("")
         .to_string();
-    assert!(top_no_player.contains("Live · Sessions · Settings"));
+    assert!(top_no_player.contains("Live · Sessions "));
+    assert!(top_no_player.contains(" Settings ─╮"));
 
     st.set_player_open(true);
     assert_eq!(
         st.visible_tabs(),
-        &[
-            ActiveTab::Live,
-            ActiveTab::Sessions,
-            ActiveTab::Player,
-            ActiveTab::Settings,
-        ]
+        &[ActiveTab::Live, ActiveTab::Sessions, ActiveTab::Player]
     );
     let top_with_player = render_tui_text(&mut st, 52, 16)
         .lines()
         .next()
         .unwrap_or("")
         .to_string();
-    assert!(top_with_player.contains("Live · Sessions · Playback · Settings"));
+    assert!(top_with_player.contains("Live · Sessions · Playback "));
+    assert!(top_with_player.contains(" Settings ─╮"));
 
     // N-U4 / L-11: Live bottom hint line at 80x24 is unchanged.
     st.set_active_tab(ActiveTab::Live);
@@ -232,19 +226,21 @@ fn nt9_tab_order_and_f8_behavior_including_ignored_contexts() {
         assert_eq!(changed, tab != ActiveTab::Live);
     }
 
-    // N-U4: Ignored on Settings tab (overview + sub-view).
-    st.set_active_tab(ActiveTab::Settings);
+    // N-U4 / setpop 3.1: Ignored when Settings popup is open (overview + sub-view).
+    st.open_settings();
     assert_eq!(
         st.handle_key(press(KeyCode::F(8)), t0),
         (false, TuiAction::None)
     );
-    assert_eq!(st.active_tab(), ActiveTab::Settings);
+    assert!(st.is_settings_open());
+    st.settings_tab_mut().selected_row = SettingsRow::Key;
     let _ = st.handle_key(press(KeyCode::Enter), t0); // open KeyInput
     assert_eq!(
         st.handle_key(press(KeyCode::F(8)), t0),
         (false, TuiAction::None)
     );
     let _ = st.handle_key(press(KeyCode::Esc), t0);
+    st.close_settings();
 
     // N-U4: Ignored during inline rename input (F6 on Sessions).
     st.set_player_open(false);
@@ -439,7 +435,7 @@ fn nt9_settings_notes_section_pickers_and_52x16_scrolling() {
         );
     let mut st = make_base_state(true);
     st.set_settings_status(fb.status());
-    st.set_active_tab(ActiveTab::Settings);
+    st.open_settings();
 
     // 1. At 52x16, navigate down to Notes rows -> all 3 rows become visible via scroll!
     for _ in 0..8 {
@@ -465,8 +461,17 @@ fn nt9_settings_notes_section_pickers_and_52x16_scrolling() {
     assert!(txt_52_top.contains("API"), "{txt_52_top}");
     assert!(txt_52_top.contains("Provider"), "{txt_52_top}");
 
-    // 2. Toggle Live notes with Enter -> SetNotesEnabled(false) -> displays "Off".
+    // 2. Live notes dropdown: Enter opens On/Off -> Down to Off -> Enter -> SetNotesEnabled(false).
     st.settings_tab_mut().selected_row = SettingsRow::NotesEnabled;
+    assert_eq!(
+        st.handle_key(press(KeyCode::Enter), t0),
+        (true, TuiAction::None)
+    );
+    assert!(matches!(
+        st.settings_tab().sub_view,
+        SettingsSubView::Dropdown(_)
+    ));
+    let _ = st.handle_key(press(KeyCode::Down), t0);
     let (_, act_toggle) = st.handle_key(press(KeyCode::Enter), t0);
     assert_eq!(
         act_toggle,
@@ -795,7 +800,7 @@ fn nt9_and_nu7_notes_and_settings_captures_at_80x24_and_52x16() {
         }));
         let _ = fb.poll();
         st.set_settings_status(fb.status());
-        st.set_active_tab(ActiveTab::Settings);
+        st.open_settings();
         st.settings_tab_mut().selected_row = SettingsRow::NotesExport;
         let screen = render_tui_text(&mut st, w, h);
         assert!(screen.contains("Notes"), "{screen}");

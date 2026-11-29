@@ -9,6 +9,7 @@ use rtt_core::ReviewDatabase;
 use crate::chrome::SCROLLBAR_THUMB_SYMBOL;
 use crate::hit::{HitMap, HitTarget};
 use crate::keymap::{self, Action, KeyContext};
+use crate::screens::settings::dropdown::DropdownItem;
 use crate::screens::settings::keys::SettingsAction;
 use crate::screens::settings::render::{render_settings_subview_hints, StyledSpanLine};
 use crate::screens::settings::REVIEW_DB_INVALID_REASON;
@@ -40,6 +41,8 @@ pub enum ReviewDbPickerAction {
 pub struct ReviewDbPickerState {
     items: Vec<ReviewDatabase>,
     problems: Vec<String>,
+    dropdown_items: Vec<DropdownItem>,
+    dropdown_footer: Vec<(String, bool)>,
     selected: Option<usize>,
     scroll_top: usize,
     viewport_height: usize,
@@ -59,14 +62,52 @@ impl ReviewDbPickerState {
         let selected = current_db_id
             .and_then(|cur| items.iter().position(|db| db.valid && db.id == cur))
             .or_else(|| items.iter().position(|db| db.valid));
+        let dropdown_items: Vec<DropdownItem> = items
+            .iter()
+            .map(|db| {
+                let label = if db.title.trim().is_empty() {
+                    db.id.clone()
+                } else {
+                    db.title.clone()
+                };
+                DropdownItem::with_detail(label, String::new(), db.valid)
+            })
+            .collect();
+        let mut dropdown_footer = Vec::new();
+        if items.iter().any(|db| !db.valid) {
+            dropdown_footer.push((REVIEW_DB_INVALID_REASON.to_string(), false));
+        }
+        for problem in &problems {
+            dropdown_footer.push((problem.clone(), false));
+        }
         Self {
             items,
             problems,
+            dropdown_items,
+            dropdown_footer,
             selected,
             scroll_top: 0,
             viewport_height: 0,
             enable_after_select,
         }
+    }
+
+    /// Returns the pre-built dropdown items (zero per-frame allocations).
+    #[must_use]
+    pub(crate) fn dropdown_items(&self) -> &[DropdownItem] {
+        &self.dropdown_items
+    }
+
+    /// Returns the pre-built muted RV-10 / discovery problem footer lines.
+    #[must_use]
+    pub(crate) fn dropdown_footer(&self) -> &[(String, bool)] {
+        &self.dropdown_footer
+    }
+
+    /// Returns the current vertical scroll offset.
+    #[must_use]
+    pub(crate) fn scroll_top(&self) -> usize {
+        self.scroll_top
     }
 
     /// Returns all discovered Notion databases (both valid and dimmed invalid entries).

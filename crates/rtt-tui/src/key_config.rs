@@ -39,13 +39,16 @@ pub enum RebindableAction {
     Say,
     /// Open the Live save panel (`Ctrl+S`).
     Save,
+    /// Open or close the Settings popup (`F1`).
+    Settings,
 }
 
 impl RebindableAction {
     /// Total number of configurable actions.
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 12;
 
-    /// All configurable actions in display order (`split-plan` 5.1, `say-plan` 3.4, `keep-plan` 3.4).
+    /// All configurable actions in display order (`split-plan` 5.1, `say-plan` 3.4,
+    /// `keep-plan` 3.4, `setpop-plan` 3.1).
     pub const ALL: [Self; Self::COUNT] = [
         Self::Record,
         Self::Mode,
@@ -58,6 +61,7 @@ impl RebindableAction {
         Self::Reply,
         Self::Say,
         Self::Save,
+        Self::Settings,
     ];
 
     /// Canonical action name used in `tui.json`'s `"keys"` object.
@@ -75,6 +79,7 @@ impl RebindableAction {
             Self::Reply => "reply",
             Self::Say => "say",
             Self::Save => "save",
+            Self::Settings => "settings",
         }
     }
 
@@ -93,6 +98,7 @@ impl RebindableAction {
             Self::Reply => "Enter",
             Self::Say => "i",
             Self::Save => "Ctrl+S",
+            Self::Settings => "F1",
         }
     }
 
@@ -111,6 +117,7 @@ impl RebindableAction {
             "reply" => Some(Self::Reply),
             "say" => Some(Self::Say),
             "save" => Some(Self::Save),
+            "settings" => Some(Self::Settings),
             _ => None,
         }
     }
@@ -128,13 +135,19 @@ impl RebindableAction {
             Self::Reply => 8,
             Self::Say => 9,
             Self::Save => 10,
+            Self::Settings => 11,
         }
     }
 
     const fn is_global(self) -> bool {
         matches!(
             self,
-            Self::Record | Self::Mode | Self::NewSession | Self::Summary | Self::Mic
+            Self::Record
+                | Self::Mode
+                | Self::NewSession
+                | Self::Summary
+                | Self::Mic
+                | Self::Settings
         )
     }
 
@@ -145,6 +158,7 @@ impl RebindableAction {
             BindingId::Global(GlobalBinding::NewSession) => Some(Self::NewSession),
             BindingId::Global(GlobalBinding::Summary) => Some(Self::Summary),
             BindingId::Global(GlobalBinding::CycleMic) => Some(Self::Mic),
+            BindingId::Global(GlobalBinding::Settings) => Some(Self::Settings),
             BindingId::Live(LiveBinding::LangPanel) => Some(Self::Language),
             BindingId::Live(LiveBinding::Clear) => Some(Self::Clear),
             BindingId::Live(LiveBinding::NotesPane) => Some(Self::Notes),
@@ -175,9 +189,12 @@ impl RebindableAction {
         const LIVE_REPLY: &[KeyContext] = &[KeyContext::LiveIdle, KeyContext::LiveReplyOpen];
 
         match self {
-            Self::Record | Self::Mode | Self::NewSession | Self::Summary | Self::Mic => {
-                GLOBAL_INHERITORS
-            }
+            Self::Record
+            | Self::Mode
+            | Self::NewSession
+            | Self::Summary
+            | Self::Mic
+            | Self::Settings => GLOBAL_INHERITORS,
             Self::Language | Self::Clear | Self::Notes | Self::Say | Self::Save => LIVE_ALL,
             Self::Reply => LIVE_REPLY,
         }
@@ -201,6 +218,10 @@ impl RebindableAction {
             Self::Mic => (
                 KeyContext::Global,
                 BindingId::Global(GlobalBinding::CycleMic),
+            ),
+            Self::Settings => (
+                KeyContext::Global,
+                BindingId::Global(GlobalBinding::Settings),
             ),
             Self::Language => (
                 KeyContext::LiveIdle,
@@ -234,6 +255,7 @@ impl RebindableAction {
             Self::Reply => "Reply",
             Self::Say => "Say",
             Self::Save => "Save",
+            Self::Settings => "Settings",
         }
     }
 }
@@ -841,13 +863,7 @@ impl RuntimeKeymap {
         if let Some(b) = self.bindings(ctx).iter().find(|b| b.id == id) {
             return Some(b);
         }
-        if ctx.inherits_global()
-            || (ctx == KeyContext::SettingsOverview
-                && matches!(
-                    id,
-                    BindingId::Global(GlobalBinding::NextTab | GlobalBinding::PrevTab)
-                ))
-        {
+        if ctx.inherits_global() {
             return self
                 .bindings(KeyContext::Global)
                 .iter()

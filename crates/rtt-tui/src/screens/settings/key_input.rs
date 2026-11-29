@@ -95,6 +95,17 @@ impl KeyInputState {
         }
     }
 
+    /// Creates an API key input state pre-selected to `provider` (used after choosing a provider
+    /// from the Settings `Provider` dropdown, `setpop-plan` 3.3).
+    #[must_use]
+    pub fn with_provider(provider: Provider) -> Self {
+        Self {
+            selected_provider: Some(provider),
+            provider_picker_open: true,
+            ..Self::new()
+        }
+    }
+
     /// Returns the number of characters currently in the key buffer.
     #[must_use]
     pub fn key_len(&self) -> usize {

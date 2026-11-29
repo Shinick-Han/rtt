@@ -21,8 +21,8 @@ use rtt_tui::test_support::{
     render_onboarding_to_buffer, render_to_buffer, wheel, wheel_onboarding,
 };
 use rtt_tui::{
-    ActiveTab, FakeSettingsBackend, FirstRunOutcome, OnboardingAction, OnboardingState,
-    OnboardingStep, SettingsRow, SettingsSubView, Theme, TuiAction, TuiState, DOUBLE_CLICK_MS,
+    FakeSettingsBackend, FirstRunOutcome, OnboardingAction, OnboardingState, OnboardingStep,
+    SettingsRow, SettingsSubView, Theme, TuiAction, TuiState, DOUBLE_CLICK_MS,
     SAME_AS_TRANSLATION_LABEL, WHEEL_STEP,
 };
 use time::UtcOffset;
@@ -44,7 +44,7 @@ fn make_settings_state() -> TuiState {
         ],
         target: Lang::Ko,
     });
-    st.set_active_tab(ActiveTab::Settings);
+    st.open_settings();
     st
 }
 
@@ -102,15 +102,27 @@ fn ut6_settings_overview_click_double_click_and_wheel() {
     );
     assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesEnabled);
 
-    // 3. Clicking the already-selected row again (slow click > 400ms) acts like Enter -> toggles.
+    // 3. Clicking the already-selected row again (slow click > 400ms) acts like Enter -> opens dropdown.
     let t2 = t1 + Duration::from_millis(DOUBLE_CLICK_MS + 100);
     assert_eq!(
         click(&mut st, notes_x, notes_y, t2),
+        (true, TuiAction::None)
+    );
+    assert!(matches!(
+        st.settings_tab().sub_view,
+        SettingsSubView::Dropdown(_)
+    ));
+    let buf_notes_dd = render_to_buffer(&mut st, 80, 24);
+    let (off_x, off_y) = find_text(&buf_notes_dd, "Off").expect("Live notes Off option");
+    assert_eq!(
+        click(&mut st, off_x, off_y, t2 + Duration::from_millis(50)),
         (
             true,
             TuiAction::Settings(SettingsCommand::SetNotesEnabled(false))
         )
     );
+    assert_eq!(st.settings_tab().sub_view, SettingsSubView::Overview);
+    let buf = render_to_buffer(&mut st, 80, 24);
 
     // 4. Arm pending_key_remove on Key row, then clicking another row clears it (M-1).
     let t3 = t2 + Duration::from_secs(1);
@@ -194,7 +206,7 @@ fn ut6_settings_overview_click_double_click_and_wheel() {
 }
 
 // ============================================================================
-// UT-6.2: Settings language inline editing — value click = Right, arrows, M-8 modal
+// UT-6.2: Settings language dropdown — click confirms, wheel scrolls, outside click closes dropdown
 // ============================================================================
 
 #[test]
@@ -202,7 +214,7 @@ fn ut6_settings_lang_edit_value_click_arrows_and_m8_modal() {
     let t0 = Instant::now();
     let mut st = make_settings_state();
 
-    // Open LangEdit on Caption language by double-clicking it.
+    // Open Caption language dropdown by double-clicking it.
     let buf0 = render_to_buffer(&mut st, 80, 24);
     let (cap_x, cap_y) = find_text(&buf0, "Caption language").expect("Caption language row");
     assert_eq!(
@@ -211,74 +223,38 @@ fn ut6_settings_lang_edit_value_click_arrows_and_m8_modal() {
     );
     assert!(matches!(
         st.settings_tab().sub_view,
-        SettingsSubView::LangEdit {
-            selected_caption: Some(CaptionLocale::EnUs),
-            ..
-        }
+        SettingsSubView::Dropdown(_)
     ));
 
-    // Clicking the value ("English (US)") acts like Right -> KoKr.
+    // Wheel inside dropdown moves selection; clicking outside closes dropdown only (popup stays open).
     let t1 = t0 + Duration::from_secs(1);
     let buf1 = render_to_buffer(&mut st, 80, 24);
-    let (val_x, val_y) = find_text(&buf1, "English (US)").expect("Caption value");
-    assert_eq!(click(&mut st, val_x, val_y, t1), (true, TuiAction::None));
-    assert!(matches!(
-        st.settings_tab().sub_view,
-        SettingsSubView::LangEdit {
-            selected_caption: Some(CaptionLocale::KoKr),
-            ..
-        }
-    ));
-
-    // Clicking → cycles forward again (KoKr -> JaJp); clicking ← cycles back (JaJp -> KoKr).
-    let buf2 = render_to_buffer(&mut st, 80, 24);
-    let (right_x, right_y) = find_text(&buf2, "→").expect("Right arrow");
-    let (left_x, left_y) = find_text(&buf2, "←").expect("Left arrow");
-    assert_eq!(
-        click(&mut st, right_x, right_y, t1 + Duration::from_millis(50)),
-        (true, TuiAction::None)
-    );
-    assert!(matches!(
-        st.settings_tab().sub_view,
-        SettingsSubView::LangEdit {
-            selected_caption: Some(CaptionLocale::JaJp),
-            ..
-        }
-    ));
-    assert_eq!(
-        click(&mut st, left_x, left_y, t1 + Duration::from_millis(100)),
-        (true, TuiAction::None)
-    );
-    assert!(matches!(
-        st.settings_tab().sub_view,
-        SettingsSubView::LangEdit {
-            selected_caption: Some(CaptionLocale::KoKr),
-            ..
-        }
-    ));
-
-    // Wheel on LangEdit value does nothing (4.1 table: wheel is —).
-    let buf3 = render_to_buffer(&mut st, 80, 24);
-    let (ko_x, ko_y) = find_text(&buf3, "Korean").expect("Korean value");
+    let (ko_x, ko_y) = find_text(&buf1, "Korean").expect("Korean caption option in dropdown");
     assert_eq!(
         wheel(&mut st, ko_x, ko_y, true, t1),
-        (false, TuiAction::None)
+        (true, TuiAction::None)
+    );
+    assert_eq!(
+        wheel(&mut st, ko_x, ko_y, false, t1),
+        (true, TuiAction::None)
     );
 
-    // M-8: Clicking another Settings row or top-border tab is ignored while in LangEdit.
-    let (prov_x, prov_y) = find_text(&buf3, "Provider").expect("Provider row");
-    assert_eq!(click(&mut st, prov_x, prov_y, t1), (false, TuiAction::None));
-    let (live_x, live_y) = find_text(&buf3, "Live").expect("Live tab");
-    assert_eq!(click(&mut st, live_x, live_y, t1), (false, TuiAction::None));
-    assert_eq!(st.active_tab(), ActiveTab::Settings);
-    assert!(matches!(
-        st.settings_tab().sub_view,
-        SettingsSubView::LangEdit { .. }
-    ));
+    // Clicking background Provider row closes dropdown only without switching rows or closing popup.
+    let (prov_x, prov_y) = find_text(&buf1, "Provider").expect("Provider row");
+    assert_eq!(click(&mut st, prov_x, prov_y, t1), (true, TuiAction::None));
+    assert!(st.is_settings_open());
+    assert_eq!(st.settings_tab().sub_view, SettingsSubView::Overview);
+    assert_eq!(st.settings_tab().selected_row, SettingsRow::CaptionLocale);
 
-    // Confirm caption edit with Enter -> emits SetCaptionLocale(KoKr) and returns to Overview.
+    // Reopen Caption language dropdown and click Korean -> emits SetCaptionLocale(KoKr) and closes dropdown.
+    let t2 = t1 + Duration::from_secs(1);
+    let buf2 = render_to_buffer(&mut st, 80, 24);
+    let (cap_x2, cap_y2) = find_text(&buf2, "Caption language").expect("Caption language row");
+    assert_eq!(click(&mut st, cap_x2, cap_y2, t2), (true, TuiAction::None));
+    let buf3 = render_to_buffer(&mut st, 80, 24);
+    let (ko_x2, ko_y2) = find_text(&buf3, "Korean").expect("Korean caption option");
     assert_eq!(
-        st.handle_key(press(KeyCode::Enter), t1),
+        click(&mut st, ko_x2, ko_y2, t2 + Duration::from_millis(50)),
         (
             true,
             TuiAction::Session(SessionCommand::SetCaptionLocale(CaptionLocale::KoKr))
@@ -286,31 +262,28 @@ fn ut6_settings_lang_edit_value_click_arrows_and_m8_modal() {
     );
     assert_eq!(st.settings_tab().sub_view, SettingsSubView::Overview);
 
-    // Repeat value click for Translate to (TargetLang).
-    let t2 = t1 + Duration::from_secs(1);
+    // Repeat for Translate to (TargetLang) dropdown: click Japanese -> SetTarget(Ja).
+    let t3 = t2 + Duration::from_secs(1);
     let buf4 = render_to_buffer(&mut st, 80, 24);
     let (tgt_x, tgt_y) = find_text(&buf4, "Translate to").expect("Translate to row");
     assert_eq!(
-        double_click(&mut st, tgt_x, tgt_y, t2),
+        double_click(&mut st, tgt_x, tgt_y, t3),
         (true, TuiAction::None)
     );
     let buf5 = render_to_buffer(&mut st, 80, 24);
-    let (tval_x, tval_y) = find_text(&buf5, "Korean").expect("Target value");
+    let (ja_x, ja_y) = find_text(&buf5, "Japanese").expect("Japanese target option");
     assert_eq!(
-        click(&mut st, tval_x, tval_y, t2 + Duration::from_secs(1)),
-        (true, TuiAction::None)
+        click(&mut st, ja_x, ja_y, t3 + Duration::from_secs(1)),
+        (
+            true,
+            TuiAction::Session(SessionCommand::SetTarget(Lang::Ja))
+        )
     );
-    assert!(matches!(
-        st.settings_tab().sub_view,
-        SettingsSubView::LangEdit {
-            selected_target: Lang::Ja,
-            ..
-        }
-    ));
+    assert_eq!(st.settings_tab().sub_view, SettingsSubView::Overview);
 }
 
 // ============================================================================
-// UT-6.3: Settings ModelPicker (inline & full-pane Notes) — click, double-click, wheel, hints, M-8
+// UT-6.3: Settings ModelPicker dropdown (Translate & Notes) — click, wheel, hints, outside click
 // ============================================================================
 
 #[test]
@@ -318,7 +291,7 @@ fn ut6_settings_model_picker_click_double_click_wheel_hints_and_m8() {
     let t0 = Instant::now();
     let mut st = make_settings_state();
 
-    // Open inline Translate model picker.
+    // Open Translate model picker dropdown.
     let buf0 = render_to_buffer(&mut st, 80, 24);
     let (tr_x, tr_y) = find_text(&buf0, "Translation model").expect("Translation model row");
     let _ = double_click(&mut st, tr_x, tr_y, t0);
@@ -330,56 +303,36 @@ fn ut6_settings_model_picker_click_double_click_wheel_hints_and_m8() {
 
     let buf1 = render_to_buffer(&mut st, 80, 24);
 
-    // M-8: Clicking background Provider row or top-border Live tab is blocked.
-    let (prov_x, prov_y) = find_text(&buf1, "Provider").expect("Provider above picker");
-    assert_eq!(click(&mut st, prov_x, prov_y, t0), (false, TuiAction::None));
-    let (live_x, live_y) = find_text(&buf1, "Live").expect("Live tab");
-    assert_eq!(click(&mut st, live_x, live_y, t0), (false, TuiAction::None));
-    assert_eq!(st.active_tab(), ActiveTab::Settings);
-
-    // Single click selects model-03 (index 2) without starting a probe.
+    // Wheel down moves by WHEEL_STEP (3): 0 -> 3.
     let t1 = t0 + Duration::from_secs(1);
     let (m3_x, m3_y) = find_text(&buf1, "model-03").expect("model-03 row");
-    assert_eq!(click(&mut st, m3_x, m3_y, t1), (true, TuiAction::None));
-    if let SettingsSubView::ModelPicker(ref picker) = st.settings_tab().sub_view {
-        assert_eq!(picker.selected(), 2);
-        assert!(!picker.is_busy());
-    } else {
-        panic!("expected ModelPicker");
-    }
-
-    // Slow second click on already-selected model-03 is a no-op (pickers require double-click).
-    let t2 = t1 + Duration::from_millis(DOUBLE_CLICK_MS + 100);
-    assert_eq!(click(&mut st, m3_x, m3_y, t2), (false, TuiAction::None));
-
-    // Wheel down moves by WHEEL_STEP (3): 2 -> 5.
     assert_eq!(
-        wheel(&mut st, m3_x, m3_y, true, t2),
+        wheel(&mut st, m3_x, m3_y, true, t1),
         (true, TuiAction::None)
     );
     if let SettingsSubView::ModelPicker(ref picker) = st.settings_tab().sub_view {
-        assert_eq!(picker.selected(), 5);
+        assert_eq!(picker.selected(), 3);
     } else {
         panic!("expected ModelPicker");
     }
 
-    // Wheel up moves back by 3: 5 -> 2.
+    // Wheel up moves back by 3: 3 -> 0.
     assert_eq!(
-        wheel(&mut st, m3_x, m3_y, false, t2),
+        wheel(&mut st, m3_x, m3_y, false, t1),
         (true, TuiAction::None)
     );
     if let SettingsSubView::ModelPicker(ref picker) = st.settings_tab().sub_view {
-        assert_eq!(picker.selected(), 2);
+        assert_eq!(picker.selected(), 0);
     } else {
         panic!("expected ModelPicker");
     }
 
-    // Double-click on unselected model-04 selects it and sends Choose command.
-    let t3 = t2 + Duration::from_secs(1);
+    // Single click on model-04 selects it and sends Choose command (`setpop-plan` 3.3).
+    let t2 = t1 + Duration::from_secs(1);
     let buf2 = render_to_buffer(&mut st, 80, 24);
     let (m4_x, m4_y) = find_text(&buf2, "model-04").expect("model-04 row");
     assert_eq!(
-        double_click(&mut st, m4_x, m4_y, t3),
+        click(&mut st, m4_x, m4_y, t2),
         (
             true,
             TuiAction::Settings(SettingsCommand::Choose {
@@ -390,46 +343,36 @@ fn ut6_settings_model_picker_click_double_click_wheel_hints_and_m8() {
     );
 
     // While probing (busy), clicking or wheeling model rows is ignored.
-    let t4 = t3 + Duration::from_secs(1);
+    let t3 = t2 + Duration::from_secs(1);
     let buf3 = render_to_buffer(&mut st, 80, 24);
     let (m2_x, m2_y) = find_text(&buf3, "model-02").expect("model-02 while busy");
-    assert_eq!(click(&mut st, m2_x, m2_y, t4), (false, TuiAction::None));
+    assert_eq!(click(&mut st, m2_x, m2_y, t3), (false, TuiAction::None));
     assert_eq!(
-        wheel(&mut st, m2_x, m2_y, true, t4),
+        wheel(&mut st, m2_x, m2_y, true, t3),
         (false, TuiAction::None)
     );
 
-    // Inline hint button "Esc Close" cancels and closes picker back to Overview.
+    // Hint button "Esc Close" cancels and closes picker back to Overview (popup stays open).
     let (esc_x, esc_y) = find_text(&buf3, "Esc Close").expect("Esc Close hint");
     assert_eq!(
-        click(&mut st, esc_x, esc_y, t4),
+        click(&mut st, esc_x, esc_y, t3),
         (true, TuiAction::Settings(SettingsCommand::Cancel))
     );
+    assert!(st.is_settings_open());
     assert_eq!(st.settings_tab().sub_view, SettingsSubView::Overview);
 
-    // Full-pane Notes model picker includes "Same as translation" at index 0.
-    let t5 = t4 + Duration::from_secs(1);
+    // Notes model dropdown includes "Same as translation" at index 0; clicking outside closes dropdown only.
+    let t4 = t3 + Duration::from_secs(1);
     let buf4 = render_to_buffer(&mut st, 80, 24);
     let (nm_x, nm_y) = find_text(&buf4, "Notes model").expect("Notes model row");
-    let _ = double_click(&mut st, nm_x, nm_y, t5);
+    let _ = double_click(&mut st, nm_x, nm_y, t4);
     let _ = st.apply_settings_update(models_update(fake_models(4)));
     let buf5 = render_to_buffer(&mut st, 80, 24);
-
-    let (m2n_x, m2n_y) = find_text(&buf5, "model-02").expect("notes model-02");
-    assert_eq!(
-        click(&mut st, m2n_x, m2n_y, t5 + Duration::from_secs(1)),
-        (true, TuiAction::None)
-    );
-    if let SettingsSubView::ModelPicker(ref picker) = st.settings_tab().sub_view {
-        assert_eq!(picker.selected(), 2); // 0 = Same as translation, 1 = model-01, 2 = model-02
-    } else {
-        panic!("expected Notes ModelPicker");
-    }
 
     let (same_x, same_y) =
         find_text(&buf5, SAME_AS_TRANSLATION_LABEL).expect("Same as translation row");
     assert_eq!(
-        double_click(&mut st, same_x, same_y, t5 + Duration::from_secs(2)),
+        click(&mut st, same_x, same_y, t4 + Duration::from_secs(1)),
         (
             true,
             TuiAction::Settings(SettingsCommand::Choose {
@@ -441,7 +384,7 @@ fn ut6_settings_model_picker_click_double_click_wheel_hints_and_m8() {
 }
 
 // ============================================================================
-// UT-6.4: Settings DestinationPicker — click, double-click, wheel, problem line, M-8
+// UT-6.4: Settings DestinationPicker dropdown — click, wheel, problem line, outside click
 // ============================================================================
 
 #[test]
@@ -505,32 +448,19 @@ fn ut6_settings_destination_picker_click_double_click_wheel_problems_and_m8() {
 
     let buf1 = render_to_buffer(&mut st, 80, 24);
 
-    // M-8: Clicking top-border Live tab is blocked.
-    let (live_x, live_y) = find_text(&buf1, "Live").expect("Live tab");
-    assert_eq!(click(&mut st, live_x, live_y, t0), (false, TuiAction::None));
-    assert_eq!(st.active_tab(), ActiveTab::Settings);
-
-    // Clicking muted problem line does nothing (never selectable).
+    // Clicking muted problem line inside dropdown frame does nothing (never selectable).
     let (prob_x, prob_y) = find_text(&buf1, "SampleVault").expect("problem line");
     assert_eq!(click(&mut st, prob_x, prob_y, t0), (false, TuiAction::None));
 
-    // Single click selects "Obsidian · Beta" (index 2: 0=Off, 1=Alpha, 2=Beta).
+    // Wheel down by 3 moves 0 -> 3 (Gamma); wheel up by 3 moves 3 -> 0 (Off).
     let t1 = t0 + Duration::from_secs(1);
     let (beta_x, beta_y) = find_text(&buf1, "Obsidian · Beta").expect("Beta row");
-    assert_eq!(click(&mut st, beta_x, beta_y, t1), (true, TuiAction::None));
-    if let SettingsSubView::DestinationPicker(ref picker) = st.settings_tab().sub_view {
-        assert_eq!(picker.selected(), 2);
-    } else {
-        panic!("expected DestinationPicker");
-    }
-
-    // Wheel down by 3 clamps to index 4 (Delta); wheel up by 3 moves to index 1 (Alpha).
     assert_eq!(
         wheel(&mut st, beta_x, beta_y, true, t1),
         (true, TuiAction::None)
     );
     if let SettingsSubView::DestinationPicker(ref picker) = st.settings_tab().sub_view {
-        assert_eq!(picker.selected(), 4);
+        assert_eq!(picker.selected(), 3);
     } else {
         panic!("expected DestinationPicker");
     }
@@ -539,16 +469,16 @@ fn ut6_settings_destination_picker_click_double_click_wheel_problems_and_m8() {
         (true, TuiAction::None)
     );
     if let SettingsSubView::DestinationPicker(ref picker) = st.settings_tab().sub_view {
-        assert_eq!(picker.selected(), 1);
+        assert_eq!(picker.selected(), 0);
     } else {
         panic!("expected DestinationPicker");
     }
 
-    // Double-clicking "Obsidian · Gamma" confirms and returns to Overview.
+    // Single click on "Obsidian · Gamma" confirms and returns to Overview (`setpop-plan` 3.3).
     let t2 = t1 + Duration::from_secs(1);
     let (gamma_x, gamma_y) = find_text(&buf1, "Obsidian · Gamma").expect("Gamma row");
     assert_eq!(
-        double_click(&mut st, gamma_x, gamma_y, t2),
+        click(&mut st, gamma_x, gamma_y, t2),
         (
             true,
             TuiAction::Settings(SettingsCommand::SetExport(NotesExport::Obsidian {
@@ -558,6 +488,7 @@ fn ut6_settings_destination_picker_click_double_click_wheel_problems_and_m8() {
             }))
         )
     );
+    assert!(st.is_settings_open());
     assert_eq!(st.settings_tab().sub_view, SettingsSubView::Overview);
 }
 
@@ -569,24 +500,20 @@ fn ut6_settings_destination_picker_click_double_click_wheel_problems_and_m8() {
 fn ut6_m9_key_input_mouse_capture_toggle_settings_and_onboarding() {
     let t0 = Instant::now();
 
-    // 1. Settings: Overview (true) -> click Provider -> KeyInput (false) -> ModelPicker (true) -> Overview (true).
+    // 1. Settings: Overview (true) -> double-click Key -> KeyInput (false) -> ModelPicker (true) -> Overview (true).
     let mut st = make_settings_state();
     assert!(st.wants_mouse_capture());
     let buf0 = render_to_buffer(&mut st, 80, 24);
-    let (prov_x, prov_y) = find_text(&buf0, "Provider").expect("Provider row");
-    // Provider is already selected, so one click opens KeyInput.
-    assert_eq!(click(&mut st, prov_x, prov_y, t0), (true, TuiAction::None));
+    let (key_x, key_y) = find_text(&buf0, "Credential Manager").expect("Key row");
+    assert_eq!(
+        double_click(&mut st, key_x, key_y, t0),
+        (true, TuiAction::None)
+    );
     assert!(matches!(
         st.settings_tab().sub_view,
         SettingsSubView::KeyInput(_)
     ));
     assert!(!st.wants_mouse_capture());
-
-    // M-8 while in KeyInput: top-border tabs remain blocked.
-    let buf1 = render_to_buffer(&mut st, 80, 24);
-    let (live_x, live_y) = find_text(&buf1, "Live").expect("Live tab");
-    assert_eq!(click(&mut st, live_x, live_y, t0), (false, TuiAction::None));
-    assert_eq!(st.active_tab(), ActiveTab::Settings);
 
     // Receiving Models transitions KeyInput -> ModelPicker and re-enables mouse capture.
     let _ = st.apply_settings_update(models_update(fake_models(2)));

@@ -9,6 +9,7 @@ use rtt_core::{Destination, NotesExport};
 use crate::chrome::SCROLLBAR_THUMB_SYMBOL;
 use crate::hit::{HitMap, HitTarget};
 use crate::keymap::{self, Action, KeyContext};
+use crate::screens::settings::dropdown::DropdownItem;
 use crate::screens::settings::keys::SettingsAction;
 use crate::screens::settings::render::{render_settings_subview_hints, StyledSpanLine};
 use crate::theme::Theme;
@@ -30,6 +31,8 @@ pub enum DestinationPickerAction {
 pub struct DestinationPickerState {
     items: Vec<Destination>,
     problems: Vec<String>,
+    dropdown_items: Vec<DropdownItem>,
+    dropdown_footer: Vec<(String, bool)>,
     selected: usize,
     scroll_top: usize,
     viewport_height: usize,
@@ -58,13 +61,38 @@ impl DestinationPickerState {
                 _ => d.export == *current,
             })
             .unwrap_or(0);
+        let dropdown_items = items
+            .iter()
+            .map(|d| DropdownItem::enabled(d.label.clone()))
+            .collect();
+        let dropdown_footer = problems.iter().map(|p| (p.clone(), false)).collect();
         Self {
             items,
             problems,
+            dropdown_items,
+            dropdown_footer,
             selected,
             scroll_top: 0,
             viewport_height: 0,
         }
+    }
+
+    /// Returns the pre-built dropdown items (zero per-frame allocations).
+    #[must_use]
+    pub(crate) fn dropdown_items(&self) -> &[DropdownItem] {
+        &self.dropdown_items
+    }
+
+    /// Returns the pre-built muted problem footer lines (zero per-frame allocations).
+    #[must_use]
+    pub(crate) fn dropdown_footer(&self) -> &[(String, bool)] {
+        &self.dropdown_footer
+    }
+
+    /// Returns the current vertical scroll offset.
+    #[must_use]
+    pub(crate) fn scroll_top(&self) -> usize {
+        self.scroll_top
     }
 
     /// Returns the selectable destinations (`Off` first, followed by discovered targets).

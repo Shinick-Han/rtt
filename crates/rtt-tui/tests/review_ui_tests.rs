@@ -63,7 +63,7 @@ fn render_tui_text(state: &mut TuiState, width: u16, height: u16) -> String {
 fn inner_collapsed_text(screen: &str) -> String {
     screen
         .lines()
-        .map(|l| l.trim().trim_matches('│').trim())
+        .map(|l| l.trim_matches(|c: char| c == '│' || c.is_whitespace()))
         .collect::<Vec<_>>()
         .join(" ")
         .split_whitespace()
@@ -291,12 +291,12 @@ fn rt7_status_bar_pending_review_count_rv8_and_shrink_order() {
     assert_eq!(click(&mut st, rx, ry, t0), (false, TuiAction::None));
 
     // 3. Non-Live tabs do not show "2 in review" on the outer status bar (R-18).
-    st.set_active_tab(ActiveTab::Settings);
-    let txt_settings = render_tui_text(&mut st, 80, 24);
-    let status_settings = txt_settings.lines().nth(23).unwrap_or("");
+    st.set_active_tab(ActiveTab::Sessions);
+    let txt_sessions = render_tui_text(&mut st, 80, 24);
+    let status_sessions = txt_sessions.lines().nth(23).unwrap_or("");
     assert!(
-        !status_settings.contains("in review"),
-        "Settings tab status bar must not show pending review count: {status_settings}"
+        !status_sessions.contains("in review"),
+        "Sessions tab status bar must not show pending review count: {status_sessions}"
     );
     st.set_active_tab(ActiveTab::Live);
 
@@ -397,7 +397,7 @@ fn rt7_settings_review_row_values_menu_and_toggle_keyboard() {
 
     let mut st = make_base_state();
     st.set_settings_status(fb.status());
-    st.set_active_tab(ActiveTab::Settings);
+    st.open_settings();
 
     // At 80x24, Review row is visible below Export to with "On · RTT/Review".
     let txt_80 = render_tui_text(&mut st, 80, 24);
@@ -492,7 +492,7 @@ fn rt7_notion_review_db_picker_invalid_dimmed_and_enable_flow() {
 
     let mut st = make_base_state();
     st.set_settings_status(fb.status());
-    st.set_active_tab(ActiveTab::Settings);
+    st.open_settings();
     st.settings_tab_mut().selected_row = SettingsRow::NotesReview;
 
     // 1. Turning Off -> On for Notion without review_db opens DB listing first.
@@ -617,7 +617,7 @@ fn rt7_notion_review_db_picker_invalid_dimmed_and_enable_flow() {
 
     let mut st_bad = make_base_state();
     st_bad.set_settings_status(fb_bad.status());
-    st_bad.set_active_tab(ActiveTab::Settings);
+    st_bad.open_settings();
     st_bad.settings_tab_mut().selected_row = SettingsRow::NotesReview;
     let _ = st_bad.handle_key(press(KeyCode::Enter), t0);
     fb_bad.send(SettingsCommand::ListReviewDatabases);
@@ -653,7 +653,7 @@ fn rt7_mouse_targets_review_row_menu_and_db_picker() {
 
     let mut st = make_base_state();
     st.set_settings_status(fb.status());
-    st.set_active_tab(ActiveTab::Settings);
+    st.open_settings();
 
     // 1. Single-click Review row selects it; slow second click opens ReviewMenu.
     let buf0 = render_to_buffer(&mut st, 80, 24);
@@ -668,22 +668,12 @@ fn rt7_mouse_targets_review_row_menu_and_db_picker() {
         SettingsSubView::ReviewMenu(_)
     ));
 
-    // 2. Inside ReviewMenu: M-8 blocks top-border Live tab; click selects item; double-click runs.
+    // 2. Inside ReviewMenu dropdown: clicking item confirms; clicking outside closes dropdown only.
     let buf_menu = render_to_buffer(&mut st, 80, 24);
-    let (live_x, live_y) = find_text(&buf_menu, "Live").expect("Live tab");
-    assert_eq!(click(&mut st, live_x, live_y, t1), (false, TuiAction::None));
-    assert_eq!(st.active_tab(), ActiveTab::Settings);
-
     let (chg_x, chg_y) = find_text(&buf_menu, "Change database").expect("Change database item");
     let t2 = t1 + Duration::from_secs(1);
-    assert_eq!(click(&mut st, chg_x, chg_y, t2), (true, TuiAction::None));
-    match &st.settings_tab().sub_view {
-        SettingsSubView::ReviewMenu(menu) => assert_eq!(menu.selected(), 1),
-        other => panic!("expected ReviewMenu, got {other:?}"),
-    }
-    let t3 = t2 + Duration::from_secs(1);
     assert_eq!(
-        double_click(&mut st, chg_x, chg_y, t3),
+        click(&mut st, chg_x, chg_y, t2),
         (
             true,
             TuiAction::Settings(SettingsCommand::ListReviewDatabases)
@@ -696,21 +686,16 @@ fn rt7_mouse_targets_review_row_menu_and_db_picker() {
         SettingsSubView::ReviewDbPicker(_)
     ));
 
-    // 3. Inside ReviewDbPicker:
+    // 3. Inside ReviewDbPicker dropdown:
     //    - Clicking or double-clicking a dimmed invalid row does NOTHING.
     //    - Wheel moves selection between valid rows.
-    //    - Single-click on a valid row selects it; double-click activates SetReviewDatabase.
-    //    - M-8 blocks top-border tab clicks; hint-bar Esc works.
+    //    - Single-click on a valid row confirms SetReviewDatabase (`setpop-plan` 3.3).
+    //    - Clicking outside dropdown closes only the dropdown (popup stays open).
     let buf_db = render_to_buffer(&mut st, 80, 24);
     let (inv_x, inv_y) = find_text(&buf_db, "Meeting Archive").expect("invalid DB row");
     let (team_x, team_y) = find_text(&buf_db, "Team Decisions").expect("valid DB row");
-    let (live_x2, live_y2) = find_text(&buf_db, "Live").expect("Live tab");
 
-    let t4 = t3 + Duration::from_secs(1);
-    assert_eq!(
-        click(&mut st, live_x2, live_y2, t4),
-        (false, TuiAction::None)
-    );
+    let t4 = t2 + Duration::from_secs(1);
     assert_eq!(click(&mut st, inv_x, inv_y, t4), (false, TuiAction::None));
     assert_eq!(
         double_click(&mut st, inv_x, inv_y, t4 + Duration::from_secs(1)),
@@ -737,18 +722,10 @@ fn rt7_mouse_targets_review_row_menu_and_db_picker() {
         (true, TuiAction::None)
     );
 
-    // Single-click valid row 3 selects it without firing Enter.
+    // Single-click valid row 3 fires SetReviewDatabase and closes dropdown (popup stays open).
     let t6 = t5 + Duration::from_secs(1);
-    assert_eq!(click(&mut st, team_x, team_y, t6), (true, TuiAction::None));
-    match &st.settings_tab().sub_view {
-        SettingsSubView::ReviewDbPicker(picker) => assert_eq!(picker.selected(), Some(3)),
-        other => panic!("expected ReviewDbPicker, got {other:?}"),
-    }
-
-    // Double-click valid row 3 fires SetReviewDatabase and closes picker.
-    let t7 = t6 + Duration::from_secs(1);
     assert_eq!(
-        double_click(&mut st, team_x, team_y, t7),
+        click(&mut st, team_x, team_y, t6),
         (
             true,
             TuiAction::Settings(SettingsCommand::SetReviewDatabase {
@@ -757,6 +734,7 @@ fn rt7_mouse_targets_review_row_menu_and_db_picker() {
             })
         )
     );
+    assert!(st.is_settings_open());
     assert_eq!(st.settings_tab().sub_view, SettingsSubView::Overview);
 }
 
@@ -825,7 +803,7 @@ fn build_review_captures_markdown() -> String {
         let _ = fb.poll();
         let mut st = make_base_state();
         st.set_settings_status(fb.status());
-        st.set_active_tab(ActiveTab::Settings);
+        st.open_settings();
         st.settings_tab_mut().selected_row = SettingsRow::NotesReview;
         append_pair("3. Settings — Review Row (On · RTT/Review)", &mut st);
     }
@@ -841,7 +819,7 @@ fn build_review_captures_markdown() -> String {
         let _ = fb.poll();
         let mut st = make_base_state();
         st.set_settings_status(fb.status());
-        st.set_active_tab(ActiveTab::Settings);
+        st.open_settings();
         st.settings_tab_mut().selected_row = SettingsRow::NotesReview;
         let _ = st.handle_key(press(KeyCode::Enter), t0);
         append_pair("4. Settings — Review Menu", &mut st);
@@ -861,7 +839,7 @@ fn build_review_captures_markdown() -> String {
         let _ = fb.poll();
         let mut st = make_base_state();
         st.set_settings_status(fb.status());
-        st.set_active_tab(ActiveTab::Settings);
+        st.open_settings();
         st.settings_tab_mut().selected_row = SettingsRow::NotesReview;
         let _ = st.handle_key(press(KeyCode::Enter), t0);
         fb.send(SettingsCommand::ListReviewDatabases);

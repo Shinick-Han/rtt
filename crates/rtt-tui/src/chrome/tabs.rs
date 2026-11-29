@@ -72,6 +72,35 @@ pub(crate) fn render_top_border_tabs(
         spans.push((label.to_string(), style));
     }
     spans.push((" ".to_string(), rule));
+    let left_end = rel_x.saturating_add(1);
 
     render_span_line_clipped(inner_x0, y, inner_w, &spans, buf);
+
+    // Right-aligned muted `Settings` trigger inside the top border when space permits
+    // (leaving at least 1 `─` after the tabs and 1 `─` before `╮`, `setpop-plan` 3.1).
+    let settings_label = "Settings";
+    let settings_w = display_width(settings_label);
+    let padded_settings_w = settings_w.saturating_add(2);
+    let trailing_rule = 1usize;
+    if left_end
+        .saturating_add(1)
+        .saturating_add(padded_settings_w)
+        .saturating_add(trailing_rule)
+        <= inner_w
+    {
+        let start_rel = inner_w
+            .saturating_sub(trailing_rule)
+            .saturating_sub(padded_settings_w);
+        let start_x = inner_x0.saturating_add(start_rel as u16);
+        let right_spans: StyledSpanLine = vec![
+            (" ".to_string(), rule),
+            (settings_label.to_string(), theme.muted()),
+            (" ".to_string(), rule),
+        ];
+        render_span_line_clipped(start_x, y, padded_settings_w, &right_spans, buf);
+        hit_map.push(
+            Rect::new(start_x.saturating_add(1), y, settings_w as u16, 1),
+            HitTarget::SettingsButton,
+        );
+    }
 }

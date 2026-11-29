@@ -91,6 +91,7 @@ fn m2_key_spec_parsing_valid_invalid_and_tui_config_resilience() {
         ("summary", "f12"),
         ("mic", "SHIFT+F9"),
         ("language", "f1"),
+        ("settings", "shift+f1"),
         ("clear", "ctrl+k"),
         ("notes", "M"),
         ("reply", "7"),
@@ -402,6 +403,7 @@ fn m2_rebound_hints_clicks_status_bar_and_empty_prompts_follow_single_binding() 
         ("summary", "F12"),
         ("mic", "Shift+F9"),
         ("language", "F1"),
+        ("settings", "Shift+F1"),
         ("clear", "Ctrl+K"),
         ("notes", "m"),
     ]));

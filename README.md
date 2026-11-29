@@ -59,7 +59,7 @@ Model prices and cost estimates are resolved from the OpenRouter model list (Ope
 
 ## Languages
 
-Press `F10` (or open the `Settings` tab) to change `Caption language` and `Translate to`. The default target language is `Korean`. Additional caption languages appear after you install their speech language pack in Windows Settings.
+Press `F10` (or open `Settings` with `F1` / clicking `Settings` in the top border) to change `Caption language` and `Translate to` via dropdowns or `←` / `→`. The default target language is `Korean`. Additional caption languages appear after you install their speech language pack in Windows Settings.
 
 ## Say
 
@@ -140,7 +140,7 @@ Use `↑` / `↓` or click to choose a range, press `Enter` (or click the select
 
 Drag with the left mouse button inside the `Live` translation pane, notes pane (including a previous note), or `Say` list pane to select text within that pane. Selection starts after moving at least one cell (a plain click keeps normal focus or copy behavior), stays clamped to the pane boundaries, and scrolls automatically when dragging past the top or bottom edge.
 
-Press `Ctrl+C` to copy the selected text (rejoining wrapped continuation lines cleanly), clear the selection, and show `Copied` in the status bar. On main tabs (`Live`, `Sessions`, `Playback`, `Settings`), `Ctrl+C` is copy-only and does not exit the app — use `q` to quit. In text-input screens where `q` types a letter (first-run setup, API key or base URL entry, `Say` input, and session rename), `Ctrl+C` still exits when nothing is selected. Press `Esc` to clear an active selection before closing overlays.
+Press `Ctrl+C` to copy the selected text (rejoining wrapped continuation lines cleanly), clear the selection, and show `Copied` in the status bar. On main tabs (`Live`, `Sessions`, `Playback`) and non-text overlays (including the `Settings` popup overview and dropdowns), `Ctrl+C` is copy-only and does not exit the app — use `q` to quit. In text-input screens where `q` types a letter (first-run setup, API key or base URL entry, `Say` input, and session rename), `Ctrl+C` still exits when nothing is selected. Press `Esc` to clear an active selection before closing overlays.
 
 Press `Ctrl+V` (or use terminal paste) in the `Live` tab to paste clipboard text into the `Say` input line and focus it (newlines are collapsed to spaces, up to 500 characters). Hold `Shift` while dragging to use your terminal's native text selection.
 
@@ -148,7 +148,8 @@ Press `Ctrl+V` (or use terminal paste) in the `Live` tab to paste clipboard text
 
 | Key | Action |
 |---|---|
-| `Tab` | Switch tabs (`Live`, `Sessions`, `Playback`, `Settings`) |
+| `Tab` | Switch tabs (`Live`, `Sessions`, `Playback`) |
+| `F1` | Open or close the `Settings` popup (rebindable via `settings`) |
 | `Enter` / `Space` / `r` | Request reply suggestions for recent captions |
 | `Ctrl+Alt+R` | Global hotkey for reply suggestions (change via `hotkey` in `config.json`) |
 | `1`, `2`, `3` | Copy a suggested reply |
@@ -170,7 +171,7 @@ Press `Ctrl+V` (or use terminal paste) in the `Live` tab to paste clipboard text
 
 ## Keys
 
-You can rebind 11 live and global actions in `%LOCALAPPDATA%\RTT\tui.json` under `"keys"`:
+You can rebind 12 live and global actions in `%LOCALAPPDATA%\RTT\tui.json` under `"keys"`:
 
 | Action | Description | Default |
 |---|---|---|
@@ -185,6 +186,7 @@ You can rebind 11 live and global actions in `%LOCALAPPDATA%\RTT\tui.json` under
 | `reply` | Request or retry reply suggestions | `Enter` |
 | `say` | Focus the `Live` Say pane | `i` |
 | `save` | Open the `Live` save panel | `Ctrl+S` |
+| `settings` | Open or close the `Settings` popup | `F1` |
 
 Supported key names (case-insensitive): `F1`–`F12`, `Shift+F1`–`Shift+F12`, `Ctrl+<letter>`, and a single ASCII letter or digit (`m`, `7`). Rebinding to a letter automatically adds the matching Korean 2-beolsik IME key on the same physical key, and the previous default key (along with its IME alias) is unbound. Entries with an unknown action name, an unsupported key, or a key that collides with another binding in any active context (including two custom entries that collide with each other) are ignored and reported as a startup notice.
 
@@ -208,7 +210,7 @@ rtt --keys
 
 ## Mouse
 
-Mouse input is enabled by default (left click, double-click, and scroll wheel). You can click top tabs, bottom key hints, `Live` status-bar controls (mode, mic, and language), `Live` translation/notes/Say panes to focus, reply suggestions (`1`–`3`) or `Say` translations to copy, `F10` language panel rows and values, the `Playback` progress bar to seek, and rows in `Sessions`, the file explorer, `Playback` transcripts, `Settings`, language editors, model/export pickers, and first-run setup (double-click opens, seeks, or selects; clicking an already-selected `Settings` row also opens it; the wheel scrolls the pane or moves the list selection under the pointer). Mouse capture pauses automatically on API key entry screens so right-click paste works natively; elsewhere, hold `Shift` and drag to select text in Windows Terminal, or set `"mouse": false` in `%LOCALAPPDATA%\RTT\tui.json` to disable mouse capture.
+Mouse input is enabled by default (left click, double-click, and scroll wheel). You can click top tabs, the top-right `Settings` button, bottom key hints, `Live` status-bar controls (mode, mic, and language), `Live` translation/notes/Say panes to focus, reply suggestions (`1`–`3`) or `Say` translations to copy, `F10` language panel rows and values, the `Playback` progress bar to seek, and rows in `Sessions`, the file explorer, `Playback` transcripts, the `Settings` popup (clicking outside closes the popup), `Settings` dropdowns (clicking an option confirms it; clicking outside closes only the dropdown), and first-run setup (double-click opens, seeks, or selects; clicking an already-selected `Settings` row also opens its dropdown or key input; the wheel scrolls the pane or moves the list selection under the pointer). Mouse capture pauses automatically on API key entry screens so right-click paste works natively; elsewhere, hold `Shift` and drag to select text in Windows Terminal, or set `"mouse": false` in `%LOCALAPPDATA%\RTT\tui.json` to disable mouse capture.
 
 ## Pane sizes
 
@@ -250,7 +252,7 @@ Entries that are not integers in `10`–`90` are ignored individually with a sta
 
 ## Uninstalling
 
-1. Run `rtt`, open the `Settings` tab, select `Key`, and press `Del` twice to remove the saved key from Windows Credential Manager.
+1. Run `rtt`, open `Settings` (`F1`), select `Key`, and press `Del` twice to remove the saved key from Windows Credential Manager.
 2. Uninstall the global package:
 
 ```powershell
