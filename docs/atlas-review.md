@@ -137,8 +137,8 @@ atlas 수치는 그대로 믿지 않았다. 아래 "검수 결과"의 모든 항
 
 | 항목 | 전 (`f19ef74`) | 후 (`5572a8d`) | 확인 방법 |
 |---|---|---|---|
-| 제품 함수 150줄 초과 (워크스페이스) | 16개 (최대 `on_sentence_update` 339) | 4개, 모두 이번 범위 밖: `apply_anchors` 195, `LiveCaptionsSource::run` 178, `align_with_anchors` 162, `run_writer_loop` 153 | atlas 함수 본문 줄 수 |
-| `too_many_arguments` (제품 코드) | 15 | 3, 모두 공개 시그니처 유지용 전달 함수(`append_history_with_meta`, `render_settings_tab_content`, `render_model_picker`) | `rg` |
+| 제품 함수 150줄 초과 (워크스페이스) | 15개 (최대 `on_sentence_update` 339) | 4개, 모두 이번 범위 밖: `apply_anchors` 195, `LiveCaptionsSource::run` 178, `align_with_anchors` 162, `run_writer_loop` 153 | atlas 함수 본문 줄 수 |
+| `too_many_arguments` (제품 코드) | 14 | 3, 모두 공개 시그니처 유지용 전달 함수(`append_history_with_meta`, `render_settings_tab_content`, `render_model_picker`) | `rg` |
 | 첫 실행 화면 키 | 자체 `match` + 직접 적은 안내 줄 | 키맵(컨텍스트 5개), 불변식 I-1~I-3 22개 컨텍스트 전수 | `state/tests.rs` |
 | 키 바꾸기 | 없음 | `tui.json` `"keys"` 9개 동작, `rtt --keys` | headless 확인(아래) |
 | atlas 함수 수 / 닿지 않는 함수 | 1,870 / 247 | 1,996 / 250 | `repo-atlas build` |
