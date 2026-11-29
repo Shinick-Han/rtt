@@ -14,8 +14,8 @@ use rtt_core::{
     UiCommandSink, UiSink, UiUpdate,
 };
 use rtt_runtime::app::{
-    load_tui_config, new_settings_controller, save_tui_config, system_session_deps, KeySource,
-    KeyStore,
+    load_tui_config, new_settings_controller, save_tui_config, system_session_deps,
+    update_tui_layout_config, KeySource, KeyStore, TuiLayoutConfig,
 };
 use rtt_runtime::assembly::{prepare_assembly, AssembledRuntime};
 use rtt_session_core::{
@@ -38,6 +38,7 @@ pub use rtt_runtime::app::{
 use crate::chrome::render_tui;
 use crate::current_renderer::BoldCurrentRenderer;
 use crate::key_config::RuntimeKeymap;
+use crate::layout::PaneSizes;
 use crate::onboarding::{
     render_onboarding, ConsentSession, FirstRunCaptions, FirstRunOutcome, OnboardingAction,
     OnboardingState, SystemFirstRunCaptions,
@@ -356,6 +357,7 @@ pub fn run_tui_loop_with_backends(
             settings_backend,
             mouse_enabled: true,
             notes_pane: true,
+            pane_sizes: PaneSizes::default(),
             tui_config_dir: None,
             keymap: RuntimeKeymap::new_default(),
         },
@@ -372,6 +374,19 @@ pub fn persist_notes_pane_config(data_dir: &Path, visible: bool) {
     let mut cfg = loaded.config;
     cfg.notes_pane = visible;
     let _ = save_tui_config(data_dir, &cfg);
+}
+
+/// Persists Live-tab pane size preferences to `<data_dir>/tui.json` via
+/// [`update_tui_layout_config`], preserving all other keys and refusing to overwrite
+/// a corrupt `tui.json` (`say-plan` 3.5).
+pub fn persist_layout_config(data_dir: &Path, sizes: PaneSizes) {
+    let (notes_width, notes_height, say_height) = sizes.to_optional();
+    let layout = TuiLayoutConfig {
+        notes_width,
+        notes_height,
+        say_height,
+    };
+    let _ = update_tui_layout_config(data_dir, &layout);
 }
 
 fn apply_onboarding_action(
@@ -656,6 +671,7 @@ struct TuiLoopParams {
     settings_backend: Box<dyn SettingsBackend>,
     mouse_enabled: bool,
     notes_pane: bool,
+    pane_sizes: PaneSizes,
     tui_config_dir: Option<PathBuf>,
     keymap: RuntimeKeymap,
 }
@@ -686,6 +702,7 @@ impl TuiLoopRunner {
             settings_backend,
             mouse_enabled,
             notes_pane,
+            pane_sizes,
             tui_config_dir,
             keymap,
         } = params;
@@ -693,6 +710,7 @@ impl TuiLoopRunner {
         let mut state = TuiState::with_theme(current_local_offset(), options.theme);
         state.set_mouse_enabled(mouse_enabled);
         state.set_notes_pane(notes_pane);
+        state.set_pane_sizes(pane_sizes);
         state.set_keymap(keymap);
         state.set_settings_status(settings_backend.status());
         if let Ok(exe_path) = std::env::current_exe() {
@@ -851,6 +869,11 @@ impl TuiLoopRunner {
                 persist_notes_pane_config(dir, visible);
             }
         }
+        if let Some(sizes) = self.state.take_pending_layout_save() {
+            if let Some(ref dir) = self.tui_config_dir {
+                persist_layout_config(dir, sizes);
+            }
+        }
         apply_tui_action(
             action,
             &mut self.state,
@@ -878,6 +901,7 @@ impl TuiLoopRunner {
                 }
             }
             Event::Resize(_, _) => {
+                self.state.cancel_splitter_drag();
                 self.dirty = true;
             }
             _ => {}
@@ -1110,8 +1134,14 @@ pub fn run_tui_app(
         system_session_deps(Arc::clone(&clock)),
     );
     assembly_cfg.startup_notices.extend(prepared.config_notices);
-    let keymap_loaded = RuntimeKeymap::from_overrides(&load_tui_config(data_dir).config.keys);
+    let loaded_tui = load_tui_config(data_dir);
+    let keymap_loaded = RuntimeKeymap::from_overrides(&loaded_tui.config.keys);
     assembly_cfg.startup_notices.extend(keymap_loaded.notices);
+    let initial_pane_sizes = PaneSizes::from_optional(
+        loaded_tui.config.layout.notes_width,
+        loaded_tui.config.layout.notes_height,
+        loaded_tui.config.layout.say_height,
+    );
 
     let source_factory = build_caption_source_factory(
         assembly_cfg.config.clone(),
@@ -1168,6 +1198,7 @@ pub fn run_tui_app(
             settings_backend: Box::new(settings_controller),
             mouse_enabled: prepared.mouse_enabled,
             notes_pane: prepared.notes_pane,
+            pane_sizes: initial_pane_sizes,
             tui_config_dir: Some(data_dir.to_path_buf()),
             keymap: keymap_loaded.keymap,
         },

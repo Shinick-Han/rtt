@@ -13,6 +13,7 @@ mod tests;
 use std::collections::HashMap;
 use std::time::Instant;
 
+use ratatui::layout::Rect;
 use rtt_core::{
     ComposeId, EntryState, ExportState, NotesView, ReplyState, ReviewState, ReviewStatus,
     SentenceId, SummaryState, UiCommand, UiUpdate,
@@ -24,8 +25,16 @@ use rtt_uicommon::format::{
 use rtt_uicommon::history::{HistoryIndex, UpsertAction};
 use throbber_widgets_tui::ThrobberState;
 
+use crate::layout::{LiveLayoutFlags, PaneSizes, Splitter};
 use crate::screens::live::say::{SayEntry, SayState};
 use crate::state::{AlertLine, LangPanelState, LiveFocus, TuiState, SPINNER_TICK_INTERVAL};
+
+/// In-progress splitter drag state inside the Live tab (`say-plan` 3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActiveSplitterDrag {
+    pub(crate) splitter: Splitter,
+    pub(crate) moved: bool,
+}
 
 /// Live screen state (transcript rows, reply dock, scroll state, F10 language panel, notes pane).
 #[derive(Debug)]
@@ -69,6 +78,10 @@ pub(crate) struct LiveScreen {
     pub(crate) pending_notes_pane_save: Option<bool>,
     pub(crate) say_pane_enabled: bool,
     pub(crate) say_pane_rendered: Option<bool>,
+    pub(crate) pane_sizes: PaneSizes,
+    pub(crate) last_live_interior: Option<Rect>,
+    pub(crate) active_drag: Option<ActiveSplitterDrag>,
+    pub(crate) pending_layout_save: Option<PaneSizes>,
     pub(crate) live_focus: LiveFocus,
     pub(crate) say: SayState,
 }
@@ -115,8 +128,12 @@ impl LiveScreen {
             notes_pane_temp_shown: false,
             notes_pane_rendered: None,
             pending_notes_pane_save: None,
-            say_pane_enabled: false,
+            say_pane_enabled: true,
             say_pane_rendered: None,
+            pane_sizes: PaneSizes::default(),
+            last_live_interior: None,
+            active_drag: None,
+            pending_layout_save: None,
             live_focus: LiveFocus::Translation,
             say: SayState::new(),
         }
@@ -385,6 +402,44 @@ impl TuiState {
     /// Takes a pending `notes_pane` value to persist into `tui.json`, if toggled via `n` (L-6).
     pub fn take_pending_notes_pane_save(&mut self) -> Option<bool> {
         self.live.pending_notes_pane_save.take()
+    }
+
+    /// Returns the current Live-tab pane size preferences (`say-plan` 3.5).
+    #[must_use]
+    pub fn pane_sizes(&self) -> PaneSizes {
+        self.live.pane_sizes
+    }
+
+    /// Applies Live-tab pane size preferences (typically loaded from `tui.json` at startup).
+    pub fn set_pane_sizes(&mut self, sizes: PaneSizes) {
+        self.live.pane_sizes = sizes;
+    }
+
+    /// Takes a pending layout snapshot to persist into `tui.json` once after a splitter drag
+    /// ends or a splitter is double-clicked to reset (`say-plan` 3.5).
+    pub fn take_pending_layout_save(&mut self) -> Option<PaneSizes> {
+        self.live.pending_layout_save.take()
+    }
+
+    /// Returns the layout visibility flags passed into [`crate::layout::live_layout`].
+    #[must_use]
+    pub(crate) fn live_layout_flags(&self) -> LiveLayoutFlags {
+        LiveLayoutFlags {
+            show_notes: self.should_show_notes_pane(),
+            show_say: self.live.say_pane_enabled,
+            lang_panel_open: self.is_lang_panel_open(),
+            reply_open: self.is_reply_open(),
+        }
+    }
+
+    /// Records the most recently rendered framed Live interior rectangle for splitter drag math.
+    pub(crate) fn set_last_live_interior(&mut self, interior: Rect) {
+        self.live.last_live_interior = Some(interior);
+    }
+
+    /// Cancels any in-progress splitter drag without persisting.
+    pub(crate) fn cancel_splitter_drag(&mut self) {
+        self.live.active_drag = None;
     }
 
     /// Records the starting column of the value text inside the F10 language panel.

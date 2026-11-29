@@ -17,18 +17,18 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
 │─ Notes ──────────────────────────────────────────────────────────────────────│
 │ RTT 2026-11-27 14:30 · 18 lines                     Saved to Obsidian · Work │
 │                                                                              │
-│ - Ship release on Thursday.                                                  │
-│ Action items                                                                 │
 │ - Alex: Publish runbook.                                                     │
-│                                                                             ││
+│                                                                              │
 │ Brief sent for review · Obsidian · RTT/Review                               ││
+│─ Say · Korean → English ─────────────────────────────────────────────────────│
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│ i  Type what you want to say in Korean, Enter to translate                   │
 ╰── Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear ─╯
                            Translate English→Korean · 2 in review · Today $0.00
 ```
@@ -44,12 +44,12 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │                                                  │
 │                                                  │
 │                                                  │
-│─ Notes ──────────────────────────────────────────│
-│ RTT 2026-11-27 14:30 · 18 lines                  │
-│                         Saved to Obsidian · Work │
 │                                                  │
 │                                                  │
-│ Brief sent for review · Obsidian · RTT/Review   ││
+│─ Say · Korean → English ─────────────────────────│
+│                                                  │
+│                                                  │
+│ i  Type what you want to say in Korean, Enter to │
 ╰ Enter Reply · F2 Record · F9 Mic · Tab Next tab ─╯
               Translate · 2 in review · Today $0.00
 ```
@@ -69,18 +69,18 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
 │─ Notes ──────────────────────────────────────────────────────────────────────│
 │ RTT 2026-11-27 14:30 · 18 lines                     Saved to Obsidian · Work │
 │                                                                              │
-│ - Ship release on Thursday.                                                  │
-│ Action items                                                                 │
 │ - Alex: Publish runbook.                                                     │
-│                                                                             ││
+│                                                                              │
 │ Brief merged into RTT/Decisions                                             ││
+│─ Say · Korean → English ─────────────────────────────────────────────────────│
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│ i  Type what you want to say in Korean, Enter to translate                   │
 ╰── Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear ─╯
                                          Translate English→Korean · Today $0.00
 ```
@@ -96,12 +96,12 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │                                                  │
 │                                                  │
 │                                                  │
-│─ Notes ──────────────────────────────────────────│
-│ RTT 2026-11-27 14:30 · 18 lines                  │
-│                         Saved to Obsidian · Work │
 │                                                  │
 │                                                  │
-│ Brief merged into RTT/Decisions                 ││
+│─ Say · Korean → English ─────────────────────────│
+│                                                  │
+│                                                  │
+│ i  Type what you want to say in Korean, Enter to │
 ╰ Enter Reply · F2 Record · F9 Mic · Tab Next tab ─╯
              Translate English→Korean · Today $0.00
 ```

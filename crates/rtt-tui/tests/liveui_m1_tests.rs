@@ -155,24 +155,30 @@ fn ut4_layouts_side_by_side_stacked_six_row_rule_and_frameless() {
             && st.hit_map().hit(note_x, note_y) == Some(HitTarget::NotesPane)
     );
 
-    // 2. 80x24 (inner_w = 78 < 100): stacked with horizontal ` Notes ` divider, notes_h = 7.
+    // 2. 80x24 (inner_w = 78 < 100): stacked with horizontal ` Notes ` and ` Say ` dividers.
     let buf80 = render_to_buffer(&mut st, 80, 24);
     let txt80 = buffer_to_text(&buf80);
     let (notes_lbl_x, notes_lbl_y) = find_text(&buf80, " Notes ").expect("stacked Notes label");
     let (_, live80_y) = find_text(&buf80, "Translated line 03").expect("live above");
     let (_, kn80_y) = find_text(&buf80, "Keynote 03").expect("notes below");
     assert!(live80_y < notes_lbl_y && notes_lbl_y < kn80_y, "{txt80}");
-    // content_h = 21 -> notes_h = 7, sep at y = 1 + (21 - 8) = 14.
-    assert_eq!(notes_lbl_y, 14, "{txt80}");
+    // content_h = 21 -> Say = 5 + 1, upper_h = 15 -> notes_h = 5, sep at y = 1 + (15 - 6) = 10.
+    assert_eq!(notes_lbl_y, 10, "{txt80}");
     assert!(!buf80[(notes_lbl_x + 1, notes_lbl_y)]
         .modifier
         .contains(Modifier::BOLD));
 
-    // 3. 52x16 (inner_w = 50 < 100): stacked, content_h = 13 -> notes_h = 5, live_h = 7 >= 6.
-    let buf52 = render_to_buffer(&mut st, 52, 16);
+    // 3. Narrow 52-col stacked layout: at 52x16 (content_h = 13) Notes hides first while Say stays;
+    //    at 52x20 (content_h = 17, Say = 4 + 1, upper_h = 12) notes_h = 5, live_h = 6 >= 6.
+    let buf52_tight = render_to_buffer(&mut st, 52, 16);
+    let txt52_tight = buffer_to_text(&buf52_tight);
+    assert!(!txt52_tight.contains(" Notes "), "{txt52_tight}");
+    assert!(txt52_tight.contains(" Say "), "{txt52_tight}");
+
+    let buf52 = render_to_buffer(&mut st, 52, 20);
     let txt52 = buffer_to_text(&buf52);
-    let (_, sep52_y) = find_text(&buf52, " Notes ").expect("52x16 stacked Notes label");
-    assert_eq!(sep52_y, 8, "{txt52}"); // y = 1 + 7 = 8
+    let (_, sep52_y) = find_text(&buf52, " Notes ").expect("52x20 stacked Notes label");
+    assert_eq!(sep52_y, 7, "{txt52}"); // y = 1 + 6 = 7
     assert!(txt52.contains("Keynote 03"), "{txt52}");
 
     // 4. 6-row rule (L-3): 80x14 -> content_h = 11 -> live_h = 5 < 6 -> notes hidden!
@@ -570,7 +576,12 @@ fn ut4_live_screen_captures_at_120x30_80x24_and_52x16() {
             .map(|l| l.trim().trim_matches('│').trim())
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(collapsed.contains("Key points appear here"), "{screen}");
+        if h >= 20 {
+            assert!(collapsed.contains("Key points appear here"), "{screen}");
+        } else {
+            assert!(!screen.contains(" Notes "), "{screen}");
+            assert!(screen.contains(" Say "), "{screen}");
+        }
         if w >= 120 {
             assert!(screen.contains("F8 Summary · n Notes"), "{screen}");
         } else {
@@ -588,8 +599,13 @@ fn ut4_live_screen_captures_at_120x30_80x24_and_52x16() {
         st.apply_update(UiUpdate::NotesExport(ExportState::Local));
         let buf = render_to_buffer(&mut st, w, h);
         let screen = buffer_to_text(&buf);
-        assert!(screen.contains("Keynote 04"), "{screen}");
-        assert!(screen.contains("RTT 2026-11-27 14:30"), "{screen}");
+        if h >= 20 {
+            assert!(screen.contains("Keynote 04"), "{screen}");
+            assert!(screen.contains("RTT 2026-11-27 14:30"), "{screen}");
+        } else {
+            assert!(!screen.contains(" Notes "), "{screen}");
+            assert!(screen.contains(" Say "), "{screen}");
+        }
         push_capture(&mut report, "Live — Multiple Keynotes", w, h, &screen);
     }
 
@@ -606,10 +622,15 @@ fn ut4_live_screen_captures_at_120x30_80x24_and_52x16() {
         )));
         let buf = render_to_buffer(&mut st, w, h);
         let screen = buffer_to_text(&buf);
-        if w >= 80 {
-            assert!(screen.contains(NOTES_WRITING_SUMMARY_TEXT), "{screen}");
+        if h >= 20 {
+            if w >= 120 {
+                assert!(screen.contains(NOTES_WRITING_SUMMARY_TEXT), "{screen}");
+            }
+            assert!(screen.contains("Overview"), "{screen}");
+        } else {
+            assert!(!screen.contains(" Notes "), "{screen}");
+            assert!(screen.contains(" Say "), "{screen}");
         }
-        assert!(screen.contains("Overview"), "{screen}");
         push_capture(&mut report, "Live — Summarizing", w, h, &screen);
     }
 

@@ -1,9 +1,19 @@
 //! Unit tests for pure Live-tab pane layout (`say-plan` 3.5 & 6 W1-M1).
 
-use std::time::{Duration, Instant};
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use rtt_core::{
+    CaptionLocale, ComposeId, ComposeState, EntryState, Keynote, Lang, LogEntry, NoteId, NotesView,
+    SentenceId, Speaker, StatsSnapshot, SummaryState, Timestamp, UiUpdate,
+};
+use rtt_runtime::app::load_tui_config;
+use rtt_session_core::{
+    CaptionLocaleState, LanguageStatus, SessionUpdate, SettingsBackend, WorkMode,
+};
 use rtt_tui::hit::{HitMap, HitTarget, MouseInput, MouseTracker, DOUBLE_CLICK_MS};
 use rtt_tui::layout::{
     drag_splitter_pct, live_layout, LiveLayout, LiveLayoutFlags, PaneSizes, Splitter,
@@ -12,6 +22,9 @@ use rtt_tui::layout::{
     MIN_NOTES_WIDTH, MIN_SAY_HEIGHT, MIN_TRANSLATION_HEIGHT, MIN_TRANSLATION_WIDTH, PANE_PCT_MAX,
     PANE_PCT_MIN, WIDE_LAYOUT_MIN_WIDTH,
 };
+use rtt_tui::test_support::{buffer_to_text, find_text, render_to_buffer};
+use rtt_tui::{persist_layout_config, FakeSettingsBackend, LiveFocus, TuiState};
+use time::UtcOffset;
 
 fn assert_exact_partition(interior: Rect, layout: &LiveLayout) {
     let mut rects = vec![layout.translation];
@@ -777,4 +790,374 @@ fn splitter_modifiers_ignored_and_reset_clears_drag() {
         })
     );
     assert_eq!(tracker.active_drag(), None);
+}
+
+// ============================================================================
+// M2 integration tests: drag -> live redraw -> 1 save on release,
+// double-click reset, resize clamping without saving, mouse:false, captures
+// ============================================================================
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir =
+        std::env::temp_dir().join(format!("rtt_say_m2_{tag}_{}_{}", std::process::id(), nanos));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn make_m2_live_state() -> TuiState {
+    let mut st = TuiState::new(UtcOffset::UTC);
+    let fb = FakeSettingsBackend::with_stored_key();
+    st.set_settings_status(fb.status());
+    let _ = st.apply_session_updates(vec![
+        SessionUpdate::Mode(WorkMode::Translate),
+        SessionUpdate::Languages(LanguageStatus {
+            caption: CaptionLocaleState::Set(CaptionLocale::EnUs),
+            installed: vec![CaptionLocale::EnUs],
+            target: Lang::Ko,
+        }),
+    ]);
+    st.apply_update(UiUpdate::Stats(StatsSnapshot {
+        today_usd: 0.04,
+        partial_translation_on: true,
+        ..StatsSnapshot::default()
+    }));
+    st.apply_update(UiUpdate::HistoryLoaded(vec![
+        LogEntry {
+            id: SentenceId(1),
+            at: Timestamp::from_millis(1_795_703_520_000),
+            source: "Can we move the release check to tomorrow morning?".to_string(),
+            translation: Some("내일 오전으로 릴리스 점검을 옮겨도 될까?".to_string()),
+            lang: Some(Lang::En),
+            state: EntryState::Done,
+            speaker: Some(Speaker::Them),
+        },
+        LogEntry {
+            id: SentenceId(2),
+            at: Timestamp::from_millis(1_795_703_530_000),
+            source: "Sure, I will share the updated checklist tonight.".to_string(),
+            translation: Some("좋아, 오늘 밤에 수정된 체크리스트 공유할게.".to_string()),
+            lang: Some(Lang::En),
+            state: EntryState::Done,
+            speaker: Some(Speaker::Them),
+        },
+    ]));
+    st.apply_update(UiUpdate::Notes(NotesView {
+        id: Some(NoteId("20261129-140000".to_string())),
+        title: "RTT 2026-11-29 14:00".to_string(),
+        lines: 12,
+        keynotes: vec![
+            Keynote {
+                at: Timestamp::from_millis(1_795_703_520_000),
+                text: "Release check moved to tomorrow morning.".to_string(),
+            },
+            Keynote {
+                at: Timestamp::from_millis(1_795_703_530_000),
+                text: "Updated checklist shared tonight.".to_string(),
+            },
+        ],
+        updating: false,
+        summary: SummaryState::Idle,
+        ..NotesView::default()
+    }));
+    st
+}
+
+#[test]
+fn m2_drag_updates_screen_immediately_and_writes_once_on_release() {
+    let dir = temp_dir("drag_once");
+    fs::write(dir.join("tui.json"), "{\n  \"unknown_keep\": true\n}\n").expect("seed tui.json");
+
+    let mut st = make_m2_live_state();
+    assert_eq!(st.live_focus(), LiveFocus::Translation);
+
+    // Initial render at 120x32 (wide: NotesWidth divider at x = 71, SayHeight divider at y = 22).
+    let buf0 = render_to_buffer(&mut st, 120, 32);
+    assert_eq!(buf0[(71, 5)].symbol(), "│");
+    assert_eq!(
+        st.hit_map().hit(71, 5),
+        Some(HitTarget::Splitter(Splitter::NotesWidth))
+    );
+    assert_eq!(
+        st.hit_map().hit(20, 22),
+        Some(HitTarget::Splitter(Splitter::SayHeight))
+    );
+
+    let t0 = Instant::now();
+    let mut write_count = 0usize;
+
+    // 1. Press on NotesWidth splitter -> focus unchanged, 0 writes.
+    let (changed_down, _) = st.handle_mouse(
+        mouse_ev(
+            MouseEventKind::Down(MouseButton::Left),
+            71,
+            5,
+            KeyModifiers::NONE,
+        ),
+        t0,
+    );
+    assert!(!changed_down);
+    assert_eq!(st.live_focus(), LiveFocus::Translation);
+    assert_eq!(st.take_pending_layout_save(), None);
+
+    // 2. Drag left across several positions -> screen updates each step, still 0 writes!
+    let mut prev_sep_x = 71u16;
+    for (step, col) in [(1u64, 65u16), (2, 60), (3, 55)] {
+        let (changed, _) = st.handle_mouse(
+            mouse_ev(
+                MouseEventKind::Drag(MouseButton::Left),
+                col,
+                5,
+                KeyModifiers::NONE,
+            ),
+            t0 + Duration::from_millis(step * 15),
+        );
+        assert!(changed, "drag move to col={col} should dirty screen");
+        assert_eq!(
+            st.take_pending_layout_save(),
+            None,
+            "must NOT write tui.json while dragging"
+        );
+        let buf_step = render_to_buffer(&mut st, 120, 32);
+        let sep_x = (1..119u16)
+            .find(|&x| buf_step[(x, 5)].symbol() == "│")
+            .expect("rendered vertical divider");
+        assert!(
+            sep_x < prev_sep_x && sep_x.abs_diff(col) <= 1,
+            "divider must track dragged col={col} within +-1 cell (got sep_x={sep_x}, prev={prev_sep_x}):\n{}",
+            buffer_to_text(&buf_step)
+        );
+        prev_sep_x = sep_x;
+    }
+
+    // 3. Release -> exactly 1 pending layout save, persisted once, preserving unknown_keep.
+    let _ = st.handle_mouse(
+        mouse_ev(
+            MouseEventKind::Up(MouseButton::Left),
+            55,
+            5,
+            KeyModifiers::NONE,
+        ),
+        t0 + Duration::from_millis(80),
+    );
+    if let Some(sizes) = st.take_pending_layout_save() {
+        persist_layout_config(&dir, sizes);
+        write_count += 1;
+    }
+    assert_eq!(write_count, 1);
+    assert_eq!(st.take_pending_layout_save(), None);
+    assert_eq!(st.live_focus(), LiveFocus::Translation);
+
+    let loaded = load_tui_config(&dir);
+    assert!(loaded.notices.is_empty());
+    assert!(loaded.config.layout.notes_width.is_some());
+    assert_eq!(loaded.config.layout.notes_height, None);
+    assert_eq!(loaded.config.layout.say_height, None);
+    let raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("tui.json")).expect("read"))
+            .expect("json");
+    assert_eq!(raw["unknown_keep"], true);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m2_double_click_splitter_resets_only_that_value_and_writes_once() {
+    let dir = temp_dir("double_click_reset");
+    let mut st = make_m2_live_state();
+    let custom = PaneSizes::from_optional(Some(55), None, Some(35));
+    st.set_pane_sizes(custom);
+    persist_layout_config(&dir, custom);
+
+    let buf0 = render_to_buffer(&mut st, 120, 32);
+    let notes_sep_x = (1..119u16)
+        .find(|&x| st.hit_map().hit(x, 5) == Some(HitTarget::Splitter(Splitter::NotesWidth)))
+        .expect("custom NotesWidth splitter");
+    assert_ne!(notes_sep_x, 71, "custom 55% should differ from default 40%");
+    assert_eq!(buf0[(notes_sep_x, 5)].symbol(), "│");
+
+    // Double-click NotesWidth splitter (down, up, down within DOUBLE_CLICK_MS).
+    let t0 = Instant::now();
+    let _ = st.handle_mouse(
+        mouse_ev(
+            MouseEventKind::Down(MouseButton::Left),
+            notes_sep_x,
+            5,
+            KeyModifiers::NONE,
+        ),
+        t0,
+    );
+    let _ = st.handle_mouse(
+        mouse_ev(
+            MouseEventKind::Up(MouseButton::Left),
+            notes_sep_x,
+            5,
+            KeyModifiers::NONE,
+        ),
+        t0 + Duration::from_millis(30),
+    );
+    assert_eq!(st.take_pending_layout_save(), None);
+
+    let (changed, _) = st.handle_mouse(
+        mouse_ev(
+            MouseEventKind::Down(MouseButton::Left),
+            notes_sep_x,
+            5,
+            KeyModifiers::NONE,
+        ),
+        t0 + Duration::from_millis(120),
+    );
+    assert!(changed);
+    assert_eq!(st.live_focus(), LiveFocus::Translation);
+
+    let pending = st
+        .take_pending_layout_save()
+        .expect("reset schedules 1 save");
+    assert!(!pending.is_custom(Splitter::NotesWidth));
+    assert_eq!(pending.notes_width_pct, DEFAULT_NOTES_WIDTH_PCT);
+    assert!(pending.is_custom(Splitter::SayHeight));
+    assert_eq!(pending.say_height_pct, 35);
+    assert_eq!(st.take_pending_layout_save(), None);
+
+    persist_layout_config(&dir, pending);
+    let loaded = load_tui_config(&dir);
+    assert_eq!(loaded.config.layout.notes_width, None);
+    assert_eq!(loaded.config.layout.say_height, Some(35));
+
+    // Re-rendered divider returns to exact default column 71.
+    let buf1 = render_to_buffer(&mut st, 120, 32);
+    assert_eq!(buf1[(71, 5)].symbol(), "│");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m2_window_resize_reapplies_percentages_and_clamps_without_saving() {
+    let mut st = make_m2_live_state();
+    let saved = PaneSizes::from_optional(Some(85), Some(80), Some(60));
+    st.set_pane_sizes(saved);
+
+    // Wide 120x32 -> notes_width 85% clamps to keep Translation >= 30 cols; say_height 60% applies.
+    let buf_wide = render_to_buffer(&mut st, 120, 32);
+    let sep_x = (1..119u16)
+        .find(|&x| st.hit_map().hit(x, 2) == Some(HitTarget::Splitter(Splitter::NotesWidth)))
+        .expect("wide divider");
+    assert!(
+        sep_x > MIN_TRANSLATION_WIDTH,
+        "Translation must keep >= 30 cols on resize: sep_x={sep_x}"
+    );
+    assert_eq!(buf_wide[(sep_x, 2)].symbol(), "│");
+
+    // Shrink to 80x24 -> Say 60% (12 rows) leaves upper_h=8 (< 11), so Notes hides first.
+    let buf_80 = render_to_buffer(&mut st, 80, 24);
+    let txt_80 = buffer_to_text(&buf_80);
+    assert!(!txt_80.contains(" Notes "), "{txt_80}");
+    assert!(txt_80.contains(" Say "), "{txt_80}");
+
+    // Shrink to 80x12 (content_h = 9 < 10) -> Say also hides so Translation gets >= 6 rows.
+    let buf_12 = render_to_buffer(&mut st, 80, 12);
+    let txt_12 = buffer_to_text(&buf_12);
+    assert!(!txt_12.contains(" Notes "), "{txt_12}");
+    assert!(!txt_12.contains(" Say "), "{txt_12}");
+
+    // Grow back to 120x32 -> stored percentages are unchanged and never wrote to tui.json!
+    assert_eq!(st.pane_sizes(), saved);
+    assert_eq!(st.take_pending_layout_save(), None);
+
+    // mouse: false still uses stored sizes but refuses drag input.
+    st.set_mouse_enabled(false);
+    let buf_no_mouse = render_to_buffer(&mut st, 120, 32);
+    assert_eq!(buf_no_mouse[(sep_x, 2)].symbol(), "│");
+    assert!(st.hit_map().is_empty());
+    let t0 = Instant::now();
+    assert_eq!(
+        st.handle_mouse(
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                sep_x,
+                2,
+                KeyModifiers::NONE
+            ),
+            t0,
+        ),
+        (false, rtt_tui::TuiAction::None)
+    );
+    assert_eq!(st.take_pending_layout_save(), None);
+}
+
+#[test]
+fn m2_live_captures_at_80x24_120x32_and_52x16_and_default_notes_equivalence() {
+    let mut st = make_m2_live_state();
+    // Add one completed Say entry so captures show realistic Say content too.
+    let t0 = Instant::now();
+    let _ = st.handle_key(
+        ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('i'),
+            KeyModifiers::NONE,
+        ),
+        t0,
+    );
+    for ch in "잠깐 확인해 볼게".chars() {
+        let _ = st.handle_key(
+            ratatui::crossterm::event::KeyEvent::new(
+                ratatui::crossterm::event::KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            ),
+            t0,
+        );
+    }
+    let _ = st.handle_key(
+        ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Enter,
+            KeyModifiers::NONE,
+        ),
+        t0,
+    );
+    st.apply_update(UiUpdate::Compose {
+        id: ComposeId(1),
+        state: ComposeState::Done {
+            text: "Let me check real quick.".to_string(),
+            target: Lang::En,
+        },
+    });
+    let _ = st.handle_key(
+        ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Esc,
+            KeyModifiers::NONE,
+        ),
+        t0,
+    );
+
+    // 1. 120x32 (wide): Notes width == legacy ((118 * 40) / 100).max(36) == 47, sep_x == 71.
+    let buf120 = render_to_buffer(&mut st, 120, 32);
+    let txt120 = buffer_to_text(&buf120);
+    assert_eq!(buf120[(71, 2)].symbol(), "│", "{txt120}");
+    assert!(txt120.contains("Notes"), "{txt120}");
+    assert!(txt120.contains("Say · Korean → English"), "{txt120}");
+    assert!(txt120.contains("Let me check real quick."), "{txt120}");
+
+    // 2. 80x24 (narrow): Say takes 5 + 1 = 6 rows (upper_h = 15); Notes height == ((15*35)/100).clamp(5,12) == 5.
+    let buf80 = render_to_buffer(&mut st, 80, 24);
+    let txt80 = buffer_to_text(&buf80);
+    let (_, notes_y) = find_text(&buf80, " Notes ").expect("80x24 Notes divider");
+    let (_, say_y) = find_text(&buf80, " Say · Korean → English ").expect("80x24 Say divider");
+    assert_eq!(notes_y, 10, "{txt80}");
+    assert_eq!(say_y, 16, "{txt80}");
+    assert_eq!(say_y - notes_y - 1, 5, "Notes inner height must be 5");
+    assert!(txt80.contains("Let me check real quick."), "{txt80}");
+
+    // 3. 52x16 (compact narrow): Notes hidden first, Say kept at min 3 rows (divider y = 10).
+    let buf52 = render_to_buffer(&mut st, 52, 16);
+    let txt52 = buffer_to_text(&buf52);
+    assert!(!txt52.contains(" Notes "), "{txt52}");
+    let (_, say52_y) = find_text(&buf52, " Say · Korean → English ").expect("52x16 Say divider");
+    assert_eq!(say52_y, 10, "{txt52}");
+    assert!(txt52.contains("Let me check real quick."), "{txt52}");
+
+    if std::env::var_os("RTT_PRINT_M2_CAPTURES").is_some() {
+        println!("=== 120x32 ===\n{txt120}\n=== 80x24 ===\n{txt80}\n=== 52x16 ===\n{txt52}");
+    }
 }

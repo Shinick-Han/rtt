@@ -449,13 +449,13 @@ fn w3_say_focus_esc_click_languages_and_height_threshold() {
     let buf2 = render_to_buffer(&mut st, 80, 24);
     assert!(buffer_to_text(&buf2).contains("› 초안"));
 
-    // Height < 15 (content_h < 12) hides Say so Translation keeps >= 6 rows, resetting Say focus.
+    // Height < 13 (content_h < 10) hides Say so Translation keeps >= 6 rows, resetting Say focus.
     assert_eq!(
         st.handle_key(press(KeyCode::Char('i')), t0),
         (true, TuiAction::None)
     );
     assert_eq!(st.live_focus(), LiveFocus::Say);
-    let buf_short = render_to_buffer(&mut st, 80, 14);
+    let buf_short = render_to_buffer(&mut st, 80, 12);
     assert!(!buffer_to_text(&buf_short).contains(" Say · "));
     assert!(!st.is_say_pane_visible());
     assert_eq!(st.live_focus(), LiveFocus::Translation);

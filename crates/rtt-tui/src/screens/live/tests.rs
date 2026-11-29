@@ -757,7 +757,7 @@ fn renders_all_four_entry_states_and_current_bold_emphasis() {
     assert!(!buf_part[(2, 6)].modifier.contains(Modifier::DIM));
     assert!(buf_part[(2, 7)].modifier.contains(Modifier::DIM));
 
-    // Framed 80x24: Live pane has 13 rows (above stacked Notes pane) so all 4 entries (11 lines) fit.
+    // Framed 80x32: Live pane has >= 11 rows (above stacked Notes + Say panes) so all 4 entries fit.
     st.apply_update(UiUpdate::HistoryLoaded(vec![
         mk_entry(1, "Past done.", Some("지난 완료."), EntryState::Done),
         mk_entry(
@@ -774,7 +774,7 @@ fn renders_all_four_entry_states_and_current_bold_emphasis() {
             EntryState::Done,
         ),
     ]));
-    let buf_done = render_to_buffer(&mut st, 80, 24);
+    let buf_done = render_to_buffer(&mut st, 80, 32);
     assert_plain_fg_and_no_bg(&buf_done);
     let row_of = |buf: &Buffer, needle: &str| -> u16 {
         (0..buf.area.height)
@@ -799,7 +799,7 @@ fn renders_all_four_entry_states_and_current_bold_emphasis() {
         None,
         EntryState::Failed,
     )));
-    let buf_cur_fail = render_to_buffer(&mut st, 80, 24);
+    let buf_cur_fail = render_to_buffer(&mut st, 80, 32);
     let y_cur_fail = row_of(&buf_cur_fail, "Current failed source.");
     assert!(buf_cur_fail[(2, y_cur_fail)]
         .modifier
@@ -982,8 +982,8 @@ fn renders_scrollbar_only_when_scrolled_up_and_reserves_inner_column() {
         .collect();
 
     for width in [40u16, 80u16, 120u16] {
-        let height = 14u16;
-        // Framed: top@0, content rows 1..=11, bottom@12, status@13;
+        let height = 12u16;
+        // Framed: top@0, content rows 1..=9 (Say hidden when content_h < 10), bottom@10, status@11;
         // at w >= 102 (inner_w >= 100, L-2) side-by-side places Live scrollbar left of divider.
         let inner_w = width - 2;
         let sb_col = if inner_w >= 100 {

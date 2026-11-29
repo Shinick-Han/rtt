@@ -490,6 +490,7 @@ impl TuiState {
         }
         if tab != self.active_tab {
             self.active_tab = tab;
+            self.live.active_drag = None;
             self.sessions.pending_trash = None;
             self.settings.pending_key_remove = None;
             true
@@ -559,6 +560,7 @@ impl TuiState {
         if !enabled {
             self.hit_map.clear();
             self.mouse_tracker.reset();
+            self.live.active_drag = None;
         }
     }
 
@@ -604,6 +606,9 @@ impl TuiState {
         let Some(input) = self.mouse_tracker.classify(ev, &self.hit_map, now) else {
             return (false, TuiAction::None);
         };
+        if matches!(input, MouseInput::DragMove { .. } | MouseInput::DragEnd) {
+            return self.mouse_live(input, now);
+        }
         let Some(target) = input.target() else {
             return (false, TuiAction::None);
         };
@@ -642,7 +647,7 @@ impl TuiState {
                 self.mouse_player(input, now)
             }
             HitTarget::SettingsRow(_) | HitTarget::PickerRow(_) => self.mouse_settings(input, now),
-            HitTarget::Splitter(_) => (false, TuiAction::None),
+            HitTarget::Splitter(_) => self.mouse_live(input, now),
         }
     }
 
