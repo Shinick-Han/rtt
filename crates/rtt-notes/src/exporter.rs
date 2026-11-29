@@ -271,30 +271,6 @@ fn resolve_cli(
     find_cli(kind, path_var, runner)
 }
 
-/// Flushes all pending export chunks for `record`, calling `on_progress` after every
-/// successful remote CLI step so the cursor is persisted immediately (N-X4, N-X7, N-X8).
-pub fn flush_pending_export<F>(
-    record: &mut NoteRecord,
-    utc_offset: UtcOffset,
-    runner: &dyn CliRunner,
-    path_var: &OsStr,
-    deadline: Option<Instant>,
-    on_progress: F,
-) -> ExportOutcome
-where
-    F: FnMut(&NoteRecord),
-{
-    flush_pending_export_with_cache(
-        record,
-        utc_offset,
-        runner,
-        path_var,
-        deadline,
-        None,
-        on_progress,
-    )
-}
-
 pub(crate) fn flush_pending_export_with_cache<F>(
     record: &mut NoteRecord,
     utc_offset: UtcOffset,

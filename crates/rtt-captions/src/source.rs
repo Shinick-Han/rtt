@@ -1,7 +1,6 @@
 //! [`rtt_core::CaptionSource`] implementation backed by Windows Live Captions (T1.6).
 
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
@@ -17,7 +16,7 @@ use crate::controller::{ControllerError, LiveCaptionsController};
 pub use crate::locale_reg::{current_caption_locale, installed_caption_locales};
 use crate::locale_reg::{current_caption_locale_with, CaptionRegistry, Win32CaptionRegistry};
 use crate::segmenter::{Segmenter, CLOSE_SETTLE_MS};
-use crate::uia::{UiaCaptionReader, UiaError};
+use crate::uia::{sleep_with_stop, UiaCaptionReader, UiaError};
 
 /// Reconnect backoff schedule in seconds after `SourceStatus::Lost` (section 7.1).
 pub const RECONNECT_BACKOFF_SECS: &[u64] = &[2, 5, 10, 30];
@@ -914,22 +913,11 @@ fn next_backoff_delay(schedule: &[Duration], index: &mut usize) -> Duration {
     delay
 }
 
-fn sleep_with_stop(duration: Duration, stop: &StopToken) {
-    let deadline = Instant::now() + duration;
-    while !stop.is_stopped() {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        let remaining = deadline.saturating_duration_since(now);
-        thread::sleep(remaining.min(STOP_POLL_SLICE));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
+    use std::thread;
 
     use rtt_core::{Phase, SentenceId, Timestamp};
     use rtt_testkit::ManualClock;

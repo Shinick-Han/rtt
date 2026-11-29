@@ -365,7 +365,7 @@ fn read_element_name(elem: &IUIAutomationElement) -> Result<String, UiaError> {
     Ok(bstr.to_string())
 }
 
-fn is_hwnd_alive(hwnd: HWND) -> bool {
+pub(crate) fn is_hwnd_alive(hwnd: HWND) -> bool {
     if hwnd.0.is_null() {
         return false;
     }
@@ -373,7 +373,7 @@ fn is_hwnd_alive(hwnd: HWND) -> bool {
     unsafe { IsWindow(Some(hwnd)).as_bool() }
 }
 
-fn sleep_with_stop(duration: Duration, stop: &StopToken) {
+pub(crate) fn sleep_with_stop(duration: Duration, stop: &StopToken) {
     let deadline = Instant::now() + duration;
     while !stop.is_stopped() {
         let now = Instant::now();

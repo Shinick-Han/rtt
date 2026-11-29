@@ -593,11 +593,6 @@ impl TuiState {
         self.last_open_dir = dir;
     }
 
-    /// Overrides the allowed audio file extensions shown by the explorer (S4 wires `rtt_audio`).
-    pub fn set_supported_extensions(&mut self, extensions: &[&str]) {
-        self.supported_extensions = extensions.iter().map(|s| (*s).to_string()).collect();
-    }
-
     /// Returns the currently selected screen tab.
     #[must_use]
     pub fn active_tab(&self) -> ActiveTab {

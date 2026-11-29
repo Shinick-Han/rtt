@@ -49,17 +49,6 @@ impl SessionManifest {
             .any(|p| matches!(p.origin, PartOrigin::External { .. }))
     }
 
-    /// Returns the next 1-based part index based on manifest records alone.
-    #[must_use]
-    pub fn next_part_index(&self) -> u32 {
-        self.parts
-            .iter()
-            .map(|p| p.index)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1)
-    }
-
     /// Computes cumulative milliseconds from the start of the session for `pos`.
     #[must_use]
     pub fn cumulative_ms(&self, pos: AudioPos) -> u64 {

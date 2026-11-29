@@ -170,15 +170,6 @@ impl NoteRecord {
             NoteBlock::Summary { .. } => true,
         }
     }
-
-    /// Returns `true` if at least some content of this note has already been exported remotely.
-    #[must_use]
-    pub fn has_exported_any(&self) -> bool {
-        self.export.remote_handle.is_some()
-            || self.export.exported_blocks > 0
-            || self.export.exported_items_in_block > 0
-            || self.export.exported_summary_chars > 0
-    }
 }
 
 /// Converts a human-readable note title (`RTT YYYY-MM-DD HH:MM`) into a Windows-safe filename

@@ -379,11 +379,6 @@ impl PipelineHandle {
         let _ = self.tx.send(PipelineInput::Ui(cmd));
     }
 
-    /// Pushes an external one-line user notice into the pipeline queue without blocking.
-    pub fn send_notice(&self, message: impl Into<String>) {
-        let _ = self.tx.send(PipelineInput::Notice(message.into()));
-    }
-
     /// Requests graceful shutdown of the pipeline loop.
     pub fn stop(&self) {
         self.stop.stop();

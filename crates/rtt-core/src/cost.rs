@@ -47,12 +47,6 @@ impl PriceTable {
         table
     }
 
-    /// Creates a price table from an existing map.
-    #[must_use]
-    pub fn from_map(prices: BTreeMap<String, Price>) -> Self {
-        Self { prices }
-    }
-
     /// Inserts or replaces the price entry for `model`.
     pub fn insert(&mut self, model: impl Into<String>, price: Price) {
         self.prices.insert(model.into(), price);

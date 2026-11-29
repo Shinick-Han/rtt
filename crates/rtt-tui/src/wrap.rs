@@ -1,6 +1,8 @@
 //! Unicode display-width text wrapping, truncation, and dialogue alignment helpers
 //! (docs/tui-plan.md 3.3, docs/mic-plan.md MU-4 / M4a).
 
+use ratatui::buffer::Buffer;
+use ratatui::style::Style;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Content width below which dialogue items use 100% of available width instead of 80% (MU-4).
@@ -213,6 +215,29 @@ pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     }
 
     lines
+}
+
+/// Renders styled `(text, style)` spans on a single row, clipping to `max_width` terminal cells.
+pub(crate) fn render_span_line_clipped(
+    x: u16,
+    y: u16,
+    max_width: usize,
+    spans: &[(String, Style)],
+    buf: &mut Buffer,
+) {
+    let mut cursor = 0usize;
+    for (text, style) in spans {
+        if cursor >= max_width {
+            break;
+        }
+        let rem = max_width.saturating_sub(cursor);
+        let clipped = truncate_to_width(text, rem);
+        let w = display_width(&clipped);
+        if w > 0 {
+            buf.set_stringn(x.saturating_add(cursor as u16), y, &clipped, w, *style);
+            cursor = cursor.saturating_add(w);
+        }
+    }
 }
 
 #[cfg(test)]
