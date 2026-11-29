@@ -1,7 +1,6 @@
 //! Bottom border key hints and frameless narrow-window footer rendering.
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::widgets::StatefulWidget;
 use throbber_widgets_tui::{Throbber, WhichUse, BRAILLE_SIX};
@@ -10,7 +9,7 @@ use crate::chrome::ctx::RenderCtx;
 use crate::chrome::StyledSpanLine;
 use crate::hit::{HitMap, HitTarget};
 use crate::keymap::{self, HintItem, KeyContext};
-use crate::state::{ActiveTab, DisplayMode};
+use crate::state::ActiveTab;
 use crate::theme::Theme;
 use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width};
 
@@ -18,16 +17,22 @@ use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width};
 pub(crate) struct BorderHintState {
     pub(crate) context: KeyContext,
     pub(crate) active_tab: ActiveTab,
-    #[allow(dead_code)] // Retained through M1 for W2/W3 test compatibility; cleaned up in M2.
-    pub(crate) display_mode: DisplayMode,
     pub(crate) lang_panel_open: bool,
-    #[allow(dead_code)] // Retained through M1 for W2/W3 test compatibility; cleaned up in M2.
-    pub(crate) reply_open: bool,
-    #[allow(dead_code)] // Retained through M1 for W2/W3 test compatibility; cleaned up in M2.
-    pub(crate) reply_generating: bool,
-    pub(crate) rename_active: bool,
-    pub(crate) explorer_open: bool,
     pub(crate) settings_subview_open: bool,
+}
+
+impl BorderHintState {
+    /// Builds a [`BorderHintState`] for a non-panel/non-subview context.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn for_context(context: KeyContext, active_tab: ActiveTab) -> Self {
+        Self {
+            context,
+            active_tab,
+            lang_panel_open: false,
+            settings_subview_open: false,
+        }
+    }
 }
 
 pub(crate) type HintSegment = (&'static str, bool, Option<HitTarget>);
@@ -60,8 +65,6 @@ pub(crate) fn expand_hint_items(ctx: KeyContext, items: &[HintItem]) -> Vec<Hint
 }
 
 /// Selects the first (widest) keymap hint candidate for `ctx` at `inner_w` that fits `max_width`.
-///
-/// Returns `None` when `ctx` has no keymap candidates yet (legacy fallback) or none fits.
 #[must_use]
 pub(crate) fn select_hint_candidate(
     ctx: KeyContext,
@@ -79,7 +82,7 @@ pub(crate) fn select_hint_candidate(
 }
 
 /// Selects the first (widest) keymap hint candidate fitting `max_width`, or the shortest candidate
-/// if none fits (used by inline pane hints such as F10 LangPanel).
+/// if none fits (used by inline pane hints such as F10 LangPanel and Settings sub-views).
 #[must_use]
 pub(crate) fn select_hint_candidate_or_shortest(
     ctx: KeyContext,
@@ -285,181 +288,8 @@ pub(crate) fn render_bottom_border_hints(
         return;
     }
 
-    // Keymap-backed contexts render directly from their `HintCandidates` table (screens-plan 4.1).
-    if !keymap::hint_candidates(hint_state.context, inner_w).is_empty() {
-        if let Some(segments) = select_hint_candidate(hint_state.context, inner_w, max_hint_w) {
-            render_border_hint_segments(area, y, trailing_rule, &segments, ctx, buf);
-        }
-        return;
-    }
-
-    // Temporary M1 fallback for Sessions/Player/Settings until W2 and W3 merge (removed in M2).
-    if let Some(segments) = legacy_border_hint_candidates(hint_state)
-        .iter()
-        .copied()
-        .find(|segs| border_hint_segments_width(segs) <= max_hint_w)
-    {
-        render_border_hint_segments(area, y, trailing_rule, segments, ctx, buf);
-    }
-}
-
-/// Legacy bottom-border hint candidates for screens not yet merged in M1 (removed in M2).
-fn legacy_border_hint_candidates(
-    hint_state: &BorderHintState,
-) -> &'static [&'static [HintSegment]] {
-    const K_ENTER: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Enter));
-    const K_ESC: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Esc));
-    const K_TAB: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Tab));
-    const K_SPACE: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Char(' ')));
-    const K_DEL: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Delete));
-    const K_LEFT: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Left));
-    const K_RIGHT: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Right));
-    const K_UP: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Up));
-    const K_DOWN: Option<HitTarget> = Some(HitTarget::Key(KeyCode::Down));
-    const K_F5: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(5)));
-    const K_F6: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(6)));
-    const K_F7: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(7)));
-    const K_F8: Option<HitTarget> = Some(HitTarget::Key(KeyCode::F(8)));
-
-    match hint_state.active_tab {
-        ActiveTab::Live => &[],
-        ActiveTab::Sessions if hint_state.rename_active => &[
-            &[
-                ("Enter", true, K_ENTER),
-                (" Confirm", false, K_ENTER),
-                (" · ", false, None),
-                ("Esc", true, K_ESC),
-                (" Cancel", false, K_ESC),
-            ],
-            &[
-                ("Enter", true, K_ENTER),
-                (" · ", false, None),
-                ("Esc", true, K_ESC),
-            ],
-        ],
-        ActiveTab::Sessions if hint_state.explorer_open => &[
-            &[
-                ("Enter", true, K_ENTER),
-                (" Open", false, K_ENTER),
-                (" · ", false, None),
-                ("←", true, K_LEFT),
-                (" Up", false, K_LEFT),
-                (" · ", false, None),
-                ("F8", true, K_F8),
-                (" Drives", false, K_F8),
-                (" · ", false, None),
-                ("Esc", true, K_ESC),
-                (" Close", false, K_ESC),
-            ],
-            &[
-                ("Enter", true, K_ENTER),
-                (" Open", false, K_ENTER),
-                (" · ", false, None),
-                ("F8", true, K_F8),
-                (" Drives", false, K_F8),
-                (" · ", false, None),
-                ("Esc", true, K_ESC),
-            ],
-            &[
-                ("Enter", true, K_ENTER),
-                (" · ", false, None),
-                ("Esc", true, K_ESC),
-            ],
-        ],
-        ActiveTab::Sessions => &[
-            &[
-                ("Enter", true, K_ENTER),
-                (" Open", false, K_ENTER),
-                (" · ", false, None),
-                ("F5", true, K_F5),
-                (" Resume", false, K_F5),
-                (" · ", false, None),
-                ("F6", true, K_F6),
-                (" Rename", false, K_F6),
-                (" · ", false, None),
-                ("Del", true, K_DEL),
-                (" Delete", false, K_DEL),
-                (" · ", false, None),
-                ("F7", true, K_F7),
-                (" File", false, K_F7),
-            ],
-            &[
-                ("Enter", true, K_ENTER),
-                (" Open", false, K_ENTER),
-                (" · ", false, None),
-                ("F5", true, K_F5),
-                (" Resume", false, K_F5),
-                (" · ", false, None),
-                ("F7", true, K_F7),
-                (" File", false, K_F7),
-            ],
-            &[
-                ("Enter", true, K_ENTER),
-                (" · ", false, None),
-                ("F7", true, K_F7),
-                (" File", false, K_F7),
-            ],
-        ],
-        ActiveTab::Player => &[
-            &[
-                ("Space", true, K_SPACE),
-                (" Play", false, K_SPACE),
-                (" · ", false, None),
-                ("←", true, K_LEFT),
-                ("→", true, K_RIGHT),
-                (" Seek · ", false, None),
-                ("Enter", true, K_ENTER),
-                (" Jump", false, K_ENTER),
-                (" · ", false, None),
-                ("Esc", true, K_ESC),
-                (" Close", false, K_ESC),
-            ],
-            &[
-                ("Space", true, K_SPACE),
-                (" Play", false, K_SPACE),
-                (" · ", false, None),
-                ("←", true, K_LEFT),
-                ("→", true, K_RIGHT),
-                (" · ", false, None),
-                ("Esc", true, K_ESC),
-                (" Close", false, K_ESC),
-            ],
-            &[
-                ("Space", true, K_SPACE),
-                (" · ", false, None),
-                ("Esc", true, K_ESC),
-            ],
-        ],
-        ActiveTab::Settings => &[
-            &[
-                ("↑", true, K_UP),
-                ("↓", true, K_DOWN),
-                (" Move · ", false, None),
-                ("Enter", true, K_ENTER),
-                (" Change", false, K_ENTER),
-                (" · ", false, None),
-                ("Del", true, K_DEL),
-                (" Delete key", false, K_DEL),
-                (" · ", false, None),
-                ("Tab", true, K_TAB),
-                (" Next tab", false, K_TAB),
-            ],
-            &[
-                ("↑", true, K_UP),
-                ("↓", true, K_DOWN),
-                (" Move · ", false, None),
-                ("Enter", true, K_ENTER),
-                (" Change", false, K_ENTER),
-                (" · ", false, None),
-                ("Tab", true, K_TAB),
-                (" Next tab", false, K_TAB),
-            ],
-            &[
-                ("Enter", true, K_ENTER),
-                (" · ", false, None),
-                ("Tab", true, K_TAB),
-            ],
-        ],
+    if let Some(segments) = select_hint_candidate(hint_state.context, inner_w, max_hint_w) {
+        render_border_hint_segments(area, y, trailing_rule, &segments, ctx, buf);
     }
 }
 

@@ -13,10 +13,15 @@ mod tests;
 
 use std::time::Instant;
 
-use rtt_core::{CaptionLocale, Lang, ModelPurpose, NotesExport, Provider};
-use rtt_session_core::SettingsCommand;
+use rtt_core::{
+    CaptionLocale, Destination, Lang, ModelInfo, ModelPurpose, NotesExport, Provider,
+    ReviewDatabase,
+};
+use rtt_session_core::{SettingsCommand, SettingsTask, SettingsUpdate};
 
-use crate::state::{AlertLine, LangPanelRow, TRASH_CONFIRM_DURATION};
+use crate::state::{
+    ActiveTab, AlertLine, LangPanelRow, TuiState, SPINNER_TICK_INTERVAL, TRASH_CONFIRM_DURATION,
+};
 
 pub use destination_picker::{
     render_destination_picker, DestinationPickerAction, DestinationPickerState,
@@ -306,6 +311,274 @@ impl SettingsTabState {
                 self.pending_key_remove = None;
                 return true;
             }
+        }
+        false
+    }
+}
+
+impl TuiState {
+    /// Applies one [`SettingsUpdate`] from [`rtt_session_core::SettingsBackend`] (U-2, U-3, U-4).
+    ///
+    /// Returns `(changed, follow_up_command)` where `follow_up_command` (e.g. second probe or
+    /// `SettingsCommand::Apply`) should be dispatched back to the settings backend.
+    pub fn apply_settings_update(
+        &mut self,
+        update: SettingsUpdate,
+    ) -> (bool, Option<SettingsCommand>) {
+        match update {
+            SettingsUpdate::Status(status) => {
+                let changed = !self.key_state_known || self.settings_status != status;
+                self.settings_status = status;
+                self.key_state_known = true;
+                if self.settings.pending_enable_review {
+                    self.settings.pending_enable_review = false;
+                    if !self.settings_status.notes_review {
+                        return (true, Some(SettingsCommand::SetReview(true)));
+                    }
+                }
+                (changed, None)
+            }
+            SettingsUpdate::Applied(status) => {
+                self.settings_status = status;
+                self.key_state_known = true;
+                self.settings.sub_view = SettingsSubView::Overview;
+                self.settings.alert = None;
+                self.settings.pending_key_remove = None;
+                if !self.live.reply_generating {
+                    self.next_spinner_tick = None;
+                }
+                (true, None)
+            }
+            SettingsUpdate::Busy(task) => {
+                if let SettingsSubView::KeyInput(ref mut input) = self.settings.sub_view {
+                    if task == SettingsTask::Listing {
+                        input.set_busy(true);
+                    }
+                } else if let SettingsSubView::ModelPicker(ref mut picker) = self.settings.sub_view
+                {
+                    let _ = picker.apply_settings_update(&SettingsUpdate::Busy(task));
+                }
+                self.next_spinner_tick = Some(Instant::now() + SPINNER_TICK_INTERVAL);
+                (true, None)
+            }
+            SettingsUpdate::Models {
+                pending,
+                chat,
+                speech,
+                ..
+            } => self.apply_settings_models(pending, chat, speech.len()),
+            SettingsUpdate::Probed {
+                purpose,
+                model,
+                latency_ms,
+            } => self.apply_settings_probed(purpose, model, latency_ms),
+            SettingsUpdate::Failed { task, reason } => self.apply_settings_failed(task, reason),
+            SettingsUpdate::Destinations { items, problems } => {
+                self.apply_settings_destinations(items, problems)
+            }
+            SettingsUpdate::ReviewDatabases { items, problems } => {
+                self.apply_settings_review_dbs(items, problems)
+            }
+        }
+    }
+
+    fn apply_settings_models(
+        &mut self,
+        pending: bool,
+        chat: Vec<ModelInfo>,
+        speech_count: usize,
+    ) -> (bool, Option<SettingsCommand>) {
+        match self.settings.sub_view {
+            SettingsSubView::KeyInput(_) => {
+                let picker = ModelPickerState::new(
+                    ModelPurpose::Translate,
+                    pending,
+                    chat,
+                    speech_count,
+                    None,
+                );
+                self.settings.sub_view = SettingsSubView::ModelPicker(picker);
+                if !self.live.reply_generating {
+                    self.next_spinner_tick = None;
+                }
+                (true, None)
+            }
+            SettingsSubView::LoadingModels { purpose } => {
+                let initial = match purpose {
+                    ModelPurpose::Translate => self.settings_status.translate_model.as_str(),
+                    ModelPurpose::Reply => self.settings_status.reply_model.as_str(),
+                    ModelPurpose::Notes => self.settings_status.notes_model.as_str(),
+                };
+                let picker =
+                    ModelPickerState::new(purpose, false, chat, speech_count, Some(initial));
+                self.settings.sub_view = SettingsSubView::ModelPicker(picker);
+                if !self.live.reply_generating {
+                    self.next_spinner_tick = None;
+                }
+                (true, None)
+            }
+            _ => (false, None),
+        }
+    }
+
+    fn apply_settings_probed(
+        &mut self,
+        purpose: ModelPurpose,
+        model: String,
+        latency_ms: u64,
+    ) -> (bool, Option<SettingsCommand>) {
+        match purpose {
+            ModelPurpose::Translate => {
+                self.settings.translate_probe = Some((model.clone(), latency_ms));
+            }
+            ModelPurpose::Reply => {
+                self.settings.reply_probe = Some((model.clone(), latency_ms));
+            }
+            ModelPurpose::Notes => {
+                if model.is_empty() {
+                    self.settings.notes_probe = None;
+                } else {
+                    self.settings.notes_probe = Some((model.clone(), latency_ms));
+                }
+            }
+        }
+        if let SettingsSubView::ModelPicker(ref mut picker) = self.settings.sub_view {
+            let update_ref = SettingsUpdate::Probed {
+                purpose,
+                model,
+                latency_ms,
+            };
+            let (changed, result) = picker.apply_settings_update(&update_ref);
+            return match result {
+                ModelPickerUpdateResult::None => (changed, None),
+                ModelPickerUpdateResult::SendNext(cmd) => {
+                    self.next_spinner_tick = Some(Instant::now() + SPINNER_TICK_INTERVAL);
+                    (true, Some(cmd))
+                }
+                ModelPickerUpdateResult::Applied(status) => {
+                    self.settings_status = status;
+                    self.key_state_known = true;
+                    self.settings.sub_view = SettingsSubView::Overview;
+                    (true, None)
+                }
+            };
+        }
+        (true, None)
+    }
+
+    fn apply_settings_failed(
+        &mut self,
+        task: SettingsTask,
+        reason: String,
+    ) -> (bool, Option<SettingsCommand>) {
+        if !self.live.reply_generating {
+            self.next_spinner_tick = None;
+        }
+        if task == SettingsTask::SavingNotes {
+            self.settings.pending_enable_review = false;
+        }
+        match &mut self.settings.sub_view {
+            SettingsSubView::KeyInput(input) if task == SettingsTask::Listing => {
+                input.set_error(reason);
+                (true, None)
+            }
+            SettingsSubView::LoadingModels { .. } if task == SettingsTask::Listing => {
+                self.settings.sub_view = SettingsSubView::Overview;
+                self.settings.alert = Some(AlertLine {
+                    text: reason,
+                    is_error: true,
+                    is_raw: false,
+                });
+                (true, None)
+            }
+            SettingsSubView::LoadingDestinations if task == SettingsTask::ListingDestinations => {
+                self.settings.sub_view = SettingsSubView::Overview;
+                self.settings.alert = Some(AlertLine {
+                    text: reason,
+                    is_error: true,
+                    is_raw: false,
+                });
+                (true, None)
+            }
+            SettingsSubView::LoadingReviewDatabases { .. }
+                if task == SettingsTask::ListingReviewDatabases =>
+            {
+                self.settings.sub_view = SettingsSubView::Overview;
+                self.settings.alert = Some(AlertLine {
+                    text: reason,
+                    is_error: true,
+                    is_raw: false,
+                });
+                (true, None)
+            }
+            SettingsSubView::ModelPicker(picker)
+                if matches!(task, SettingsTask::Probing(_) | SettingsTask::Applying) =>
+            {
+                let _ = picker.apply_settings_update(&SettingsUpdate::Failed { task, reason });
+                (true, None)
+            }
+            _ => {
+                self.settings.alert = Some(AlertLine {
+                    text: reason,
+                    is_error: true,
+                    is_raw: false,
+                });
+                (true, None)
+            }
+        }
+    }
+
+    fn apply_settings_destinations(
+        &mut self,
+        items: Vec<Destination>,
+        problems: Vec<String>,
+    ) -> (bool, Option<SettingsCommand>) {
+        if matches!(self.settings.sub_view, SettingsSubView::LoadingDestinations) {
+            let picker =
+                DestinationPickerState::new(items, problems, &self.settings_status.notes_export);
+            self.settings.sub_view = SettingsSubView::DestinationPicker(picker);
+            if !self.live.reply_generating {
+                self.next_spinner_tick = None;
+            }
+            (true, None)
+        } else {
+            (false, None)
+        }
+    }
+
+    fn apply_settings_review_dbs(
+        &mut self,
+        items: Vec<ReviewDatabase>,
+        problems: Vec<String>,
+    ) -> (bool, Option<SettingsCommand>) {
+        if let SettingsSubView::LoadingReviewDatabases {
+            enable_after_select,
+        } = self.settings.sub_view
+        {
+            let current_db_id = match &self.settings_status.notes_export {
+                NotesExport::Notion { review_db, .. } => review_db.as_deref(),
+                _ => None,
+            };
+            let picker =
+                ReviewDbPickerState::new(items, problems, current_db_id, enable_after_select);
+            self.settings.sub_view = SettingsSubView::ReviewDbPicker(picker);
+            if !self.live.reply_generating {
+                self.next_spinner_tick = None;
+            }
+            (true, None)
+        } else {
+            (false, None)
+        }
+    }
+
+    /// Handles a bracketed paste (`Event::Paste`) event for the active screen (U-2, U-3).
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        if self.active_tab == ActiveTab::Settings {
+            return match &mut self.settings.sub_view {
+                SettingsSubView::KeyInput(input) => input.handle_paste(text),
+                SettingsSubView::ModelPicker(picker) => picker.handle_paste(text),
+                _ => false,
+            };
         }
         false
     }

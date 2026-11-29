@@ -9,14 +9,21 @@ pub(crate) mod reply;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::time::Instant;
 
-use rtt_core::{EntryState, ExportState, NotesView, ReviewState, ReviewStatus, SentenceId};
+use rtt_core::{
+    EntryState, ExportState, NotesView, ReplyState, ReviewState, ReviewStatus, SentenceId,
+    SummaryState, UiCommand, UiUpdate,
+};
 use rtt_session_core::{CaptionLocaleState, LanguageStatus};
-use rtt_uicommon::format::FormattedRow;
-use rtt_uicommon::history::HistoryIndex;
+use rtt_uicommon::format::{
+    format_entry, format_reply_state, format_source_banner, FormattedReply, FormattedRow,
+};
+use rtt_uicommon::history::{HistoryIndex, UpsertAction};
+use throbber_widgets_tui::ThrobberState;
 
-use crate::state::{AlertLine, LangPanelState, LiveFocus, TuiState};
+use crate::state::{AlertLine, LangPanelState, LiveFocus, TuiState, SPINNER_TICK_INTERVAL};
 
 /// Live screen state (transcript rows, reply dock, scroll state, F10 language panel, notes pane).
 #[derive(Debug)]
@@ -168,5 +175,584 @@ impl TuiState {
             }
         }
         changed
+    }
+
+    /// Returns whether the Live notes pane preference is enabled (`tui.json` `notes_pane`, L-6).
+    #[must_use]
+    pub fn notes_pane(&self) -> bool {
+        self.live.notes_pane
+    }
+
+    /// Sets whether the Live notes pane preference is enabled (`tui.json` `notes_pane`, L-6).
+    pub fn set_notes_pane(&mut self, visible: bool) {
+        self.live.notes_pane = visible;
+        if !visible {
+            self.live.notes_pane_temp_shown = false;
+            self.live.live_focus = LiveFocus::Translation;
+        }
+    }
+
+    /// Returns `true` when `notes_view` contains at least one keynote, a non-idle summary,
+    /// or a non-idle brief review status.
+    #[must_use]
+    pub fn has_notes_content(&self) -> bool {
+        !self.live.notes_view.keynotes.is_empty()
+            || !matches!(self.live.notes_view.summary, SummaryState::Idle)
+            || !matches!(self.live.notes_view.review, ReviewState::Idle)
+    }
+
+    /// Returns `true` when the Live notes pane should be shown if terminal space permits (L-6, L-8).
+    ///
+    /// When automatic live notes are disabled (`Live notes Off`) and there are no keynotes or
+    /// summary to show yet, the pane takes no space even if `notes_pane == true`, unless revealed
+    /// explicitly via `n` or `F8`.
+    #[must_use]
+    pub fn should_show_notes_pane(&self) -> bool {
+        if self.live.notes_pane_temp_shown {
+            return true;
+        }
+        if !self.live.notes_pane {
+            return false;
+        }
+        self.settings_status.notes_enabled || self.has_notes_content()
+    }
+
+    /// Returns `true` when the Live notes pane is currently visible on screen (L-7).
+    #[must_use]
+    pub fn is_notes_pane_visible(&self) -> bool {
+        self.should_show_notes_pane() && self.live.notes_pane_rendered.unwrap_or(true)
+    }
+
+    /// Records whether the latest frame actually rendered the Live notes pane (L-3, L-4, L-7, L-10).
+    ///
+    /// Resets [`LiveFocus`] to [`LiveFocus::Translation`] whenever the pane is hidden.
+    pub(crate) fn set_notes_pane_rendered(&mut self, rendered: bool) {
+        self.live.notes_pane_rendered = Some(rendered);
+        if !rendered {
+            self.live.live_focus = LiveFocus::Translation;
+        }
+    }
+
+    /// Returns the effective focus inside the Live tab (always `Translation` if notes are hidden, L-7).
+    #[must_use]
+    pub fn live_focus(&self) -> LiveFocus {
+        if self.is_notes_pane_visible() {
+            self.live.live_focus
+        } else {
+            LiveFocus::Translation
+        }
+    }
+
+    /// Updates the focused pane inside the Live tab (`LiveFocus::Notes` ignored when hidden, L-7).
+    pub fn set_live_focus(&mut self, focus: LiveFocus) -> bool {
+        let target = if focus == LiveFocus::Notes && !self.is_notes_pane_visible() {
+            LiveFocus::Translation
+        } else {
+            focus
+        };
+        let changed = self.live.live_focus != target;
+        self.live.live_focus = target;
+        changed
+    }
+
+    /// Toggles the Live notes pane (`n` / Korean IME `n`-key alias) and schedules saving
+    /// `notes_pane` to `tui.json` (L-6).
+    pub fn toggle_notes_pane(&mut self) -> bool {
+        if self.should_show_notes_pane() {
+            self.live.notes_pane = false;
+            self.live.notes_pane_temp_shown = false;
+            self.live.live_focus = LiveFocus::Translation;
+        } else {
+            self.live.notes_pane = true;
+            // When Live notes is Off and empty, temp_shown reveals the N-C2 notice (L-6).
+            self.live.notes_pane_temp_shown =
+                !self.settings_status.notes_enabled && !self.has_notes_content();
+        }
+        self.live.pending_notes_pane_save = Some(self.live.notes_pane);
+        true
+    }
+
+    /// Takes a pending `notes_pane` value to persist into `tui.json`, if toggled via `n` (L-6).
+    pub fn take_pending_notes_pane_save(&mut self) -> Option<bool> {
+        self.live.pending_notes_pane_save.take()
+    }
+
+    /// Records the starting column of the value text inside the F10 language panel.
+    pub(crate) fn set_lang_panel_value_x(&mut self, x: u16) {
+        self.live.lang_panel_value_x = x;
+    }
+
+    /// Returns the starting column of the value text inside the F10 language panel.
+    pub(crate) fn lang_panel_value_x(&self) -> u16 {
+        self.live.lang_panel_value_x
+    }
+
+    /// Returns `true` when the F10 language selection panel is currently open (U-L1).
+    #[must_use]
+    pub fn is_lang_panel_open(&self) -> bool {
+        self.live.lang_panel.is_some()
+    }
+
+    /// Returns the open F10 language selection panel state, if open (U-L1).
+    #[must_use]
+    pub fn lang_panel(&self) -> Option<&LangPanelState> {
+        self.live.lang_panel.as_ref()
+    }
+
+    /// Returns the formatted history rows in chronological order (oldest first).
+    #[must_use]
+    pub fn rows(&self) -> &[FormattedRow] {
+        &self.live.rows
+    }
+
+    /// Returns whether the history viewport is currently following the newest entry.
+    #[must_use]
+    pub fn is_following(&self) -> bool {
+        self.live.follow
+    }
+
+    /// Returns the current top scroll line offset inside the virtual history buffer.
+    #[must_use]
+    pub fn scroll_top(&self) -> usize {
+        self.live.scroll_top
+    }
+
+    /// Returns `true` when the structured reply area is visible.
+    #[must_use]
+    pub fn is_reply_open(&self) -> bool {
+        self.live.reply_open && !self.live.reply_generating
+    }
+
+    /// Returns `true` while a reply suggestion is being generated.
+    #[must_use]
+    pub fn is_reply_generating(&self) -> bool {
+        self.live.reply_generating
+    }
+
+    /// Returns the currently loaded structured reply `(text, optional_gloss)` pairs.
+    #[must_use]
+    pub fn reply_options(&self) -> &[(String, Option<String>)] {
+        &self.live.reply_options
+    }
+
+    /// Returns the index of the reply option currently showing `"Copied"`, if any.
+    #[must_use]
+    pub fn copied_index(&self) -> Option<usize> {
+        self.live.copied_index
+    }
+
+    /// Returns the deadline when the `"Copied"` indicator expires, if active.
+    #[must_use]
+    pub fn copied_until(&self) -> Option<Instant> {
+        self.live.copied_until
+    }
+
+    /// Returns the latest [`NotesView`] snapshot pushed by the pipeline (`notes-plan` N-U2).
+    #[must_use]
+    pub fn notes_view(&self) -> &NotesView {
+        &self.live.notes_view
+    }
+
+    /// Returns the latest [`ExportState`] for the current note (`notes-plan` N-C7).
+    #[must_use]
+    pub fn notes_export(&self) -> &ExportState {
+        &self.live.notes_export
+    }
+
+    /// Returns the latest pending-review count pushed to the UI (`review-plan` 4.1, R-18).
+    #[must_use]
+    pub fn review_status(&self) -> ReviewStatus {
+        self.live.review_status
+    }
+
+    /// Returns whether the Notes tab viewport is currently following the bottom (`notes-plan` N-U3).
+    #[must_use]
+    pub fn is_notes_following(&self) -> bool {
+        self.live.notes_follow
+    }
+
+    /// Returns the current top scroll line offset on the Notes tab (`notes-plan` N-U3).
+    #[must_use]
+    pub fn notes_scroll_top(&self) -> usize {
+        self.live.notes_scroll_top
+    }
+
+    /// Applies one [`UiUpdate`] to the live screen state.
+    pub fn apply_update(&mut self, update: UiUpdate) {
+        match update {
+            UiUpdate::HistoryLoaded(entries) => {
+                for entry in &entries {
+                    self.live.max_seen_id = Some(match self.live.max_seen_id {
+                        Some(prev) => prev.max(entry.id),
+                        None => entry.id,
+                    });
+                }
+                let start = self.live.history_index.load(&entries);
+                let mut rows = Vec::with_capacity(entries.len().saturating_sub(start));
+                let mut row_meta = Vec::with_capacity(entries.len().saturating_sub(start));
+                let mut seen: HashMap<SentenceId, usize> = HashMap::new();
+                for entry in &entries[start..] {
+                    let row = format_entry(entry, self.local_offset);
+                    if let Some(&pos) = seen.get(&entry.id) {
+                        rows[pos] = row;
+                        row_meta[pos] = (entry.id, entry.state);
+                    } else {
+                        seen.insert(entry.id, rows.len());
+                        rows.push(row);
+                        row_meta.push((entry.id, entry.state));
+                    }
+                }
+                self.live.rows = rows;
+                self.live.row_meta = row_meta;
+                if self.live.live_floor > SentenceId(0) {
+                    self.retain_rows_from_floor();
+                }
+                self.live.follow = true;
+                self.live.pending_evicted_rows = 0;
+            }
+            UiUpdate::EntryUpsert(entry) => {
+                self.live.max_seen_id = Some(match self.live.max_seen_id {
+                    Some(prev) => prev.max(entry.id),
+                    None => entry.id,
+                });
+                if entry.id < self.live.live_floor {
+                    return;
+                }
+                let row = format_entry(&entry, self.local_offset);
+                match self.live.history_index.upsert(entry.id) {
+                    UpsertAction::Replaced { index } => {
+                        if index < self.live.rows.len() {
+                            self.live.rows[index] = row;
+                            self.live.row_meta[index] = (entry.id, entry.state);
+                        }
+                    }
+                    UpsertAction::Appended { evicted } => {
+                        if evicted > 0 {
+                            let drop_n = evicted.min(self.live.rows.len());
+                            self.live.rows.drain(0..drop_n);
+                            self.live.row_meta.drain(0..drop_n);
+                            if !self.live.follow {
+                                self.live.pending_evicted_rows =
+                                    self.live.pending_evicted_rows.saturating_add(drop_n);
+                            }
+                        }
+                        self.live.rows.push(row);
+                        self.live.row_meta.push((entry.id, entry.state));
+                    }
+                }
+            }
+            UiUpdate::Reply(reply_state) => {
+                self.apply_reply(&reply_state);
+            }
+            UiUpdate::Stats(stats) => {
+                self.last_stats = stats;
+            }
+            UiUpdate::Source(status) => {
+                let (banner, is_error) = format_source_banner(&status);
+                self.source_banner = banner;
+                self.source_banner_error = is_error;
+            }
+            UiUpdate::Notice(text) => {
+                self.notice_text = text;
+            }
+            UiUpdate::Notes(mut view) => {
+                if view.id != self.live.notes_view.id {
+                    self.live.notes_follow = true;
+                    self.live.notes_scroll_top = 0;
+                    if view.id.is_none() {
+                        self.live.notes_export = ExportState::Local;
+                    }
+                    self.live.last_pipeline_review = view.review.clone();
+                } else if view.review != self.live.last_pipeline_review {
+                    self.live.last_pipeline_review = view.review.clone();
+                } else {
+                    // Preserve any asynchronous NotesReview state pushed by NotesService
+                    // when pipeline refreshes lines/keynotes without changing review state.
+                    view.review = self.live.notes_view.review.clone();
+                }
+                self.live.notes_view = view;
+            }
+            UiUpdate::NotesExport(export) => {
+                self.live.notes_export = export;
+            }
+            UiUpdate::NotesReview { id, state } => {
+                if self.live.notes_view.id.as_ref() == Some(&id) {
+                    self.live.notes_view.review = state;
+                }
+            }
+            UiUpdate::ReviewStatus(status) => {
+                self.live.review_status = status;
+            }
+        }
+    }
+
+    fn apply_reply(&mut self, state: &ReplyState) {
+        self.live.copied_index = None;
+        self.live.copied_until = None;
+        match format_reply_state(state) {
+            FormattedReply::Idle => {
+                self.live.reply_open = false;
+                self.live.reply_generating = false;
+                self.next_spinner_tick = None;
+                self.live.reply_plain_text.clear();
+                self.live.reply_plain_is_error = false;
+                self.live.reply_plain_is_raw = false;
+            }
+            FormattedReply::Generating => {
+                self.live.reply_open = false;
+                if !self.live.reply_generating {
+                    self.throbber_state = ThrobberState::default();
+                    self.next_spinner_tick = Some(Instant::now() + SPINNER_TICK_INTERVAL);
+                }
+                self.live.reply_generating = true;
+                self.live.reply_plain_text.clear();
+                self.live.reply_plain_is_error = false;
+                self.live.reply_plain_is_raw = false;
+            }
+            FormattedReply::Structured { replies } => {
+                self.live.reply_generating = false;
+                self.next_spinner_tick = None;
+                self.live.reply_plain_text.clear();
+                self.live.reply_plain_is_error = false;
+                self.live.reply_plain_is_raw = false;
+                self.live.reply_options = replies;
+                self.live.reply_open = true;
+            }
+            FormattedReply::Raw { text } => {
+                self.live.reply_open = false;
+                self.live.reply_generating = false;
+                self.next_spinner_tick = None;
+                self.live.reply_plain_text = text;
+                self.live.reply_plain_is_error = false;
+                self.live.reply_plain_is_raw = true;
+            }
+            FormattedReply::Failed { message } => {
+                self.live.reply_open = false;
+                self.live.reply_generating = false;
+                self.next_spinner_tick = None;
+                self.live.reply_plain_text = message;
+                self.live.reply_plain_is_error = true;
+                self.live.reply_plain_is_raw = false;
+            }
+        }
+    }
+
+    /// Updates scroll geometry metrics computed by the renderer for the Live screen and returns
+    /// the effective `scroll_top` offset to draw.
+    pub(crate) fn sync_scroll_metrics(
+        &mut self,
+        total_lines: usize,
+        viewport_height: usize,
+    ) -> usize {
+        self.live.last_total_lines = total_lines;
+        self.live.last_viewport_height = viewport_height;
+        let max_scroll = total_lines.saturating_sub(viewport_height);
+
+        if self.live.pending_evicted_rows > 0 {
+            let approx_evicted_lines = self.live.pending_evicted_rows.saturating_mul(3);
+            self.live.scroll_top = self.live.scroll_top.saturating_sub(approx_evicted_lines);
+            self.live.pending_evicted_rows = 0;
+        }
+
+        if self.live.follow || self.live.scroll_top > max_scroll {
+            self.live.scroll_top = max_scroll;
+        }
+        self.live.scroll_top
+    }
+
+    /// Updates Notes tab scroll geometry computed by the renderer and returns the effective
+    /// `notes_scroll_top` offset (`notes-plan` N-U3).
+    pub(crate) fn sync_notes_scroll_metrics(
+        &mut self,
+        total_lines: usize,
+        viewport_height: usize,
+    ) -> usize {
+        self.live.notes_total_lines = total_lines;
+        self.live.notes_viewport_height = viewport_height;
+        let max_scroll = total_lines.saturating_sub(viewport_height);
+        if self.live.notes_follow || self.live.notes_scroll_top > max_scroll {
+            self.live.notes_scroll_top = max_scroll;
+        }
+        self.live.notes_scroll_top
+    }
+
+    /// Returns the monotonic live-view floor (`SentenceId` below which incoming upserts are dropped).
+    #[must_use]
+    pub fn live_floor(&self) -> SentenceId {
+        self.live.live_floor
+    }
+
+    /// Clears completed sentences from the live view while preserving any contiguous trailing
+    /// `EntryState::Open` sentences, resets scroll to bottom-follow, closes the reply dock,
+    /// advances the monotonic `live_floor`, and returns `keep_from` for [`UiCommand::ClearLive`]
+    /// (docs/live-clear-plan.md 3.3, L-2, L-3).
+    pub fn clear_live(&mut self) -> SentenceId {
+        let mut trailing_open_start: Option<usize> = None;
+        for idx in (0..self.live.row_meta.len()).rev() {
+            if self.live.row_meta[idx].1 == EntryState::Open {
+                trailing_open_start = Some(idx);
+            } else {
+                break;
+            }
+        }
+
+        let keep_from = match trailing_open_start {
+            Some(idx) => self.live.row_meta[idx].0,
+            None => match self.live.max_seen_id {
+                Some(max_id) => max_id.next(),
+                None => SentenceId(0),
+            },
+        };
+
+        if keep_from > self.live.live_floor {
+            self.live.live_floor = keep_from;
+        }
+        self.retain_rows_from_floor();
+
+        self.live.follow = true;
+        self.live.scroll_top = 0;
+        self.live.pending_evicted_rows = 0;
+
+        self.live.reply_open = false;
+        self.live.reply_generating = false;
+        self.next_spinner_tick = None;
+        self.live.reply_options.clear();
+        self.live.reply_plain_text.clear();
+        self.live.reply_plain_is_error = false;
+        self.live.reply_plain_is_raw = false;
+        self.live.copied_index = None;
+        self.live.copied_until = None;
+        self.live.lang_panel = None;
+
+        self.live.live_floor
+    }
+
+    fn retain_rows_from_floor(&mut self) {
+        self.live.history_index.retain_from(self.live.live_floor);
+        let mut next_rows = Vec::with_capacity(self.live.rows.len());
+        let mut next_meta = Vec::with_capacity(self.live.row_meta.len());
+        for (row, meta) in self.live.rows.drain(..).zip(self.live.row_meta.drain(..)) {
+            if meta.0 >= self.live.live_floor {
+                next_rows.push(row);
+                next_meta.push(meta);
+            }
+        }
+        self.live.rows = next_rows;
+        self.live.row_meta = next_meta;
+    }
+
+    /// Requests a reply suggestion (used by keyboard `r`/`R`/Korean IME alias and global hotkey).
+    ///
+    /// Returns `Some(UiCommand::RequestReply)` unless a reply is already generating.
+    pub fn trigger_reply_request(&self) -> Option<UiCommand> {
+        if self.live.reply_generating {
+            None
+        } else {
+            Some(UiCommand::RequestReply)
+        }
+    }
+
+    /// Scrolls the notes pane to the top (`Home`, `liveui-plan` L-7).
+    pub fn notes_scroll_home(&mut self) -> bool {
+        let max_scroll = self
+            .live
+            .notes_total_lines
+            .saturating_sub(self.live.notes_viewport_height);
+        let prev_top = if self.live.notes_follow {
+            max_scroll
+        } else {
+            self.live.notes_scroll_top.min(max_scroll)
+        };
+        let next_follow = max_scroll == 0;
+        let changed = prev_top != 0 || self.live.notes_follow != next_follow;
+        self.live.notes_scroll_top = 0;
+        self.live.notes_follow = next_follow;
+        changed
+    }
+
+    /// Scrolls the notes pane to the bottom and re-engages auto-follow.
+    pub fn notes_scroll_end(&mut self) -> bool {
+        let max_scroll = self
+            .live
+            .notes_total_lines
+            .saturating_sub(self.live.notes_viewport_height);
+        let changed = !self.live.notes_follow || self.live.notes_scroll_top != max_scroll;
+        self.live.notes_follow = true;
+        self.live.notes_scroll_top = max_scroll;
+        changed
+    }
+
+    /// Scrolls the notes pane upward by `delta` rows, disengaging auto-follow if moved above bottom.
+    pub fn notes_scroll_up(&mut self, delta: usize) -> bool {
+        let max_scroll = self
+            .live
+            .notes_total_lines
+            .saturating_sub(self.live.notes_viewport_height);
+        let prev_top = if self.live.notes_follow {
+            max_scroll
+        } else {
+            self.live.notes_scroll_top.min(max_scroll)
+        };
+        let next_top = prev_top.saturating_sub(delta);
+        let was_follow = self.live.notes_follow;
+        self.live.notes_scroll_top = next_top;
+        if next_top < max_scroll {
+            self.live.notes_follow = false;
+        }
+        next_top != prev_top || self.live.notes_follow != was_follow
+    }
+
+    /// Scrolls the notes pane downward by `delta` rows, re-engaging auto-follow at bottom.
+    pub fn notes_scroll_down(&mut self, delta: usize) -> bool {
+        if self.live.notes_follow {
+            return false;
+        }
+        let max_scroll = self
+            .live
+            .notes_total_lines
+            .saturating_sub(self.live.notes_viewport_height);
+        let prev_top = self.live.notes_scroll_top.min(max_scroll);
+        let next_top = prev_top.saturating_add(delta).min(max_scroll);
+        self.live.notes_scroll_top = next_top;
+        if next_top >= max_scroll {
+            self.live.notes_follow = true;
+        }
+        next_top != prev_top || self.live.notes_follow
+    }
+
+    pub(crate) fn scroll_up(&mut self, delta: usize) -> bool {
+        let max_scroll = self
+            .live
+            .last_total_lines
+            .saturating_sub(self.live.last_viewport_height);
+        let prev_top = if self.live.follow {
+            max_scroll
+        } else {
+            self.live.scroll_top.min(max_scroll)
+        };
+        let next_top = prev_top.saturating_sub(delta);
+        let was_follow = self.live.follow;
+        self.live.scroll_top = next_top;
+        if next_top < max_scroll {
+            self.live.follow = false;
+        }
+        next_top != prev_top || self.live.follow != was_follow
+    }
+
+    pub(crate) fn scroll_down(&mut self, delta: usize) -> bool {
+        if self.live.follow {
+            return false;
+        }
+        let max_scroll = self
+            .live
+            .last_total_lines
+            .saturating_sub(self.live.last_viewport_height);
+        let prev_top = self.live.scroll_top.min(max_scroll);
+        let next_top = prev_top.saturating_add(delta).min(max_scroll);
+        self.live.scroll_top = next_top;
+        if next_top >= max_scroll {
+            self.live.follow = true;
+        }
+        next_top != prev_top || self.live.follow
     }
 }

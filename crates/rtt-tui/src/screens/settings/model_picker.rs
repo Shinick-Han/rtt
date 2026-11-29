@@ -514,7 +514,7 @@ pub fn format_probe_seconds(latency_ms: u64) -> String {
 ///
 /// When `show_bottom_hints` is `true`, renders the U-3 key hint line directly below the summary
 /// line (used in the Settings tab inline expansion; first-run renders hints on the screen footer).
-// Thin public adapter preserving `lib.rs` P-1 signature until M2 updates external callers (`onboarding.rs`).
+// Thin public adapter preserving the `lib.rs` P-1 signature (internal callers use `render_model_picker_with_ctx`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_model_picker(
     area: Rect,

@@ -5,8 +5,8 @@ use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
 use ratatui::Terminal;
 use rtt_core::{
-    CaptionLocale, EntryState, Lang, LogEntry, ReplyOutput, ReplyPair, ReplySet, SentenceId,
-    SourceStatus, Timestamp, UiCommand, UiUpdate, Usage,
+    CaptionLocale, EntryState, Lang, LogEntry, ReplyOutput, ReplyPair, ReplySet, ReplyState,
+    SentenceId, SourceStatus, Timestamp, UiCommand, UiUpdate, Usage,
 };
 use rtt_session_core::{
     CaptionLocaleState, LanguageStatus, Level, MicCaptionsState, MicMode, RecordingStatus,
@@ -1402,4 +1402,341 @@ fn lang_t4_status_bar_renders_all_language_states_and_drops_lang_first_when_narr
         !r_narrow_rec.contains("English→Korean"),
         "got: {r_narrow_rec}"
     );
+}
+
+/// Cross-context keymap invariant tests (`screens-plan` 5.3 I-1, I-2, I-3).
+mod keymap_invariants {
+    use super::*;
+    use crate::explorer::AudioFileExplorer;
+    use crate::keymap::{HintItem, KeyMatch, ModMatch};
+    use crate::screens::sessions::RenameInput;
+    use crate::screens::settings::{
+        DestinationPickerState, KeyInputState, ModelPickerState, ReviewDbPickerState,
+        ReviewMenuState,
+    };
+    use rtt_core::{ModelPurpose, NotesExport};
+
+    const ALL_CONTEXTS: [KeyContext; 17] = [
+        KeyContext::Global,
+        KeyContext::LiveIdle,
+        KeyContext::LiveRecordOnly,
+        KeyContext::LiveReplyOpen,
+        KeyContext::LiveReplyGenerating,
+        KeyContext::LangPanel,
+        KeyContext::Sessions,
+        KeyContext::SessionsRename,
+        KeyContext::Explorer,
+        KeyContext::Player,
+        KeyContext::SettingsOverview,
+        KeyContext::SettingsKeyInput,
+        KeyContext::SettingsModelPicker,
+        KeyContext::SettingsDestinationPicker,
+        KeyContext::SettingsReviewMenu,
+        KeyContext::SettingsReviewDbPicker,
+        KeyContext::SettingsLangEdit,
+    ];
+
+    const LIVE_FRAMELESS_CONTEXTS: [KeyContext; 5] = [
+        KeyContext::LiveIdle,
+        KeyContext::LiveRecordOnly,
+        KeyContext::LiveReplyOpen,
+        KeyContext::LiveReplyGenerating,
+        KeyContext::LangPanel,
+    ];
+
+    /// Compile-time exhaustiveness guard ensuring every [`KeyContext`] variant is listed in
+    /// [`ALL_CONTEXTS`].
+    fn assert_context_listed(ctx: KeyContext) {
+        let listed = match ctx {
+            KeyContext::Global
+            | KeyContext::LiveIdle
+            | KeyContext::LiveRecordOnly
+            | KeyContext::LiveReplyOpen
+            | KeyContext::LiveReplyGenerating
+            | KeyContext::LangPanel
+            | KeyContext::Sessions
+            | KeyContext::SessionsRename
+            | KeyContext::Explorer
+            | KeyContext::Player
+            | KeyContext::SettingsOverview
+            | KeyContext::SettingsKeyInput
+            | KeyContext::SettingsModelPicker
+            | KeyContext::SettingsDestinationPicker
+            | KeyContext::SettingsReviewMenu
+            | KeyContext::SettingsReviewDbPicker
+            | KeyContext::SettingsLangEdit => ALL_CONTEXTS.contains(&ctx),
+        };
+        assert!(listed, "{ctx:?} missing from ALL_CONTEXTS");
+    }
+
+    fn key_event_from_hit_target(target: HitTarget) -> KeyEvent {
+        match target {
+            HitTarget::Key(code) => KeyEvent::new(code, KeyModifiers::NONE),
+            HitTarget::KeyWith(code, mods) => KeyEvent::new(code, mods),
+            other => panic!("binding click_target must be Key or KeyWith, got {other:?}"),
+        }
+    }
+
+    fn sample_key_event(km: KeyMatch) -> KeyEvent {
+        let mods = match km.mods {
+            ModMatch::None | ModMatch::NoCtrlAlt | ModMatch::NoCtrlAltNoShift | ModMatch::Any => {
+                KeyModifiers::NONE
+            }
+            ModMatch::ShiftNoCtrlAlt => KeyModifiers::SHIFT,
+            ModMatch::CtrlNoAlt => KeyModifiers::CONTROL,
+        };
+        KeyEvent::new(km.code, mods)
+    }
+
+    /// Constructs a `TuiState` whose `active_key_context()` equals `ctx`.
+    fn state_for_context(ctx: KeyContext) -> TuiState {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        match ctx {
+            KeyContext::Global => panic!("Global is not a standalone screen state"),
+            KeyContext::LiveIdle => {}
+            KeyContext::LiveRecordOnly => {
+                st.set_display_mode(DisplayMode::RecordOnly);
+            }
+            KeyContext::LiveReplyOpen => {
+                st.apply_update(UiUpdate::Reply(ReplyState::Done(sample_reply_output())));
+            }
+            KeyContext::LiveReplyGenerating => {
+                st.apply_update(UiUpdate::Reply(ReplyState::Generating {
+                    text: String::new(),
+                }));
+            }
+            KeyContext::LangPanel => {
+                st.live.lang_panel = Some(LangPanelState {
+                    selected_row: LangPanelRow::Caption,
+                    selected_caption: Some(CaptionLocale::EnUs),
+                    original_caption: Some(CaptionLocale::EnUs),
+                    selected_target: Lang::Ko,
+                    original_target: Lang::Ko,
+                });
+            }
+            KeyContext::Sessions => {
+                st.set_active_tab(ActiveTab::Sessions);
+            }
+            KeyContext::SessionsRename => {
+                st.set_active_tab(ActiveTab::Sessions);
+                st.sessions.rename_input = Some(RenameInput {
+                    id: SessionId("sess-1".to_string()),
+                    buffer: "Meeting".to_string(),
+                });
+            }
+            KeyContext::Explorer => {
+                st.set_active_tab(ActiveTab::Sessions);
+                st.sessions.explorer = Some(AudioFileExplorer::open(
+                    Some(&std::env::temp_dir()),
+                    &["wav"],
+                ));
+            }
+            KeyContext::Player => {
+                st.set_player_open(true);
+                st.set_active_tab(ActiveTab::Player);
+            }
+            KeyContext::SettingsOverview => {
+                st.set_active_tab(ActiveTab::Settings);
+            }
+            KeyContext::SettingsKeyInput => {
+                st.set_active_tab(ActiveTab::Settings);
+                st.settings.sub_view = SettingsSubView::KeyInput(KeyInputState::new());
+            }
+            KeyContext::SettingsModelPicker => {
+                st.set_active_tab(ActiveTab::Settings);
+                st.settings.sub_view = SettingsSubView::ModelPicker(ModelPickerState::new(
+                    ModelPurpose::Translate,
+                    false,
+                    vec![],
+                    0,
+                    None,
+                ));
+            }
+            KeyContext::SettingsDestinationPicker => {
+                st.set_active_tab(ActiveTab::Settings);
+                st.settings.sub_view = SettingsSubView::DestinationPicker(
+                    DestinationPickerState::new(vec![], vec![], &NotesExport::Off),
+                );
+            }
+            KeyContext::SettingsReviewMenu => {
+                st.set_active_tab(ActiveTab::Settings);
+                st.settings.sub_view =
+                    SettingsSubView::ReviewMenu(ReviewMenuState::for_export(&NotesExport::Off));
+            }
+            KeyContext::SettingsReviewDbPicker => {
+                st.set_active_tab(ActiveTab::Settings);
+                st.settings.sub_view = SettingsSubView::ReviewDbPicker(ReviewDbPickerState::new(
+                    vec![],
+                    vec![],
+                    None,
+                    false,
+                ));
+            }
+            KeyContext::SettingsLangEdit => {
+                st.set_active_tab(ActiveTab::Settings);
+                st.settings.sub_view = SettingsSubView::LangEdit {
+                    row: LangPanelRow::Target,
+                    selected_caption: Some(CaptionLocale::EnUs),
+                    original_caption: Some(CaptionLocale::EnUs),
+                    selected_target: Lang::Ko,
+                    original_target: Lang::Ko,
+                };
+            }
+        }
+        assert_eq!(
+            st.active_key_context(),
+            ctx,
+            "state_for_context({ctx:?}) must resolve to {ctx:?}"
+        );
+        st
+    }
+
+    fn dispatch_lookup(state: &TuiState, key: &KeyEvent) -> Option<&'static keymap::Binding> {
+        let active = state.active_key_context();
+        if active == KeyContext::SettingsOverview {
+            keymap::lookup(KeyContext::Global, key)
+                .filter(|b| matches!(b.action, Action::NextTab | Action::PrevTab))
+                .or_else(|| keymap::lookup(active, key))
+        } else if active.inherits_global() {
+            keymap::lookup(KeyContext::Global, key).or_else(|| keymap::lookup(active, key))
+        } else {
+            keymap::lookup(active, key)
+        }
+    }
+
+    #[test]
+    fn i1_all_hint_items_exist_in_context_bindings() {
+        for ctx in ALL_CONTEXTS {
+            assert_context_listed(ctx);
+            for inner_w in [40usize, 120usize] {
+                for candidate in keymap::hint_candidates(ctx, inner_w) {
+                    for item in *candidate {
+                        if let HintItem::Full(id) | HintItem::KeyOnly(id) = *item {
+                            assert!(
+                                keymap::find_binding(ctx, id).is_some(),
+                                "I-1 violation: {ctx:?} (width {inner_w}) hint item references missing binding {id:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        for ctx in LIVE_FRAMELESS_CONTEXTS {
+            for candidate in keymap::frameless_hint_candidates(ctx) {
+                for item in *candidate {
+                    if let HintItem::Full(id) | HintItem::KeyOnly(id) = *item {
+                        assert!(
+                            keymap::find_binding(ctx, id).is_some(),
+                            "I-1 violation: frameless {ctx:?} hint item references missing binding {id:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn i2_no_duplicate_or_overlapping_key_matches_within_context() {
+        for ctx in ALL_CONTEXTS {
+            let table = keymap::bindings(ctx);
+            for (i, a) in table.iter().enumerate() {
+                for b in &table[i + 1..] {
+                    assert_ne!(
+                        a.id, b.id,
+                        "I-2 violation: duplicate BindingId {:?} in {ctx:?}",
+                        a.id
+                    );
+                    for km_a in a.keys {
+                        for km_b in b.keys {
+                            assert_ne!(
+                                km_a, km_b,
+                                "I-2 violation: duplicate KeyMatch {km_a:?} in {ctx:?} between {:?} and {:?}",
+                                a.id, b.id
+                            );
+                            let ev_a = sample_key_event(*km_a);
+                            assert!(
+                                !km_b.matches(&ev_a),
+                                "I-2 violation: KeyMatch {km_a:?} ({:?}) shadowed/overlapped by {km_b:?} ({:?}) in {ctx:?}",
+                                a.id, b.id
+                            );
+                            let ev_b = sample_key_event(*km_b);
+                            assert!(
+                                !km_a.matches(&ev_b),
+                                "I-2 violation: KeyMatch {km_b:?} ({:?}) shadowed/overlapped by {km_a:?} ({:?}) in {ctx:?}",
+                                b.id, a.id
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Contexts that inherit Global must not collide with Global bindings.
+            if ctx.inherits_global() {
+                let global = keymap::bindings(KeyContext::Global);
+                for b in table {
+                    for km in b.keys {
+                        let ev = sample_key_event(*km);
+                        assert!(
+                            keymap::lookup(KeyContext::Global, &ev).is_none(),
+                            "I-2 violation: {ctx:?} binding {:?} ({km:?}) collides with Global binding {:?}",
+                            b.id,
+                            global
+                                .iter()
+                                .find(|g| g.keys.iter().any(|gkm| gkm.matches(&ev)))
+                                .map(|g| g.id)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn i3_clickable_hints_resolve_to_same_binding_in_active_state() {
+        for ctx in ALL_CONTEXTS {
+            if ctx == KeyContext::Global {
+                continue;
+            }
+            let state = state_for_context(ctx);
+            let mut candidate_sets = vec![
+                keymap::hint_candidates(ctx, 40),
+                keymap::hint_candidates(ctx, 120),
+            ];
+            if LIVE_FRAMELESS_CONTEXTS.contains(&ctx) {
+                assert_eq!(state.frameless_live_key_context(), ctx);
+                candidate_sets.push(keymap::frameless_hint_candidates(ctx));
+            }
+
+            for candidates in candidate_sets {
+                for candidate in candidates {
+                    for item in *candidate {
+                        let (HintItem::Full(id) | HintItem::KeyOnly(id)) = *item else {
+                            continue;
+                        };
+                        let binding = keymap::find_binding(ctx, id)
+                            .unwrap_or_else(|| panic!("missing binding {id:?} in {ctx:?}"));
+                        if !binding.clickable {
+                            continue;
+                        }
+                        let target = binding.click_target().unwrap_or_else(|| {
+                            panic!(
+                                "I-3 violation: clickable binding {:?} in {ctx:?} has no click_target",
+                                binding.id
+                            )
+                        });
+                        let key = key_event_from_hit_target(target);
+                        let resolved = dispatch_lookup(&state, &key);
+                        assert_eq!(
+                            resolved.map(|b| b.id),
+                            Some(binding.id),
+                            "I-3 violation: clicking hint {:?} ({key:?}) in {ctx:?} resolved to {:?}",
+                            binding.id,
+                            resolved.map(|b| b.id)
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
