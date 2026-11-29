@@ -544,7 +544,25 @@ impl WorkerContext {
                 }
             }
             QueuedItem::Other(NoteEvent::Started { .. }) => {}
-            QueuedItem::Other(NoteEvent::Resumed { .. }) => {}
+            QueuedItem::Other(NoteEvent::Resumed { id }) => {
+                if !self.ensure_note_loaded(&id) {
+                    log::warn!("received Resumed for unknown note id");
+                    return;
+                }
+                let is_local = if let Some(rec) = self.notes.get_mut(&id) {
+                    rec.ended = false;
+                    if let Err(err) = save_note_json(&self.data_dir, rec) {
+                        log::warn!("failed to persist resumed note state: {err}");
+                    }
+                    rec.export.target == NotesExport::Off
+                } else {
+                    false
+                };
+                self.current_note_id = Some(id);
+                if is_local {
+                    self.ui.send(UiUpdate::NotesExport(ExportState::Local));
+                }
+            }
             QueuedItem::Other(NoteEvent::Keynotes { id, items }) => {
                 if items.is_empty() {
                     return;
