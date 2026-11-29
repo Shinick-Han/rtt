@@ -80,57 +80,7 @@ impl TuiState {
                 }
             }
 
-            MouseInput::Wheel {
-                target: HitTarget::SayPane | HitTarget::SayEntry(_),
-                down,
-            } => {
-                // Scroll Say entry list under pointer without changing focus.
-                let changed = if down {
-                    self.say_scroll_down(WHEEL_STEP)
-                } else {
-                    self.say_scroll_up(WHEEL_STEP)
-                };
-                (changed, TuiAction::None)
-            }
-
-            MouseInput::Wheel {
-                target: HitTarget::LivePane,
-                down,
-            } => {
-                // M-3: scroll pane under pointer without changing focus.
-                let changed = if down {
-                    self.scroll_down(WHEEL_STEP)
-                } else {
-                    self.scroll_up(WHEEL_STEP)
-                };
-                (changed, TuiAction::None)
-            }
-
-            MouseInput::Wheel {
-                target: HitTarget::NotesPane,
-                down,
-            } => {
-                // M-3: scroll notes pane under pointer without changing focus.
-                let changed = if down {
-                    self.notes_scroll_down(WHEEL_STEP)
-                } else {
-                    self.notes_scroll_up(WHEEL_STEP)
-                };
-                (changed, TuiAction::None)
-            }
-
-            MouseInput::Wheel {
-                target: HitTarget::SummaryPane,
-                down,
-            } => {
-                // notesplit 3.4: scroll summary sub-pane under pointer without changing focus.
-                let changed = if down {
-                    self.summary_scroll_down(WHEEL_STEP)
-                } else {
-                    self.summary_scroll_up(WHEEL_STEP)
-                };
-                (changed, TuiAction::None)
-            }
+            MouseInput::Wheel { target, down } => self.mouse_live_wheel(target, down, now),
 
             MouseInput::Click {
                 target: HitTarget::ReplyOption(idx),
@@ -171,14 +121,53 @@ impl TuiState {
                 }
             }
 
-            MouseInput::Wheel {
-                target: HitTarget::LangPanelRow(_),
-                down,
-            } => {
+            _ => (false, TuiAction::None),
+        }
+    }
+
+    fn mouse_live_wheel(
+        &mut self,
+        target: HitTarget,
+        down: bool,
+        now: Instant,
+    ) -> (bool, TuiAction) {
+        match target {
+            HitTarget::SayPane | HitTarget::SayEntry(_) => {
+                let changed = if down {
+                    self.say_scroll_down(WHEEL_STEP)
+                } else {
+                    self.say_scroll_up(WHEEL_STEP)
+                };
+                (changed, TuiAction::None)
+            }
+            HitTarget::LivePane => {
+                let changed = if down {
+                    self.scroll_down(WHEEL_STEP)
+                } else {
+                    self.scroll_up(WHEEL_STEP)
+                };
+                (changed, TuiAction::None)
+            }
+            HitTarget::NotesPane => {
+                let changed = if down {
+                    self.notes_scroll_down(WHEEL_STEP)
+                } else {
+                    self.notes_scroll_up(WHEEL_STEP)
+                };
+                (changed, TuiAction::None)
+            }
+            HitTarget::SummaryPane => {
+                let changed = if down {
+                    self.summary_scroll_down(WHEEL_STEP)
+                } else {
+                    self.summary_scroll_up(WHEEL_STEP)
+                };
+                (changed, TuiAction::None)
+            }
+            HitTarget::LangPanelRow(_) => {
                 let code = if down { KeyCode::Down } else { KeyCode::Up };
                 self.handle_key(KeyEvent::new(code, KeyModifiers::NONE), now)
             }
-
             _ => (false, TuiAction::None),
         }
     }

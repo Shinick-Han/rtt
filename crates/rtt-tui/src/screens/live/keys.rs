@@ -945,80 +945,16 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
             }
         }
         Action::ToggleNotesPane => (state.toggle_notes_pane(), TuiAction::None),
-        Action::Focus(LiveFocus::Notes) => match state.live_focus() {
-            LiveFocus::Notes if state.is_summary_pane_visible() => {
-                (state.set_live_focus(LiveFocus::Summary), TuiAction::None)
-            }
-            LiveFocus::Summary => (false, TuiAction::None),
-            _ => (state.set_live_focus(LiveFocus::Notes), TuiAction::None),
-        },
-        Action::Focus(LiveFocus::Translation) => match state.live_focus() {
-            LiveFocus::Summary => (state.set_live_focus(LiveFocus::Notes), TuiAction::None),
-            _ => (
-                state.set_live_focus(LiveFocus::Translation),
-                TuiAction::None,
-            ),
-        },
-        Action::Focus(focus) => (state.set_live_focus(focus), TuiAction::None),
-        Action::ScrollUp(ScrollStep::Line) => match state.live_focus() {
-            LiveFocus::Notes => (state.notes_scroll_up(1), TuiAction::None),
-            LiveFocus::Summary => (state.summary_scroll_up(1), TuiAction::None),
-            _ => state.scroll_up_live(1),
-        },
-        Action::ScrollUp(ScrollStep::Page) => match state.live_focus() {
-            LiveFocus::Notes => {
-                let page = state.live.notes_viewport_height.saturating_sub(1).max(1);
-                (state.notes_scroll_up(page), TuiAction::None)
-            }
-            LiveFocus::Summary => {
-                let page = state.live.summary_viewport_height.saturating_sub(1).max(1);
-                (state.summary_scroll_up(page), TuiAction::None)
-            }
-            _ => {
-                let page = state.live.last_viewport_height.saturating_sub(1).max(1);
-                state.scroll_up_live(page)
-            }
-        },
-        Action::ScrollDown(ScrollStep::Line) => match state.live_focus() {
-            LiveFocus::Notes => (state.notes_scroll_down(1), TuiAction::None),
-            LiveFocus::Summary => (state.summary_scroll_down(1), TuiAction::None),
-            _ => (state.scroll_down(1), TuiAction::None),
-        },
-        Action::ScrollDown(ScrollStep::Page) => match state.live_focus() {
-            LiveFocus::Notes => {
-                let page = state.live.notes_viewport_height.saturating_sub(1).max(1);
-                (state.notes_scroll_down(page), TuiAction::None)
-            }
-            LiveFocus::Summary => {
-                let page = state.live.summary_viewport_height.saturating_sub(1).max(1);
-                (state.summary_scroll_down(page), TuiAction::None)
-            }
-            _ => {
-                let page = state.live.last_viewport_height.saturating_sub(1).max(1);
-                (state.scroll_down(page), TuiAction::None)
-            }
-        },
+        Action::Focus(focus) => (perform_live_focus(state, focus), TuiAction::None),
+        Action::ScrollUp(step) => perform_live_scroll_up(state, step),
+        Action::ScrollDown(step) => (perform_live_scroll_down(state, step), TuiAction::None),
         Action::Home => match state.live_focus() {
             // L-7 / notesplit 3.4: Home scrolls to top when Notes or Summary is focused.
             LiveFocus::Notes => (state.notes_scroll_home(), TuiAction::None),
             LiveFocus::Summary => (state.summary_scroll_home(), TuiAction::None),
             _ => (false, TuiAction::None),
         },
-        Action::End => match state.live_focus() {
-            LiveFocus::Notes => (state.notes_scroll_end(), TuiAction::None),
-            LiveFocus::Summary => (state.summary_scroll_end(), TuiAction::None),
-            _ => {
-                let max_scroll = state
-                    .live
-                    .last_total_lines
-                    .saturating_sub(state.live.last_viewport_height);
-                let changed = !state.live.follow || state.live.scroll_top != max_scroll;
-                state.live.follow = true;
-                state.live.scroll_top = max_scroll;
-                state.live.pending_scroll_anchor = None;
-                (changed, TuiAction::None)
-            }
-        },
+        Action::End => (perform_live_scroll_end(state), TuiAction::None),
         Action::LangPanelRow(row) => {
             if let Some(ref mut panel) = state.live.lang_panel {
                 let changed = panel.selected_row != row;
@@ -1054,6 +990,81 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
         Action::SayScrollUp => (state.live.say.scroll_up(1), TuiAction::None),
         Action::SayScrollDown => (state.live.say.scroll_down(1), TuiAction::None),
         _ => (false, TuiAction::None),
+    }
+}
+
+fn perform_live_focus(state: &mut TuiState, focus: LiveFocus) -> bool {
+    match focus {
+        LiveFocus::Notes => match state.live_focus() {
+            LiveFocus::Notes if state.is_summary_pane_visible() => {
+                state.set_live_focus(LiveFocus::Summary)
+            }
+            LiveFocus::Summary => false,
+            _ => state.set_live_focus(LiveFocus::Notes),
+        },
+        LiveFocus::Translation => match state.live_focus() {
+            LiveFocus::Summary => state.set_live_focus(LiveFocus::Notes),
+            _ => state.set_live_focus(LiveFocus::Translation),
+        },
+        other => state.set_live_focus(other),
+    }
+}
+
+fn perform_live_scroll_up(state: &mut TuiState, step: ScrollStep) -> (bool, TuiAction) {
+    match (state.live_focus(), step) {
+        (LiveFocus::Notes, ScrollStep::Line) => (state.notes_scroll_up(1), TuiAction::None),
+        (LiveFocus::Notes, ScrollStep::Page) => {
+            let page = state.live.notes_viewport_height.saturating_sub(1).max(1);
+            (state.notes_scroll_up(page), TuiAction::None)
+        }
+        (LiveFocus::Summary, ScrollStep::Line) => (state.summary_scroll_up(1), TuiAction::None),
+        (LiveFocus::Summary, ScrollStep::Page) => {
+            let page = state.live.summary_viewport_height.saturating_sub(1).max(1);
+            (state.summary_scroll_up(page), TuiAction::None)
+        }
+        (_, ScrollStep::Line) => state.scroll_up_live(1),
+        (_, ScrollStep::Page) => {
+            let page = state.live.last_viewport_height.saturating_sub(1).max(1);
+            state.scroll_up_live(page)
+        }
+    }
+}
+
+fn perform_live_scroll_down(state: &mut TuiState, step: ScrollStep) -> bool {
+    match (state.live_focus(), step) {
+        (LiveFocus::Notes, ScrollStep::Line) => state.notes_scroll_down(1),
+        (LiveFocus::Notes, ScrollStep::Page) => {
+            let page = state.live.notes_viewport_height.saturating_sub(1).max(1);
+            state.notes_scroll_down(page)
+        }
+        (LiveFocus::Summary, ScrollStep::Line) => state.summary_scroll_down(1),
+        (LiveFocus::Summary, ScrollStep::Page) => {
+            let page = state.live.summary_viewport_height.saturating_sub(1).max(1);
+            state.summary_scroll_down(page)
+        }
+        (_, ScrollStep::Line) => state.scroll_down(1),
+        (_, ScrollStep::Page) => {
+            let page = state.live.last_viewport_height.saturating_sub(1).max(1);
+            state.scroll_down(page)
+        }
+    }
+}
+
+fn perform_live_scroll_end(state: &mut TuiState) -> bool {
+    match state.live_focus() {
+        LiveFocus::Notes => state.notes_scroll_end(),
+        LiveFocus::Summary => state.summary_scroll_end(),
+        _ => {
+            let max_scroll = state
+                .live
+                .last_total_lines
+                .saturating_sub(state.live.last_viewport_height);
+            let changed = !state.live.follow || state.live.scroll_top != max_scroll;
+            state.live.follow = true;
+            state.live.scroll_top = max_scroll;
+            state.live.pending_scroll_anchor = None;
+            changed
+        }
     }
 }
 
