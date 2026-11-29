@@ -271,6 +271,20 @@ fn resolve_cli(
     find_cli(kind, path_var, runner)
 }
 
+pub(crate) struct ExportRunCtx<'a> {
+    pub(crate) bin: &'a Path,
+    pub(crate) utc_offset: UtcOffset,
+    pub(crate) runner: &'a dyn CliRunner,
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) spawn_failed: &'a mut bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ObsidianTarget<'a> {
+    pub(crate) vault: &'a str,
+    pub(crate) folder: &'a str,
+}
+
 pub(crate) fn flush_pending_export_with_cache<F>(
     record: &mut NoteRecord,
     utc_offset: UtcOffset,
@@ -307,15 +321,20 @@ where
                 return ExportOutcome::Failed(msg);
             };
             let mut spawn_failed = false;
-            let outcome = flush_obsidian(
-                record,
-                &bin,
-                &vault,
-                &folder,
+            let mut ctx = ExportRunCtx {
+                bin: &bin,
                 utc_offset,
                 runner,
                 deadline,
-                &mut spawn_failed,
+                spawn_failed: &mut spawn_failed,
+            };
+            let outcome = flush_obsidian(
+                record,
+                ObsidianTarget {
+                    vault: &vault,
+                    folder: &folder,
+                },
+                &mut ctx,
                 &mut on_progress,
             );
             if spawn_failed {
@@ -341,16 +360,14 @@ where
                 return ExportOutcome::Failed(msg);
             };
             let mut spawn_failed = false;
-            let outcome = flush_notion(
-                record,
-                &bin,
-                &parent,
+            let mut ctx = ExportRunCtx {
+                bin: &bin,
                 utc_offset,
                 runner,
                 deadline,
-                &mut spawn_failed,
-                &mut on_progress,
-            );
+                spawn_failed: &mut spawn_failed,
+            };
+            let outcome = flush_notion(record, &parent, &mut ctx, &mut on_progress);
             if spawn_failed {
                 if let Some(cache) = cli_cache {
                     cache.clear(CliKind::Notion);
@@ -361,25 +378,19 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn flush_obsidian<F>(
     record: &mut NoteRecord,
-    bin: &Path,
-    vault: &str,
-    folder: &str,
-    utc_offset: UtcOffset,
-    runner: &dyn CliRunner,
-    deadline: Option<Instant>,
-    spawn_failed: &mut bool,
+    target: ObsidianTarget<'_>,
+    ctx: &mut ExportRunCtx<'_>,
     on_progress: &mut F,
 ) -> ExportOutcome
 where
     F: FnMut(&NoteRecord),
 {
     while let Some((chunk, next_blocks, next_items, next_summary_chars)) =
-        next_export_chunk(record, utc_offset, Some(OBSIDIAN_MAX_CHUNK_CHARS))
+        next_export_chunk(record, ctx.utc_offset, Some(OBSIDIAN_MAX_CHUNK_CHARS))
     {
-        let Some(timeout) = effective_timeout(deadline) else {
+        let Some(timeout) = effective_timeout(ctx.deadline) else {
             return ExportOutcome::DeadlineReached;
         };
 
@@ -388,13 +399,13 @@ where
                 "notes".to_string(),
                 "append".to_string(),
                 "--vault".to_string(),
-                vault.to_string(),
+                target.vault.to_string(),
                 "--json".to_string(),
                 "--".to_string(),
                 rel_path,
                 chunk,
             ];
-            match runner.run(bin, &args, timeout) {
+            match ctx.runner.run(ctx.bin, &args, timeout) {
                 Ok(out) => match parse_json_cli_output("obsidian notes append", &out) {
                     Ok(_) => {
                         record.export.exported_blocks = next_blocks;
@@ -411,7 +422,7 @@ where
                 },
                 Err(err) => {
                     if matches!(err, CliError::Spawn(_)) {
-                        *spawn_failed = true;
+                        *ctx.spawn_failed = true;
                     }
                     let msg = format_cli_run_error("obsidian notes append", &err);
                     record.export.last_error = Some(msg.clone());
@@ -419,16 +430,7 @@ where
                 }
             }
         } else {
-            match obsidian_create_with_collision_retry(
-                bin,
-                &record.title,
-                folder,
-                vault,
-                &chunk,
-                runner,
-                deadline,
-                spawn_failed,
-            ) {
+            match obsidian_create_with_collision_retry(&record.title, &chunk, target, ctx) {
                 Ok(rel_path) => {
                     record.export.remote_handle = Some(rel_path);
                     record.export.exported_blocks = next_blocks;
@@ -456,21 +458,16 @@ enum CreateError {
     Failed(String),
 }
 
-#[allow(clippy::too_many_arguments)]
 fn obsidian_create_with_collision_retry(
-    bin: &Path,
     title: &str,
-    folder: &str,
-    vault: &str,
     content: &str,
-    runner: &dyn CliRunner,
-    deadline: Option<Instant>,
-    spawn_failed: &mut bool,
+    target: ObsidianTarget<'_>,
+    ctx: &mut ExportRunCtx<'_>,
 ) -> Result<String, CreateError> {
     let base_title = filename_safe_title(title);
 
     for attempt in 1..=MAX_OBSIDIAN_COLLISION_ATTEMPTS {
-        let Some(timeout) = effective_timeout(deadline) else {
+        let Some(timeout) = effective_timeout(ctx.deadline) else {
             return Err(CreateError::DeadlineReached);
         };
         let candidate_title = if attempt == 1 {
@@ -483,9 +480,9 @@ fn obsidian_create_with_collision_retry(
             "notes".to_string(),
             "create".to_string(),
             "--folder".to_string(),
-            folder.to_string(),
+            target.folder.to_string(),
             "--vault".to_string(),
-            vault.to_string(),
+            target.vault.to_string(),
             "--tags".to_string(),
             "rtt".to_string(),
             "--content".to_string(),
@@ -494,14 +491,14 @@ fn obsidian_create_with_collision_retry(
             "--".to_string(),
             candidate_title.clone(),
         ];
-        if folder.is_empty() {
+        if target.folder.is_empty() {
             // Keep `--folder ""` explicit only if non-empty; remove flag when empty.
             args.drain(2..4);
         }
 
-        let output = runner.run(bin, &args, timeout).map_err(|err| {
+        let output = ctx.runner.run(ctx.bin, &args, timeout).map_err(|err| {
             if matches!(err, CliError::Spawn(_)) {
-                *spawn_failed = true;
+                *ctx.spawn_failed = true;
             }
             CreateError::Failed(format_cli_run_error("obsidian notes create", &err))
         })?;
@@ -509,7 +506,7 @@ fn obsidian_create_with_collision_retry(
         match parse_json_cli_output("obsidian notes create", &output) {
             Ok(val) => {
                 let rel_path = extract_obsidian_rel_path(&val)
-                    .unwrap_or_else(|| fallback_obsidian_rel_path(folder, &candidate_title));
+                    .unwrap_or_else(|| fallback_obsidian_rel_path(target.folder, &candidate_title));
                 return Ok(rel_path);
             }
             Err(fail) => {
@@ -562,24 +559,19 @@ pub(crate) fn is_name_collision_error(fail: &ParsedCliFailure) -> bool {
         || msg_lower.contains("duplicate")
 }
 
-#[allow(clippy::too_many_arguments)]
 fn flush_notion<F>(
     record: &mut NoteRecord,
-    bin: &Path,
     parent: &str,
-    utc_offset: UtcOffset,
-    runner: &dyn CliRunner,
-    deadline: Option<Instant>,
-    spawn_failed: &mut bool,
+    ctx: &mut ExportRunCtx<'_>,
     on_progress: &mut F,
 ) -> ExportOutcome
 where
     F: FnMut(&NoteRecord),
 {
     while let Some((chunk, next_blocks, next_items, next_summary_chars)) =
-        next_export_chunk(record, utc_offset, None)
+        next_export_chunk(record, ctx.utc_offset, None)
     {
-        let Some(timeout) = effective_timeout(deadline) else {
+        let Some(timeout) = effective_timeout(ctx.deadline) else {
             return ExportOutcome::DeadlineReached;
         };
 
@@ -603,7 +595,7 @@ where
                 "--".to_string(),
                 handle,
             ];
-            let res = runner.run(bin, &args, timeout);
+            let res = ctx.runner.run(ctx.bin, &args, timeout);
             drop(tmp);
             match res {
                 Ok(out) => match parse_json_cli_output("notion pages append", &out) {
@@ -622,7 +614,7 @@ where
                 },
                 Err(err) => {
                     if matches!(err, CliError::Spawn(_)) {
-                        *spawn_failed = true;
+                        *ctx.spawn_failed = true;
                     }
                     let msg = format_cli_run_error("notion pages append", &err);
                     record.export.last_error = Some(msg.clone());
@@ -641,7 +633,7 @@ where
                 tmp_str,
                 "--json".to_string(),
             ];
-            let res = runner.run(bin, &args, timeout);
+            let res = ctx.runner.run(ctx.bin, &args, timeout);
             drop(tmp);
             match res {
                 Ok(out) => match parse_json_cli_output("notion pages create", &out) {
@@ -663,7 +655,7 @@ where
                 },
                 Err(err) => {
                     if matches!(err, CliError::Spawn(_)) {
-                        *spawn_failed = true;
+                        *ctx.spawn_failed = true;
                     }
                     let msg = format_cli_run_error("notion pages create", &err);
                     record.export.last_error = Some(msg.clone());
@@ -732,5 +724,202 @@ impl TempMarkdownFile {
 impl Drop for TempMarkdownFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::CliOutput;
+    use crate::format::{NoteBlock, NoteExportRecord};
+    use rtt_core::{Keynote, NoteId, Timestamp};
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+
+    struct ScriptedRunner {
+        calls: Mutex<Vec<Vec<String>>>,
+        responses: Mutex<VecDeque<Result<CliOutput, CliError>>>,
+    }
+
+    impl ScriptedRunner {
+        fn new(responses: Vec<Result<CliOutput, CliError>>) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                responses: Mutex::new(responses.into()),
+            }
+        }
+
+        fn calls(&self) -> Vec<Vec<String>> {
+            self.calls.lock().expect("lock").clone()
+        }
+    }
+
+    impl CliRunner for ScriptedRunner {
+        fn run(
+            &self,
+            _bin: &Path,
+            args: &[String],
+            _timeout: Duration,
+        ) -> Result<CliOutput, CliError> {
+            self.calls.lock().expect("lock").push(args.to_vec());
+            self.responses
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .expect("scripted response")
+        }
+    }
+
+    fn ok_json(stdout: &str) -> Result<CliOutput, CliError> {
+        Ok(CliOutput {
+            exit_code: Some(0),
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        })
+    }
+
+    fn spawn_err() -> Result<CliOutput, CliError> {
+        Err(CliError::Spawn(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing",
+        )))
+    }
+
+    fn sample_record(target: NotesExport) -> NoteRecord {
+        let ts = Timestamp::from_millis(1_700_000_000_000);
+        NoteRecord {
+            id: NoteId("20261129-120000".to_string()),
+            title: "RTT 2026-11-29 12:00".to_string(),
+            started_at: ts,
+            ended: false,
+            blocks: vec![NoteBlock::Keynotes {
+                items: vec![Keynote {
+                    at: ts,
+                    text: "Point A".to_string(),
+                }],
+            }],
+            export: NoteExportRecord::new(target),
+        }
+    }
+
+    fn utc() -> UtcOffset {
+        UtcOffset::UTC
+    }
+
+    #[test]
+    fn pin_obsidian_empty_folder_omits_folder_flag_and_append_args_exact() {
+        let runner = ScriptedRunner::new(vec![
+            ok_json(r#"{"ok":true,"rel_path":"RTT 2026-11-29 12-00.md"}"#),
+            ok_json(r#"{"ok":true}"#),
+        ]);
+        let mut record = sample_record(NotesExport::Obsidian {
+            vault: "MyVault".to_string(),
+            vault_name: "MyVault".to_string(),
+            folder: String::new(),
+        });
+        let bin = PathBuf::from("bitefoundry-obsidian");
+        let mut spawn_failed = false;
+        let mut progress_count = 0usize;
+
+        let mut ctx = ExportRunCtx {
+            bin: &bin,
+            utc_offset: utc(),
+            runner: &runner,
+            deadline: None,
+            spawn_failed: &mut spawn_failed,
+        };
+        let target = ObsidianTarget {
+            vault: "MyVault",
+            folder: "",
+        };
+
+        let out = flush_obsidian(&mut record, target, &mut ctx, &mut |_| progress_count += 1);
+        assert_eq!(out, ExportOutcome::UpToDate);
+        assert!(!*ctx.spawn_failed);
+        assert_eq!(progress_count, 1);
+
+        // Add a second keynote block so append runs.
+        record.blocks.push(NoteBlock::Keynotes {
+            items: vec![Keynote {
+                at: Timestamp::from_millis(1_700_000_060_000),
+                text: "Point B".to_string(),
+            }],
+        });
+        let out = flush_obsidian(&mut record, target, &mut ctx, &mut |_| progress_count += 1);
+        assert_eq!(out, ExportOutcome::UpToDate);
+        assert_eq!(progress_count, 2);
+
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 2);
+        // Empty folder must omit `--folder` and keep exact arg order.
+        assert_eq!(calls[0][0], "notes");
+        assert_eq!(calls[0][1], "create");
+        assert_eq!(calls[0][2], "--vault");
+        assert_eq!(calls[0][3], "MyVault");
+        assert_eq!(calls[0][4], "--tags");
+        assert_eq!(calls[0][5], "rtt");
+        assert_eq!(calls[0][6], "--content");
+        assert_eq!(calls[0][8], "--json");
+        assert_eq!(calls[0][9], "--");
+        assert_eq!(calls[0][10], "RTT 2026-11-29 1200");
+
+        // Append exact arg order.
+        assert_eq!(calls[1][0], "notes");
+        assert_eq!(calls[1][1], "append");
+        assert_eq!(calls[1][2], "--vault");
+        assert_eq!(calls[1][3], "MyVault");
+        assert_eq!(calls[1][4], "--json");
+        assert_eq!(calls[1][5], "--");
+        assert_eq!(calls[1][6], "RTT 2026-11-29 12-00.md");
+    }
+
+    #[test]
+    fn pin_spawn_error_clears_cli_cache_for_obsidian_and_notion() {
+        let path_var = OsString::from("C:\\fake");
+        let obs_bin = PathBuf::from("C:\\fake\\obsidian.cmd");
+        let notion_bin = PathBuf::from("C:\\fake\\notion.cmd");
+
+        // Obsidian spawn failure clears cache.
+        let mut cache = CliCache::default();
+        cache.set(CliKind::Obsidian, &path_var, obs_bin);
+        let runner = ScriptedRunner::new(vec![spawn_err()]);
+        let mut rec = sample_record(NotesExport::Obsidian {
+            vault: "V".to_string(),
+            vault_name: "V".to_string(),
+            folder: "RTT".to_string(),
+        });
+        let out = flush_pending_export_with_cache(
+            &mut rec,
+            utc(),
+            &runner,
+            &path_var,
+            None,
+            Some(&mut cache),
+            |_| {},
+        );
+        assert!(matches!(out, ExportOutcome::Failed(_)));
+        assert!(cache.get(CliKind::Obsidian, &path_var).is_none());
+
+        // Notion spawn failure clears cache.
+        cache.set(CliKind::Notion, &path_var, notion_bin);
+        let runner = ScriptedRunner::new(vec![spawn_err()]);
+        let mut rec = sample_record(NotesExport::Notion {
+            parent: "parent-1".to_string(),
+            parent_title: "Notes".to_string(),
+            review_db: None,
+            review_db_title: None,
+        });
+        let out = flush_pending_export_with_cache(
+            &mut rec,
+            utc(),
+            &runner,
+            &path_var,
+            None,
+            Some(&mut cache),
+            |_| {},
+        );
+        assert!(matches!(out, ExportOutcome::Failed(_)));
+        assert!(cache.get(CliKind::Notion, &path_var).is_none());
     }
 }

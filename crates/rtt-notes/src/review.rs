@@ -24,7 +24,7 @@ use time::OffsetDateTime;
 
 use crate::cli::{
     find_cli, format_cli_run_error, parse_json_cli_output, sanitize_error_message, CliError,
-    CliKind, CliRunner, ParsedCliFailure, SystemCliRunner, CLI_TIMEOUT,
+    CliKind, CliOutput, CliRunner, ParsedCliFailure, SystemCliRunner, CLI_TIMEOUT,
 };
 use crate::exporter::{
     extract_notion_handle, extract_obsidian_rel_path, fallback_obsidian_rel_path,
@@ -341,6 +341,42 @@ pub fn validate_obsidian_rel_path(raw: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
+/// Bundled brief payload passed to internal `propose_*` helpers.
+pub(crate) struct BriefProposalInput<'a> {
+    pub(crate) id: &'a NoteId,
+    pub(crate) title: &'a str,
+    pub(crate) at: Timestamp,
+    pub(crate) brief: &'a BriefOutput,
+}
+
+/// Notion review destination parameters for [`ReviewQueue::propose_notion`].
+pub(crate) struct NotionReviewTarget<'a> {
+    pub(crate) parent_title: &'a str,
+    pub(crate) review_db: Option<&'a str>,
+    pub(crate) review_db_title: Option<&'a str>,
+}
+
+/// Obsidian source/destination parameters for [`ReviewQueue::move_obsidian_proposal_with_retry`].
+pub(crate) struct ObsidianMoveTarget<'a> {
+    pub(crate) vault: &'a str,
+    pub(crate) clean_src: &'a str,
+    pub(crate) clean_decisions: &'a str,
+    pub(crate) file_stem: &'a str,
+}
+
+enum CliJsonError {
+    Run(String),
+    Parse(ParsedCliFailure),
+}
+
+fn numbered_title(base: &str, attempt: usize) -> String {
+    if attempt == 1 {
+        base.to_string()
+    } else {
+        format!("{base} ({attempt})")
+    }
+}
+
 /// Blocking review workflow coordinator running external CLIs (`review-plan` 4.2).
 ///
 /// Call off the UI thread.
@@ -452,23 +488,20 @@ impl ReviewQueue {
             return ReviewState::Empty;
         }
 
+        let input = BriefProposalInput {
+            id,
+            title,
+            at,
+            brief,
+        };
         let export = self.settings.snapshot().export;
         match export {
-            NotesExport::Off => {
-                let md = render_brief_markdown(title, id, at, brief, "local notes", None);
-                if let Err(err) = write_atomic(
-                    &note_brief_md_path(self.store.data_dir(), id),
-                    md.as_bytes(),
-                ) {
-                    log::warn!("failed to write local brief: {err}");
-                    return ReviewState::Failed {
-                        message: "could not save local brief".to_string(),
-                    };
-                }
-                ReviewState::Local
-            }
+            NotesExport::Off => match self.write_local_brief(&input, "local notes", None) {
+                Ok(_) => ReviewState::Local,
+                Err(failed) => failed,
+            },
             NotesExport::Obsidian { vault, folder, .. } => {
-                self.propose_obsidian(id, title, at, brief, &vault, &folder)
+                self.propose_obsidian(&input, &vault, &folder)
             }
             NotesExport::Notion {
                 parent_title,
@@ -476,13 +509,12 @@ impl ReviewQueue {
                 review_db_title,
                 ..
             } => self.propose_notion(
-                id,
-                title,
-                at,
-                brief,
-                &parent_title,
-                review_db.as_deref(),
-                review_db_title.as_deref(),
+                &input,
+                &NotionReviewTarget {
+                    parent_title: &parent_title,
+                    review_db: review_db.as_deref(),
+                    review_db_title: review_db_title.as_deref(),
+                },
             ),
         }
     }
@@ -591,52 +623,101 @@ impl ReviewQueue {
         filename_safe_title(title)
     }
 
-    fn propose_obsidian(
+    fn write_local_brief(
         &self,
-        id: &NoteId,
-        title: &str,
-        at: Timestamp,
-        brief: &BriefOutput,
-        vault: &str,
-        folder: &str,
-    ) -> ReviewState {
-        let (review_folder, decisions_folder) = match obsidian_review_and_decisions_folders(folder)
-        {
-            Ok(pair) => pair,
-            Err(_) => {
-                // Still persist local brief even when configured Obsidian folder is invalid.
-                let fallback_md = render_brief_markdown(title, id, at, brief, "Decisions", None);
-                let _ = write_atomic(
-                    &note_brief_md_path(self.store.data_dir(), id),
-                    fallback_md.as_bytes(),
-                );
-                return ReviewState::Failed {
-                    message: "invalid Obsidian folder path".to_string(),
-                };
-            }
-        };
-
-        let source_link = self.resolve_obsidian_source_link(id, title);
-        let md = render_brief_markdown(title, id, at, brief, &decisions_folder, Some(&source_link));
+        input: &BriefProposalInput<'_>,
+        merge_target: &str,
+        source_link: Option<&str>,
+    ) -> Result<String, ReviewState> {
+        let md = render_brief_markdown(
+            input.title,
+            input.id,
+            input.at,
+            input.brief,
+            merge_target,
+            source_link,
+        );
         if let Err(err) = write_atomic(
-            &note_brief_md_path(self.store.data_dir(), id),
+            &note_brief_md_path(self.store.data_dir(), input.id),
             md.as_bytes(),
         ) {
             log::warn!("failed to write local brief: {err}");
-            return ReviewState::Failed {
+            return Err(ReviewState::Failed {
                 message: "could not save local brief".to_string(),
+            });
+        }
+        Ok(md)
+    }
+
+    fn find_review_cli(&self, kind: CliKind) -> Result<PathBuf, ReviewState> {
+        let path_var = self.effective_path_var();
+        find_cli(kind, &path_var, self.runner.as_ref()).ok_or_else(|| ReviewState::Failed {
+            message: match kind {
+                CliKind::Obsidian => PROBLEM_OBSIDIAN_NOT_FOUND.to_string(),
+                CliKind::Notion => PROBLEM_NOTION_NOT_FOUND.to_string(),
+            },
+        })
+    }
+
+    fn run_cli_json(
+        &self,
+        bin: &Path,
+        args: &[String],
+        label: &str,
+    ) -> Result<(CliOutput, Value), CliJsonError> {
+        let output = self.runner.run(bin, args, CLI_TIMEOUT).map_err(|err| {
+            CliJsonError::Run(sanitize_review_error(&format_cli_run_error(label, &err)))
+        })?;
+        let val = parse_json_cli_output(label, &output).map_err(CliJsonError::Parse)?;
+        Ok((output, val))
+    }
+
+    fn record_cli_json_failure(
+        &self,
+        proposal: &Proposal,
+        err: CliJsonError,
+        gone_on_not_found: bool,
+        outcome: &mut SyncOutcome,
+    ) {
+        match err {
+            CliJsonError::Run(msg) => record_failure(proposal, msg, outcome),
+            CliJsonError::Parse(fail) => {
+                if gone_on_not_found && is_not_found_error(&fail) {
+                    let _ = self
+                        .store
+                        .update_proposal_status(proposal, ProposalStatus::Gone);
+                } else {
+                    record_failure(proposal, sanitize_review_error(&fail.message), outcome);
+                }
+            }
+        }
+    }
+
+    fn persist_new_proposal(
+        &self,
+        input: &BriefProposalInput<'_>,
+        proposal_title: String,
+        backend: ProposalBackend,
+        target: String,
+    ) -> ReviewState {
+        let proposal = Proposal {
+            note_id: input.id.clone(),
+            title: proposal_title,
+            created: input.at,
+            backend,
+            status: ProposalStatus::Pending,
+        };
+        if let Err(err) = self.append_proposal(proposal) {
+            log::warn!("failed to persist review proposal: {err}");
+            return ReviewState::Failed {
+                message: "could not save reviews.json".to_string(),
             };
         }
+        ReviewState::Proposed { target }
+    }
 
-        let path_var = self.effective_path_var();
-        let Some(bin) = find_cli(CliKind::Obsidian, &path_var, self.runner.as_ref()) else {
-            return ReviewState::Failed {
-                message: PROBLEM_OBSIDIAN_NOT_FOUND.to_string(),
-            };
-        };
-
-        let existing_pending_paths: HashSet<String> = self
-            .store
+    fn existing_pending_obsidian_paths(&self, vault: &str) -> HashSet<String> {
+        self.store
             .load()
             .unwrap_or_default()
             .into_iter()
@@ -648,20 +729,26 @@ impl ReviewQueue {
                 } if existing_vault == vault => Some(path.to_ascii_lowercase()),
                 _ => None,
             })
-            .collect();
+            .collect()
+    }
 
+    fn create_obsidian_brief_with_retry(
+        &self,
+        bin: &Path,
+        vault: &str,
+        review_folder: &str,
+        title: &str,
+        md: &str,
+        existing_pending_paths: &HashSet<String>,
+    ) -> Result<(String, usize), ReviewState> {
         let base_title = format!("{} — Brief", filename_safe_title(title));
         for attempt in 1..=MAX_COLLISION_ATTEMPTS {
-            let candidate_title = if attempt == 1 {
-                base_title.clone()
-            } else {
-                format!("{base_title} ({attempt})")
-            };
-            let candidate_rel = fallback_obsidian_rel_path(&review_folder, &candidate_title);
+            let candidate_title = numbered_title(&base_title, attempt);
+            let candidate_rel = fallback_obsidian_rel_path(review_folder, &candidate_title);
             if validate_obsidian_rel_path(&candidate_rel).is_err() {
-                return ReviewState::Failed {
+                return Err(ReviewState::Failed {
                     message: "invalid vault path".to_string(),
-                };
+                });
             }
 
             // R-9: Never reuse or overwrite the path of an already-pending proposal.
@@ -673,113 +760,109 @@ impl ReviewQueue {
                 "notes".to_string(),
                 "create".to_string(),
                 "--folder".to_string(),
-                review_folder.clone(),
+                review_folder.to_string(),
                 "--vault".to_string(),
                 vault.to_string(),
                 format!("--content={md}"),
                 "--json".to_string(),
                 "--".to_string(),
-                candidate_title.clone(),
+                candidate_title,
             ];
 
-            let output = match self.runner.run(&bin, &args, CLI_TIMEOUT) {
-                Ok(out) => out,
-                Err(err) => {
-                    return ReviewState::Failed {
-                        message: sanitize_review_error(&format_cli_run_error(
-                            "obsidian notes create",
-                            &err,
-                        )),
-                    };
-                }
-            };
-
-            match parse_json_cli_output("obsidian notes create", &output) {
-                Ok(val) => {
+            match self.run_cli_json(bin, &args, "obsidian notes create") {
+                Ok((_, val)) => {
                     let raw_rel_path = extract_obsidian_rel_path(&val).unwrap_or(candidate_rel);
-                    let clean_rel_path = match validate_obsidian_rel_path(&raw_rel_path) {
-                        Ok(p) => p,
-                        Err(_) => {
-                            return ReviewState::Failed {
+                    let clean_rel_path =
+                        validate_obsidian_rel_path(&raw_rel_path).map_err(|_| {
+                            ReviewState::Failed {
                                 message: "invalid vault path".to_string(),
-                            };
-                        }
-                    };
-                    let proposal_title = if attempt == 1 {
-                        title.to_string()
-                    } else {
-                        format!("{title} ({attempt})")
-                    };
-                    let proposal = Proposal {
-                        note_id: id.clone(),
-                        title: proposal_title,
-                        created: at,
-                        backend: ProposalBackend::Obsidian {
-                            vault: vault.to_string(),
-                            path: clean_rel_path,
-                        },
-                        status: ProposalStatus::Pending,
-                    };
-                    if let Err(err) = self.append_proposal(proposal) {
-                        log::warn!("failed to persist review proposal: {err}");
-                        return ReviewState::Failed {
-                            message: "could not save reviews.json".to_string(),
-                        };
-                    }
-                    return ReviewState::Proposed {
-                        target: format!("Obsidian · {review_folder}"),
-                    };
+                            }
+                        })?;
+                    return Ok((clean_rel_path, attempt));
                 }
-                Err(fail) => {
+                Err(CliJsonError::Run(message)) => return Err(ReviewState::Failed { message }),
+                Err(CliJsonError::Parse(fail)) => {
                     if is_name_collision_error(&fail) && attempt < MAX_COLLISION_ATTEMPTS {
                         continue;
                     }
-                    return ReviewState::Failed {
+                    return Err(ReviewState::Failed {
                         message: sanitize_review_error(&fail.message),
-                    };
+                    });
                 }
             }
         }
 
-        ReviewState::Failed {
+        Err(ReviewState::Failed {
             message: "could not find a unique brief name".to_string(),
-        }
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn propose_notion(
+    fn propose_obsidian(
         &self,
-        id: &NoteId,
-        title: &str,
-        at: Timestamp,
-        brief: &BriefOutput,
-        parent_title: &str,
-        review_db: Option<&str>,
-        review_db_title: Option<&str>,
+        input: &BriefProposalInput<'_>,
+        vault: &str,
+        folder: &str,
     ) -> ReviewState {
-        // R-8: Always save local `<id>.brief.md` regardless of remote export outcome.
-        let local_md = render_brief_markdown(title, id, at, brief, parent_title, None);
-        if let Err(err) = write_atomic(
-            &note_brief_md_path(self.store.data_dir(), id),
-            local_md.as_bytes(),
+        let (review_folder, decisions_folder) = match obsidian_review_and_decisions_folders(folder)
+        {
+            Ok(pair) => pair,
+            Err(_) => {
+                // Still persist local brief even when configured Obsidian folder is invalid.
+                let fallback_md = render_brief_markdown(
+                    input.title,
+                    input.id,
+                    input.at,
+                    input.brief,
+                    "Decisions",
+                    None,
+                );
+                let _ = write_atomic(
+                    &note_brief_md_path(self.store.data_dir(), input.id),
+                    fallback_md.as_bytes(),
+                );
+                return ReviewState::Failed {
+                    message: "invalid Obsidian folder path".to_string(),
+                };
+            }
+        };
+
+        let source_link = self.resolve_obsidian_source_link(input.id, input.title);
+        let md = match self.write_local_brief(input, &decisions_folder, Some(&source_link)) {
+            Ok(md) => md,
+            Err(failed) => return failed,
+        };
+
+        let bin = match self.find_review_cli(CliKind::Obsidian) {
+            Ok(bin) => bin,
+            Err(failed) => return failed,
+        };
+
+        let existing_pending_paths = self.existing_pending_obsidian_paths(vault);
+        let (clean_rel_path, attempt) = match self.create_obsidian_brief_with_retry(
+            &bin,
+            vault,
+            &review_folder,
+            input.title,
+            &md,
+            &existing_pending_paths,
         ) {
-            log::warn!("failed to write local brief: {err}");
-            return ReviewState::Failed {
-                message: "could not save local brief".to_string(),
-            };
-        }
-
-        let Some(db_id) = review_db.map(str::trim).filter(|s| !s.is_empty()) else {
-            return ReviewState::Local;
+            Ok(res) => res,
+            Err(failed) => return failed,
         };
 
-        let path_var = self.effective_path_var();
-        let Some(bin) = find_cli(CliKind::Notion, &path_var, self.runner.as_ref()) else {
-            return ReviewState::Failed {
-                message: PROBLEM_NOTION_NOT_FOUND.to_string(),
-            };
-        };
+        let proposal_title = numbered_title(input.title, attempt);
+        self.persist_new_proposal(
+            input,
+            proposal_title,
+            ProposalBackend::Obsidian {
+                vault: vault.to_string(),
+                path: clean_rel_path,
+            },
+            format!("Obsidian · {review_folder}"),
+        )
+    }
 
+    fn pick_unique_notion_proposal_title(&self, db_id: &str, title: &str) -> (String, usize) {
         // R-9: If a pending proposal for the same title already exists in this DB, suffix ` (2)`, etc.
         let existing_pending_titles: HashSet<String> = self
             .store
@@ -797,11 +880,7 @@ impl ReviewQueue {
 
         let mut attempt = 1usize;
         let proposal_title = loop {
-            let candidate = if attempt == 1 {
-                title.to_string()
-            } else {
-                format!("{title} ({attempt})")
-            };
+            let candidate = numbered_title(title, attempt);
             if !existing_pending_titles.contains(&candidate.to_ascii_lowercase())
                 || attempt >= MAX_COLLISION_ATTEMPTS
             {
@@ -809,13 +888,31 @@ impl ReviewQueue {
             }
             attempt += 1;
         };
+        (proposal_title, attempt)
+    }
 
-        let item_title = if attempt == 1 {
-            format!("{title} — Brief")
-        } else {
-            format!("{title} — Brief ({attempt})")
+    fn propose_notion(
+        &self,
+        input: &BriefProposalInput<'_>,
+        target: &NotionReviewTarget<'_>,
+    ) -> ReviewState {
+        // R-8: Always save local `<id>.brief.md` regardless of remote export outcome.
+        if let Err(failed) = self.write_local_brief(input, target.parent_title, None) {
+            return failed;
+        }
+
+        let Some(db_id) = target.review_db.map(str::trim).filter(|s| !s.is_empty()) else {
+            return ReviewState::Local;
         };
-        let body_md = render_notion_brief_markdown(title, brief, parent_title);
+
+        let bin = match self.find_review_cli(CliKind::Notion) {
+            Ok(bin) => bin,
+            Err(failed) => return failed,
+        };
+
+        let (proposal_title, attempt) = self.pick_unique_notion_proposal_title(db_id, input.title);
+        let item_title = numbered_title(&format!("{} — Brief", input.title), attempt);
+        let body_md = render_notion_brief_markdown(input.title, input.brief, target.parent_title);
 
         let args = vec![
             "db".to_string(),
@@ -831,21 +928,10 @@ impl ReviewQueue {
             db_id.to_string(),
         ];
 
-        let output = match self.runner.run(&bin, &args, CLI_TIMEOUT) {
-            Ok(out) => out,
-            Err(err) => {
-                return ReviewState::Failed {
-                    message: sanitize_review_error(&format_cli_run_error(
-                        "notion db create-item",
-                        &err,
-                    )),
-                };
-            }
-        };
-
-        let val = match parse_json_cli_output("notion db create-item", &output) {
-            Ok(v) => v,
-            Err(fail) => {
+        let val = match self.run_cli_json(&bin, &args, "notion db create-item") {
+            Ok((_, v)) => v,
+            Err(CliJsonError::Run(message)) => return ReviewState::Failed { message },
+            Err(CliJsonError::Parse(fail)) => {
                 return ReviewState::Failed {
                     message: sanitize_review_error(&fail.message),
                 };
@@ -858,30 +944,20 @@ impl ReviewQueue {
             };
         };
 
-        let proposal = Proposal {
-            note_id: id.clone(),
-            title: proposal_title,
-            created: at,
-            backend: ProposalBackend::Notion {
-                db: db_id.to_string(),
-                row: row_id,
-            },
-            status: ProposalStatus::Pending,
-        };
-        if let Err(err) = self.append_proposal(proposal) {
-            log::warn!("failed to persist review proposal: {err}");
-            return ReviewState::Failed {
-                message: "could not save reviews.json".to_string(),
-            };
-        }
-
-        let db_label = review_db_title
+        let db_label = target
+            .review_db_title
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(db_id);
-        ReviewState::Proposed {
-            target: format!("Notion · {db_label}"),
-        }
+        self.persist_new_proposal(
+            input,
+            proposal_title,
+            ProposalBackend::Notion {
+                db: db_id.to_string(),
+                row: row_id,
+            },
+            format!("Notion · {db_label}"),
+        )
     }
 
     fn append_proposal(&self, proposal: Proposal) -> Result<(), NotesStorageError> {
@@ -1016,91 +1092,65 @@ impl ReviewQueue {
         }
     }
 
-    fn merge_obsidian_proposal(
+    fn move_obsidian_proposal_with_retry(
         &self,
         proposal: &Proposal,
-        vault: &str,
-        clean_src: &str,
-        raw_status: &str,
+        target: &ObsidianMoveTarget<'_>,
         bin: &Path,
         outcome: &mut SyncOutcome,
-    ) {
-        let decisions_folder =
-            derive_decisions_folder_from_review_path(clean_src, &self.settings.snapshot().export);
-        let Ok(clean_decisions) = validate_obsidian_rel_path(&decisions_folder) else {
-            record_failure(proposal, "invalid vault path".to_string(), outcome);
-            return;
-        };
-
-        let file_stem = obsidian_note_stem(clean_src)
-            .unwrap_or_else(|| format!("{} — Brief", filename_safe_title(&proposal.title)));
-
-        let mut moved_path: Option<String> = None;
+    ) -> Option<String> {
         for attempt in 1..=MAX_COLLISION_ATTEMPTS {
-            let dest_name = if attempt == 1 {
-                format!("{file_stem}.md")
-            } else {
-                format!("{file_stem} ({attempt}).md")
-            };
-            let dest_rel = format!("{clean_decisions}/{dest_name}");
+            let dest_name = format!("{}.md", numbered_title(target.file_stem, attempt));
+            let dest_rel = format!("{}/{dest_name}", target.clean_decisions);
             let Ok(clean_dest) = validate_obsidian_rel_path(&dest_rel) else {
                 record_failure(proposal, "invalid vault path".to_string(), outcome);
-                return;
+                return None;
             };
 
             let move_args = vec![
                 "notes".to_string(),
                 "move".to_string(),
                 "--vault".to_string(),
-                vault.to_string(),
+                target.vault.to_string(),
                 "--json".to_string(),
                 "--".to_string(),
-                clean_src.to_string(),
+                target.clean_src.to_string(),
                 clean_dest.clone(),
             ];
-            let move_out = match self.runner.run(bin, &move_args, CLI_TIMEOUT) {
-                Ok(out) => out,
-                Err(err) => {
-                    let msg =
-                        sanitize_review_error(&format_cli_run_error("obsidian notes move", &err));
-                    record_failure(proposal, msg, outcome);
-                    return;
-                }
-            };
-
-            match parse_json_cli_output("obsidian notes move", &move_out) {
-                Ok(val) => {
+            match self.run_cli_json(bin, &move_args, "obsidian notes move") {
+                Ok((_, val)) => {
                     let reported = extract_obsidian_move_dest(&val)
                         .and_then(|p| validate_obsidian_rel_path(&p).ok())
                         .unwrap_or(clean_dest);
-                    moved_path = Some(reported);
-                    break;
+                    return Some(reported);
                 }
-                Err(fail) => {
-                    if is_name_collision_error(&fail) && attempt < MAX_COLLISION_ATTEMPTS {
-                        continue;
-                    }
-                    if is_not_found_error(&fail) {
-                        let _ = self
-                            .store
-                            .update_proposal_status(proposal, ProposalStatus::Gone);
-                        return;
-                    }
-                    record_failure(proposal, sanitize_review_error(&fail.message), outcome);
-                    return;
+                Err(CliJsonError::Parse(fail))
+                    if is_name_collision_error(&fail) && attempt < MAX_COLLISION_ATTEMPTS =>
+                {
+                    continue;
+                }
+                Err(err) => {
+                    self.record_cli_json_failure(proposal, err, true, outcome);
+                    return None;
                 }
             }
         }
 
-        let Some(final_path) = moved_path else {
-            record_failure(
-                proposal,
-                "could not find a unique destination name".to_string(),
-                outcome,
-            );
-            return;
-        };
+        record_failure(
+            proposal,
+            "could not find a unique destination name".to_string(),
+            outcome,
+        );
+        None
+    }
 
+    fn best_effort_mark_obsidian_merged(
+        &self,
+        bin: &Path,
+        vault: &str,
+        raw_status: &str,
+        final_path: String,
+    ) {
         // R-11: Best-effort frontmatter status update via `notes replace`.
         // If `notes replace` only operates on the Markdown body and cannot modify YAML
         // frontmatter, leave the moved document untouched (never rewrite it) and still
@@ -1134,6 +1184,42 @@ impl ReviewQueue {
                 );
             }
         }
+    }
+
+    fn merge_obsidian_proposal(
+        &self,
+        proposal: &Proposal,
+        vault: &str,
+        clean_src: &str,
+        raw_status: &str,
+        bin: &Path,
+        outcome: &mut SyncOutcome,
+    ) {
+        let decisions_folder =
+            derive_decisions_folder_from_review_path(clean_src, &self.settings.snapshot().export);
+        let Ok(clean_decisions) = validate_obsidian_rel_path(&decisions_folder) else {
+            record_failure(proposal, "invalid vault path".to_string(), outcome);
+            return;
+        };
+
+        let file_stem = obsidian_note_stem(clean_src)
+            .unwrap_or_else(|| format!("{} — Brief", filename_safe_title(&proposal.title)));
+
+        let Some(final_path) = self.move_obsidian_proposal_with_retry(
+            proposal,
+            &ObsidianMoveTarget {
+                vault,
+                clean_src,
+                clean_decisions: &clean_decisions,
+                file_stem: &file_stem,
+            },
+            bin,
+            outcome,
+        ) else {
+            return;
+        };
+
+        self.best_effort_mark_obsidian_merged(bin, vault, raw_status, final_path);
 
         let _ = self
             .store
@@ -1249,15 +1335,13 @@ impl ReviewQueue {
         }
     }
 
-    fn merge_notion_proposal(
+    fn export_notion_row_to_temp_file(
         &self,
         proposal: &Proposal,
         row: &str,
-        parent_id: &str,
-        parent_title: &str,
         bin: &Path,
         outcome: &mut SyncOutcome,
-    ) {
+    ) -> Option<TempMarkdownFile> {
         // Step 1: Export human-edited Markdown body from the review database row.
         let tmp = match TempMarkdownFile::create("") {
             Ok(t) => t,
@@ -1268,7 +1352,7 @@ impl ReviewQueue {
                     "could not create temporary file".to_string(),
                     outcome,
                 );
-                return;
+                return None;
             }
         };
         let tmp_str = tmp.path().to_string_lossy().into_owned();
@@ -1277,33 +1361,19 @@ impl ReviewQueue {
             "pages".to_string(),
             "export".to_string(),
             "--out".to_string(),
-            tmp_str.clone(),
+            tmp_str,
             "--json".to_string(),
             "--".to_string(),
             row.to_string(),
         ];
-        let export_out = match self.runner.run(bin, &export_args, CLI_TIMEOUT) {
-            Ok(out) => out,
-            Err(err) => {
-                let msg = sanitize_review_error(&format_cli_run_error("notion pages export", &err));
-                record_failure(proposal, msg, outcome);
-                return;
-            }
-        };
-
-        let export_val = match parse_json_cli_output("notion pages export", &export_out) {
-            Ok(val) => val,
-            Err(fail) => {
-                if is_not_found_error(&fail) {
-                    let _ = self
-                        .store
-                        .update_proposal_status(proposal, ProposalStatus::Gone);
-                } else {
-                    record_failure(proposal, sanitize_review_error(&fail.message), outcome);
+        let (export_out, export_val) =
+            match self.run_cli_json(bin, &export_args, "notion pages export") {
+                Ok(res) => res,
+                Err(err) => {
+                    self.record_cli_json_failure(proposal, err, true, outcome);
+                    return None;
                 }
-                return;
-            }
-        };
+            };
 
         // Ensure the temp file holds the exported Markdown even if the CLI returned it in JSON/stdout.
         let file_empty = fs::read_to_string(tmp.path())
@@ -1327,12 +1397,24 @@ impl ReviewQueue {
                     "could not write exported brief".to_string(),
                     outcome,
                 );
-                return;
+                return None;
             }
         }
 
+        Some(tmp)
+    }
+
+    fn create_notion_merged_page(
+        &self,
+        proposal: &Proposal,
+        parent_id: &str,
+        tmp: TempMarkdownFile,
+        bin: &Path,
+        outcome: &mut SyncOutcome,
+    ) -> Option<String> {
         // Step 2: Create the final page under the configured Notion export parent page.
         let page_title = notion_merged_page_title(&proposal.title);
+        let tmp_str = tmp.path().to_string_lossy().into_owned();
         let create_args = vec![
             "pages".to_string(),
             "create".to_string(),
@@ -1352,7 +1434,7 @@ impl ReviewQueue {
             Err(err) => {
                 let msg = sanitize_review_error(&format_cli_run_error("notion pages create", &err));
                 record_failure(proposal, msg, outcome);
-                return;
+                return None;
             }
         };
 
@@ -1360,11 +1442,31 @@ impl ReviewQueue {
             Ok(val) => val,
             Err(fail) => {
                 record_failure(proposal, sanitize_review_error(&fail.message), outcome);
-                return;
+                return None;
             }
         };
 
-        let created_page = extract_notion_handle(&create_val).unwrap_or(page_title);
+        Some(extract_notion_handle(&create_val).unwrap_or(page_title))
+    }
+
+    fn merge_notion_proposal(
+        &self,
+        proposal: &Proposal,
+        row: &str,
+        parent_id: &str,
+        parent_title: &str,
+        bin: &Path,
+        outcome: &mut SyncOutcome,
+    ) {
+        let Some(tmp) = self.export_notion_row_to_temp_file(proposal, row, bin, outcome) else {
+            return;
+        };
+
+        let Some(created_page) =
+            self.create_notion_merged_page(proposal, parent_id, tmp, bin, outcome)
+        else {
+            return;
+        };
 
         // Persist `Merging { created_page }` immediately before updating the row status so a
         // crash or failure in step 3 never creates a duplicate final page on the next sync (R-12).
@@ -2241,5 +2343,339 @@ mod tests {
         assert!(!msg.contains("sk-live-123456"));
         assert!(!msg.contains("ntn_abc123"));
         assert!(msg.contains("[redacted]"));
+    }
+
+    struct ScriptedReviewRunner {
+        calls: Mutex<Vec<Vec<String>>>,
+        responses:
+            Mutex<std::collections::VecDeque<Result<crate::cli::CliOutput, crate::cli::CliError>>>,
+    }
+
+    impl ScriptedReviewRunner {
+        fn new(responses: Vec<Result<crate::cli::CliOutput, crate::cli::CliError>>) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                responses: Mutex::new(responses.into()),
+            }
+        }
+
+        fn calls(&self) -> Vec<Vec<String>> {
+            self.calls.lock().expect("lock").clone()
+        }
+    }
+
+    impl CliRunner for ScriptedReviewRunner {
+        fn run(
+            &self,
+            _bin: &Path,
+            args: &[String],
+            _timeout: Duration,
+        ) -> Result<crate::cli::CliOutput, crate::cli::CliError> {
+            self.calls.lock().expect("lock").push(args.to_vec());
+            self.responses
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .expect("scripted review response")
+        }
+    }
+
+    fn ok_cli(stdout: &str) -> Result<crate::cli::CliOutput, crate::cli::CliError> {
+        Ok(crate::cli::CliOutput {
+            exit_code: Some(0),
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        })
+    }
+
+    fn err_cli(stdout: &str) -> Result<crate::cli::CliOutput, crate::cli::CliError> {
+        Ok(crate::cli::CliOutput {
+            exit_code: Some(1),
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        })
+    }
+
+    fn pin_brief() -> BriefOutput {
+        BriefOutput {
+            decisions: vec!["Ship split".to_string()],
+            actions: Vec::new(),
+            questions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pin_propose_obsidian_invalid_folder_still_writes_local_brief() {
+        let dir = UnitTempDir::new("pin-obs-invalid");
+        let settings = SharedNotesSettings::new(NotesSettings {
+            enabled: true,
+            auto_summary: false,
+            export: NotesExport::Obsidian {
+                vault: "V".to_string(),
+                vault_name: "V".to_string(),
+                folder: "../escape".to_string(),
+            },
+            review: true,
+        });
+        let runner = Arc::new(ScriptedReviewRunner::new(Vec::new()));
+        let queue = ReviewQueue::with_runner(
+            runner.clone(),
+            ReviewStore::new(dir.path().to_path_buf()),
+            settings,
+            None,
+        );
+        let id = NoteId("20261129-120001".to_string());
+
+        let state = queue.propose(
+            &id,
+            "Bad Folder",
+            Timestamp::from_millis(1_000),
+            &pin_brief(),
+        );
+        assert_eq!(
+            state,
+            ReviewState::Failed {
+                message: "invalid Obsidian folder path".to_string(),
+            }
+        );
+        assert!(note_brief_md_path(dir.path(), &id).is_file());
+        assert!(runner.calls().is_empty());
+    }
+
+    #[test]
+    fn pin_propose_notion_duplicate_title_suffix_and_missing_row_id() {
+        let dir = UnitTempDir::new("pin-notion-dup");
+        let exe = CliKind::Notion.executable_names()[0];
+        let bin_path = dir
+            .path()
+            .join("node_modules")
+            .join("@bitefoundry")
+            .join(CliKind::Notion.npm_package())
+            .join("bin")
+            .join(exe);
+        let bin_dir = bin_path.parent().expect("parent").to_path_buf();
+        fs::create_dir_all(&bin_dir).expect("mkdir");
+        fs::write(&bin_path, b"fake binary").expect("write");
+
+        let settings = SharedNotesSettings::new(NotesSettings {
+            enabled: true,
+            auto_summary: false,
+            export: NotesExport::Notion {
+                parent: "parent-1".to_string(),
+                parent_title: "Notes".to_string(),
+                review_db: Some("db-1".to_string()),
+                review_db_title: Some("Review DB".to_string()),
+            },
+            review: true,
+        });
+        let runner = Arc::new(ScriptedReviewRunner::new(vec![
+            // find_cli --version
+            ok_cli("notion 0.5.0"),
+            // propose #1 succeeds
+            ok_cli(r#"{"ok":true,"id":"row-1"}"#),
+            // find_cli --version for propose #2
+            ok_cli("notion 0.5.0"),
+            // propose #2 succeeds with (2) suffix
+            ok_cli(r#"{"ok":true,"id":"row-2"}"#),
+            // find_cli --version for propose #3
+            ok_cli("notion 0.5.0"),
+            // propose #3 returns ok:true without id -> missing row id
+            ok_cli(r#"{"ok":true}"#),
+        ]));
+        let queue = ReviewQueue::with_runner(
+            runner.clone(),
+            ReviewStore::new(dir.path().to_path_buf()),
+            settings,
+            Some(dir.path().as_os_str().to_os_string()),
+        );
+
+        let id1 = NoteId("20261129-120010".to_string());
+        let id2 = NoteId("20261129-120011".to_string());
+        let id3 = NoteId("20261129-120012".to_string());
+        let ts = Timestamp::from_millis(2_000);
+
+        let s1 = queue.propose(&id1, "Weekly", ts, &pin_brief());
+        assert_eq!(
+            s1,
+            ReviewState::Proposed {
+                target: "Notion · Review DB".to_string(),
+            }
+        );
+
+        let s2 = queue.propose(&id2, "Weekly", ts, &pin_brief());
+        assert_eq!(
+            s2,
+            ReviewState::Proposed {
+                target: "Notion · Review DB".to_string(),
+            }
+        );
+
+        let s3 = queue.propose(&id3, "Other", ts, &pin_brief());
+        assert_eq!(
+            s3,
+            ReviewState::Failed {
+                message: "missing row id from Notion CLI".to_string(),
+            }
+        );
+
+        // Verify exact CLI arg ordering for create-item #1 and #2.
+        let calls = runner.calls();
+        assert_eq!(calls[1][0], "db");
+        assert_eq!(calls[1][1], "create-item");
+        assert_eq!(calls[1][2], "--title");
+        assert_eq!(calls[1][3], "Weekly — Brief");
+        assert_eq!(calls[1][4], "--status");
+        assert_eq!(calls[1][5], "Pending");
+        assert_eq!(calls[1][6], "--body");
+        assert_eq!(calls[1][8], "--json");
+        assert_eq!(calls[1][9], "--");
+        assert_eq!(calls[1][10], "db-1");
+
+        assert_eq!(calls[3][3], "Weekly — Brief (2)");
+    }
+
+    #[test]
+    fn pin_merge_obsidian_and_notion_not_found_marks_gone_and_notion_fallback_body() {
+        let dir = UnitTempDir::new("pin-merge-gone");
+        let settings = SharedNotesSettings::new(NotesSettings {
+            enabled: true,
+            auto_summary: false,
+            export: NotesExport::Obsidian {
+                vault: "V".to_string(),
+                vault_name: "V".to_string(),
+                folder: "RTT".to_string(),
+            },
+            review: true,
+        });
+
+        // 1. Obsidian move returns not_found -> proposal marked Gone, no failure recorded.
+        let obs_prop = Proposal {
+            note_id: NoteId("20261129-120020".to_string()),
+            title: "Gone Obs".to_string(),
+            created: Timestamp::from_millis(3_000),
+            backend: ProposalBackend::Obsidian {
+                vault: "V".to_string(),
+                path: "RTT/Review/Gone Obs — Brief.md".to_string(),
+            },
+            status: ProposalStatus::Pending,
+        };
+        let notion_prop = Proposal {
+            note_id: NoteId("20261129-120021".to_string()),
+            title: "Notion Fallback".to_string(),
+            created: Timestamp::from_millis(3_000),
+            backend: ProposalBackend::Notion {
+                db: "db-1".to_string(),
+                row: "row-99".to_string(),
+            },
+            status: ProposalStatus::Pending,
+        };
+        let notion_gone_prop = Proposal {
+            note_id: NoteId("20261129-120022".to_string()),
+            title: "Notion Gone".to_string(),
+            created: Timestamp::from_millis(3_000),
+            backend: ProposalBackend::Notion {
+                db: "db-1".to_string(),
+                row: "row-gone".to_string(),
+            },
+            status: ProposalStatus::Pending,
+        };
+
+        let runner = Arc::new(ScriptedReviewRunner::new(vec![
+            // Obsidian move -> not found
+            err_cli(r#"{"ok":false,"error":{"code":"NOT_FOUND","message":"file not found"}}"#),
+            // Notion export -> JSON fallback body (temp file stays empty)
+            ok_cli(r###"{"ok":true,"markdown":"## Exported from JSON"}"###),
+            // Notion create -> ok
+            ok_cli(r#"{"ok":true,"id":"page-final"}"#),
+            // Notion update-item -> ok
+            ok_cli(r#"{"ok":true}"#),
+            // Notion export gone -> not found
+            err_cli(r#"{"ok":false,"error":{"code":"NOT_FOUND","message":"page not found"}}"#),
+        ]));
+        let queue = ReviewQueue::with_runner(
+            runner.clone(),
+            ReviewStore::new(dir.path().to_path_buf()),
+            settings,
+            None,
+        );
+        queue
+            .store
+            .save(&[
+                obs_prop.clone(),
+                notion_prop.clone(),
+                notion_gone_prop.clone(),
+            ])
+            .expect("save");
+
+        let bin = PathBuf::from("cli");
+        let mut outcome = SyncOutcome::default();
+        queue.merge_obsidian_proposal(
+            &obs_prop,
+            "V",
+            "RTT/Review/Gone Obs — Brief.md",
+            "approved",
+            &bin,
+            &mut outcome,
+        );
+        assert_eq!(outcome.failed, 0);
+
+        queue.merge_notion_proposal(
+            &notion_prop,
+            "row-99",
+            "parent-1",
+            "Notes",
+            &bin,
+            &mut outcome,
+        );
+        assert_eq!(outcome.failed, 0);
+        assert!(outcome.changes.iter().any(|(id, st)| {
+            *id == notion_prop.note_id
+                && *st
+                    == ReviewState::Merged {
+                        target: "Notes".to_string(),
+                    }
+        }));
+
+        queue.merge_notion_proposal(
+            &notion_gone_prop,
+            "row-gone",
+            "parent-1",
+            "Notes",
+            &bin,
+            &mut outcome,
+        );
+        assert_eq!(outcome.failed, 0);
+
+        let saved = queue.store.load().expect("load");
+        assert_eq!(saved[0].status, ProposalStatus::Gone);
+        assert_eq!(saved[1].status, ProposalStatus::Merged);
+        assert_eq!(saved[2].status, ProposalStatus::Gone);
+
+        // Verify exact CLI arg sequences for move, export, create, update-item.
+        let calls = runner.calls();
+        assert_eq!(
+            calls[0][0..6],
+            ["notes", "move", "--vault", "V", "--json", "--"]
+        );
+        assert_eq!(calls[1][0..3], ["pages", "export", "--out"]);
+        assert_eq!(calls[1][4..7], ["--json", "--", "row-99"]);
+        assert_eq!(
+            calls[2][0..5],
+            ["pages", "create", "--parent", "parent-1", "--title"]
+        );
+        assert_eq!(calls[2][6], "--file");
+        assert_eq!(calls[2][8], "--json");
+        assert_eq!(
+            calls[3],
+            vec![
+                "db",
+                "update-item",
+                "--status",
+                "Merged",
+                "--json",
+                "--",
+                "row-99"
+            ]
+        );
     }
 }
