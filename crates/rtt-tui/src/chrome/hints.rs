@@ -10,7 +10,7 @@ use crate::chrome::ctx::RenderCtx;
 use crate::chrome::StyledSpanLine;
 use crate::hit::{HitMap, HitTarget};
 use crate::keymap::{self, HintItem, KeyContext};
-use crate::state::ActiveTab;
+use crate::state::{ActiveTab, DisplayMode};
 use crate::theme::Theme;
 use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width};
 
@@ -18,7 +18,13 @@ use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width};
 pub(crate) struct BorderHintState {
     pub(crate) context: KeyContext,
     pub(crate) active_tab: ActiveTab,
+    #[allow(dead_code)] // Retained through M1 for W2/W3 test compatibility; cleaned up in M2.
+    pub(crate) display_mode: DisplayMode,
     pub(crate) lang_panel_open: bool,
+    #[allow(dead_code)] // Retained through M1 for W2/W3 test compatibility; cleaned up in M2.
+    pub(crate) reply_open: bool,
+    #[allow(dead_code)] // Retained through M1 for W2/W3 test compatibility; cleaned up in M2.
+    pub(crate) reply_generating: bool,
     pub(crate) rename_active: bool,
     pub(crate) explorer_open: bool,
     pub(crate) settings_subview_open: bool,

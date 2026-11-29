@@ -148,6 +148,25 @@ pub(crate) enum Action {
     LangPanelRow(LangPanelRow),
     LangPanelCycle(bool),
     ApplyLangPanel,
+
+    // Sessions / Rename / Explorer / Player actions
+    OpenExplorer,       // W2
+    CancelPendingTrash, // W2
+    OpenSession,        // W2
+    ContinueSession,    // W2
+    StartRename,        // W2
+    TrashSession,       // W2
+    RenameConfirm,      // W2
+    RenameCancel,       // W2
+    RenameBackspace,    // W2
+    ExplorerOpen,       // W2
+    ExplorerParent,     // W2
+    ExplorerDrives,     // W2
+    ExplorerClose,      // W2
+    PlayPause,          // W2
+    SeekBy(i64),        // W2
+    PlayerJump,         // W2
+    ClosePlayer,        // W2
 }
 
 /// One key binding: triggers, hint text, clickability, and semantic action (`screens-plan` 4.1).

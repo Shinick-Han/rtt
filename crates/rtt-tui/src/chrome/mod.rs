@@ -109,7 +109,10 @@ fn render_framed<R: CurrentSentenceRenderer>(
     let hint_state = BorderHintState {
         context: state.active_key_context(),
         active_tab,
+        display_mode: mode,
         lang_panel_open: state.is_lang_panel_open(),
+        reply_open: state.is_reply_open(),
+        reply_generating: state.is_reply_generating(),
         rename_active: state.rename_buffer().is_some(),
         explorer_open: state.is_explorer_open(),
         settings_subview_open: state.settings_tab().captures_all_keys(),
