@@ -23,7 +23,7 @@ use crate::layout::{live_layout, NotesSplit, Splitter};
 use crate::screens::live::notes::render_notes_content;
 use crate::screens::live::render::render_live_content;
 use crate::screens::live::say::{render_say_content, say_border_label};
-use crate::screens::live::timeline_bar::render_timeline_bar;
+use crate::screens::live::timeline_bar::{render_timeline_bar, render_timeline_popover};
 use crate::screens::player::render::render_player_content;
 use crate::screens::range_summary::render_range_summary_popup;
 use crate::screens::sessions::render::render_sessions_content;
@@ -329,6 +329,9 @@ fn render_framed_live<R: CurrentSentenceRenderer>(
             .hit_map_mut()
             .push(rect, HitTarget::Splitter(splitter));
     }
+
+    // 6. Floating timeline annotation popover above the timeline bar (`annot-plan` H-3..H-5).
+    render_timeline_popover(interior_rect, state, buf);
 }
 
 fn render_live_splitter(rect: Rect, splitter: Splitter, state: &TuiState, buf: &mut Buffer) {

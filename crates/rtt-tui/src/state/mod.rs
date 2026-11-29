@@ -749,8 +749,8 @@ impl TuiState {
                 }
             };
         }
-        if matches!(input, MouseInput::Hover { .. }) {
-            return (false, TuiAction::None);
+        if let MouseInput::Hover { x, y } = input {
+            return (self.handle_timeline_hover(x, y), TuiAction::None);
         }
         let Some(target) = input.target() else {
             return (false, TuiAction::None);
@@ -836,9 +836,9 @@ impl TuiState {
                 self.mouse_settings(input, now)
             }
             HitTarget::Scrollbar(ScrollTarget::RangeSummary) => self.mouse_range_summary(input),
-            HitTarget::Timeline => self.mouse_live(input, now),
-            HitTarget::NoteItem(_) => self.mouse_live(input, now),
-            HitTarget::TimelineMarker => (false, TuiAction::None),
+            HitTarget::Timeline | HitTarget::TimelineMarker | HitTarget::NoteItem(_) => {
+                self.mouse_live(input, now)
+            }
         };
         (changed || cleared_selection, action)
     }
@@ -1720,12 +1720,17 @@ impl TuiState {
             return Some((true, TuiAction::None));
         }
 
-        // Esc clears a selected range on the bottom Live timeline bar (`timeline-plan` T-6).
+        // Esc closes an open timeline annotation popover (`annot-plan` H-4) or clears a selected
+        // range on the bottom Live timeline bar (`timeline-plan` T-6).
         if key.code == KeyCode::Esc
             && matches!(primary, KeyContext::LiveIdle | KeyContext::LiveRecordOnly)
-            && self.clear_timeline_range()
         {
-            return Some((true, TuiAction::None));
+            if self.close_timeline_popover() {
+                return Some((true, TuiAction::None));
+            }
+            if self.clear_timeline_range() {
+                return Some((true, TuiAction::None));
+            }
         }
 
         None

@@ -826,6 +826,9 @@ impl TuiLoopRunner {
             {
                 (self.on_command)(cmd);
             }
+            if let Some(cmd) = self.state.take_annotations_request() {
+                (self.on_command)(cmd);
+            }
             let _ = self.state.apply_session_updates(session_updates);
             self.dirty = true;
         }

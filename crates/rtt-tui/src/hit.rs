@@ -401,6 +401,18 @@ impl MouseTracker {
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.classify_wheel(ev, map),
+            MouseEventKind::Moved => {
+                if self.active_drag.is_some()
+                    || self.active_scrollbar.is_some()
+                    || self.active_select()
+                {
+                    return None;
+                }
+                Some(MouseInput::Hover {
+                    x: ev.column,
+                    y: ev.row,
+                })
+            }
             _ => None,
         }
     }

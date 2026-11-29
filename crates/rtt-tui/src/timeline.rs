@@ -5,11 +5,53 @@
 //! dependencies so it can be unit-tested exhaustively and cached across frames without
 //! per-frame heap allocations.
 
-use rtt_core::Timestamp;
+use rtt_core::{KeynoteKind, Timestamp};
 use time::{OffsetDateTime, UtcOffset};
 
 /// Empty intervals strictly longer than 10 minutes are compressed into a single `┊` cell (T-3).
 pub const GAP_THRESHOLD_MS: i64 = 10 * 60 * 1_000;
+
+/// Maximum number of annotation entries displayed in the timeline hover/click popover (H-3).
+pub const TIMELINE_POPOVER_MAX_ITEMS: usize = 5;
+
+/// Marker symbol rendered on a timeline cell containing a pinned key point or memo (H-2).
+pub const TIMELINE_MARKER_PINNED_SYMBOL: &str = "•";
+
+/// Marker symbol rendered on a timeline cell containing only automatic key point(s) (H-2).
+pub const TIMELINE_MARKER_AUTO_SYMBOL: &str = "·";
+
+/// Marker severity for a single column on the timeline track (`annot-plan` H-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerKind {
+    /// Column contains only automatic key point(s) (`·`).
+    Auto,
+    /// Column contains at least one pinned key point or personal memo (`•`).
+    PinnedOrMemo,
+}
+
+impl MarkerKind {
+    /// Returns the single-cell symbol for this marker (`•` or `·`).
+    #[must_use]
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Auto => TIMELINE_MARKER_AUTO_SYMBOL,
+            Self::PinnedOrMemo => TIMELINE_MARKER_PINNED_SYMBOL,
+        }
+    }
+}
+
+/// Flattened annotation item projected onto the bottom Live timeline bar (`annot-plan` H-1..H-5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineAnnotation {
+    /// Anchor UTC timestamp of this key point or memo.
+    pub at: Timestamp,
+    /// Origin kind (`Auto`, `Pinned`, or `Memo`).
+    pub kind: KeynoteKind,
+    /// Single-line display text.
+    pub text: String,
+    /// Mapped zero-based track column (`0..track_width`).
+    pub col: usize,
+}
 
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -396,6 +438,53 @@ pub fn format_timeline_range(
     }
 }
 
+/// Formats a single annotation line for the timeline hover/click popover (`annot-plan` H-3):
+/// - `Pinned`: `14:36 ★ text`
+/// - `Memo`: `14:36 Memo text`
+/// - `Auto`: `14:36 text`
+#[must_use]
+pub fn format_timeline_annotation(
+    at: Timestamp,
+    kind: KeynoteKind,
+    text: &str,
+    offset: UtcOffset,
+) -> String {
+    let hm = match local_parts(at, offset) {
+        Some((_, _, _, h, m)) => format!("{h:02}:{m:02}"),
+        None => "--:--".to_string(),
+    };
+    match kind {
+        KeynoteKind::Pinned => format!("{hm} ★ {text}"),
+        KeynoteKind::Memo => format!("{hm} Memo {text}"),
+        KeynoteKind::Auto => format!("{hm} {text}"),
+    }
+}
+
+/// Computes per-column [`MarkerKind`] buckets for `annotations` across `track_width` cells (H-2).
+///
+/// Clears and refills `out` in place so repeated updates reuse capacity.
+pub fn fill_timeline_markers(
+    annotations: &[TimelineAnnotation],
+    track_width: usize,
+    out: &mut Vec<Option<MarkerKind>>,
+) {
+    out.clear();
+    out.resize(track_width, None);
+    for item in annotations {
+        if item.col >= track_width {
+            continue;
+        }
+        let next = match item.kind {
+            KeynoteKind::Pinned | KeynoteKind::Memo => MarkerKind::PinnedOrMemo,
+            KeynoteKind::Auto => MarkerKind::Auto,
+        };
+        out[item.col] = match out[item.col] {
+            Some(MarkerKind::PinnedOrMemo) => Some(MarkerKind::PinnedOrMemo),
+            _ => Some(next),
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,6 +689,82 @@ mod tests {
         assert_eq!(
             format_timeline_range(t_prev_day_end, t_morning, t_afternoon, UtcOffset::UTC),
             "Nov 28 23:50–Nov 29 09:12"
+        );
+    }
+
+    #[test]
+    fn fill_timeline_markers_prioritizes_pinned_or_memo_over_auto_and_ignores_out_of_bounds() {
+        let base = 1_795_700_000_000i64;
+        let annotations = vec![
+            TimelineAnnotation {
+                at: ts_min(base, 0),
+                kind: KeynoteKind::Auto,
+                text: "auto first".to_string(),
+                col: 2,
+            },
+            TimelineAnnotation {
+                at: ts_min(base, 1),
+                kind: KeynoteKind::Pinned,
+                text: "pinned same cell".to_string(),
+                col: 2,
+            },
+            TimelineAnnotation {
+                at: ts_min(base, 5),
+                kind: KeynoteKind::Auto,
+                text: "auto after pinned".to_string(),
+                col: 2,
+            },
+            TimelineAnnotation {
+                at: ts_min(base, 10),
+                kind: KeynoteKind::Auto,
+                text: "auto only".to_string(),
+                col: 6,
+            },
+            TimelineAnnotation {
+                at: ts_min(base, 20),
+                kind: KeynoteKind::Memo,
+                text: "memo end".to_string(),
+                col: 9,
+            },
+            TimelineAnnotation {
+                at: ts_min(base, 30),
+                kind: KeynoteKind::Pinned,
+                text: "out of range".to_string(),
+                col: 10,
+            },
+        ];
+
+        let mut markers = Vec::new();
+        fill_timeline_markers(&annotations, 10, &mut markers);
+        assert_eq!(markers.len(), 10);
+        assert_eq!(markers[0], None);
+        assert_eq!(markers[2], Some(MarkerKind::PinnedOrMemo));
+        assert_eq!(markers[6], Some(MarkerKind::Auto));
+        assert_eq!(markers[9], Some(MarkerKind::PinnedOrMemo));
+    }
+
+    #[test]
+    fn format_timeline_annotation_formats_all_kinds() {
+        let d = time::Date::from_calendar_date(2026, time::Month::November, 29).unwrap();
+        let t = time::Time::from_hms(14, 36, 0).unwrap();
+        let ts = Timestamp::from_millis(d.with_time(t).assume_utc().unix_timestamp() * 1_000);
+
+        assert_eq!(
+            format_timeline_annotation(
+                ts,
+                KeynoteKind::Pinned,
+                "launch date confirmed",
+                UtcOffset::UTC
+            ),
+            "14:36 ★ launch date confirmed"
+        );
+        assert_eq!(
+            format_timeline_annotation(ts, KeynoteKind::Memo, "follow up with ops", UtcOffset::UTC),
+            "14:36 Memo follow up with ops"
+        );
+        assert_eq!(
+            format_timeline_annotation(ts, KeynoteKind::Auto, "budget discussion", UtcOffset::UTC),
+            "14:36 budget discussion"
         );
     }
 }

@@ -18,8 +18,8 @@ use std::time::Instant;
 
 use ratatui::layout::Rect;
 use rtt_core::{
-    ComposeId, EntryState, ExportState, KeynoteKind, LogEntry, NotesView, ReplyState, ReviewState,
-    ReviewStatus, SentenceId, SummaryState, Timestamp, UiCommand, UiUpdate,
+    Annotation, ComposeId, EntryState, ExportState, KeynoteKind, LogEntry, NotesView, ReplyState,
+    ReviewState, ReviewStatus, SentenceId, SummaryState, Timestamp, UiCommand, UiUpdate,
 };
 use rtt_session_core::{CaptionLocaleState, LanguageStatus};
 use rtt_uicommon::format::{
@@ -34,7 +34,9 @@ use crate::layout::{LiveLayoutFlags, PaneSizes, Splitter};
 use crate::screens::live::memo_input::{normalize_pin_text, MemoInputState, PIN_EMPTY_NOTICE};
 use crate::screens::live::save::{format_save_outcome, SavePanelState};
 use crate::screens::live::say::{SayEntry, SayState};
-use crate::screens::live::timeline_bar::{TimelineBarLayout, TimelineCache, TimelineDragState};
+use crate::screens::live::timeline_bar::{
+    TimelineBarLayout, TimelineCache, TimelineDragState, TimelinePopover,
+};
 use crate::selection::{extract_selected_text, LiveSelectionState, PaneViewport, SelectablePane};
 use crate::state::{
     AlertLine, LangPanelState, LiveFocus, TuiAction, TuiState, SPINNER_TICK_INTERVAL,
@@ -189,6 +191,12 @@ pub(crate) struct LiveScreen {
     pub(crate) timeline_cache: TimelineCache,
     pub(crate) timeline_bar_layout: Option<TimelineBarLayout>,
     pub(crate) timeline_drag: Option<TimelineDragState>,
+    pub(crate) loaded_annotations: Vec<Annotation>,
+    pub(crate) annot_requested_from: Option<Timestamp>,
+    pub(crate) annot_version: u64,
+    pub(crate) timeline_popover: Option<TimelinePopover>,
+    pub(crate) timeline_popover_rect: Option<Rect>,
+    pub(crate) timeline_popover_items: Vec<(Rect, Timestamp)>,
 }
 
 impl Default for LiveScreen {
@@ -275,6 +283,12 @@ impl LiveScreen {
             timeline_cache: TimelineCache::default(),
             timeline_bar_layout: None,
             timeline_drag: None,
+            loaded_annotations: Vec::new(),
+            annot_requested_from: None,
+            annot_version: 0,
+            timeline_popover: None,
+            timeline_popover_rect: None,
+            timeline_popover_items: Vec::new(),
         }
     }
 
@@ -1031,6 +1045,7 @@ impl TuiState {
                 {
                     self.live.previous_note = Some(view);
                     self.live.summary_scroll_top = 0;
+                    self.live.annot_version = self.live.annot_version.wrapping_add(1);
                 }
             }
             UiUpdate::SaveResult(outcome) => {
@@ -1045,7 +1060,19 @@ impl TuiState {
             UiUpdate::RangeSummary(view) => {
                 self.range_summary = Some(view);
             }
-            UiUpdate::Annotations(_) => {}
+            UiUpdate::Annotations(items) => {
+                for item in items {
+                    let dup = self.live.loaded_annotations.iter().any(|existing| {
+                        existing.at == item.at
+                            && existing.kind == item.kind
+                            && existing.text == item.text
+                    });
+                    if !dup {
+                        self.live.loaded_annotations.push(item);
+                    }
+                }
+                self.live.annot_version = self.live.annot_version.wrapping_add(1);
+            }
         }
     }
 
@@ -1229,6 +1256,7 @@ impl TuiState {
     }
 
     fn apply_notes_update(&mut self, mut view: NotesView) {
+        self.live.annot_version = self.live.annot_version.wrapping_add(1);
         let was_showing_prev = self.is_showing_previous_note();
         let prev_done_at = match self.live.notes_view.summary {
             SummaryState::Done { at, .. } => Some(at),
@@ -1363,6 +1391,46 @@ impl TuiState {
         had_range || had_drag
     }
 
+    /// Closes the timeline annotation popover if open (`annot-plan` H-3, H-4).
+    /// Returns `true` if a popover was closed.
+    pub fn close_timeline_popover(&mut self) -> bool {
+        self.live.timeline_popover.take().is_some()
+    }
+
+    /// Returns `true` when the timeline annotation popover is currently open (hover or pinned).
+    #[must_use]
+    pub const fn is_timeline_popover_open(&self) -> bool {
+        self.live.timeline_popover.is_some()
+    }
+
+    /// Returns `true` when the timeline annotation popover is click-pinned open (H-4).
+    #[must_use]
+    pub const fn is_timeline_popover_pinned(&self) -> bool {
+        matches!(self.live.timeline_popover, Some(p) if p.pinned)
+    }
+
+    /// Returns a one-shot [`UiCommand::LoadAnnotations`] whenever the loaded timeline range
+    /// expands toward an earlier start timestamp (`annot-plan` H-1).
+    ///
+    /// Repeated calls for the same (or narrower) timeline range return `None`.
+    pub fn take_annotations_request(&mut self) -> Option<UiCommand> {
+        let first = self.live.row_meta.first()?.at;
+        let last = self.live.row_meta.last()?.at;
+        if self
+            .live
+            .annot_requested_from
+            .is_none_or(|prev_from| first < prev_from)
+        {
+            self.live.annot_requested_from = Some(first);
+            Some(UiCommand::LoadAnnotations {
+                from: first,
+                to: last,
+            })
+        } else {
+            None
+        }
+    }
+
     /// Updates scroll geometry metrics computed by the renderer for the Live screen and returns
     /// the effective `scroll_top` offset to draw.
     pub(crate) fn sync_scroll_metrics(
@@ -1494,6 +1562,10 @@ impl TuiState {
             .clear_if_pane(SelectablePane::Translation);
         self.live.timeline_range = None;
         self.live.timeline_drag = None;
+        self.live.timeline_popover = None;
+        self.live.loaded_annotations.clear();
+        self.live.annot_requested_from = None;
+        self.live.annot_version = self.live.annot_version.wrapping_add(1);
 
         // CP-1: Ctrl+L also clears any displayed previous note and prevents it from returning
         // during the rest of this run, applying the same scroll/selection/focus cleanup rule.

@@ -123,7 +123,10 @@ pub use theme::{
     resolve_theme_with, Theme, ThemeChoice, ThemeResolution, AUTO_DETECT_TIMEOUT,
 };
 pub use timeline::{
-    format_timeline_range, format_timeline_start, TimelineScale, TimelineSegment, GAP_THRESHOLD_MS,
+    fill_timeline_markers, format_timeline_annotation, format_timeline_range,
+    format_timeline_start, MarkerKind, TimelineAnnotation, TimelineScale, TimelineSegment,
+    GAP_THRESHOLD_MS, TIMELINE_MARKER_AUTO_SYMBOL, TIMELINE_MARKER_PINNED_SYMBOL,
+    TIMELINE_POPOVER_MAX_ITEMS,
 };
 pub use wrap::{
     dialogue_item_width, display_width, middle_truncate_path, right_align_offset,

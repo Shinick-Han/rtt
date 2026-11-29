@@ -140,7 +140,7 @@ fn ut1_mouse_tracker_double_click_timing_tolerance_and_ignored_events() {
             &map,
             t0 + Duration::from_millis(40),
         ),
-        None
+        Some(MouseInput::Hover { x: 16, y: 7 })
     );
 
     // Second click within 400ms and within +-1 cell -> DoubleClick!
@@ -231,14 +231,23 @@ fn ut1_mouse_tracker_double_click_timing_tolerance_and_ignored_events() {
         })
     );
 
-    // Ignored buttons/kinds: right, middle, drag, move, release, horizontal scroll.
+    // Idle pointer motion emits Hover (H-3).
+    assert_eq!(
+        tracker.classify(
+            mouse_ev(MouseEventKind::Moved, 15, 6, KeyModifiers::NONE),
+            &map,
+            t6,
+        ),
+        Some(MouseInput::Hover { x: 15, y: 6 })
+    );
+
+    // Ignored buttons/kinds: right, middle, drag, release, horizontal scroll.
     for ignored_kind in [
         MouseEventKind::Down(MouseButton::Right),
         MouseEventKind::Down(MouseButton::Middle),
         MouseEventKind::Up(MouseButton::Left),
         MouseEventKind::Up(MouseButton::Right),
         MouseEventKind::Drag(MouseButton::Left),
-        MouseEventKind::Moved,
         MouseEventKind::ScrollLeft,
         MouseEventKind::ScrollRight,
     ] {
