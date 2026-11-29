@@ -687,151 +687,14 @@ impl SessionStore {
         };
 
         let mut summaries = Vec::new();
-        let mut corrupt_manifests = 0usize;
-        let mut corrupt_transcript_lines = 0usize;
-        let mut recovered_parts = 0usize;
+        let mut counts = ScanCounts::default();
 
         for entry in dir_iter.flatten() {
-            let dir_path = entry.path();
-            if !dir_path.is_dir() {
-                continue;
-            }
-            let Some(folder_name) = dir_path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !is_valid_session_id(folder_name) {
-                continue;
-            }
-            let folder_id = SessionId(folder_name.to_string());
-
-            let manifest_path = dir_path.join("session.json");
-            let raw = match fs::read_to_string(&manifest_path) {
-                Ok(s) => s,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(_) => {
-                    corrupt_manifests += 1;
-                    continue;
-                }
-            };
-            let mut manifest = match serde_json::from_str::<SessionManifest>(&raw) {
-                Ok(mut m) => {
-                    // R1-9: always use the scanned folder name as session ID.
-                    m.id = folder_id.clone();
-                    m
-                }
-                Err(_) => {
-                    corrupt_manifests += 1;
-                    continue;
-                }
-            };
-
-            if recover_incomplete {
-                let mut changed = false;
-                for part in &mut manifest.parts {
-                    if !part.complete {
-                        let Some(audio_path) = self.checked_part_path(&folder_id, part) else {
-                            continue;
-                        };
-                        if audio_path.is_file() {
-                            if let Some(probed) = probe_audio_file(&audio_path) {
-                                part.duration_ms = probed.duration_ms;
-                                if part.sample_rate == 0 {
-                                    part.sample_rate = probed.sample_rate;
-                                }
-                                if part.channels == 0 {
-                                    part.channels = probed.channels;
-                                }
-                                part.complete = true;
-                                changed = true;
-                                recovered_parts += 1;
-                            }
-                        }
-                    }
-                    // MS-13: recover incomplete microphone tracks with the same rules.
-                    if let Some(mic) = &mut part.mic {
-                        if !mic.complete {
-                            if let Some(mic_path) = self.checked_mic_path(&folder_id, mic) {
-                                if mic_path.is_file() {
-                                    if let Some(probed) = probe_audio_file(&mic_path) {
-                                        mic.duration_ms = probed.duration_ms;
-                                        if mic.sample_rate == 0 {
-                                            mic.sample_rate = probed.sample_rate;
-                                        }
-                                        if mic.channels == 0 {
-                                            mic.channels = probed.channels;
-                                        }
-                                        mic.complete = true;
-                                        changed = true;
-                                        recovered_parts += 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if changed {
-                    if let Err(err) = self.save_manifest(&manifest) {
-                        log::warn!(
-                            "session {}: failed to save recovered manifest: {err}",
-                            manifest.id.0
-                        );
-                    } else {
-                        log::info!(
-                            "session {}: recovered incomplete part metadata",
-                            manifest.id.0
-                        );
-                    }
-                }
-            }
-
-            let loaded_transcript = match self.load_transcript(&folder_id) {
-                Ok(res) => {
-                    corrupt_transcript_lines += res.skipped_lines;
-                    res
-                }
-                Err(_) => {
-                    corrupt_transcript_lines += 1;
-                    TranscriptLoadResult::default()
-                }
-            };
-
-            // R1-6: during startup recovery, create transcript.txt if missing and jsonl has lines.
-            if recover_incomplete
-                && !loaded_transcript.lines.is_empty()
-                && !dir_path.join("transcript.txt").exists()
+            if let Some(summary) =
+                self.scan_session_dir(&entry.path(), recover_incomplete, &mut counts)
             {
-                if let Err(err) = self.write_transcript_txt(&manifest, &loaded_transcript.lines) {
-                    log::warn!(
-                        "session {}: failed to create missing transcript.txt on startup: {err}",
-                        manifest.id.0
-                    );
-                }
+                summaries.push(summary);
             }
-
-            let lines_count = u32::try_from(loaded_transcript.lines.len()).unwrap_or(u32::MAX);
-            let has_translation = loaded_transcript
-                .lines
-                .iter()
-                .any(|l| l.translation.as_deref().is_some_and(|t| !t.is_empty()));
-
-            let external = manifest.is_external();
-            let missing_media = !manifest.parts.is_empty()
-                && manifest.parts.iter().any(|p| {
-                    self.checked_part_path(&folder_id, p)
-                        .is_none_or(|path| !path.is_file())
-                });
-
-            summaries.push(SessionSummary {
-                id: manifest.id.clone(),
-                name: manifest.name.clone(),
-                created_at: manifest.created_at,
-                total_duration_ms: manifest.total_duration_ms(),
-                parts: u32::try_from(manifest.parts.len()).unwrap_or(u32::MAX),
-                lines: lines_count,
-                has_translation,
-                external,
-                missing_media,
-            });
         }
 
         // Newest first (section 3 List contract).
@@ -841,14 +704,15 @@ impl SessionStore {
                 .then_with(|| b.id.cmp(&a.id))
         });
 
-        let notice = if corrupt_manifests > 0 || corrupt_transcript_lines > 0 {
+        let notice = if counts.corrupt_manifests > 0 || counts.corrupt_transcript_lines > 0 {
             log::warn!(
                 "session scan skipped {} corrupt manifests and {} corrupt transcript lines",
-                corrupt_manifests,
-                corrupt_transcript_lines
+                counts.corrupt_manifests,
+                counts.corrupt_transcript_lines
             );
             Some(format!(
-                "Skipped {corrupt_manifests} corrupted session manifests or {corrupt_transcript_lines} corrupted transcript lines."
+                "Skipped {} corrupted session manifests or {} corrupted transcript lines.",
+                counts.corrupt_manifests, counts.corrupt_transcript_lines
             ))
         } else {
             None
@@ -857,11 +721,181 @@ impl SessionStore {
         ScanResult {
             summaries,
             notice,
-            corrupt_manifests,
-            corrupt_transcript_lines,
-            recovered_parts,
+            corrupt_manifests: counts.corrupt_manifests,
+            corrupt_transcript_lines: counts.corrupt_transcript_lines,
+            recovered_parts: counts.recovered_parts,
         }
     }
+
+    fn scan_session_dir(
+        &self,
+        dir_path: &Path,
+        recover_incomplete: bool,
+        counts: &mut ScanCounts,
+    ) -> Option<SessionSummary> {
+        if !dir_path.is_dir() {
+            return None;
+        }
+        let folder_name = dir_path.file_name().and_then(|n| n.to_str())?;
+        if !is_valid_session_id(folder_name) {
+            return None;
+        }
+        let folder_id = SessionId(folder_name.to_string());
+
+        let manifest_path = dir_path.join("session.json");
+        let raw = match fs::read_to_string(&manifest_path) {
+            Ok(s) => s,
+            Err(err) if err.kind() == ErrorKind::NotFound => return None,
+            Err(_) => {
+                counts.corrupt_manifests += 1;
+                return None;
+            }
+        };
+        let mut manifest = match serde_json::from_str::<SessionManifest>(&raw) {
+            Ok(mut m) => {
+                // R1-9: always use the scanned folder name as session ID.
+                m.id = folder_id.clone();
+                m
+            }
+            Err(_) => {
+                counts.corrupt_manifests += 1;
+                return None;
+            }
+        };
+
+        if recover_incomplete {
+            counts.recovered_parts += self.recover_incomplete_parts(&folder_id, &mut manifest);
+        }
+
+        let loaded_transcript = match self.load_transcript(&folder_id) {
+            Ok(res) => {
+                counts.corrupt_transcript_lines += res.skipped_lines;
+                res
+            }
+            Err(_) => {
+                counts.corrupt_transcript_lines += 1;
+                TranscriptLoadResult::default()
+            }
+        };
+
+        // R1-6: during startup recovery, create transcript.txt if missing and jsonl has lines.
+        if recover_incomplete
+            && !loaded_transcript.lines.is_empty()
+            && !dir_path.join("transcript.txt").exists()
+        {
+            if let Err(err) = self.write_transcript_txt(&manifest, &loaded_transcript.lines) {
+                log::warn!(
+                    "session {}: failed to create missing transcript.txt on startup: {err}",
+                    manifest.id.0
+                );
+            }
+        }
+
+        Some(self.build_session_summary(&folder_id, &manifest, &loaded_transcript.lines))
+    }
+
+    fn recover_incomplete_parts(
+        &self,
+        folder_id: &SessionId,
+        manifest: &mut SessionManifest,
+    ) -> usize {
+        let mut changed = false;
+        let mut recovered = 0usize;
+        for part in &mut manifest.parts {
+            if !part.complete {
+                let Some(audio_path) = self.checked_part_path(folder_id, part) else {
+                    continue;
+                };
+                if audio_path.is_file() {
+                    if let Some(probed) = probe_audio_file(&audio_path) {
+                        part.duration_ms = probed.duration_ms;
+                        if part.sample_rate == 0 {
+                            part.sample_rate = probed.sample_rate;
+                        }
+                        if part.channels == 0 {
+                            part.channels = probed.channels;
+                        }
+                        part.complete = true;
+                        changed = true;
+                        recovered += 1;
+                    }
+                }
+            }
+            // MS-13: recover incomplete microphone tracks with the same rules.
+            if let Some(mic) = &mut part.mic {
+                if !mic.complete {
+                    if let Some(mic_path) = self.checked_mic_path(folder_id, mic) {
+                        if mic_path.is_file() {
+                            if let Some(probed) = probe_audio_file(&mic_path) {
+                                mic.duration_ms = probed.duration_ms;
+                                if mic.sample_rate == 0 {
+                                    mic.sample_rate = probed.sample_rate;
+                                }
+                                if mic.channels == 0 {
+                                    mic.channels = probed.channels;
+                                }
+                                mic.complete = true;
+                                changed = true;
+                                recovered += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            if let Err(err) = self.save_manifest(manifest) {
+                log::warn!(
+                    "session {}: failed to save recovered manifest: {err}",
+                    manifest.id.0
+                );
+            } else {
+                log::info!(
+                    "session {}: recovered incomplete part metadata",
+                    manifest.id.0
+                );
+            }
+        }
+        recovered
+    }
+
+    fn build_session_summary(
+        &self,
+        folder_id: &SessionId,
+        manifest: &SessionManifest,
+        lines: &[TranscriptLine],
+    ) -> SessionSummary {
+        let lines_count = u32::try_from(lines.len()).unwrap_or(u32::MAX);
+        let has_translation = lines
+            .iter()
+            .any(|l| l.translation.as_deref().is_some_and(|t| !t.is_empty()));
+
+        let external = manifest.is_external();
+        let missing_media = !manifest.parts.is_empty()
+            && manifest.parts.iter().any(|p| {
+                self.checked_part_path(folder_id, p)
+                    .is_none_or(|path| !path.is_file())
+            });
+
+        SessionSummary {
+            id: manifest.id.clone(),
+            name: manifest.name.clone(),
+            created_at: manifest.created_at,
+            total_duration_ms: manifest.total_duration_ms(),
+            parts: u32::try_from(manifest.parts.len()).unwrap_or(u32::MAX),
+            lines: lines_count,
+            has_translation,
+            external,
+            missing_media,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ScanCounts {
+    corrupt_manifests: usize,
+    corrupt_transcript_lines: usize,
+    recovered_parts: usize,
 }
 
 /// Parses a part number from filenames of the form `part-<digits>.<ext>` (R1-11).
