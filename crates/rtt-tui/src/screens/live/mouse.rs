@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{
 use crate::chrome::scrollbar_scroll_top;
 use crate::hit::{HitTarget, MouseInput, ScrollTarget, WHEEL_STEP};
 use crate::layout::drag_splitter_pct;
-use crate::screens::live::timeline_bar::TimelineDragState;
+use crate::screens::live::timeline_bar::{rect_contains, TimelineDragState, TimelinePopover};
 use crate::screens::live::ActiveSplitterDrag;
 use crate::selection::{SelectablePane, Selection};
 use crate::state::{ActiveTab, LangPanelRow, LiveFocus, TuiAction, TuiState};
@@ -151,7 +151,8 @@ impl TuiState {
             }
             HitTarget::LivePane
             | HitTarget::Scrollbar(ScrollTarget::Translation)
-            | HitTarget::Timeline => {
+            | HitTarget::Timeline
+            | HitTarget::TimelineMarker => {
                 if down {
                     (self.scroll_down(WHEEL_STEP), TuiAction::None)
                 } else {
@@ -606,6 +607,35 @@ impl TuiState {
             return None;
         }
 
+        // H-5: Clicking an item inside the floating timeline popover jumps directly to its timestamp.
+        if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
+            && self.live.timeline_popover.is_some()
+            && self.active_tab == ActiveTab::Live
+            && !self.is_settings_open()
+            && !self.range_summary_ui.open
+        {
+            if let Some(target_ts) = self
+                .live
+                .timeline_popover_items
+                .iter()
+                .find(|(rect, _)| rect_contains(*rect, ev.column, ev.row))
+                .map(|(_, ts)| *ts)
+            {
+                self.mouse_tracker.reset();
+                self.live.timeline_popover = None;
+                let (_, action) = self.jump_translation_to_timestamp(target_ts);
+                return Some((true, action));
+            }
+            if self
+                .live
+                .timeline_popover_rect
+                .is_some_and(|r| rect_contains(r, ev.column, ev.row))
+            {
+                self.mouse_tracker.reset();
+                return Some((false, TuiAction::None));
+            }
+        }
+
         if let Some(mut drag) = self.live.timeline_drag {
             if self.active_tab != ActiveTab::Live
                 || self.is_settings_open()
@@ -620,6 +650,7 @@ impl TuiState {
                     drag.current_x = ev.column;
                     if ev.column != drag.anchor_x {
                         drag.moved = true;
+                        self.live.timeline_popover = None;
                     }
                     self.live.timeline_drag = Some(drag);
                     return Some((drag.moved && prev_x != drag.current_x, TuiAction::None));
@@ -637,9 +668,15 @@ impl TuiState {
                         let col_b = layout.screen_x_to_col(drag.current_x);
                         let range = scale.cell_range_to_time_range(col_a, col_b);
                         self.live.timeline_range = Some(range);
+                        self.live.timeline_popover = None;
                         return Some((true, TuiAction::None));
                     }
-                    return Some(self.timeline_click_jump(drag.anchor_x));
+                    if drag.on_marker {
+                        return Some(self.timeline_marker_click(drag.anchor_x));
+                    }
+                    let closed = self.live.timeline_popover.take().is_some();
+                    let (jumped, act) = self.timeline_click_jump(drag.anchor_x);
+                    return Some((closed || jumped, act));
                 }
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                     return Some((false, TuiAction::None));
@@ -651,23 +688,43 @@ impl TuiState {
             }
         }
 
-        if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
-            && self.hit_map.hit(ev.column, ev.row) == Some(HitTarget::Timeline)
-            && self.modal_allows_target(HitTarget::Timeline)
-        {
-            self.mouse_tracker.reset();
-            if self.live.row_meta.is_empty() || self.live.timeline_bar_layout.is_none() {
+        if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
+            let hit = self.hit_map.hit(ev.column, ev.row);
+            let on_marker = hit == Some(HitTarget::TimelineMarker);
+            if matches!(hit, Some(HitTarget::Timeline | HitTarget::TimelineMarker))
+                && self.modal_allows_target(HitTarget::Timeline)
+            {
+                self.mouse_tracker.reset();
+                if self.live.row_meta.is_empty() || self.live.timeline_bar_layout.is_none() {
+                    return Some((false, TuiAction::None));
+                }
+                self.live.timeline_drag = Some(TimelineDragState {
+                    anchor_x: ev.column,
+                    current_x: ev.column,
+                    moved: false,
+                    on_marker,
+                });
                 return Some((false, TuiAction::None));
             }
-            self.live.timeline_drag = Some(TimelineDragState {
-                anchor_x: ev.column,
-                current_x: ev.column,
-                moved: false,
-            });
-            return Some((false, TuiAction::None));
         }
 
         None
+    }
+
+    fn timeline_marker_click(&mut self, x: u16) -> (bool, TuiAction) {
+        let Some(layout) = self.live.timeline_bar_layout else {
+            return (false, TuiAction::None);
+        };
+        let col = layout.screen_x_to_col(x);
+        if matches!(self.live.timeline_popover, Some(p) if p.pinned && p.col == col) {
+            self.live.timeline_popover = None;
+            return (true, TuiAction::None);
+        }
+        let (_, action) = self.timeline_click_jump(x);
+        if self.live.timeline_cache.has_items_near_col(col) {
+            self.live.timeline_popover = Some(TimelinePopover { col, pinned: true });
+        }
+        (true, action)
     }
 
     fn timeline_click_jump(&mut self, x: u16) -> (bool, TuiAction) {
@@ -704,8 +761,24 @@ impl TuiState {
         else {
             return (cleared_range, TuiAction::None);
         };
+        let (jumped, act) = self.jump_translation_to_timestamp(target_ts);
+        (cleared_range || jumped, act)
+    }
+
+    fn jump_translation_to_timestamp(
+        &mut self,
+        target_ts: rtt_core::Timestamp,
+    ) -> (bool, TuiAction) {
+        let total = self.live.last_total_lines;
+        let vp_h = self.live.last_viewport_height;
+        let max_scroll = total.saturating_sub(vp_h);
+        let cur_top = if self.live.follow {
+            max_scroll
+        } else {
+            self.live.scroll_top.min(max_scroll)
+        };
         let Some(row_idx) = closest_row_for_timestamp(&self.live.row_meta, target_ts) else {
-            return (cleared_range, TuiAction::None);
+            return (false, TuiAction::None);
         };
         let target_line = self.live.row_line_starts.get(row_idx).copied().unwrap_or(0);
         let target_top = target_line.min(max_scroll);
@@ -714,17 +787,15 @@ impl TuiState {
             let (scrolled, _) = self.scroll_up_live(cur_top - target_top);
             if target_top == 0 {
                 let (req_changed, req_action) = self.scroll_up_live(1);
-                return (cleared_range || scrolled || req_changed, req_action);
+                return (scrolled || req_changed, req_action);
             }
-            (cleared_range || scrolled, TuiAction::None)
+            (scrolled, TuiAction::None)
         } else if target_top > cur_top {
-            let scrolled = self.scroll_down(target_top - cur_top);
-            (cleared_range || scrolled, TuiAction::None)
+            (self.scroll_down(target_top - cur_top), TuiAction::None)
         } else if target_top == 0 && max_scroll > 0 {
-            let (req_changed, req_action) = self.scroll_up_live(1);
-            (cleared_range || req_changed, req_action)
+            self.scroll_up_live(1)
         } else {
-            (cleared_range, TuiAction::None)
+            (false, TuiAction::None)
         }
     }
 
