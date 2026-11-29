@@ -167,6 +167,9 @@ pub(crate) enum Action {
     SeekBy(i64),        // W2
     PlayerJump,         // W2
     ClosePlayer,        // W2
+
+    // Settings actions
+    Settings(crate::screens::settings::keys::SettingsAction), // W3
 }
 
 /// One key binding: triggers, hint text, clickability, and semantic action (`screens-plan` 4.1).

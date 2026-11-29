@@ -1,14 +1,14 @@
 //! Settings Review action menu state machine and renderer (`review-plan` R-19, RV-9).
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 use rtt_core::NotesExport;
 
 use crate::hit::{HitMap, HitTarget};
-use crate::screens::settings::render::{
-    render_span_line_clipped_with_hits, HitSpanLine, StyledSpanLine,
-};
+use crate::keymap::{self, Action, KeyContext};
+use crate::screens::settings::keys::SettingsAction;
+use crate::screens::settings::render::{render_settings_subview_hints, StyledSpanLine};
 use crate::screens::settings::REVIEW_CHECK_NOW_LABEL;
 use crate::theme::Theme;
 use crate::wrap::{render_span_line_clipped, truncate_to_width};
@@ -122,48 +122,51 @@ impl ReviewMenuState {
 
     /// Handles a key press inside the small Review menu.
     pub fn handle_key(&mut self, key: KeyEvent) -> (bool, ReviewMenuAction) {
-        let no_ctrl_alt = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-
-        if key.code == KeyCode::Esc {
-            return (true, ReviewMenuAction::Cancel);
+        if let Some(binding) = keymap::lookup(KeyContext::SettingsReviewMenu, &key) {
+            if let Action::Settings(action) = binding.action {
+                return self.perform_action(action);
+            }
         }
-        if !no_ctrl_alt {
-            return (false, ReviewMenuAction::None);
+        (false, ReviewMenuAction::None)
+    }
+
+    /// Executes a keymap-dispatched [`SettingsAction`] on the Review menu state.
+    pub(crate) fn perform_action(&mut self, action: SettingsAction) -> (bool, ReviewMenuAction) {
+        if action == SettingsAction::Cancel {
+            return (true, ReviewMenuAction::Cancel);
         }
 
         let len = self.items.len();
-        match key.code {
-            KeyCode::Up => {
+        match action {
+            SettingsAction::MoveUp => {
                 if len == 0 || self.selected == 0 {
                     return (false, ReviewMenuAction::None);
                 }
                 self.selected -= 1;
                 (true, ReviewMenuAction::None)
             }
-            KeyCode::Down => {
+            SettingsAction::MoveDown => {
                 if len == 0 || self.selected + 1 >= len {
                     return (false, ReviewMenuAction::None);
                 }
                 self.selected += 1;
                 (true, ReviewMenuAction::None)
             }
-            KeyCode::Home => {
+            SettingsAction::First => {
                 if self.selected == 0 {
                     return (false, ReviewMenuAction::None);
                 }
                 self.selected = 0;
                 (true, ReviewMenuAction::None)
             }
-            KeyCode::End => {
+            SettingsAction::Last => {
                 if len == 0 || self.selected + 1 >= len {
                     return (false, ReviewMenuAction::None);
                 }
                 self.selected = len - 1;
                 (true, ReviewMenuAction::None)
             }
-            KeyCode::Enter => {
+            SettingsAction::Confirm => {
                 let Some(item) = self.items.get(self.selected).copied() else {
                     return (false, ReviewMenuAction::None);
                 };
@@ -223,28 +226,14 @@ pub fn render_review_menu(
     }
 
     if hint_rows > 0 {
-        let hint_spans: HitSpanLine = vec![
-            ("↑".to_string(), body, Some(HitTarget::Key(KeyCode::Up))),
-            ("↓".to_string(), body, Some(HitTarget::Key(KeyCode::Down))),
-            (" Select   ".to_string(), muted, None),
-            (
-                "Enter".to_string(),
-                body,
-                Some(HitTarget::Key(KeyCode::Enter)),
-            ),
-            (
-                " OK".to_string(),
-                muted,
-                Some(HitTarget::Key(KeyCode::Enter)),
-            ),
-            ("   ".to_string(), muted, None),
-            ("Esc".to_string(), body, Some(HitTarget::Key(KeyCode::Esc))),
-            (
-                " Close".to_string(),
-                muted,
-                Some(HitTarget::Key(KeyCode::Esc)),
-            ),
-        ];
-        render_span_line_clipped_with_hits(area.x, hint_y, width, &hint_spans, hit_map, buf);
+        render_settings_subview_hints(
+            area.x,
+            hint_y,
+            width,
+            KeyContext::SettingsReviewMenu,
+            theme,
+            hit_map,
+            buf,
+        );
     }
 }

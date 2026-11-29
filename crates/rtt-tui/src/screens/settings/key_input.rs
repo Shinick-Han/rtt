@@ -9,6 +9,8 @@ use rtt_core::{Provider, SecretText};
 use rtt_session_core::SettingsCommand;
 use throbber_widgets_tui::ThrobberState;
 
+use crate::keymap::{self, Action, KeyContext};
+use crate::screens::settings::keys::SettingsAction;
 use crate::screens::settings::render::{render_spinner_line, StyledSpanLine};
 use crate::screens::settings::{ALL_PROVIDERS, NON_ASCII_KEY_HINT};
 use crate::theme::Theme;
@@ -216,47 +218,48 @@ impl KeyInputState {
 
     /// Handles one key press inside the API key input UI (U-2).
     pub fn handle_key(&mut self, key: KeyEvent) -> (bool, KeyInputAction) {
-        let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::ALT);
-        let no_ctrl_alt = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if let Some(binding) = keymap::lookup(KeyContext::SettingsKeyInput, &key) {
+            if let Action::Settings(action) = binding.action {
+                return self.perform_action(action);
+            }
+        }
+        self.handle_char_key(key)
+    }
 
-        if key.code == KeyCode::Esc {
+    /// Executes a keymap-dispatched [`SettingsAction`] on the API key input state.
+    pub(crate) fn perform_action(&mut self, action: SettingsAction) -> (bool, KeyInputAction) {
+        if action == SettingsAction::Cancel {
             self.busy = false;
             return (true, KeyInputAction::Cancel);
         }
-
         if self.busy {
             return (false, KeyInputAction::None);
         }
 
-        // Ctrl+U clears the active input field (U-2).
-        if ctrl_only && matches!(key.code, KeyCode::Char('u' | 'U')) {
-            if self.focus == KeyInputFocus::BaseUrl {
-                let changed = !self.base_url.is_empty() || self.error.is_some();
+        match action {
+            SettingsAction::ClearInput => {
+                if self.focus == KeyInputFocus::BaseUrl {
+                    let changed = !self.base_url.is_empty() || self.error.is_some();
+                    self.base_url.clear();
+                    self.error = None;
+                    return (changed, KeyInputAction::None);
+                }
+                let changed = !self.raw_key.is_empty()
+                    || self.selected_provider.is_some()
+                    || self.provider_picker_open
+                    || self.non_ascii_hint
+                    || self.error.is_some();
+                self.raw_key.clear();
+                self.detected_provider = None;
+                self.selected_provider = None;
+                self.provider_picker_open = false;
                 self.base_url.clear();
+                self.focus = KeyInputFocus::Key;
+                self.non_ascii_hint = false;
                 self.error = None;
-                return (changed, KeyInputAction::None);
+                (changed, KeyInputAction::None)
             }
-            let changed = !self.raw_key.is_empty()
-                || self.selected_provider.is_some()
-                || self.provider_picker_open
-                || self.non_ascii_hint
-                || self.error.is_some();
-            self.raw_key.clear();
-            self.detected_provider = None;
-            self.selected_provider = None;
-            self.provider_picker_open = false;
-            self.base_url.clear();
-            self.focus = KeyInputFocus::Key;
-            self.non_ascii_hint = false;
-            self.error = None;
-            return (changed, KeyInputAction::None);
-        }
-
-        match key.code {
-            KeyCode::Backspace if no_ctrl_alt => {
+            SettingsAction::Backspace => {
                 if self.focus == KeyInputFocus::BaseUrl {
                     let popped = self.base_url.pop().is_some();
                     if popped {
@@ -276,15 +279,21 @@ impl KeyInputState {
                 }
                 (popped, KeyInputAction::None)
             }
-            KeyCode::Left if no_ctrl_alt && self.focus != KeyInputFocus::BaseUrl => {
+            SettingsAction::PrevValue => {
+                if self.focus == KeyInputFocus::BaseUrl {
+                    return (false, KeyInputAction::None);
+                }
                 self.cycle_provider(false);
                 (true, KeyInputAction::None)
             }
-            KeyCode::Right if no_ctrl_alt && self.focus != KeyInputFocus::BaseUrl => {
+            SettingsAction::NextValue => {
+                if self.focus == KeyInputFocus::BaseUrl {
+                    return (false, KeyInputAction::None);
+                }
                 self.cycle_provider(true);
                 (true, KeyInputAction::None)
             }
-            KeyCode::Down if no_ctrl_alt => {
+            SettingsAction::MoveDown => {
                 let prev = self.focus;
                 if self.focus == KeyInputFocus::Key && self.provider_picker_open {
                     self.focus = KeyInputFocus::Provider;
@@ -295,7 +304,7 @@ impl KeyInputState {
                 }
                 (self.focus != prev, KeyInputAction::None)
             }
-            KeyCode::Up if no_ctrl_alt => {
+            SettingsAction::MoveUp => {
                 let prev = self.focus;
                 if self.focus == KeyInputFocus::BaseUrl {
                     self.focus = if self.provider_picker_open {
@@ -308,7 +317,20 @@ impl KeyInputState {
                 }
                 (self.focus != prev, KeyInputAction::None)
             }
-            KeyCode::Enter if no_ctrl_alt => self.handle_enter(),
+            SettingsAction::Confirm => self.handle_enter(),
+            _ => (false, KeyInputAction::None),
+        }
+    }
+
+    /// Handles free-text character typing (K-4 fallback outside keymap bindings).
+    pub(crate) fn handle_char_key(&mut self, key: KeyEvent) -> (bool, KeyInputAction) {
+        if self.busy {
+            return (false, KeyInputAction::None);
+        }
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
             KeyCode::Char(ch) if no_ctrl_alt => {
                 if !ch.is_ascii() {
                     let changed = !self.non_ascii_hint;

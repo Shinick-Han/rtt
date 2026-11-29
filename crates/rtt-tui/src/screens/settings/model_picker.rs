@@ -1,5 +1,7 @@
 //! Model picker state machine and renderer (`onboard-plan` U-3).
 
+use std::time::Instant;
+
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -8,10 +10,13 @@ use rtt_core::{ModelInfo, ModelPurpose, Price};
 use rtt_session_core::{SettingsCommand, SettingsStatus, SettingsTask, SettingsUpdate};
 use throbber_widgets_tui::ThrobberState;
 
+use crate::chrome::ctx::RenderCtx;
 use crate::chrome::SCROLLBAR_THUMB_SYMBOL;
 use crate::hit::{HitMap, HitTarget};
+use crate::keymap::{self, Action, KeyContext};
+use crate::screens::settings::keys::SettingsAction;
 use crate::screens::settings::render::{
-    render_span_line_clipped_with_hits, render_spinner_line, HitSpanLine, StyledSpanLine,
+    render_settings_subview_hints, render_spinner_line, StyledSpanLine,
 };
 use crate::screens::settings::{SettingsSubView, SAME_AS_TRANSLATION_LABEL};
 use crate::theme::Theme;
@@ -276,23 +281,26 @@ impl ModelPickerState {
 
     /// Handles a key press inside the model picker (U-3).
     pub fn handle_key(&mut self, key: KeyEvent) -> (bool, ModelPickerAction) {
-        let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::ALT);
-        let no_ctrl_alt = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if let Some(binding) = keymap::lookup(KeyContext::SettingsModelPicker, &key) {
+            if let Action::Settings(action) = binding.action {
+                return self.perform_action(action);
+            }
+        }
+        self.handle_char_key(key)
+    }
 
-        if key.code == KeyCode::Esc {
+    /// Executes a keymap-dispatched [`SettingsAction`] on the model picker state.
+    pub(crate) fn perform_action(&mut self, action: SettingsAction) -> (bool, ModelPickerAction) {
+        if action == SettingsAction::Cancel {
             self.probing = None;
             self.applying = false;
             return (true, ModelPickerAction::Cancel);
         }
-
         if self.is_busy() {
             return (false, ModelPickerAction::None);
         }
 
-        if ctrl_only && matches!(key.code, KeyCode::Char('u' | 'U')) {
+        if action == SettingsAction::ClearInput {
             if self.filter.is_empty() {
                 return (false, ModelPickerAction::None);
             }
@@ -305,8 +313,8 @@ impl ModelPickerState {
 
         let filtered_len = self.total_filtered_rows();
 
-        match key.code {
-            KeyCode::Up if no_ctrl_alt => {
+        match action {
+            SettingsAction::MoveUp => {
                 if filtered_len == 0 || self.selected == 0 {
                     return (false, ModelPickerAction::None);
                 }
@@ -314,7 +322,7 @@ impl ModelPickerState {
                 self.error = None;
                 (true, ModelPickerAction::None)
             }
-            KeyCode::Down if no_ctrl_alt => {
+            SettingsAction::MoveDown => {
                 if filtered_len == 0 || self.selected + 1 >= filtered_len {
                     return (false, ModelPickerAction::None);
                 }
@@ -322,7 +330,7 @@ impl ModelPickerState {
                 self.error = None;
                 (true, ModelPickerAction::None)
             }
-            KeyCode::PageUp if no_ctrl_alt => {
+            SettingsAction::PageUp => {
                 if filtered_len == 0 || self.selected == 0 {
                     return (false, ModelPickerAction::None);
                 }
@@ -331,7 +339,7 @@ impl ModelPickerState {
                 self.error = None;
                 (true, ModelPickerAction::None)
             }
-            KeyCode::PageDown if no_ctrl_alt => {
+            SettingsAction::PageDown => {
                 if filtered_len == 0 {
                     return (false, ModelPickerAction::None);
                 }
@@ -344,7 +352,7 @@ impl ModelPickerState {
                 }
                 (changed, ModelPickerAction::None)
             }
-            KeyCode::Home if no_ctrl_alt => {
+            SettingsAction::First => {
                 if self.selected == 0 {
                     return (false, ModelPickerAction::None);
                 }
@@ -352,7 +360,7 @@ impl ModelPickerState {
                 self.error = None;
                 (true, ModelPickerAction::None)
             }
-            KeyCode::End if no_ctrl_alt => {
+            SettingsAction::Last => {
                 if filtered_len == 0 {
                     return (false, ModelPickerAction::None);
                 }
@@ -364,7 +372,7 @@ impl ModelPickerState {
                 self.error = None;
                 (true, ModelPickerAction::None)
             }
-            KeyCode::Backspace if no_ctrl_alt => {
+            SettingsAction::Backspace => {
                 let popped = self.filter.pop().is_some();
                 if popped {
                     self.selected = 0;
@@ -373,7 +381,7 @@ impl ModelPickerState {
                 }
                 (popped, ModelPickerAction::None)
             }
-            KeyCode::Enter if no_ctrl_alt => {
+            SettingsAction::Confirm => {
                 if self.is_same_as_translation_selected() {
                     self.probing = None;
                     self.last_probed = None;
@@ -402,6 +410,19 @@ impl ModelPickerState {
                     }),
                 )
             }
+            _ => (false, ModelPickerAction::None),
+        }
+    }
+
+    /// Handles free-text filter typing (K-4 fallback outside keymap bindings).
+    pub(crate) fn handle_char_key(&mut self, key: KeyEvent) -> (bool, ModelPickerAction) {
+        if self.is_busy() {
+            return (false, ModelPickerAction::None);
+        }
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
             KeyCode::Char(ch) if no_ctrl_alt && !ch.is_control() => {
                 self.filter.push(ch);
                 self.selected = 0;
@@ -493,6 +514,7 @@ pub fn format_probe_seconds(latency_ms: u64) -> String {
 ///
 /// When `show_bottom_hints` is `true`, renders the U-3 key hint line directly below the summary
 /// line (used in the Settings tab inline expansion; first-run renders hints on the screen footer).
+// Thin public adapter preserving `lib.rs` P-1 signature until M2 updates external callers (`onboarding.rs`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_model_picker(
     area: Rect,
@@ -504,17 +526,64 @@ pub fn render_model_picker(
     hit_map: &mut HitMap,
     buf: &mut Buffer,
 ) {
+    let mut ctx = RenderCtx {
+        theme,
+        hit_map,
+        throbber: throbber_state,
+        now: Instant::now(),
+    };
+    render_model_picker_with_ctx(area, sb_area, picker, show_bottom_hints, &mut ctx, buf);
+}
+
+enum PickerEntry {
+    SameAsTranslation,
+    Model(String, bool, Option<Price>),
+}
+
+/// Renders the U-3 model picker using [`RenderCtx`] (`screens-plan` 4.3 R-1).
+pub(crate) fn render_model_picker_with_ctx(
+    area: Rect,
+    sb_area: Option<Rect>,
+    picker: &mut ModelPickerState,
+    show_bottom_hints: bool,
+    ctx: &mut RenderCtx<'_>,
+    buf: &mut Buffer,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+
+    render_model_picker_header(area, picker, ctx.theme, buf);
+
+    let rem_after_header = area.height.saturating_sub(1);
+    if rem_after_header == 0 {
+        return;
+    }
+
+    // Reserve footer rows at the bottom of the picker block: error (0..1) + summary (1) + hints (0..1).
+    let error_rows = u16::from(picker.error().is_some());
+    let hint_rows = u16::from(show_bottom_hints);
+    let reserved = error_rows.saturating_add(1).saturating_add(hint_rows);
+
+    let list_h_u16 = rem_after_header.saturating_sub(reserved);
+    let list_area = Rect::new(area.x, area.y.saturating_add(1), area.width, list_h_u16);
+    let rows_used = render_model_picker_rows(list_area, sb_area, picker, ctx, buf);
+
+    let footer_y = list_area.y.saturating_add(rows_used);
+    render_model_picker_footer(area, footer_y, picker, show_bottom_hints, ctx, buf);
+}
+
+fn render_model_picker_header(
+    area: Rect,
+    picker: &ModelPickerState,
+    theme: Theme,
+    buf: &mut Buffer,
+) {
     let width = usize::from(area.width);
     let primary_bold = theme.primary_bold();
-    let body = theme.body();
     let muted = theme.muted();
-    let danger = theme.danger();
 
     // Row 0: "<purpose>  <filter>_                 Type to filter"
-    let header_y = area.y;
     let label = picker.purpose_label();
     let left_prefix = format!("{label}  ");
     let filter_disp = format!("{}_", picker.filter());
@@ -523,34 +592,25 @@ pub fn render_model_picker(
     let right_w = display_width(right_hint);
 
     let left_spans: StyledSpanLine = vec![(left_prefix, muted), (filter_disp, primary_bold)];
-    render_span_line_clipped(area.x, header_y, width, &left_spans, buf);
+    render_span_line_clipped(area.x, area.y, width, &left_spans, buf);
     if left_w.saturating_add(2).saturating_add(right_w) <= width {
         let rx = area.x.saturating_add(width.saturating_sub(right_w) as u16);
-        buf.set_stringn(rx, header_y, right_hint, right_w, muted);
+        buf.set_stringn(rx, area.y, right_hint, right_w, muted);
     }
+}
 
-    let rem_after_header = area.height.saturating_sub(1);
-    if rem_after_header == 0 {
-        return;
-    }
-
-    // Reserve footer rows at the bottom of the picker block: error (0..1) + summary (1) + hints (0..1).
-    let has_error = picker.error().is_some();
-    let error_rows = u16::from(has_error);
-    let hint_rows = u16::from(show_bottom_hints);
-    let summary_rows = 1u16;
-    let reserved = error_rows
-        .saturating_add(summary_rows)
-        .saturating_add(hint_rows);
-
-    let list_h_u16 = rem_after_header.saturating_sub(reserved);
-    let list_y = header_y.saturating_add(1);
-
-    // Build filtered view (including optional "Same as translation" row for Notes) and sync scroll.
-    enum PickerEntry {
-        SameAsTranslation,
-        Model(String, bool, Option<Price>),
-    }
+fn render_model_picker_rows(
+    list_area: Rect,
+    sb_area: Option<Rect>,
+    picker: &mut ModelPickerState,
+    ctx: &mut RenderCtx<'_>,
+    buf: &mut Buffer,
+) -> u16 {
+    let width = usize::from(list_area.width);
+    let list_h = usize::from(list_area.height);
+    let primary_bold = ctx.theme.primary_bold();
+    let body = ctx.theme.body();
+    let muted = ctx.theme.muted();
 
     let mut entries: Vec<PickerEntry> = Vec::new();
     if picker.has_same_as_translation_row() {
@@ -560,7 +620,6 @@ pub fn render_model_picker(
         entries.push(PickerEntry::Model(m.id.clone(), m.suggested, m.price));
     }
     let total = entries.len();
-    let list_h = usize::from(list_h_u16);
     let scroll_top = picker.sync_scroll(list_h, total);
     let selected = picker.selected();
     let probing_id = picker.probing().map(|(_, m)| m.to_string());
@@ -569,7 +628,7 @@ pub fn render_model_picker(
     if list_h > 0 {
         if total == 0 {
             let empty_msg = truncate_to_width("  No matching models", width);
-            buf.set_stringn(area.x, list_y, &empty_msg, width, muted);
+            buf.set_stringn(list_area.x, list_area.y, &empty_msg, width, muted);
         } else {
             let visible = &entries[scroll_top..total.min(scroll_top.saturating_add(list_h))];
             let max_id_w = visible
@@ -584,9 +643,8 @@ pub fn render_model_picker(
 
             for (row_offset, entry) in visible.iter().enumerate() {
                 let idx = scroll_top + row_offset;
-                let y = list_y.saturating_add(row_offset as u16);
-                let is_selected = idx == selected;
-                let id_style = if is_selected { primary_bold } else { body };
+                let y = list_area.y.saturating_add(row_offset as u16);
+                let id_style = if idx == selected { primary_bold } else { body };
 
                 match entry {
                     PickerEntry::SameAsTranslation => {
@@ -594,7 +652,7 @@ pub fn render_model_picker(
                             ("  ".to_string(), muted),
                             (SAME_AS_TRANSLATION_LABEL.to_string(), id_style),
                         ];
-                        render_span_line_clipped(area.x, y, width, &spans, buf);
+                        render_span_line_clipped(list_area.x, y, width, &spans, buf);
                     }
                     PickerEntry::Model(id, suggested, price) => {
                         let is_probing_this = probing_id.as_deref() == Some(id.as_str());
@@ -602,50 +660,20 @@ pub fn render_model_picker(
                             .as_ref()
                             .filter(|(m, _)| m == id)
                             .map(|(_, ms)| *ms);
-
-                        let id_w = display_width(id);
-                        let pad_after_id = max_id_w.saturating_sub(id_w).saturating_add(4);
-
-                        let mut spans: StyledSpanLine =
-                            vec![("  ".to_string(), muted), (id.clone(), id_style)];
-
-                        let mut meta_parts: Vec<String> = Vec::new();
-                        if *suggested {
-                            meta_parts.push("Default".to_string());
-                        }
-                        if let Some(p) = price {
-                            meta_parts.push(format_model_price(p));
-                        }
-
-                        if is_probing_this {
-                            let prefix_w = 2usize.saturating_add(id_w);
-                            render_span_line_clipped(area.x, y, width, &spans, buf);
-                            let spin_offset = prefix_w.saturating_add(3);
-                            if spin_offset < width {
-                                render_spinner_line(
-                                    area.x.saturating_add(spin_offset as u16),
-                                    y,
-                                    width.saturating_sub(spin_offset),
-                                    "Testing…",
-                                    theme,
-                                    throbber_state,
-                                    buf,
-                                );
-                            }
-                        } else {
-                            if let Some(ms) = probed_ms {
-                                meta_parts.push(format_probe_seconds(ms));
-                            }
-                            if !meta_parts.is_empty() {
-                                spans.push((" ".repeat(pad_after_id), muted));
-                                spans.push((meta_parts.join("      "), muted));
-                            }
-                            render_span_line_clipped(area.x, y, width, &spans, buf);
-                        }
+                        let meta = ModelRowMeta {
+                            id,
+                            suggested: *suggested,
+                            price: *price,
+                            is_probing: is_probing_this,
+                            probed_ms,
+                            max_id_w,
+                            id_style,
+                        };
+                        render_model_entry_row_inner(list_area.x, y, width, &meta, ctx, buf);
                     }
                 }
-                hit_map.push(
-                    Rect::new(area.x, y, area.width, 1),
+                ctx.hit_map.push(
+                    Rect::new(list_area.x, y, list_area.width, 1),
                     HitTarget::PickerRow(idx),
                 );
             }
@@ -661,10 +689,10 @@ pub fn render_model_picker(
                         .end_symbol(None)
                         .track_symbol(None)
                         .thumb_symbol(SCROLLBAR_THUMB_SYMBOL)
-                        .thumb_style(theme.rule());
+                        .thumb_style(ctx.theme.rule());
                     StatefulWidget::render(
                         scrollbar,
-                        Rect::new(sb.x, list_y, 1, list_h_u16),
+                        Rect::new(sb.x, list_area.y, 1, list_area.height),
                         buf,
                         &mut sb_state,
                     );
@@ -673,13 +701,86 @@ pub fn render_model_picker(
         }
     }
 
-    // Place error, summary, and hints right after the rendered rows (or at bottom when full).
-    let rows_used = if total == 0 {
-        1u16.min(list_h_u16)
+    if total == 0 {
+        1u16.min(list_area.height)
     } else {
         (total.min(list_h)) as u16
-    };
-    let mut footer_y = list_y.saturating_add(rows_used);
+    }
+}
+
+struct ModelRowMeta<'a> {
+    id: &'a str,
+    suggested: bool,
+    price: Option<Price>,
+    is_probing: bool,
+    probed_ms: Option<u64>,
+    max_id_w: usize,
+    id_style: ratatui::style::Style,
+}
+
+fn render_model_entry_row_inner(
+    x: u16,
+    y: u16,
+    width: usize,
+    meta: &ModelRowMeta<'_>,
+    ctx: &mut RenderCtx<'_>,
+    buf: &mut Buffer,
+) {
+    let muted = ctx.theme.muted();
+    let id_w = display_width(meta.id);
+    let pad_after_id = meta.max_id_w.saturating_sub(id_w).saturating_add(4);
+
+    let mut spans: StyledSpanLine = vec![
+        ("  ".to_string(), muted),
+        (meta.id.to_string(), meta.id_style),
+    ];
+
+    let mut meta_parts: Vec<String> = Vec::new();
+    if meta.suggested {
+        meta_parts.push("Default".to_string());
+    }
+    if let Some(p) = meta.price {
+        meta_parts.push(format_model_price(&p));
+    }
+
+    if meta.is_probing {
+        let prefix_w = 2usize.saturating_add(id_w);
+        render_span_line_clipped(x, y, width, &spans, buf);
+        let spin_offset = prefix_w.saturating_add(3);
+        if spin_offset < width {
+            render_spinner_line(
+                x.saturating_add(spin_offset as u16),
+                y,
+                width.saturating_sub(spin_offset),
+                "Testing…",
+                ctx.theme,
+                ctx.throbber,
+                buf,
+            );
+        }
+    } else {
+        if let Some(ms) = meta.probed_ms {
+            meta_parts.push(format_probe_seconds(ms));
+        }
+        if !meta_parts.is_empty() {
+            spans.push((" ".repeat(pad_after_id), muted));
+            spans.push((meta_parts.join("      "), muted));
+        }
+        render_span_line_clipped(x, y, width, &spans, buf);
+    }
+}
+
+fn render_model_picker_footer(
+    area: Rect,
+    mut footer_y: u16,
+    picker: &ModelPickerState,
+    show_bottom_hints: bool,
+    ctx: &mut RenderCtx<'_>,
+    buf: &mut Buffer,
+) {
+    let width = usize::from(area.width);
+    let muted = ctx.theme.muted();
+    let danger = ctx.theme.danger();
     let max_y = area.y.saturating_add(area.height);
 
     if let Some(err) = picker.error() {
@@ -719,69 +820,40 @@ pub fn render_model_picker(
     }
 
     if show_bottom_hints && footer_y < max_y {
-        let hint_spans: HitSpanLine = vec![
-            ("↑".to_string(), body, Some(HitTarget::Key(KeyCode::Up))),
-            ("↓".to_string(), body, Some(HitTarget::Key(KeyCode::Down))),
-            (" Select   ".to_string(), muted, None),
-            (
-                "Enter".to_string(),
-                body,
-                Some(HitTarget::Key(KeyCode::Enter)),
-            ),
-            (
-                " Test and select".to_string(),
-                muted,
-                Some(HitTarget::Key(KeyCode::Enter)),
-            ),
-            ("   ".to_string(), muted, None),
-            ("Esc".to_string(), body, Some(HitTarget::Key(KeyCode::Esc))),
-            (
-                " Close".to_string(),
-                muted,
-                Some(HitTarget::Key(KeyCode::Esc)),
-            ),
-        ];
-        render_span_line_clipped_with_hits(area.x, footer_y, width, &hint_spans, hit_map, buf);
+        render_settings_subview_hints(
+            area.x,
+            footer_y,
+            width,
+            KeyContext::SettingsModelPicker,
+            ctx.theme,
+            ctx.hit_map,
+            buf,
+        );
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_inline_model_subview(
-    text_area: Rect,
+    area: Rect,
     sb_area: Rect,
-    y: u16,
-    content_end_y: u16,
     sub_view: &mut SettingsSubView,
-    theme: Theme,
-    throbber_state: &mut ThrobberState,
-    hit_map: &mut HitMap,
+    ctx: &mut RenderCtx<'_>,
     buf: &mut Buffer,
 ) {
-    let width = usize::from(text_area.width);
+    let width = usize::from(area.width);
     match sub_view {
         SettingsSubView::LoadingModels { .. } => {
             render_spinner_line(
-                text_area.x.saturating_add(2),
-                y,
+                area.x.saturating_add(2),
+                area.y,
                 width.saturating_sub(2),
                 "Loading models…",
-                theme,
-                throbber_state,
+                ctx.theme,
+                ctx.throbber,
                 buf,
             );
         }
         SettingsSubView::ModelPicker(picker) => {
-            let rem_h = content_end_y.saturating_sub(y);
-            render_model_picker(
-                Rect::new(text_area.x, y, text_area.width, rem_h),
-                Some(sb_area),
-                picker,
-                true,
-                theme,
-                throbber_state,
-                hit_map,
-                buf,
-            );
+            render_model_picker_with_ctx(area, Some(sb_area), picker, true, ctx, buf);
         }
         _ => {}
     }
