@@ -2,7 +2,7 @@
 //! docs/lang-plan.md U-L5).
 //!
 //! Supported invocation forms:
-//! - `rtt [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>]`
+//! - `rtt [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [--topic <text>]`
 //! - `rtt [--theme ...] [--mode ...] [--mic ...] [--from <tag>] [--to <code>] play <file>`
 
 use std::path::PathBuf;
@@ -30,6 +30,9 @@ pub struct CliArgs {
     /// Optional initial Live Captions recognition locale (`--from <tag>`, U-L5).
     /// Dispatches `SessionCommand::SetCaptionLocale` on startup.
     pub from: Option<CaptionLocale>,
+    /// Optional session topic or domain hint (`--topic <text>`, `m1-context-plan` M1-C5).
+    /// Overrides `config.json` `context_hint` for this run only.
+    pub topic: Option<String>,
     /// Optional audio file path to open immediately in the player (`play <file>`).
     pub play_file: Option<PathBuf>,
     /// Whether `--merge-reviews` was requested (`review-plan` 4.3, R-16).
@@ -42,7 +45,7 @@ pub struct CliArgs {
     pub help: bool,
 }
 
-const USAGE: &str = "Usage: rtt [--help] [--version] [--keys] [--merge-reviews] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [play <file>]";
+const USAGE: &str = "Usage: rtt [--help] [--version] [--keys] [--merge-reviews] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [--topic <text>] [play <file>]";
 
 /// Returns the formatted `--help` text for `rtt` (`en-plan` 11.3 H-3, H-4).
 #[must_use]
@@ -65,6 +68,7 @@ pub fn help_text() -> String {
          \x20\x20--mic <mode>     Microphone: off, record, transcribe\n\
          \x20\x20--from <tag>     Caption language (see below)\n\
          \x20\x20--to <code>      Translate to, this run only (see below)\n\
+         \x20\x20--topic <text>   Session topic or domain hint, this run only\n\
          \x20\x20--theme <name>   Colors: auto, dark, light, plain\n\
          \x20\x20--merge-reviews  Merge approved meeting briefs and exit\n\
          \x20\x20--keys           Print active key bindings and exit\n\
@@ -184,6 +188,13 @@ where
             out.from = Some(parse_caption_locale(val.as_ref())?);
         } else if let Some(val) = s.strip_prefix("--from=") {
             out.from = Some(parse_caption_locale(val)?);
+        } else if s == "--topic" {
+            let Some(val) = it.next() else {
+                return Err("Missing value for --topic (session topic text)".to_string());
+            };
+            out.topic = Some(parse_topic(val.as_ref())?);
+        } else if let Some(val) = s.strip_prefix("--topic=") {
+            out.topic = Some(parse_topic(val)?);
         } else if s == "play" {
             if out.play_file.is_some() {
                 return Err(format!("Duplicate play argument ({USAGE})"));
@@ -213,6 +224,14 @@ fn parse_work_mode(raw: &str) -> Result<WorkMode, String> {
 fn parse_mic_mode(raw: &str) -> Result<MicMode, String> {
     MicMode::parse(raw.trim())
         .ok_or_else(|| format!("Unknown --mic value: {raw} (allowed: off, record, transcribe)"))
+}
+
+fn parse_topic(raw: &str) -> Result<String, String> {
+    let topic = raw.trim();
+    if topic.is_empty() {
+        return Err("Empty value for --topic (session topic text)".to_string());
+    }
+    Ok(topic.to_string())
 }
 
 fn allowed_lang_codes() -> String {
@@ -273,6 +292,7 @@ mod tests {
                 mic: None,
                 to: None,
                 from: None,
+                topic: None,
                 play_file: Some(PathBuf::from("C:\\audio\\회의 녹음.flac")),
                 merge_reviews: false,
                 keys: false,
@@ -290,6 +310,7 @@ mod tests {
                 mic: None,
                 to: None,
                 from: None,
+                topic: None,
                 play_file: Some(PathBuf::from("sample.wav")),
                 merge_reviews: false,
                 keys: false,
@@ -357,6 +378,44 @@ mod tests {
         let missing_from = parse_cli_args(["--from"]).expect_err("missing --from");
         assert!(missing_from.contains("--from"));
         assert!(missing_from.contains("en-US"));
+    }
+
+    #[test]
+    fn m1_t6_parses_topic_flag_and_rejects_missing_or_blank_values() {
+        assert_eq!(
+            parse_cli_args(Vec::<&str>::new()).map(|c| c.topic),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_cli_args(["--topic", "  Q3 budget review  "]).map(|c| c.topic),
+            Ok(Some("Q3 budget review".to_string()))
+        );
+        assert_eq!(
+            parse_cli_args(["--topic=Stackbite standup", "--mode=translate"])
+                .map(|c| (c.topic, c.mode)),
+            Ok((
+                Some("Stackbite standup".to_string()),
+                Some(WorkMode::Translate)
+            ))
+        );
+
+        assert_eq!(
+            parse_cli_args(["--topic"]).unwrap_err(),
+            "Missing value for --topic (session topic text)"
+        );
+        for blank in [vec!["--topic", "   "], vec!["--topic="], vec!["--topic=  "]] {
+            assert_eq!(
+                parse_cli_args(blank.clone()).unwrap_err(),
+                "Empty value for --topic (session topic text)",
+                "{blank:?}"
+            );
+        }
+
+        assert!(help_text()
+            .contains("  --topic <text>   Session topic or domain hint, this run only\n"));
+        assert!(parse_cli_args(["--bogus"])
+            .unwrap_err()
+            .contains("[--topic <text>]"));
     }
 
     #[test]

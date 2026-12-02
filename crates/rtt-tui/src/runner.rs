@@ -214,6 +214,9 @@ pub struct TuiLaunchConfig {
     pub from_override: Option<CaptionLocale>,
     /// Optional audio file path to open immediately in the player (`play <file>`).
     pub play_file: Option<PathBuf>,
+    /// Optional session topic (`--topic`, M1-C5); replaces `config.json` `context_hint` in
+    /// memory for this run and is never saved.
+    pub topic_override: Option<String>,
 }
 
 /// Errors returned while starting or running the RTT terminal application.
@@ -1151,6 +1154,15 @@ pub fn run_tui_app(
         new_settings_controller(data_dir, &prepared_asm, Arc::clone(&key_store), key_source);
     let mut assembly_cfg = prepared_asm.assembly;
     let shared_prices = prepared_asm.shared_prices;
+    if let Some(topic) = launch.topic_override {
+        assembly_cfg.config.context_hint = topic;
+    }
+    log::info!(
+        target: "rtt_tui",
+        "prompt context (has_topic={}, glossary_entries={})",
+        !assembly_cfg.config.context_hint.trim().is_empty(),
+        assembly_cfg.glossary.len()
+    );
 
     let mut effective_mode_override = launch.mode_override;
     let Some(live_terminal) = run_first_run_phase(

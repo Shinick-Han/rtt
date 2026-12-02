@@ -9,16 +9,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rtt_core::{
-    CaptionEvent, CaptionSink, CaptionSource, Clock, Config, DestinationLister, LlmAvailability,
-    NoteSink, NoteTaker, Phase, ReplySuggester, ReviewDbLister, ReviewTrigger, SentenceId,
-    SentenceUpdate, SharedNotesSettings, SharedPriceTable, StopToken, SystemClock, Timestamp,
-    Translator, UiCommand, UiCommandSink, UiSink,
+    CaptionEvent, CaptionSink, CaptionSource, Clock, Config, DestinationLister, GlossaryEntry,
+    LlmAvailability, NoteSink, NoteTaker, Phase, ReplySuggester, ReviewDbLister, ReviewTrigger,
+    SentenceId, SentenceUpdate, SharedNotesSettings, SharedPriceTable, StopToken, SystemClock,
+    Timestamp, Translator, UiCommand, UiCommandSink, UiSink,
 };
 use rtt_llm::{resolve_key, KeySource, KeyStore, LlmSwitch, OpenAiClient};
 use rtt_notes::NotesService;
 use rtt_pipeline::{spawn_pipeline_with_prices, PipelineDeps, PipelineHandle};
 use rtt_session_core::KeyHint;
-use rtt_store::{load_config, DataStore, UtcOffset};
+use rtt_store::{load_config, load_glossary, DataStore, UtcOffset};
 
 use crate::gate::{GateAction, SharedEngineGate, CAPTION_GATE_DEBOUNCE};
 use crate::panic_guard::{spawn_guarded, GuardedThread, ThreadExit};
@@ -50,6 +50,8 @@ pub struct AssemblyConfig {
     pub utc_offset: UtcOffset,
     /// Optional explicit session identifier; generated automatically when `None`.
     pub session_id: Option<String>,
+    /// Entries loaded from `glossary.json` and fed into live prompts (`m1-context-plan` M1-C5).
+    pub glossary: Vec<GlossaryEntry>,
 }
 
 /// Output of [`prepare_assembly`]: runtime config plus shared [`LlmSwitch`],
@@ -67,9 +69,9 @@ pub struct PreparedAssembly {
     pub initial_key: Option<KeyHint>,
 }
 
-/// Loads `config.json` from `data_dir`, resolves the API key via `key_store` and `key_source`,
-/// wraps the resulting [`OpenAiClient`] in a shared [`LlmSwitch`], and constructs a
-/// [`PreparedAssembly`] for `rtt` (`onboard-plan` section 3.4).
+/// Loads `config.json` and `glossary.json` from `data_dir`, resolves the API key via
+/// `key_store` and `key_source`, wraps the resulting [`OpenAiClient`] in a shared [`LlmSwitch`],
+/// and constructs a [`PreparedAssembly`] for `rtt` (`onboard-plan` section 3.4).
 #[must_use]
 pub fn prepare_assembly(
     data_dir: &Path,
@@ -80,6 +82,8 @@ pub fn prepare_assembly(
     let resolved = resolve_key(key_store, &key_source, &loaded.config);
     let mut startup_notices = loaded.notices;
     startup_notices.extend(resolved.notices);
+    let loaded_glossary = load_glossary(data_dir);
+    startup_notices.extend(loaded_glossary.notices);
 
     let initial_key = match (&resolved.key, resolved.origin) {
         (Some(key), Some(origin)) => Some(KeyHint {
@@ -117,6 +121,7 @@ pub fn prepare_assembly(
         clock: Arc::new(SystemClock),
         utc_offset: PipelineDeps::default_utc_offset(),
         session_id: None,
+        glossary: loaded_glossary.entries,
     };
 
     PreparedAssembly {
@@ -279,7 +284,8 @@ impl AssembledRuntime {
         .with_translate_me(gate.translate_me_flag())
         .with_note_taker(cfg.note_taker)
         .with_note_sink(Arc::clone(&notes_service) as Arc<dyn NoteSink>)
-        .with_notes_settings(cfg.notes_settings);
+        .with_notes_settings(cfg.notes_settings)
+        .with_glossary(cfg.glossary);
         deps.clock = cfg.clock;
         // L-1: Start with a clean live view while history retention pruning still runs.
         deps.history_load_limit = 0;

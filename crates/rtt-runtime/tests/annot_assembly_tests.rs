@@ -117,6 +117,7 @@ fn assembled_runtime_handles_memo_pin_edit_remove_and_load_annotations() {
             clock: Arc::new(ManualClock::new(now)),
             utc_offset: kst(),
             session_id: Some("annot-assembly-run".to_string()),
+            glossary: Vec::new(),
         },
         Box::new(|| {
             Box::new(ReplaySource::new(Vec::new(), ReplayMode::Immediate)) as Box<dyn CaptionSource>

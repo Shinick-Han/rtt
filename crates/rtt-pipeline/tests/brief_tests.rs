@@ -188,6 +188,7 @@ fn build_deps(
         note_sink,
         notes: settings,
         translate_me: None,
+        glossary: Vec::new(),
     }
 }
 
