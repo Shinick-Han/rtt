@@ -1,6 +1,6 @@
 //! Dynamic system prompt builders for translation and reply suggestions (`lang-plan` 4.2 L-1, L-2, L-4).
 
-use rtt_core::Lang;
+use rtt_core::{GlossaryEntry, Lang, PromptContext};
 
 /// System prompt template for incremental live key points (`prompts/keynotes_system.txt`, N-L1).
 pub const KEYNOTES_SYSTEM_TEMPLATE: &str = include_str!("../prompts/keynotes_system.txt");
@@ -134,6 +134,97 @@ pub fn reply_system_prompt(conversation: Option<Lang>, gloss: Lang) -> String {
     prompt
 }
 
+/// Upper bound, in Unicode scalar values, of the block [`format_prompt_context`] renders
+/// (`m1-context-plan` M1-C3).
+pub const MAX_PROMPT_CONTEXT_CHARS: usize = 2_400;
+
+const PROMPT_CONTEXT_HEADER: &str = "Session context (use to disambiguate speech-to-text homophones/mishearings and keep terms consistent; still do not invent facts or mention this context):";
+const GLOSSARY_HEADING: &str = "Glossary:";
+const NOTES_HEADING: &str = "Recent session notes:";
+
+/// Renders `ctx` as a system-prompt block of at most [`MAX_PROMPT_CONTEXT_CHARS`] chars
+/// (`m1-context-plan` M1-C3), or `None` when no topic, glossary entry or note remains.
+///
+/// Whitespace runs inside each value collapse to single spaces. The budget goes to the topic
+/// (truncated when oversized), then glossary entries in order, then the newest notes, which are
+/// rendered oldest-first.
+#[must_use]
+pub fn format_prompt_context(ctx: &PromptContext) -> Option<String> {
+    let mut out = String::from(PROMPT_CONTEXT_HEADER);
+    let topic = ctx.topic.as_deref().map(collapse_ws).unwrap_or_default();
+    if !topic.is_empty() {
+        out.push_str("\nTopic: ");
+        let room = MAX_PROMPT_CONTEXT_CHARS.saturating_sub(out.chars().count());
+        out.extend(topic.chars().take(room));
+    }
+
+    let glossary: Vec<String> = ctx.glossary.iter().filter_map(glossary_line).collect();
+    let fit = fitting_count(&out, GLOSSARY_HEADING, glossary.iter());
+    push_section(&mut out, GLOSSARY_HEADING, &glossary[..fit]);
+
+    let notes: Vec<String> = ctx
+        .notes
+        .iter()
+        .map(|note| collapse_ws(note))
+        .filter(|note| !note.is_empty())
+        .map(|note| format!("- {note}"))
+        .collect();
+    let fit = fitting_count(&out, NOTES_HEADING, notes.iter().rev());
+    push_section(&mut out, NOTES_HEADING, &notes[notes.len() - fit..]);
+
+    (out.len() > PROMPT_CONTEXT_HEADER.len()).then_some(out)
+}
+
+/// Collapses every whitespace run (newlines included) to one space and trims both ends.
+fn collapse_ws(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Renders one glossary bullet, or `None` when the term is blank.
+fn glossary_line(entry: &GlossaryEntry) -> Option<String> {
+    let term = collapse_ws(&entry.term);
+    if term.is_empty() {
+        return None;
+    }
+    let mut line = format!("- {term}");
+    if !entry.aliases.is_empty() {
+        let aliases: Vec<String> = entry.aliases.iter().map(|a| collapse_ws(a)).collect();
+        line.push_str(" (often misheard as: ");
+        line.push_str(&aliases.join(", "));
+        line.push(')');
+    }
+    if let Some(note) = &entry.note {
+        line.push_str(" \u{2014} ");
+        line.push_str(&collapse_ws(note));
+    }
+    Some(line)
+}
+
+/// Counts how many `lines`, in iteration order, fit under [`MAX_PROMPT_CONTEXT_CHARS`] when
+/// appended to `out` after a `heading` line.
+fn fitting_count<'a>(out: &str, heading: &str, lines: impl Iterator<Item = &'a String>) -> usize {
+    let mut used = out.chars().count() + 1 + heading.chars().count();
+    lines
+        .take_while(|line| {
+            used += 1 + line.chars().count();
+            used <= MAX_PROMPT_CONTEXT_CHARS
+        })
+        .count()
+}
+
+/// Appends `heading` and `lines` to `out`, one per line; appends nothing when `lines` is empty.
+fn push_section(out: &mut String, heading: &str, lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    out.push('\n');
+    out.push_str(heading);
+    for line in lines {
+        out.push('\n');
+        out.push_str(line);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +314,183 @@ mod tests {
         assert!(auto_en.contains("the language of the transcript"));
         assert!(auto_en.contains("Output exactly these 8 lines"));
         assert!(auto_en.contains("say so in one English line instead."));
+    }
+
+    const M1_T3_HEADER: &str = "Session context (use to disambiguate speech-to-text homophones/mishearings and keep terms consistent; still do not invent facts or mention this context):";
+
+    fn m1_t3_entry(term: &str, aliases: &[&str], note: Option<&str>) -> GlossaryEntry {
+        GlossaryEntry {
+            term: term.to_string(),
+            aliases: aliases.iter().map(|alias| (*alias).to_string()).collect(),
+            note: note.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn m1_t3_format_prompt_context_renders_topic_glossary_shapes_and_notes() {
+        let ctx = PromptContext {
+            topic: Some("RTT release planning".into()),
+            notes: vec![
+                "API freeze is Tuesday.".into(),
+                "Ship 0.12 after review.".into(),
+            ],
+            glossary: vec![
+                m1_t3_entry("RTT", &[], None),
+                m1_t3_entry("Stackbite", &["stack byte", "stack bite"], None),
+                m1_t3_entry("Live Captions", &[], Some("Windows speech-to-text")),
+                m1_t3_entry("Conduit", &["con do it"], Some("agent delegation runtime")),
+            ],
+        };
+        let expected = format!(
+            "{M1_T3_HEADER}\nTopic: RTT release planning\nGlossary:\n- RTT\n- Stackbite (often misheard as: stack byte, stack bite)\n- Live Captions \u{2014} Windows speech-to-text\n- Conduit (often misheard as: con do it) \u{2014} agent delegation runtime\nRecent session notes:\n- API freeze is Tuesday.\n- Ship 0.12 after review."
+        );
+        assert_eq!(format_prompt_context(&ctx), Some(expected));
+    }
+
+    #[test]
+    fn m1_t3_format_prompt_context_omits_empty_sections_and_returns_none_when_nothing_remains() {
+        assert_eq!(format_prompt_context(&PromptContext::default()), None);
+        let blank = PromptContext {
+            topic: Some(" \n\t ".into()),
+            notes: vec!["  ".into(), "\n".into()],
+            glossary: vec![m1_t3_entry(" \n ", &["alias"], Some("note"))],
+        };
+        assert_eq!(format_prompt_context(&blank), None);
+
+        let topic_only = PromptContext {
+            topic: Some("Sprint review".into()),
+            ..PromptContext::default()
+        };
+        assert_eq!(
+            format_prompt_context(&topic_only),
+            Some(format!("{M1_T3_HEADER}\nTopic: Sprint review"))
+        );
+        let glossary_only = PromptContext {
+            glossary: vec![m1_t3_entry("RTT", &[], None)],
+            ..PromptContext::default()
+        };
+        assert_eq!(
+            format_prompt_context(&glossary_only),
+            Some(format!("{M1_T3_HEADER}\nGlossary:\n- RTT"))
+        );
+        let notes_only = PromptContext {
+            notes: vec!["Demo moved to Friday.".into()],
+            ..PromptContext::default()
+        };
+        assert_eq!(
+            format_prompt_context(&notes_only),
+            Some(format!(
+                "{M1_T3_HEADER}\nRecent session notes:\n- Demo moved to Friday."
+            ))
+        );
+    }
+
+    #[test]
+    fn m1_t3_format_prompt_context_collapses_newlines_and_whitespace_inside_values() {
+        let ctx = PromptContext {
+            topic: Some("  RTT\n  release\t\tplanning \r\n".into()),
+            notes: vec!["first\nline   two".into(), " \n ".into()],
+            glossary: vec![m1_t3_entry(
+                "Stack\nbite",
+                &["stack\n byte", "stack\tbite"],
+                Some("multi\n\nagent   workspace"),
+            )],
+        };
+        assert_eq!(
+            format_prompt_context(&ctx),
+            Some(format!(
+                "{M1_T3_HEADER}\nTopic: RTT release planning\nGlossary:\n- Stack bite (often misheard as: stack byte, stack bite) \u{2014} multi agent workspace\nRecent session notes:\n- first line two"
+            ))
+        );
+    }
+
+    #[test]
+    fn m1_t3_format_prompt_context_truncates_oversized_topic_by_chars_before_other_sections() {
+        let ctx = PromptContext {
+            topic: Some("\u{8a9e}".repeat(3_000)),
+            notes: vec!["note".into()],
+            glossary: vec![m1_t3_entry("RTT", &[], None)],
+        };
+        let out = format_prompt_context(&ctx).expect("topic renders");
+        assert_eq!(out.chars().count(), MAX_PROMPT_CONTEXT_CHARS);
+        // Multi-byte topic: the budget counts chars, not bytes.
+        assert!(out.len() > MAX_PROMPT_CONTEXT_CHARS);
+        assert!(out.starts_with(&format!("{M1_T3_HEADER}\nTopic: \u{8a9e}\u{8a9e}")));
+        assert!(!out.contains("Glossary:"));
+        assert!(!out.contains("Recent session notes:"));
+    }
+
+    #[test]
+    fn m1_t3_format_prompt_context_fills_glossary_in_file_order_before_notes() {
+        let note = "n".repeat(40);
+        let ctx = PromptContext {
+            topic: Some("Glossary stress".into()),
+            // Note lines are as long as glossary lines, so none fit after the glossary.
+            notes: (0..5)
+                .map(|i| format!("note-{i} {}", "x".repeat(44)))
+                .collect(),
+            glossary: (0..200)
+                .map(|i| m1_t3_entry(&format!("term-{i:03}"), &[], Some(&note)))
+                .collect(),
+        };
+        let out = format_prompt_context(&ctx).expect("context renders");
+        assert!(out.chars().count() <= MAX_PROMPT_CONTEXT_CHARS);
+        assert!(out.contains("\nTopic: Glossary stress\nGlossary:\n- term-000 "));
+        let kept: Vec<&str> = out.lines().filter(|l| l.starts_with("- term-")).collect();
+        let expected: Vec<String> = (0..kept.len())
+            .map(|i| format!("- term-{i:03} \u{2014} {note}"))
+            .collect();
+        assert_eq!(kept, expected);
+        assert!(kept.len() > 1 && kept.len() < 200);
+        assert!(!out.contains("Recent session notes:"));
+    }
+
+    #[test]
+    fn m1_t3_format_prompt_context_keeps_newest_notes_that_fit_oldest_first() {
+        let notes: Vec<String> = (0..100)
+            .map(|i| format!("note-{i:03} {}", "x".repeat(60)))
+            .collect();
+        let ctx = PromptContext {
+            topic: Some("Notes stress".into()),
+            notes: notes.clone(),
+            glossary: vec![m1_t3_entry("RTT", &["are tee tee"], None)],
+        };
+        let out = format_prompt_context(&ctx).expect("context renders");
+        let used = out.chars().count();
+        assert!(used <= MAX_PROMPT_CONTEXT_CHARS);
+        assert!(out.contains(
+            "\nTopic: Notes stress\nGlossary:\n- RTT (often misheard as: are tee tee)\nRecent session notes:\n"
+        ));
+        let kept: Vec<&str> = out
+            .split("\nRecent session notes:\n")
+            .nth(1)
+            .expect("notes section")
+            .lines()
+            .collect();
+        let first = notes.len() - kept.len();
+        let expected: Vec<String> = notes[first..].iter().map(|n| format!("- {n}")).collect();
+        assert_eq!(kept, expected);
+        assert!(first > 0 && kept.len() > 1);
+        // The next older note would not have fit.
+        assert!(used + 1 + 2 + notes[first - 1].chars().count() > MAX_PROMPT_CONTEXT_CHARS);
+    }
+
+    #[test]
+    fn m1_t3_format_prompt_context_budget_includes_max_chars_exactly() {
+        let fixed = M1_T3_HEADER.chars().count() + "\nRecent session notes:\n- ".chars().count();
+        let exact = "x".repeat(MAX_PROMPT_CONTEXT_CHARS - fixed);
+        let fits = PromptContext {
+            notes: vec![exact.clone()],
+            ..PromptContext::default()
+        };
+        assert_eq!(
+            format_prompt_context(&fits).map(|s| s.chars().count()),
+            Some(MAX_PROMPT_CONTEXT_CHARS)
+        );
+        let too_long = PromptContext {
+            notes: vec![format!("{exact}x")],
+            ..PromptContext::default()
+        };
+        assert_eq!(format_prompt_context(&too_long), None);
     }
 }

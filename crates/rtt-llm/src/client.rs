@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use rtt_core::{
     BriefOutput, BriefRequest, CancelToken, ComposeRequest, Config, KeynoteOutput, KeynoteRequest,
-    LlmError, NoteLine, NoteTaker, Provider, ReplyOutput, ReplyRequest, ReplySuggester, Speaker,
-    SummaryOutput, SummaryRequest, TranslateOutput, TranslateRequest, Translator, Usage,
+    LlmError, NoteLine, NoteTaker, PromptContext, Provider, ReplyOutput, ReplyRequest,
+    ReplySuggester, Speaker, SummaryOutput, SummaryRequest, TranslateOutput, TranslateRequest,
+    Translator, Usage,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -21,8 +22,8 @@ use crate::parse::{
     clean_translation, parse_brief, parse_keynotes, parse_reply, parse_summary, TRANSLATE_MARKER,
 };
 use crate::prompts::{
-    brief_system_prompt, compose_system_prompt, keynotes_system_prompt, reply_system_prompt,
-    summary_system_prompt, translate_system_prompt,
+    brief_system_prompt, compose_system_prompt, format_prompt_context, keynotes_system_prompt,
+    reply_system_prompt, summary_system_prompt, translate_system_prompt,
 };
 use crate::transport::{build_agent, is_cancelled_io_error, is_cancelled_ureq_error, ActiveCalls};
 
@@ -195,7 +196,8 @@ impl OpenAiClient {
     }
 
     fn build_translate_body(&self, req: &TranslateRequest) -> Result<Vec<u8>, LlmError> {
-        let system_prompt = translate_system_prompt(req.source, req.target);
+        let mut system_prompt = translate_system_prompt(req.source, req.target);
+        append_prompt_context(&mut system_prompt, req.prompt_context.as_ref());
         let mut messages = Vec::with_capacity(2 + req.context.len() * 2);
         messages.push(json_message("system", &system_prompt));
         for pair in &req.context {
@@ -215,7 +217,8 @@ impl OpenAiClient {
     }
 
     fn build_compose_body(&self, req: &ComposeRequest) -> Result<Vec<u8>, LlmError> {
-        let system_prompt = compose_system_prompt(req.source, req.target);
+        let mut system_prompt = compose_system_prompt(req.source, req.target);
+        append_prompt_context(&mut system_prompt, req.prompt_context.as_ref());
         let user_content = if req.context.is_empty() {
             req.text.clone()
         } else {
@@ -246,7 +249,8 @@ impl OpenAiClient {
             user.push_str(line);
         }
 
-        let system_prompt = reply_system_prompt(req.conversation, req.gloss);
+        let mut system_prompt = reply_system_prompt(req.conversation, req.gloss);
+        append_prompt_context(&mut system_prompt, req.prompt_context.as_ref());
         let messages = vec![
             json_message("system", &system_prompt),
             json_message("user", &user),
@@ -886,6 +890,15 @@ fn format_note_line(line: &NoteLine) -> String {
         Some(Speaker::Me) => format!("Me: {}", line.text),
         Some(Speaker::Them | Speaker::Unknown) => format!("Them: {}", line.text),
         None => line.text.clone(),
+    }
+}
+
+/// Appends the rendered session context to `system_prompt` after a blank line (`m1-context-plan`
+/// M1-C3); leaves it untouched when `ctx` is `None` or renders nothing.
+fn append_prompt_context(system_prompt: &mut String, ctx: Option<&PromptContext>) {
+    if let Some(block) = ctx.and_then(format_prompt_context) {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&block);
     }
 }
 

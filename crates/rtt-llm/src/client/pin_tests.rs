@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 
 use rtt_core::{
-    BriefRequest, ComposeRequest, Config, ContextPair, Keynote, KeynoteKind, KeynoteRequest, Lang,
-    NoteLine, Provider, ReplyRequest, SentenceId, Speaker, SummaryRequest, Timestamp,
-    TranslateRequest,
+    BriefRequest, ComposeRequest, Config, ContextPair, GlossaryEntry, Keynote, KeynoteKind,
+    KeynoteRequest, Lang, NoteLine, PromptContext, Provider, ReplyRequest, SentenceId, Speaker,
+    SummaryRequest, Timestamp, TranslateRequest,
 };
 use serde_json::{json, Value};
 
@@ -382,4 +382,120 @@ fn u2_build_brief_body_retry_hint_false_and_true() {
         &custom_client.build_brief_body(&req, true).unwrap(),
         &expected_custom_retry,
     );
+}
+
+fn m1_t3_prompt_context() -> PromptContext {
+    let entry = |term: &str, aliases: &[&str], note: Option<&str>| GlossaryEntry {
+        term: term.to_string(),
+        aliases: aliases.iter().map(|alias| (*alias).to_string()).collect(),
+        note: note.map(str::to_string),
+    };
+    PromptContext {
+        topic: Some("RTT release planning".to_string()),
+        notes: vec!["API freeze is Tuesday.".to_string()],
+        glossary: vec![
+            entry("RTT", &[], None),
+            entry("Stackbite", &["stack byte"], None),
+            entry("Live Captions", &[], Some("Windows speech-to-text")),
+            entry("Conduit", &["con do it"], Some("agent delegation runtime")),
+        ],
+    }
+}
+
+/// Builds translate, compose and reply bodies that differ only in `prompt_context`.
+fn m1_t3_bodies(client: &OpenAiClient, prompt_context: Option<PromptContext>) -> [Vec<u8>; 3] {
+    let translate = TranslateRequest {
+        id: SentenceId(3),
+        text: "stack byte ships today".to_string(),
+        context: vec![ContextPair {
+            source: "Is the build green?".to_string(),
+            translation: "Build is green?".to_string(),
+        }],
+        source: Some(Lang::En),
+        target: Lang::Ja,
+        prompt_context: prompt_context.clone(),
+    };
+    let compose = ComposeRequest {
+        text: "Can we ship Stackbite on Friday?".to_string(),
+        context: vec!["Release is close.".to_string()],
+        source: Lang::Ja,
+        target: Lang::En,
+        prompt_context: prompt_context.clone(),
+    };
+    let reply = ReplyRequest {
+        lines: vec!["Did stack byte ship?".to_string()],
+        conversation: Some(Lang::En),
+        gloss: Lang::Ja,
+        prompt_context,
+    };
+    [
+        client
+            .build_translate_body(&translate)
+            .expect("translate body"),
+        client.build_compose_body(&compose).expect("compose body"),
+        client.build_reply_body(&reply).expect("reply body"),
+    ]
+}
+
+fn m1_t3_base_system_prompts() -> [String; 3] {
+    [
+        translate_system_prompt(Some(Lang::En), Lang::Ja),
+        compose_system_prompt(Lang::Ja, Lang::En),
+        reply_system_prompt(Some(Lang::En), Lang::Ja),
+    ]
+}
+
+#[test]
+fn m1_t3_none_and_empty_prompt_context_keep_bodies_byte_identical() {
+    let client = client_for_provider(
+        Provider::OpenAi,
+        full_extra_with_reserved_and_response_format(),
+    );
+    let plain = m1_t3_bodies(&client, None);
+
+    assert_eq!(m1_t3_bodies(&client, Some(PromptContext::default())), plain);
+    let blank_topic = PromptContext {
+        topic: Some(" \n ".to_string()),
+        ..PromptContext::default()
+    };
+    assert_eq!(m1_t3_bodies(&client, Some(blank_topic)), plain);
+
+    for (body, base) in plain.iter().zip(m1_t3_base_system_prompts()) {
+        let parsed: Value = serde_json::from_slice(body).expect("body must be valid JSON");
+        assert_eq!(parsed["messages"][0]["content"], Value::String(base));
+    }
+}
+
+#[test]
+fn m1_t3_prompt_context_is_appended_to_translate_compose_reply_system_message() {
+    let client = client_for_provider(
+        Provider::OpenAi,
+        full_extra_with_reserved_and_response_format(),
+    );
+    let ctx = m1_t3_prompt_context();
+    let block = format_prompt_context(&ctx).expect("non-empty context renders");
+    let plain = m1_t3_bodies(&client, None);
+    let with_ctx = m1_t3_bodies(&client, Some(ctx));
+
+    for ((plain, with_ctx), base) in plain.iter().zip(&with_ctx).zip(m1_t3_base_system_prompts()) {
+        let mut parsed: Value = serde_json::from_slice(with_ctx).expect("body must be valid JSON");
+        let system = parsed["messages"][0]["content"]
+            .as_str()
+            .expect("system content")
+            .to_string();
+        assert_eq!(system, format!("{base}\n\n{block}"));
+        assert!(system.contains("\n\nSession context (use to disambiguate speech-to-text"));
+        assert!(system.contains("\nTopic: RTT release planning\nGlossary:\n- RTT\n"));
+        assert!(system.contains("\n- Stackbite (often misheard as: stack byte)\n"));
+        assert!(system.contains("\n- Live Captions \u{2014} Windows speech-to-text\n"));
+        assert!(system.contains(
+            "\n- Conduit (often misheard as: con do it) \u{2014} agent delegation runtime\n"
+        ));
+        assert!(system.ends_with("\nRecent session notes:\n- API freeze is Tuesday."));
+
+        // Only the system message changes; every other field and message stays as before.
+        parsed["messages"][0]["content"] = Value::String(base);
+        let plain: Value = serde_json::from_slice(plain).expect("body must be valid JSON");
+        assert_eq!(parsed, plain);
+    }
 }
