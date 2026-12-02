@@ -247,6 +247,7 @@ fn build_deps(opts: TestDeps) -> PipelineDeps {
         notes: SharedNotesSettings::new(opts.notes_settings),
         translate_me: None,
         glossary: Vec::new(),
+        vault_context: None,
     }
 }
 

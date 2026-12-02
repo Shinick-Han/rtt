@@ -90,6 +90,7 @@ fn e_t1_starts_without_key_then_translates_only_subsequent_sentences_when_availa
         }),
         translate_me: None,
         glossary: Vec::new(),
+        vault_context: None,
     };
 
     let mut driver = PipelineDriver::new(deps, Arc::new(InlineSpawner));
@@ -200,6 +201,7 @@ fn e_t2_missing_key_notices_and_reply_failures_are_provider_neutral() {
         }),
         translate_me: None,
         glossary: Vec::new(),
+        vault_context: None,
     };
 
     let mut driver = PipelineDriver::new(deps, Arc::new(InlineSpawner));

@@ -13,6 +13,7 @@ use rtt_core::{
     LanguageSettings, LanguageView, LlmAvailability, NoteSink, NoteTaker, NotesExport,
     NotesSettings, NullNoteSink, NullNoteTaker, ReplySuggester, SharedNotesSettings,
     SharedPriceTable, StopToken, SystemClock, Translator, UiCommand, UiCommandSink, UiSink,
+    VaultContextSource,
 };
 use rtt_store::{local_utc_offset, DataStore, UtcOffset};
 
@@ -413,6 +414,9 @@ pub struct PipelineDeps {
     pub translate_me: Option<Arc<AtomicBool>>,
     /// Local `glossary.json` entries fed into live prompts (`m1-context-plan` M1-C4).
     pub glossary: Vec<GlossaryEntry>,
+    /// Optional vault glossary and background source (`m2-obsidian-rag-plan` M2-C5); `None`
+    /// keeps M1-only prompts with zero vault calls.
+    pub vault_context: Option<Arc<dyn VaultContextSource>>,
 }
 
 impl PipelineDeps {
@@ -452,6 +456,7 @@ impl PipelineDeps {
             }),
             translate_me: None,
             glossary: Vec::new(),
+            vault_context: None,
         }
     }
 
@@ -466,6 +471,13 @@ impl PipelineDeps {
     #[must_use]
     pub fn with_glossary(mut self, glossary: Vec<GlossaryEntry>) -> Self {
         self.glossary = glossary;
+        self
+    }
+
+    /// Attaches a vault glossary and background source (M2-C5).
+    #[must_use]
+    pub fn with_vault_context(mut self, source: Arc<dyn VaultContextSource>) -> Self {
+        self.vault_context = Some(source);
         self
     }
 
@@ -642,7 +654,8 @@ fn build_engine(
     .with_shared_prices(shared_prices)
     .with_note_sink(deps.note_sink)
     .with_notes_settings(deps.notes)
-    .with_glossary(deps.glossary);
+    .with_glossary(deps.glossary)
+    .with_vault_context_enabled(deps.vault_context.is_some());
     if let Some(attr) = speaker_attribution {
         engine = engine.with_speaker_attribution(attr);
     }
@@ -670,6 +683,7 @@ pub fn spawn_pipeline_with_prices(
     let translator = Arc::clone(&deps.translator);
     let reply_suggester = Arc::clone(&deps.reply_suggester);
     let note_taker = Arc::clone(&deps.note_taker);
+    let vault_context = deps.vault_context.clone();
 
     let mut engine = build_engine(deps, translation_switch, speaker_attribution, shared_prices);
 
@@ -694,6 +708,7 @@ pub fn spawn_pipeline_with_prices(
                         &translator,
                         &reply_suggester,
                         &note_taker,
+                        vault_context.as_ref(),
                         loop_spawner.as_ref(),
                     ) {
                         should_stop = true;
@@ -722,6 +737,7 @@ pub struct PipelineDriver<S: WorkerSpawner> {
     translator: Arc<dyn Translator>,
     reply_suggester: Arc<dyn ReplySuggester>,
     note_taker: Arc<dyn NoteTaker>,
+    vault_context: Option<Arc<dyn VaultContextSource>>,
     spawner: Arc<S>,
     tx: Sender<PipelineInput>,
     rx: mpsc::Receiver<PipelineInput>,
@@ -777,6 +793,7 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
         let translator = Arc::clone(&deps.translator);
         let reply_suggester = Arc::clone(&deps.reply_suggester);
         let note_taker = Arc::clone(&deps.note_taker);
+        let vault_context = deps.vault_context.clone();
         let mut engine = build_engine(deps, translation_switch, speaker_attribution, shared_prices);
         engine.start();
 
@@ -785,6 +802,7 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
             translator,
             reply_suggester,
             note_taker,
+            vault_context,
             spawner,
             tx,
             rx,
@@ -841,6 +859,7 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
                 &self.translator,
                 &self.reply_suggester,
                 &self.note_taker,
+                self.vault_context.as_ref(),
                 self.spawner.as_ref(),
             ) {
                 self.shutdown_requested = true;
@@ -855,6 +874,7 @@ fn dispatch_action(
     translator: &Arc<dyn Translator>,
     reply_suggester: &Arc<dyn ReplySuggester>,
     note_taker: &Arc<dyn NoteTaker>,
+    vault_context: Option<&Arc<dyn VaultContextSource>>,
     spawner: &dyn WorkerSpawner,
 ) -> bool {
     match action {
@@ -1019,6 +1039,32 @@ fn dispatch_action(
             }));
             false
         }
+        PipelineAction::LoadVaultGlossary => {
+            if let Some(source) = vault_context.cloned() {
+                let tx = tx.clone();
+                spawner.spawn_io(Box::new(move || {
+                    let load = source.load_glossary();
+                    let _ = tx.send(PipelineInput::VaultGlossaryLoaded {
+                        entries: load.entries,
+                        notice: load.notice,
+                    });
+                }));
+            }
+            false
+        }
+        PipelineAction::SearchVaultContext { generation, terms } => {
+            if let Some(source) = vault_context.cloned() {
+                let tx = tx.clone();
+                spawner.spawn_io(Box::new(move || {
+                    let background = source.search_background(&terms);
+                    let _ = tx.send(PipelineInput::VaultContextLoaded {
+                        generation,
+                        background,
+                    });
+                }));
+            }
+            false
+        }
         PipelineAction::Shutdown => true,
     }
 }
@@ -1137,6 +1183,8 @@ fn dispatch_notes_action(
         | PipelineAction::LoadRangeLines { .. }
         | PipelineAction::SaveRangeSummary { .. }
         | PipelineAction::LoadAnnotations { .. }
+        | PipelineAction::LoadVaultGlossary
+        | PipelineAction::SearchVaultContext { .. }
         | PipelineAction::Shutdown => {}
     }
 }

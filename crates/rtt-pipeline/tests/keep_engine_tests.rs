@@ -88,6 +88,7 @@ fn build_deps(
         }),
         translate_me: None,
         glossary: Vec::new(),
+        vault_context: None,
     }
 }
 
