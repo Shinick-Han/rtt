@@ -7,3 +7,5 @@ publish = false
 
 [dependencies]
 harness = { path = "../harness" }
+rustfft = "6"
+tract-onnx = { version = "0.23", default-features = false }
