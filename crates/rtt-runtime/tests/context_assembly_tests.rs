@@ -139,6 +139,7 @@ fn prepare_assembly_feeds_glossary_and_in_memory_topic_into_translation_requests
             topic: Some("Launch review".to_string()),
             notes: Vec::new(),
             glossary: expected_glossary,
+            background: Vec::new(),
         })
     );
     assert!(ui

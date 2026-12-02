@@ -84,6 +84,9 @@ pub struct Config {
     pub review_poll_s: u64,
     /// Session topic or domain hint added to translation, reply, and Say prompts (`""` = none).
     pub context_hint: String,
+    /// Obsidian vault queried for prompt context (`""` = reuse the Obsidian notes export vault,
+    /// `"off"` = disabled; `m2-obsidian-rag-plan` M2-C1).
+    pub context_vault: String,
 }
 
 impl Default for Config {
@@ -124,6 +127,7 @@ impl Default for Config {
             notes_review: true,
             review_poll_s: DEFAULT_REVIEW_POLL_S,
             context_hint: String::new(),
+            context_vault: String::new(),
         }
     }
 }
@@ -231,6 +235,7 @@ mod tests {
         assert!(cfg.notes_review);
         assert_eq!(cfg.review_poll_s, DEFAULT_REVIEW_POLL_S);
         assert_eq!(cfg.context_hint, "");
+        assert_eq!(cfg.context_vault, "");
     }
 
     #[test]
@@ -306,6 +311,20 @@ mod tests {
         };
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(json.contains(r#""context_hint":"RTT release planning""#));
+        assert_eq!(serde_json::from_str::<Config>(&json).unwrap(), cfg);
+    }
+
+    #[test]
+    fn m2_t1_context_vault_defaults_empty_and_roundtrips() {
+        let legacy: Config = serde_json::from_str(r#"{"context_hint": "Planning"}"#).unwrap();
+        assert_eq!(legacy.context_vault, "");
+
+        let cfg = Config {
+            context_vault: "Agent-Knowledge".to_string(),
+            ..Config::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains(r#""context_vault":"Agent-Knowledge""#));
         assert_eq!(serde_json::from_str::<Config>(&json).unwrap(), cfg);
     }
 }

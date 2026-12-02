@@ -778,6 +778,58 @@ fn m1_t2_config_context_hint_survives_settings_update() {
     assert_eq!(loaded.config.translate_model, "gpt-5.4-nano");
 }
 
+#[test]
+fn m2_t2_config_with_utf8_bom_loads_instead_of_falling_back_to_defaults() {
+    let dir = TempDir::new("m2-config-bom");
+    fs::write(
+        dir.path().join("config.json"),
+        "\u{feff}{\"context_pairs\": 4, \"context_vault\": \"Work\"}\r\n",
+    )
+    .expect("write config");
+    let loaded = load_config(dir.path());
+    assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
+    assert_eq!(loaded.config.context_pairs, 4);
+    assert_eq!(loaded.config.context_vault, "Work");
+}
+
+#[test]
+fn m2_t2_config_context_vault_trimmed_missing_default_and_wrong_type_notice() {
+    let loaded = parse_config_str(r#"{"context_vault": "  Agent-Knowledge  "}"#);
+    assert_eq!(loaded.config.context_vault, "Agent-Knowledge");
+    assert!(loaded.notices.is_empty());
+
+    let off = parse_config_str(r#"{"context_vault": " OFF "}"#);
+    assert_eq!(off.config.context_vault, "OFF");
+
+    let missing = parse_config_str(r#"{"context_pairs": 4}"#);
+    assert_eq!(missing.config.context_vault, "");
+    assert!(missing.notices.is_empty());
+
+    let wrong = parse_config_str(r#"{"context_vault": true, "context_pairs": 4}"#);
+    assert_eq!(wrong.config.context_vault, "");
+    assert_eq!(wrong.config.context_pairs, 4);
+    assert_eq!(wrong.notices.len(), 1);
+    assert!(wrong.notices[0].contains("'context_vault'"));
+}
+
+#[test]
+fn m2_t2_config_context_vault_survives_settings_update() {
+    let dir = TempDir::new("m2-context-vault-update");
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"context_vault": "Agent-Knowledge"}"#,
+    )
+    .expect("write config");
+    update_config_keys(
+        dir.path(),
+        &[("translate_model", serde_json::json!("gpt-5.4-nano"))],
+    )
+    .expect("update config");
+    let loaded = load_config(dir.path());
+    assert_eq!(loaded.config.context_vault, "Agent-Knowledge");
+    assert_eq!(loaded.config.translate_model, "gpt-5.4-nano");
+}
+
 fn term(term: &str) -> GlossaryEntry {
     GlossaryEntry {
         term: term.to_string(),

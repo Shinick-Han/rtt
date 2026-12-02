@@ -135,19 +135,21 @@ pub fn reply_system_prompt(conversation: Option<Lang>, gloss: Lang) -> String {
 }
 
 /// Upper bound, in Unicode scalar values, of the block [`format_prompt_context`] renders
-/// (`m1-context-plan` M1-C3).
-pub const MAX_PROMPT_CONTEXT_CHARS: usize = 2_400;
+/// (`m1-context-plan` M1-C3, `m2-obsidian-rag-plan` M2-C3).
+pub const MAX_PROMPT_CONTEXT_CHARS: usize = 3_200;
 
 const PROMPT_CONTEXT_HEADER: &str = "Session context (use to disambiguate speech-to-text homophones/mishearings and keep terms consistent; still do not invent facts or mention this context):";
 const GLOSSARY_HEADING: &str = "Glossary:";
 const NOTES_HEADING: &str = "Recent session notes:";
+const BACKGROUND_HEADING: &str = "Vault background:";
 
 /// Renders `ctx` as a system-prompt block of at most [`MAX_PROMPT_CONTEXT_CHARS`] chars
-/// (`m1-context-plan` M1-C3), or `None` when no topic, glossary entry or note remains.
+/// (`m1-context-plan` M1-C3, `m2-obsidian-rag-plan` M2-C3), or `None` when no topic, glossary
+/// entry, note or background excerpt remains.
 ///
 /// Whitespace runs inside each value collapse to single spaces. The budget goes to the topic
 /// (truncated when oversized), then glossary entries in order, then the newest notes, which are
-/// rendered oldest-first.
+/// rendered oldest-first, then vault background excerpts in order.
 #[must_use]
 pub fn format_prompt_context(ctx: &PromptContext) -> Option<String> {
     let mut out = String::from(PROMPT_CONTEXT_HEADER);
@@ -171,6 +173,16 @@ pub fn format_prompt_context(ctx: &PromptContext) -> Option<String> {
         .collect();
     let fit = fitting_count(&out, NOTES_HEADING, notes.iter().rev());
     push_section(&mut out, NOTES_HEADING, &notes[notes.len() - fit..]);
+
+    let background: Vec<String> = ctx
+        .background
+        .iter()
+        .map(|item| collapse_ws(item))
+        .filter(|item| !item.is_empty())
+        .map(|item| format!("- {item}"))
+        .collect();
+    let fit = fitting_count(&out, BACKGROUND_HEADING, background.iter());
+    push_section(&mut out, BACKGROUND_HEADING, &background[..fit]);
 
     (out.len() > PROMPT_CONTEXT_HEADER.len()).then_some(out)
 }
@@ -340,6 +352,7 @@ mod tests {
                 m1_t3_entry("Live Captions", &[], Some("Windows speech-to-text")),
                 m1_t3_entry("Conduit", &["con do it"], Some("agent delegation runtime")),
             ],
+            background: Vec::new(),
         };
         let expected = format!(
             "{M1_T3_HEADER}\nTopic: RTT release planning\nGlossary:\n- RTT\n- Stackbite (often misheard as: stack byte, stack bite)\n- Live Captions \u{2014} Windows speech-to-text\n- Conduit (often misheard as: con do it) \u{2014} agent delegation runtime\nRecent session notes:\n- API freeze is Tuesday.\n- Ship 0.12 after review."
@@ -354,6 +367,7 @@ mod tests {
             topic: Some(" \n\t ".into()),
             notes: vec!["  ".into(), "\n".into()],
             glossary: vec![m1_t3_entry(" \n ", &["alias"], Some("note"))],
+            background: Vec::new(),
         };
         assert_eq!(format_prompt_context(&blank), None);
 
@@ -395,6 +409,7 @@ mod tests {
                 &["stack\n byte", "stack\tbite"],
                 Some("multi\n\nagent   workspace"),
             )],
+            background: Vec::new(),
         };
         assert_eq!(
             format_prompt_context(&ctx),
@@ -407,9 +422,10 @@ mod tests {
     #[test]
     fn m1_t3_format_prompt_context_truncates_oversized_topic_by_chars_before_other_sections() {
         let ctx = PromptContext {
-            topic: Some("\u{8a9e}".repeat(3_000)),
+            topic: Some("\u{8a9e}".repeat(MAX_PROMPT_CONTEXT_CHARS)),
             notes: vec!["note".into()],
             glossary: vec![m1_t3_entry("RTT", &[], None)],
+            background: vec!["[RTT] excerpt".into()],
         };
         let out = format_prompt_context(&ctx).expect("topic renders");
         assert_eq!(out.chars().count(), MAX_PROMPT_CONTEXT_CHARS);
@@ -418,6 +434,7 @@ mod tests {
         assert!(out.starts_with(&format!("{M1_T3_HEADER}\nTopic: \u{8a9e}\u{8a9e}")));
         assert!(!out.contains("Glossary:"));
         assert!(!out.contains("Recent session notes:"));
+        assert!(!out.contains("Vault background:"));
     }
 
     #[test]
@@ -432,6 +449,7 @@ mod tests {
             glossary: (0..200)
                 .map(|i| m1_t3_entry(&format!("term-{i:03}"), &[], Some(&note)))
                 .collect(),
+            background: Vec::new(),
         };
         let out = format_prompt_context(&ctx).expect("context renders");
         assert!(out.chars().count() <= MAX_PROMPT_CONTEXT_CHARS);
@@ -454,6 +472,7 @@ mod tests {
             topic: Some("Notes stress".into()),
             notes: notes.clone(),
             glossary: vec![m1_t3_entry("RTT", &["are tee tee"], None)],
+            background: Vec::new(),
         };
         let out = format_prompt_context(&ctx).expect("context renders");
         let used = out.chars().count();
@@ -492,5 +511,90 @@ mod tests {
             ..PromptContext::default()
         };
         assert_eq!(format_prompt_context(&too_long), None);
+    }
+
+    #[test]
+    fn m2_t3_format_prompt_context_appends_vault_background_after_notes_in_order() {
+        assert_eq!(MAX_PROMPT_CONTEXT_CHARS, 3_200);
+        let ctx = PromptContext {
+            topic: Some("RTT roadmap".into()),
+            notes: vec!["Ship M2 next.".into()],
+            glossary: vec![m1_t3_entry("Stackbite", &["stack byte"], None)],
+            background: vec![
+                "[RTT Roadmap] M2 adds\n vault   context.".into(),
+                " \n ".into(),
+                "[Stackbite] Multi-agent workspace.".into(),
+            ],
+        };
+        assert_eq!(
+            format_prompt_context(&ctx),
+            Some(format!(
+                "{M1_T3_HEADER}\nTopic: RTT roadmap\nGlossary:\n- Stackbite (often misheard as: stack byte)\nRecent session notes:\n- Ship M2 next.\nVault background:\n- [RTT Roadmap] M2 adds vault context.\n- [Stackbite] Multi-agent workspace."
+            ))
+        );
+
+        let background_only = PromptContext {
+            background: vec!["[Decisions] Keep the TUI only.".into()],
+            ..PromptContext::default()
+        };
+        assert_eq!(
+            format_prompt_context(&background_only),
+            Some(format!(
+                "{M1_T3_HEADER}\nVault background:\n- [Decisions] Keep the TUI only."
+            ))
+        );
+        let blank = PromptContext {
+            background: vec!["  ".into(), "\n\t".into()],
+            ..PromptContext::default()
+        };
+        assert_eq!(format_prompt_context(&blank), None);
+    }
+
+    #[test]
+    fn m2_t3_format_prompt_context_gives_background_only_the_budget_left_after_notes() {
+        let background: Vec<String> = (0..20)
+            .map(|i| format!("[note-{i:02}] {}", "x".repeat(270)))
+            .collect();
+        let ctx = PromptContext {
+            topic: Some("Background stress".into()),
+            notes: vec!["Newest note.".into()],
+            background: background.clone(),
+            ..PromptContext::default()
+        };
+        let out = format_prompt_context(&ctx).expect("context renders");
+        let used = out.chars().count();
+        assert!(used <= MAX_PROMPT_CONTEXT_CHARS);
+        assert!(out.contains("\nRecent session notes:\n- Newest note.\nVault background:\n"));
+        let kept: Vec<&str> = out
+            .split("\nVault background:\n")
+            .nth(1)
+            .expect("background section")
+            .lines()
+            .collect();
+        let expected: Vec<String> = background[..kept.len()]
+            .iter()
+            .map(|b| format!("- {b}"))
+            .collect();
+        assert_eq!(kept, expected);
+        assert!(kept.len() > 1 && kept.len() < background.len());
+        // The next excerpt would not have fit.
+        assert!(used + 1 + 2 + background[kept.len()].chars().count() > MAX_PROMPT_CONTEXT_CHARS);
+
+        // Notes that use up the budget crowd out the whole section, heading included.
+        let notes: Vec<String> = (0..100)
+            .map(|i| format!("note-{i:03} {}", "x".repeat(60)))
+            .collect();
+        let without = PromptContext {
+            notes: notes.clone(),
+            ..PromptContext::default()
+        };
+        let crowded = PromptContext {
+            notes,
+            background: vec![background[0].clone()],
+            ..PromptContext::default()
+        };
+        let out = format_prompt_context(&crowded).expect("notes render");
+        assert!(!out.contains("Vault background:"));
+        assert_eq!(Some(out), format_prompt_context(&without));
     }
 }

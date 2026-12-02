@@ -104,6 +104,7 @@ fn ctx(topic: Option<&str>, notes: &[&str], glossary: Vec<GlossaryEntry>) -> Opt
         topic: topic.map(str::to_string),
         notes: notes.iter().map(|n| (*n).to_string()).collect(),
         glossary,
+        background: Vec::new(),
     })
 }
 

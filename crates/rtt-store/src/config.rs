@@ -48,10 +48,11 @@ pub fn load_config(data_dir: &Path) -> ConfigLoadResult {
 
 /// Parses a JSON string into [`ConfigLoadResult`], validating each known field independently.
 ///
-/// Unknown keys are ignored. Fields with wrong types or invalid values fall back to their
-/// defaults and append a notice.
+/// A leading UTF-8 BOM is ignored. Unknown keys are ignored. Fields with wrong types or invalid
+/// values fall back to their defaults and append a notice.
 #[must_use]
 pub fn parse_config_str(raw: &str) -> ConfigLoadResult {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut notices = Vec::new();
     let value: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
@@ -190,6 +191,7 @@ pub fn parse_config_str(raw: &str) -> ConfigLoadResult {
         &mut notices,
     );
     parse_trimmed_string_allow_empty(obj, "context_hint", &mut cfg.context_hint, &mut notices);
+    parse_trimmed_string_allow_empty(obj, "context_vault", &mut cfg.context_vault, &mut notices);
 
     ConfigLoadResult {
         config: cfg,

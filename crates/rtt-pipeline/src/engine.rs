@@ -1723,6 +1723,7 @@ impl PipelineEngine {
             topic: (!topic.is_empty()).then(|| topic.to_string()),
             notes: self.notes.context_notes(),
             glossary: self.glossary.clone(),
+            background: Vec::new(),
         };
         (!ctx.is_empty()).then_some(ctx)
     }

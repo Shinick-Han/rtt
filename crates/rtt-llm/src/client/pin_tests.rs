@@ -399,6 +399,7 @@ fn m1_t3_prompt_context() -> PromptContext {
             entry("Live Captions", &[], Some("Windows speech-to-text")),
             entry("Conduit", &["con do it"], Some("agent delegation runtime")),
         ],
+        background: Vec::new(),
     }
 }
 
@@ -498,4 +499,48 @@ fn m1_t3_prompt_context_is_appended_to_translate_compose_reply_system_message() 
         let plain: Value = serde_json::from_slice(plain).expect("body must be valid JSON");
         assert_eq!(parsed, plain);
     }
+}
+
+#[test]
+fn m2_t3_vault_background_is_appended_after_notes_in_translate_compose_reply_system_message() {
+    let client = client_for_provider(
+        Provider::OpenAi,
+        full_extra_with_reserved_and_response_format(),
+    );
+    let ctx = PromptContext {
+        background: vec![
+            "[RTT Roadmap] M2 connects the Obsidian vault.".to_string(),
+            "[Decisions] Keep the TUI only.".to_string(),
+        ],
+        ..m1_t3_prompt_context()
+    };
+    let block = format_prompt_context(&ctx).expect("non-empty context renders");
+    let plain = m1_t3_bodies(&client, None);
+    let with_ctx = m1_t3_bodies(&client, Some(ctx));
+
+    for ((plain, with_ctx), base) in plain.iter().zip(&with_ctx).zip(m1_t3_base_system_prompts()) {
+        let mut parsed: Value = serde_json::from_slice(with_ctx).expect("body must be valid JSON");
+        let system = parsed["messages"][0]["content"]
+            .as_str()
+            .expect("system content")
+            .to_string();
+        assert_eq!(system, format!("{base}\n\n{block}"));
+        assert!(system.ends_with(
+            "\nRecent session notes:\n- API freeze is Tuesday.\nVault background:\n- [RTT Roadmap] M2 connects the Obsidian vault.\n- [Decisions] Keep the TUI only."
+        ));
+
+        parsed["messages"][0]["content"] = Value::String(base);
+        let plain: Value = serde_json::from_slice(plain).expect("body must be valid JSON");
+        assert_eq!(parsed, plain);
+    }
+
+    // Blank excerpts render nothing, so bodies stay byte-identical to the M1 context.
+    let blank_background = PromptContext {
+        background: vec![" ".to_string(), "\n\t".to_string()],
+        ..m1_t3_prompt_context()
+    };
+    assert_eq!(
+        m1_t3_bodies(&client, Some(blank_background)),
+        m1_t3_bodies(&client, Some(m1_t3_prompt_context()))
+    );
 }

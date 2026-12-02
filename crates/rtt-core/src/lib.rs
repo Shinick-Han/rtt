@@ -29,6 +29,7 @@ pub use lang::{CaptionLocale, FixedLanguages, Lang, LanguageSettings, LanguageVi
 pub use llm::{
     ComposeRequest, ContextPair, GlossaryEntry, LlmError, PromptContext, ReplyOutput, ReplyPair,
     ReplyRequest, ReplySet, ReplySuggester, TranslateOutput, TranslateRequest, Translator, Usage,
+    VaultContextSource, VaultGlossaryLoad,
 };
 pub use notes::*;
 pub use provider::{
@@ -41,7 +42,7 @@ pub use ui::{
 };
 
 /// Monotonically incremented contract version for `rtt-core`.
-pub const CONTRACT_VERSION: u32 = 8;
+pub const CONTRACT_VERSION: u32 = 9;
 
 /// Identifier of a caption sentence, incrementing from 1 within a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -203,8 +204,8 @@ mod tests {
     }
 
     #[test]
-    fn contract_version_is_eight_and_speaker_and_clear_live_roundtrip() {
-        assert_eq!(CONTRACT_VERSION, 8);
+    fn contract_version_is_nine_and_speaker_and_clear_live_roundtrip() {
+        assert_eq!(CONTRACT_VERSION, 9);
 
         let clear_cmd = UiCommand::ClearLive {
             keep_from: SentenceId(7),
@@ -361,6 +362,7 @@ mod tests {
             topic: Some("Release planning".to_string()),
             notes: vec!["Ship v0.12 on Friday".to_string()],
             glossary: vec![entry],
+            background: Vec::new(),
         };
         let ctx_json = serde_json::to_string(&ctx).unwrap();
         assert_eq!(
@@ -577,5 +579,70 @@ mod tests {
             let upd_json = serde_json::to_string(&upd).unwrap();
             assert_eq!(serde_json::from_str::<UiUpdate>(&upd_json).unwrap(), upd);
         }
+    }
+
+    #[test]
+    fn m2_t1_prompt_context_background_roundtrips_omits_when_empty_and_counts_for_is_empty() {
+        let ctx = PromptContext {
+            topic: Some("Roadmap".to_string()),
+            background: vec!["[RTT Roadmap] Ship M2 in v0.13.0".to_string()],
+            ..PromptContext::default()
+        };
+        let json = serde_json::to_string(&ctx).unwrap();
+        assert_eq!(
+            json,
+            r#"{"topic":"Roadmap","background":["[RTT Roadmap] Ship M2 in v0.13.0"]}"#
+        );
+        assert_eq!(serde_json::from_str::<PromptContext>(&json).unwrap(), ctx);
+
+        // M1-shaped JSON without `background` still parses, and an empty one is omitted.
+        let m1: PromptContext = serde_json::from_str(r#"{"topic":"Roadmap"}"#).unwrap();
+        assert!(m1.background.is_empty());
+        assert_eq!(
+            serde_json::to_string(&m1).unwrap(),
+            r#"{"topic":"Roadmap"}"#
+        );
+
+        assert!(!PromptContext {
+            background: vec!["excerpt".to_string()],
+            ..PromptContext::default()
+        }
+        .is_empty());
+
+        assert_eq!(
+            VaultGlossaryLoad::default(),
+            VaultGlossaryLoad {
+                entries: Vec::new(),
+                notice: None,
+            }
+        );
+
+        struct FixedVault;
+        impl VaultContextSource for FixedVault {
+            fn load_glossary(&self) -> VaultGlossaryLoad {
+                VaultGlossaryLoad {
+                    entries: vec![GlossaryEntry {
+                        term: "Stackbite".to_string(),
+                        aliases: Vec::new(),
+                        note: None,
+                    }],
+                    notice: Some(
+                        "Could not load Obsidian context for 'Work': vault_not_found".into(),
+                    ),
+                }
+            }
+
+            fn search_background(&self, terms: &[String]) -> Vec<String> {
+                terms.iter().map(|t| format!("[{t}] excerpt")).collect()
+            }
+        }
+        let source: Arc<dyn VaultContextSource> = Arc::new(FixedVault);
+        let load = source.load_glossary();
+        assert_eq!(load.entries[0].term, "Stackbite");
+        assert!(load.notice.is_some());
+        assert_eq!(
+            source.search_background(&["RTT".to_string()]),
+            vec!["[RTT] excerpt".to_string()]
+        );
     }
 }

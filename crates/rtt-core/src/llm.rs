@@ -52,16 +52,38 @@ pub struct PromptContext {
     /// Local terminology and ASR-alias entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub glossary: Vec<GlossaryEntry>,
+    /// Compact background excerpts retrieved from local knowledge (e.g. Obsidian vault in M2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background: Vec<String>,
 }
 
 impl PromptContext {
-    /// Returns `true` when there is no non-blank topic, no notes, and no glossary entries.
+    /// Returns `true` when there is no non-blank topic, no notes, no glossary entries, and no
+    /// background excerpts.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.topic.as_deref().is_none_or(|t| t.trim().is_empty())
             && self.notes.is_empty()
             && self.glossary.is_empty()
+            && self.background.is_empty()
     }
+}
+
+/// Startup result of loading vault-derived glossary terms (`m2-obsidian-rag-plan` M2-C1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VaultGlossaryLoad {
+    /// Vault note titles and aliases ordered by link degree and recency.
+    pub entries: Vec<GlossaryEntry>,
+    /// Optional user-facing startup notice when the configured vault could not be queried.
+    pub notice: Option<String>,
+}
+
+/// Background local knowledge-base retriever feeding [`PromptContext`] (`m2-obsidian-rag-plan` M2-C1).
+pub trait VaultContextSource: Send + Sync {
+    /// Loads domain/project/entity glossary entries from the vault once on startup.
+    fn load_glossary(&self) -> VaultGlossaryLoad;
+    /// Retrieves compact background excerpts relevant to `terms` (most relevant first).
+    fn search_background(&self, terms: &[String]) -> Vec<String>;
 }
 
 /// Request to translate a single caption sentence.
