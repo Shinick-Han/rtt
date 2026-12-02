@@ -148,6 +148,16 @@ impl UiaCaptionReader {
         timeout: Duration,
         stop: &StopToken,
     ) -> Result<(HWND, String), UiaError> {
+        self.wait_for_first_read_inner(initial_hwnd, timeout, stop, false)
+    }
+
+    pub(crate) fn wait_for_first_read_inner(
+        &mut self,
+        initial_hwnd: HWND,
+        timeout: Duration,
+        stop: &StopToken,
+        stealth_hide: bool,
+    ) -> Result<(HWND, String), UiaError> {
         let start = Instant::now();
         self.invalidate_cache();
         let mut hwnd = initial_hwnd;
@@ -158,6 +168,9 @@ impl UiaCaptionReader {
             }
 
             if let Some(current) = crate::controller::find_live_captions_window() {
+                if stealth_hide && current != hwnd {
+                    crate::controller::apply_stealth_to_hwnd(current);
+                }
                 hwnd = current;
             }
 

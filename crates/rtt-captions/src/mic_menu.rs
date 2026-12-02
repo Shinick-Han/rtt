@@ -41,7 +41,7 @@ const VK_ESCAPE: usize = 0x1B;
 const MAX_TREE_DEPTH: usize = 16;
 const MENU_WAIT_TIMEOUT: Duration = Duration::from_millis(1_500);
 const POST_TOGGLE_WAIT_TIMEOUT: Duration = Duration::from_millis(400);
-const POLL_SLICE: Duration = Duration::from_millis(30);
+const POLL_SLICE: Duration = Duration::from_millis(10);
 const REVEAL_SETTLE_TIMEOUT: Duration = Duration::from_millis(300);
 const REVEAL_POST_DELAY: Duration = Duration::from_millis(100);
 
@@ -391,7 +391,7 @@ fn set_include_microphone_with_backend(
     desired: bool,
     strategy: RevealStrategy,
     wait_timeout: Duration,
-) -> Result<(), ControllerError> {
+) -> Result<bool, ControllerError> {
     let revealed = if backend.is_hidden() {
         backend.reveal(strategy)?;
         true
@@ -411,7 +411,7 @@ fn set_revealed(
     backend: &mut dyn MenuBackend,
     desired: bool,
     wait_timeout: Duration,
-) -> Result<(), ControllerError> {
+) -> Result<bool, ControllerError> {
     let (snap, loc, depth) = match open_mic_item(backend, wait_timeout) {
         Ok(v) => v,
         Err((err, d)) => {
@@ -436,7 +436,7 @@ fn set_revealed(
         if depth > 0 {
             backend.close_menus(depth);
         }
-        return Ok(());
+        return Ok(before);
     }
 
     if let Err(err) = backend.toggle(&loc) {
@@ -461,57 +461,39 @@ fn set_revealed(
         }
     };
 
-    let (after, tip_visible, final_depth) =
-        if let Some(after_loc) = find_target(&post_snap, &MICROPHONE_SPEC) {
-            let val = match read_toggle(&post_snap, &after_loc) {
-                Ok(v) => v,
-                Err(err) => {
-                    if depth > 0 {
-                        backend.close_menus(depth);
-                    }
-                    return Err(err);
+    let tip_visible = is_mic_error_tip_visible(&post_snap);
+    if let Some(after_loc) = find_target(&post_snap, &MICROPHONE_SPEC) {
+        let after = match read_toggle(&post_snap, &after_loc) {
+            Ok(v) => v,
+            Err(err) => {
+                if depth > 0 {
+                    backend.close_menus(depth);
                 }
-            };
-            (val, is_mic_error_tip_visible(&post_snap), depth)
-        } else {
-            // Flyout auto-closed on toggle: reopen once to verify the toggled state.
-            match open_mic_item(backend, wait_timeout) {
-                Ok((verify_snap, verify_loc, verify_depth)) => {
-                    let val = match read_toggle(&verify_snap, &verify_loc) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            if verify_depth > 0 {
-                                backend.close_menus(verify_depth);
-                            }
-                            return Err(err);
-                        }
-                    };
-                    (val, is_mic_error_tip_visible(&verify_snap), verify_depth)
-                }
-                Err((err, verify_depth)) => {
-                    if verify_depth > 0 {
-                        backend.close_menus(verify_depth);
-                    }
-                    return Err(err);
-                }
+                return Err(err);
             }
         };
-
-    if final_depth > 0 {
-        backend.close_menus(final_depth);
+        if depth > 0 {
+            backend.close_menus(depth);
+        }
+        if tip_visible {
+            debug!("Live Captions MicrophoneErrorTip observed visible after mic toggle");
+        }
+        if after != desired {
+            return Err(ControllerError::Win32(format!(
+                "Live Captions microphone toggle verification mismatch: expected {desired}, got {after}"
+            )));
+        }
+    } else {
+        // LF-H2: Flyout auto-closed on toggle; do not reopen the menu just to verify.
+        if !post_snap.popups.is_empty() && depth > 0 {
+            backend.close_menus(depth);
+        }
+        if tip_visible {
+            debug!("Live Captions MicrophoneErrorTip observed visible after mic toggle");
+        }
     }
 
-    if tip_visible {
-        debug!("Live Captions MicrophoneErrorTip observed visible after mic toggle");
-    }
-
-    if after != desired {
-        return Err(ControllerError::Win32(format!(
-            "Live Captions microphone toggle verification mismatch: expected {desired}, got {after}"
-        )));
-    }
-
-    Ok(())
+    Ok(before)
 }
 
 /// Public crate-internal entry point for [`crate::LiveCaptionsController::include_microphone`].
@@ -523,12 +505,13 @@ pub(crate) fn win32_include_microphone(
     read_include_microphone_with_backend(&mut backend, DEFAULT_REVEAL_STRATEGY, MENU_WAIT_TIMEOUT)
 }
 
-/// Public crate-internal entry point for [`crate::LiveCaptionsController::set_include_microphone`].
-pub(crate) fn win32_set_include_microphone(
+/// Public crate-internal entry point for
+/// [`crate::LiveCaptionsController::set_include_microphone_returning_prev`].
+pub(crate) fn win32_set_include_microphone_returning_prev(
     hwnd: HWND,
     hid_window: bool,
     on: bool,
-) -> Result<(), ControllerError> {
+) -> Result<bool, ControllerError> {
     let mut backend = Win32MenuBackend::attach(hwnd, hid_window)?;
     set_include_microphone_with_backend(
         &mut backend,
@@ -767,6 +750,11 @@ impl MenuBackend for Win32MenuBackend {
         let (main, main_cap) = walk_element(&self.walker, main_elem, 0, false);
 
         let popup_hwnds = find_same_pid_popups(self.pid, self.hwnd);
+        for &phwnd in &popup_hwnds {
+            if phwnd != self.hwnd {
+                crate::controller::apply_stealth_to_hwnd(phwnd);
+            }
+        }
         let mut popups = Vec::new();
         let mut popup_caps = Vec::new();
         for phwnd in popup_hwnds {
@@ -1466,5 +1454,54 @@ mod tests {
                 expected.rcNormalPosition.bottom
             );
         }
+    }
+
+    #[test]
+    fn lf_t5_auto_close_on_toggle_does_not_reopen_and_returns_prev() {
+        let mut backend = FakeMenuBackend::new(Naming::AutomationIds, true, false);
+        backend.auto_close_on_toggle = true;
+
+        let prev = set_include_microphone_with_backend(
+            &mut backend,
+            true,
+            RevealStrategy::Offscreen,
+            Duration::from_millis(50),
+        )
+        .expect("single-pass enable");
+        assert!(!prev);
+        assert!(backend.mic_on);
+        assert!(backend.hidden);
+        assert_eq!(
+            backend
+                .trace
+                .iter()
+                .filter(|s| s.as_str() == "invoke")
+                .count(),
+            1,
+            "must not reopen menu when flyout auto-closes on toggle: {:?}",
+            backend.trace
+        );
+        assert_eq!(
+            backend
+                .trace
+                .iter()
+                .filter(|s| s.as_str() == "expand")
+                .count(),
+            1,
+            "must not re-expand preferences on auto-close: {:?}",
+            backend.trace
+        );
+        assert_eq!(backend.toggle_calls, 1);
+
+        // Calling again when already enabled returns Ok(true) with no toggle.
+        let prev2 = set_include_microphone_with_backend(
+            &mut backend,
+            true,
+            RevealStrategy::Offscreen,
+            Duration::from_millis(50),
+        )
+        .expect("already enabled");
+        assert!(prev2);
+        assert_eq!(backend.toggle_calls, 1);
     }
 }

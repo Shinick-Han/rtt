@@ -321,22 +321,50 @@ pub(crate) fn query_reg_dword(hkey: HKEY, value_name: PCWSTR) -> Result<Option<u
     Ok(Some(value))
 }
 
-/// Extracts a supported [`CaptionLocale`] from an AppModel package subkey name matching
-/// `MicrosoftWindows.Speech.<tag>.1_...` (C-L2).
-#[must_use]
-pub fn parse_speech_package_locale(key_name: &str) -> Option<CaptionLocale> {
-    if key_name.len() <= SPEECH_PACKAGE_PREFIX.len() {
+const TRANSLATION_SUFFIX: &str = ".Translation";
+
+fn parse_locale_tag(raw: &str) -> Option<CaptionLocale> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let (prefix, rest) = key_name.split_at(SPEECH_PACKAGE_PREFIX.len());
-    if !prefix.eq_ignore_ascii_case(SPEECH_PACKAGE_PREFIX) {
-        return None;
+    let base = if trimmed
+        .len()
+        .checked_sub(TRANSLATION_SUFFIX.len())
+        .is_some_and(|start| {
+            trimmed.as_bytes()[start..].eq_ignore_ascii_case(TRANSLATION_SUFFIX.as_bytes())
+        }) {
+        &trimmed[..trimmed.len() - TRANSLATION_SUFFIX.len()]
+    } else {
+        trimmed
+    };
+    if base.eq_ignore_ascii_case("zh-Hans-CN") {
+        return Some(CaptionLocale::ZhCn);
     }
-    let (tag, _tail) = rest.split_once(".1_")?;
-    CaptionLocale::from_tag(tag)
+    if base.eq_ignore_ascii_case("zh-Hant-HK") {
+        return Some(CaptionLocale::ZhHk);
+    }
+    if base.eq_ignore_ascii_case("zh-Hant-TW") {
+        return Some(CaptionLocale::ZhTw);
+    }
+    CaptionLocale::from_tag(base)
 }
 
-/// Reads the current Live Captions recognition locale via `reg` (C-L1).
+/// Extracts a supported [`CaptionLocale`] from an AppModel package subkey name matching
+/// `MicrosoftWindows.Speech.<tag>.1_...` or `MicrosoftWindows.Speech.<tag>.Translation.1_...`
+/// (C-L2, LF-C1).
+#[must_use]
+pub fn parse_speech_package_locale(key_name: &str) -> Option<CaptionLocale> {
+    let prefix = key_name.as_bytes().get(..SPEECH_PACKAGE_PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(SPEECH_PACKAGE_PREFIX.as_bytes()) {
+        return None;
+    }
+    let rest = &key_name[SPEECH_PACKAGE_PREFIX.len()..];
+    let (tag, _tail) = rest.split_once(".1_")?;
+    parse_locale_tag(tag)
+}
+
+/// Reads the current Live Captions recognition locale via `reg` (C-L1, LF-C1).
 ///
 /// Returns `None` and logs when the value is missing, unreadable, or unrecognized.
 #[must_use]
@@ -348,7 +376,7 @@ pub fn current_caption_locale_with(reg: &dyn CaptionRegistry) -> Option<CaptionL
                 debug!("Live Captions CaptionLanguage registry value is empty");
                 return None;
             }
-            match CaptionLocale::from_tag(trimmed) {
+            match parse_locale_tag(trimmed) {
                 Some(loc) => Some(loc),
                 None => {
                     warn!("unknown Live Captions CaptionLanguage registry value: {trimmed:?}");
@@ -516,5 +544,89 @@ mod tests {
             packages: Err("registry error".to_string()),
         };
         assert!(installed_caption_locales_with(&reg_fail_none).is_empty());
+    }
+
+    #[test]
+    fn lf_t1_parses_copilot_translation_packages_and_chinese_script_aliases() {
+        assert_eq!(
+            parse_speech_package_locale(
+                "MicrosoftWindows.Speech.en-US.Translation.1_1.0.2.0_x64__cw5n1h2txyewy"
+            ),
+            Some(CaptionLocale::EnUs)
+        );
+        assert_eq!(
+            parse_speech_package_locale(
+                "MicrosoftWindows.Speech.ko-KR.translation.1_1.0.2.0_x64__cw5n1h2txyewy"
+            ),
+            Some(CaptionLocale::KoKr)
+        );
+        assert_eq!(
+            parse_speech_package_locale(
+                "MicrosoftWindows.Speech.zh-Hans-CN.Translation.1_1.0.2.0_x64__cw5n1h2txyewy"
+            ),
+            Some(CaptionLocale::ZhCn)
+        );
+        assert_eq!(
+            parse_speech_package_locale(
+                "MicrosoftWindows.Speech.zh-Hant-HK.1_1.0.2.0_x64__cw5n1h2txyewy"
+            ),
+            Some(CaptionLocale::ZhHk)
+        );
+        assert_eq!(
+            parse_speech_package_locale(
+                "MicrosoftWindows.Speech.zh-Hant-TW.Translation.1_1.0.2.0_x64__cw5n1h2txyewy"
+            ),
+            Some(CaptionLocale::ZhTw)
+        );
+        assert_eq!(
+            parse_speech_package_locale(
+                "MicrosoftWindows.Speech.de-DE.2_1.0.1.0_x64__cw5n1h2txyewy"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_speech_package_locale(
+                "MicrosoftWindows.Speech.de-DE.Translation.2_1.0.1.0_x64__cw5n1h2txyewy"
+            ),
+            None
+        );
+
+        let reg = FakeRegistry {
+            caption_lang: Ok(Some("  en-US.Translation  ".to_string())),
+            packages: Ok(vec![
+                "MicrosoftWindows.Speech.en-US.1_1.0.28.0_x64__cw5n1h2txyewy".to_string(),
+                "MicrosoftWindows.Speech.en-US.Translation.1_1.0.2.0_x64__cw5n1h2txyewy"
+                    .to_string(),
+                "MicrosoftWindows.Speech.ko-KR.Translation.1_1.0.2.0_x64__cw5n1h2txyewy"
+                    .to_string(),
+                "MicrosoftWindows.Speech.zh-Hans-CN.Translation.1_1.0.2.0_x64__cw5n1h2txyewy"
+                    .to_string(),
+                "MicrosoftWindows.Speech.de-DE.2_1.0.1.0_x64__cw5n1h2txyewy".to_string(),
+            ]),
+        };
+        assert_eq!(current_caption_locale_with(&reg), Some(CaptionLocale::EnUs));
+        assert_eq!(
+            installed_caption_locales_with(&reg),
+            vec![
+                CaptionLocale::EnUs,
+                CaptionLocale::ZhCn,
+                CaptionLocale::KoKr
+            ]
+        );
+
+        for (raw, expected) in [
+            ("en-US.Translation", Some(CaptionLocale::EnUs)),
+            ("  KO-kr.translation  ", Some(CaptionLocale::KoKr)),
+            ("zh-Hans-CN", Some(CaptionLocale::ZhCn)),
+            ("zh-Hant-HK", Some(CaptionLocale::ZhHk)),
+            ("zh-Hant-TW", Some(CaptionLocale::ZhTw)),
+            ("zh-Hans-CN.Translation", Some(CaptionLocale::ZhCn)),
+        ] {
+            let r = FakeRegistry {
+                caption_lang: Ok(Some(raw.to_string())),
+                packages: Ok(Vec::new()),
+            };
+            assert_eq!(current_caption_locale_with(&r), expected, "raw={raw:?}");
+        }
     }
 }
