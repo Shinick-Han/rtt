@@ -17,10 +17,11 @@ Goal: Feed active session notes (key points, pins, memos, and recent cold-start 
 
 ## 2. Sizing (`anti-defensive-build`)
 
-`Core: add PromptContext/GlossaryEntry contracts, glossary.json & context_hint loading, prompt-context rendering in rtt-llm, Active Context Card assembly in rtt-pipeline, and --topic CLI/runtime wiring, about 260 lines total (W1 ~145 lines, W2 ~115 lines).`
+`Core: add PromptContext/GlossaryEntry contracts, glossary.json & context_hint loading, prompt-context rendering in rtt-llm, Active Context Card assembly in rtt-pipeline, and --topic CLI/runtime wiring, about 260 lines total (W1-base ~100 lines, W2-llm ~65 lines, W3-app ~115 lines).`
 
-- **W1 stop line**: 435 lines of production code (excluding tests and mechanical 1-line `prompt_context: None` compile fixes on existing struct literals).
-- **W2 stop line**: 345 lines of production code (excluding tests, `README.md`, and mechanical 1-line `glossary: Vec::new()` updates on existing test struct literals).
+- **W1-base stop line**: 300 lines of production code (excluding tests and mechanical 1-line `prompt_context: None` compile updates on existing struct literals).
+- **W2-llm stop line**: 195 lines of production code (excluding tests).
+- **W3-app stop line**: 345 lines of production code (excluding tests, `README.md`, and mechanical 1-line `glossary: Vec::new()` updates on existing test struct literals).
 
 ---
 
@@ -168,14 +169,15 @@ Goal: Feed active session notes (key points, pins, memos, and recent cold-start 
 
 ---
 
-## 4. Worker Split & Execution Order (Sequential: W1 -> merge -> W2)
+## 4. Worker Split & Execution Order (2-Wave Parallel: W1-base -> Parallel W2-llm + W3-app)
 
-Sequential two-worker split so `main` stays green at every step and there are zero cross-worker merge conflicts:
+Two-wave split so shared contracts land first and the remaining two feature halves run in **true parallel** with 100% disjoint owned paths and zero merge conflicts:
 
-| Worker | Branch / Worktree | Scope | Owned Paths |
-|---|---|---|---|
-| **W1** | `rtt/w1-ctx` / `.worktrees/w1` | `M1-C1`, `M1-C2`, `M1-C3` + compile-only `prompt_context: None` | `crates/rtt-core/src/{lib,llm,config,notes}.rs`, `crates/rtt-store/src/{lib,config,glossary}.rs`, `crates/rtt-store/tests/store_tests.rs`, `crates/rtt-llm/src/{lib,prompts,client}.rs`, `crates/rtt-llm/src/client/pin_tests.rs`, `crates/rtt-llm/tests/*.rs`, `crates/rtt-testkit/src/llm.rs`, compile-only `prompt_context: None` in `crates/rtt-pipeline/src/engine.rs` and `crates/rtt-runtime/src/{runtime,startup}.rs`, `reports/W1-ctx.md` |
-| **W2** | `rtt/w2-ctx` / `.worktrees/w2` (from `main` after W1 merge) | `M1-C4`, `M1-C5` | `crates/rtt-pipeline/src/{notes,engine,runtime}.rs`, `crates/rtt-pipeline/tests/*.rs`, `crates/rtt-runtime/src/assembly.rs`, `crates/rtt-runtime/tests/*.rs`, `crates/rtt-tui/src/{cli,runner,main}.rs`, `crates/rtt-tui/tests/integration_tests.rs`, `README.md`, `reports/W2-ctx.md` |
+| Wave | Worker | Branch / Worktree | Scope | Owned Paths |
+|---|---|---|---|---|
+| 1 | **W1-base** | `rtt/w1-base` / `.worktrees/w1` | `M1-C1`, `M1-C2` + compile-only `prompt_context: None` | `crates/rtt-core/src/{lib,llm,config,notes}.rs`, `crates/rtt-store/src/{lib,config,glossary}.rs`, `crates/rtt-store/tests/store_tests.rs`, compile-only `prompt_context: None` in `crates/rtt-llm/`, `crates/rtt-testkit/src/llm.rs`, `crates/rtt-pipeline/src/engine.rs`, `crates/rtt-runtime/src/{runtime,startup}.rs`, `reports/W1-base.md` |
+| 2 (parallel) | **W2-llm** | `rtt/w2-llm` / `.worktrees/w2` (from `main` after W1 merge) | `M1-C3` | `crates/rtt-llm/src/{lib,prompts,client}.rs`, `crates/rtt-llm/src/client/pin_tests.rs`, `crates/rtt-llm/tests/*.rs`, `reports/W2-llm.md` |
+| 2 (parallel) | **W3-app** | `rtt/w3-app` / `.worktrees/w3` (from `main` after W1 merge) | `M1-C4`, `M1-C5` | `crates/rtt-pipeline/src/{notes,engine,runtime}.rs`, `crates/rtt-pipeline/tests/*.rs`, `crates/rtt-runtime/src/assembly.rs`, `crates/rtt-runtime/tests/*.rs`, `crates/rtt-tui/src/{cli,runner,main}.rs`, `crates/rtt-tui/tests/integration_tests.rs`, `README.md`, `reports/W3-app.md` |
 
 ---
 

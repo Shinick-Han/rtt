@@ -1,10 +1,10 @@
-# W2 — M1 Active Context Card, Runtime/CLI `--topic` Wiring & Docs (`w2-ctx`)
+# W3-app — M1 Active Context Card, Runtime/CLI `--topic` Wiring & Docs (`w3-app`)
 
-Goal: Implement `M1-C4` (`rtt-pipeline` Active Context Card from live notes and cold-start previous note + `glossary` wiring into closed/partial translate, reply, and Say compose requests) and `M1-C5` (`rtt-runtime` `glossary.json` loading in `prepare_assembly`, `rtt-tui` one-shot `--topic` CLI flag, and English `README.md` docs).
+Goal: Implement `M1-C4` (`rtt-pipeline` Active Context Card from live notes and cold-start previous note + `glossary` wiring into closed/partial translate, reply, and Say compose requests) and `M1-C5` (`rtt-runtime` `glossary.json` loading in `prepare_assembly`, `rtt-tui` one-shot `--topic` CLI flag, and English `README.md` docs), running in parallel with `W2-llm`.
 Size: core about 115 lines of production code; stop and report if production code changes pass 345 lines (tests, `README.md`, and mechanical 1-line `glossary: Vec::new()` updates on existing test struct literals excluded).
 Don't: touch `rtt-core`, `rtt-store`, `rtt-llm`, `F1 Settings` layout, or `reports/W3-review-captures.md`; no fuzzy/phonetic matcher, no file watchers, no extra note state, no persistence of `--topic` to `config.json`.
-Done when: `M1-C4`, `M1-C5`, and `M1-T4` through `M1-T8` are implemented, `scripts/check.ps1`, `cargo build --release -p rtt-tui`, and `scripts/check-imports.ps1 target/release/rtt.exe` pass, and `reports/W2-ctx.md` is written and committed on `rtt/w2-ctx`.
-Objections: one section in `reports/W2-ctx.md`, with `file:line` evidence.
+Done when: `M1-C4`, `M1-C5`, and `M1-T4` through `M1-T8` are implemented, `scripts/check.ps1`, `cargo build --release -p rtt-tui`, and `scripts/check-imports.ps1 target/release/rtt.exe` pass, and `reports/W3-app.md` is written and committed on `rtt/w3-app`.
+Objections: one section in `reports/W3-app.md`, with `file:line` evidence.
 
 ---
 
@@ -17,11 +17,11 @@ Before editing any file, read:
 
 ## Workspace & Git Rules
 
-- Work only in `.worktrees/w2` on branch `rtt/w2-ctx` (branched from `main` after W1 merges).
+- Work only in `.worktrees/w3` on branch `rtt/w3-app` (branched from `main` after `W1-base` merges).
 - Verify `git rev-parse --show-toplevel` and `git branch --show-current` before making edits.
 - Never commit to `main`, never push, never publish, never run `git worktree prune`.
 - Never launch visible windows, steal focus, play audio, touch `%LOCALAPPDATA%\RTT\` or `Documents\RTT\`, or make live external LLM/network calls during tests.
-- Commit format: `w2: <summary>`.
+- Commit format: `w3: <summary>`.
 
 ## Owned Paths
 
@@ -36,9 +36,9 @@ Before editing any file, read:
 - `crates/rtt-tui/src/main.rs`
 - `crates/rtt-tui/tests/integration_tests.rs`
 - `README.md`
-- `reports/W2-ctx.md`
+- `reports/W3-app.md`
 
-Do not modify any other file.
+Do not modify any other file (another worker `W2-llm` is running in parallel on `crates/rtt-llm/`).
 
 ## Tasks
 
@@ -85,13 +85,13 @@ Do not modify any other file.
 
 ## Verification
 
-Run and record exact output in `reports/W2-ctx.md`:
+Run and record exact output in `reports/W3-app.md`:
 1. `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check.ps1`
 2. `cargo build --release -p rtt-tui`
 3. `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-imports.ps1 target\release\rtt.exe`
 4. `git diff --stat` and `git status -sb`
 
-## Completion Report (`reports/W2-ctx.md`)
+## Completion Report (`reports/W3-app.md`)
 
 Follow `anti-defensive-build` section 5 strictly:
 1. First sentence: done or not.
@@ -101,4 +101,4 @@ Follow `anti-defensive-build` section 5 strictly:
 5. **For the owner** (objections/observations with `file:line`, if any).
 6. Exact verification command results (including `check-imports.ps1` DLL list).
 
-Commit your work on `rtt/w2-ctx` and notify the coordinator via `stackbite-room report --to <coordinator-seat>`.
+Commit your work on `rtt/w3-app` and notify the coordinator via `stackbite-room report --to terminal_63c3904555ff3d0669895efe283be062 --state completed --message-file <short summary>`.
