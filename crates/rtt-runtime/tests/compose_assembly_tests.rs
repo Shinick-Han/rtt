@@ -137,6 +137,7 @@ fn assembled_runtime_say_compose_runs_two_concurrently_persists_usage_and_exclud
             utc_offset: kst,
             session_id: Some("say-runtime-1".to_string()),
             glossary: Vec::new(),
+            vault_context: None,
         },
         Box::new(|| {
             Box::new(ReplaySource::new(Vec::new(), ReplayMode::Immediate)) as Box<dyn CaptionSource>

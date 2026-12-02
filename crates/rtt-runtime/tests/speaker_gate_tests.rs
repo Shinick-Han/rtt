@@ -173,6 +173,7 @@ fn rt1_rt2_start_gated_wires_speaker_attribution_and_skips_me_translation() {
         utc_offset: UtcOffset::UTC,
         session_id: Some("rt2-me".to_string()),
         glossary: Vec::new(),
+        vault_context: None,
     };
 
     let (runtime, _cmd_sink) = AssembledRuntime::start_gated(
@@ -245,6 +246,7 @@ fn rt2_without_speaker_meter_leaves_attribution_off_and_translates_normally() {
         utc_offset: UtcOffset::UTC,
         session_id: Some("rt2-nometer".to_string()),
         glossary: Vec::new(),
+        vault_context: None,
     };
 
     let (runtime, _cmd_sink) = AssembledRuntime::start_gated(
@@ -331,6 +333,7 @@ fn rt1_g6_debounce_preserves_caption_source_and_reconciles_meter() {
         utc_offset: UtcOffset::UTC,
         session_id: Some("rt1-debounce".to_string()),
         glossary: Vec::new(),
+        vault_context: None,
     };
 
     let (runtime, _cmd_sink) = AssembledRuntime::start_gated(
@@ -443,6 +446,7 @@ fn lf_t6_shared_engine_gate_and_runtime_wire_live_translate_me() {
         utc_offset: UtcOffset::UTC,
         session_id: Some("lf-t6-live".to_string()),
         glossary: Vec::new(),
+        vault_context: None,
     };
 
     let rx_factory = Arc::clone(&rx);

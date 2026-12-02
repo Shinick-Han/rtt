@@ -118,6 +118,7 @@ fn replay_source_and_fake_translator_through_assembled_runtime_render_expected_t
             utc_offset: UtcOffset::UTC,
             session_id: Some("tui-s2-6".to_string()),
             glossary: Vec::new(),
+            vault_context: None,
         },
         Box::new(move || {
             let batch = records_slot
@@ -308,6 +309,7 @@ fn s4_record_only_mode_never_starts_captions_and_makes_zero_translation_calls() 
             utc_offset: UtcOffset::UTC,
             session_id: Some("s4-record-only".to_string()),
             glossary: Vec::new(),
+            vault_context: None,
         },
         make_source,
         Arc::new(tui_sink),
@@ -410,6 +412,7 @@ fn s4_transcribe_mode_play_file_and_shutdown_order_session_before_engine() {
             utc_offset: UtcOffset::UTC,
             session_id: Some("s4-transcribe".to_string()),
             glossary: Vec::new(),
+            vault_context: None,
         },
         Box::new(move || {
             let batch = rec_factory_ref
@@ -545,6 +548,7 @@ fn s4_measure_real_recording_session_25s() {
             utc_offset: UtcOffset::UTC,
             session_id: Some("s4-bench-record".to_string()),
             glossary: Vec::new(),
+            vault_context: None,
         },
         Box::new(|| Box::new(ReplaySource::new(Vec::new(), ReplayMode::Immediate))),
         Arc::new(tui_sink),
@@ -778,6 +782,7 @@ fn mu7_mic_off_default_starts_zero_meter_zero_mic_recorder_and_zero_mic_switch_a
             utc_offset: UtcOffset::UTC,
             session_id: Some("mu7-mic-off".to_string()),
             glossary: Vec::new(),
+            vault_context: None,
         },
         Box::new(move || {
             let batch = records_slot
@@ -1076,6 +1081,7 @@ fn mu7_transcribe_mode_starts_meter_attributes_speakers_and_renders_dialogue() {
             utc_offset: UtcOffset::UTC,
             session_id: Some("mu7-transcribe".to_string()),
             glossary: Vec::new(),
+            vault_context: None,
         },
         Box::new(move || {
             let batch = records_slot
@@ -1216,6 +1222,7 @@ fn mu7_cap1_unavailable_surfaces_mic_captions_failed_without_hiding() {
             utc_offset: UtcOffset::UTC,
             session_id: Some("mu7-cap1-failed".to_string()),
             glossary: Vec::new(),
+            vault_context: None,
         },
         Box::new(move || {
             Box::new(MicAwareReplaySource {
@@ -1329,6 +1336,7 @@ fn a1_start_gated_loads_zero_history_while_start_loads_existing_history() {
             utc_offset: UtcOffset::UTC,
             session_id: Some("a1-tui".to_string()),
             glossary: Vec::new(),
+            vault_context: None,
         },
         Box::new(|| Box::new(ReplaySource::new(Vec::new(), ReplayMode::Immediate))),
         Arc::new(tui_sink),

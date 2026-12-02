@@ -121,6 +121,7 @@ fn make_cfg(
         utc_offset: UtcOffset::UTC,
         session_id: Some("r1-test".to_string()),
         glossary: Vec::new(),
+        vault_context: None,
     }
 }
 

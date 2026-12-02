@@ -150,6 +150,7 @@ fn base_assembly_cfg(
         utc_offset: UtcOffset::UTC,
         session_id: Some("gate-test".to_string()),
         glossary: Vec::new(),
+        vault_context: None,
     }
 }
 

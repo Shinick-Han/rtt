@@ -1,4 +1,5 @@
 //! M1-T5: `glossary.json` and `context_hint` assembly wiring (`docs/m1-context-plan.md` M1-C5).
+//! M2-T6: Obsidian vault context resolution and delivery (`docs/m2-obsidian-rag-plan.md` M2-C6).
 
 use std::fs;
 use std::path::PathBuf;
@@ -6,11 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rtt_core::{
-    CaptionEvent, CaptionSource, FixedAvailability, GlossaryEntry, Phase, PromptContext,
-    SentenceId, SentenceUpdate, SourceStatus, Timestamp, UiCommand,
+    CaptionEvent, CaptionSink, CaptionSource, Config, FixedAvailability, GlossaryEntry,
+    NotesExport, Phase, PromptContext, SentenceId, SentenceUpdate, SourceStatus, StopToken,
+    Timestamp, UiCommand, VaultContextSource, VaultGlossaryLoad,
 };
 use rtt_llm::{KeySource, MemoryKeyStore};
-use rtt_runtime::assembly::{prepare_assembly, AssembledRuntime};
+use rtt_runtime::assembly::{build_obsidian_context_source, prepare_assembly, AssembledRuntime};
 use rtt_runtime::SharedEngineGate;
 use rtt_testkit::{
     FakeReplySuggester, FakeTranslator, ManualClock, RecordingUiSink, ReplayMode, ReplayRecord,
@@ -149,6 +151,184 @@ fn prepare_assembly_feeds_glossary_and_in_memory_topic_into_translation_requests
     assert_eq!(
         fs::read_to_string(data_dir.join("config.json")).expect("read config.json"),
         config_raw
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+fn entry(term: &str, aliases: &[&str]) -> GlossaryEntry {
+    GlossaryEntry {
+        term: term.to_string(),
+        aliases: aliases.iter().map(|a| (*a).to_string()).collect(),
+        note: None,
+    }
+}
+
+#[test]
+fn build_obsidian_context_source_follows_cli_config_and_export_vault_priority() {
+    // Only resolution is exercised: `ObsidianContextSource` runs no CLI until queried.
+    let mut config = Config::default();
+    assert!(build_obsidian_context_source(&config, None).is_none());
+    assert!(build_obsidian_context_source(&config, Some("Work")).is_some());
+
+    config.notes_export = NotesExport::Obsidian {
+        vault: "Agent-Knowledge".to_string(),
+        vault_name: "Agent-Knowledge".to_string(),
+        folder: "RTT".to_string(),
+    };
+    assert!(build_obsidian_context_source(&config, None).is_some());
+    assert!(build_obsidian_context_source(&config, Some("OFF")).is_none());
+
+    config.context_vault = "off".to_string();
+    assert!(build_obsidian_context_source(&config, None).is_none());
+    assert!(build_obsidian_context_source(&config, Some("Work")).is_some());
+
+    config.notes_export = NotesExport::Off;
+    config.context_vault = "Work".to_string();
+    assert!(build_obsidian_context_source(&config, None).is_some());
+}
+
+#[test]
+fn prepare_assembly_resolves_context_vault_and_cli_override_stays_in_memory() {
+    let data_dir = unique_temp_dir("vault_resolve");
+    let no_vault = prepare_assembly(&data_dir, &MemoryKeyStore::new(), KeySource::Missing);
+    assert!(no_vault.assembly.vault_context.is_none());
+
+    let config_raw = r#"{"context_vault": "Agent-Knowledge"}"#;
+    fs::write(data_dir.join("config.json"), config_raw).expect("write config.json");
+    let mut prepared = prepare_assembly(&data_dir, &MemoryKeyStore::new(), KeySource::Missing);
+    assert_eq!(prepared.assembly.config.context_vault, "Agent-Knowledge");
+    assert!(prepared.assembly.vault_context.is_some());
+
+    // `rtt --vault off` replaces the source in memory exactly as `run_tui_app` does.
+    prepared.assembly.vault_context =
+        build_obsidian_context_source(&prepared.assembly.config, Some("off"));
+    assert!(prepared.assembly.vault_context.is_none());
+    assert_eq!(prepared.assembly.config.context_vault, "Agent-Knowledge");
+    assert_eq!(
+        fs::read_to_string(data_dir.join("config.json")).expect("read config.json"),
+        config_raw
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+struct FakeVault {
+    entries: Vec<GlossaryEntry>,
+    searches: Mutex<Vec<Vec<String>>>,
+}
+
+impl FakeVault {
+    fn searches(&self) -> Vec<Vec<String>> {
+        self.searches.lock().expect("searches lock").clone()
+    }
+}
+
+impl VaultContextSource for FakeVault {
+    fn load_glossary(&self) -> VaultGlossaryLoad {
+        VaultGlossaryLoad {
+            entries: self.entries.clone(),
+            notice: None,
+        }
+    }
+
+    fn search_background(&self, terms: &[String]) -> Vec<String> {
+        self.searches
+            .lock()
+            .expect("searches lock")
+            .push(terms.to_vec());
+        vec!["[Roadmap] Stackbite ships on Friday after QA sign-off.".to_string()]
+    }
+}
+
+/// Emits one closed caption only after the vault warm-up search ran, so the translation
+/// request is built with the background excerpt already applied.
+struct AfterVaultSearchSource {
+    vault: Arc<FakeVault>,
+    at: Timestamp,
+}
+
+impl CaptionSource for AfterVaultSearchSource {
+    fn run(self: Box<Self>, sink: CaptionSink, stop: StopToken) {
+        sink(CaptionEvent::Status(SourceStatus::Ready));
+        assert!(wait_until(Duration::from_secs(3), || {
+            !self.vault.searches().is_empty()
+        }));
+        // The search result reaches the pipeline right after `search_background` returns.
+        std::thread::sleep(Duration::from_millis(100));
+        sink(CaptionEvent::Sentence(SentenceUpdate {
+            id: SentenceId(1),
+            text: "Stack byte ships on Friday.".to_string(),
+            phase: Phase::Closed,
+            at: self.at,
+        }));
+        while !stop.is_stopped() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+fn vault_glossary_and_background_reach_translation_requests_through_assembly() {
+    let data_dir = unique_temp_dir("vault_delivery");
+    fs::write(
+        data_dir.join("config.json"),
+        r#"{"partial_translation": false, "context_hint": "Stackbite launch"}"#,
+    )
+    .expect("write config.json");
+    fs::write(data_dir.join("glossary.json"), r#"["RTT"]"#).expect("write glossary.json");
+
+    let mut prepared = prepare_assembly(&data_dir, &MemoryKeyStore::new(), KeySource::Missing);
+    assert!(prepared.assembly.vault_context.is_none());
+    let vault = Arc::new(FakeVault {
+        entries: vec![entry("Roadmap", &[]), entry("Stackbite", &["stack byte"])],
+        searches: Mutex::new(Vec::new()),
+    });
+    prepared.assembly.vault_context = Some(Arc::clone(&vault) as Arc<dyn VaultContextSource>);
+
+    let base_ts = Timestamp::from_millis(1_795_521_600_000);
+    let translator = Arc::new(FakeTranslator::new());
+    translator.push_ok("ok");
+    prepared.assembly.translator = translator.clone();
+    prepared.assembly.reply_suggester = Arc::new(FakeReplySuggester::new());
+    prepared.assembly.llm_available = Arc::new(FixedAvailability(true));
+    prepared.assembly.clock = Arc::new(ManualClock::new(base_ts));
+    let source_vault = Arc::clone(&vault);
+    let make_source: Box<dyn Fn() -> Box<dyn CaptionSource> + Send> = Box::new(move || {
+        Box::new(AfterVaultSearchSource {
+            vault: Arc::clone(&source_vault),
+            at: base_ts.add_ms(10),
+        })
+    });
+
+    let (runtime, cmd_sink) = AssembledRuntime::start_gated_with_prices(
+        prepared.assembly,
+        make_source,
+        Arc::new(RecordingUiSink::new()),
+        Arc::new(SharedEngineGate::default()),
+        prepared.shared_prices,
+    )
+    .expect("start assembled runtime");
+    assert!(wait_until(Duration::from_secs(5), || {
+        translator.call_count() >= 1
+    }));
+    cmd_sink(UiCommand::Quit);
+    drop(cmd_sink);
+    let _ = runtime.shutdown();
+
+    assert!(vault.searches()[0].contains(&"Stackbite".to_string()));
+    assert_eq!(
+        translator.requests()[0].prompt_context,
+        Some(PromptContext {
+            topic: Some("Stackbite launch".to_string()),
+            notes: Vec::new(),
+            glossary: vec![
+                entry("RTT", &[]),
+                entry("Stackbite", &["stack byte"]),
+                entry("Roadmap", &[]),
+            ],
+            background: vec!["[Roadmap] Stackbite ships on Friday after QA sign-off.".to_string()],
+        })
     );
 
     let _ = fs::remove_dir_all(&data_dir);

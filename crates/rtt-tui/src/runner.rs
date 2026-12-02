@@ -17,7 +17,7 @@ use rtt_runtime::app::{
     load_tui_config, new_settings_controller, save_tui_config, system_session_deps,
     update_tui_layout_config, KeySource, KeyStore, TuiLayoutConfig,
 };
-use rtt_runtime::assembly::{prepare_assembly, AssembledRuntime};
+use rtt_runtime::assembly::{build_obsidian_context_source, prepare_assembly, AssembledRuntime};
 use rtt_session_core::{
     CaptionLocaleState, CaptionLocaleSwitch, LanguageStatus, MicCaptionsSwitch, MicMode,
     PlayerStatus, RecordingStatus, SessionBackend, SessionCommand, SessionUpdate, SettingsBackend,
@@ -217,6 +217,9 @@ pub struct TuiLaunchConfig {
     /// Optional session topic (`--topic`, M1-C5); replaces `config.json` `context_hint` in
     /// memory for this run and is never saved.
     pub topic_override: Option<String>,
+    /// Optional Obsidian context vault (`--vault`, M2-C6; `"off"` disables); replaces the
+    /// `config.json` vault selection in memory for this run and is never saved.
+    pub vault_override: Option<String>,
 }
 
 /// Errors returned while starting or running the RTT terminal application.
@@ -1157,11 +1160,16 @@ pub fn run_tui_app(
     if let Some(topic) = launch.topic_override {
         assembly_cfg.config.context_hint = topic;
     }
+    if let Some(vault) = launch.vault_override.as_deref() {
+        assembly_cfg.vault_context =
+            build_obsidian_context_source(&assembly_cfg.config, Some(vault));
+    }
     log::info!(
         target: "rtt_tui",
-        "prompt context (has_topic={}, glossary_entries={})",
+        "prompt context (has_topic={}, glossary_entries={}, has_vault_context={})",
         !assembly_cfg.config.context_hint.trim().is_empty(),
-        assembly_cfg.glossary.len()
+        assembly_cfg.glossary.len(),
+        assembly_cfg.vault_context.is_some()
     );
 
     let mut effective_mode_override = launch.mode_override;

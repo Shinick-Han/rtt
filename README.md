@@ -132,6 +132,15 @@ RTT adds a short session context to live translations (including partial ones), 
 
 Glossary changes apply on the next launch. Invalid entries are skipped with a startup notice while the rest still load. Large glossaries are trimmed to a fixed prompt budget (topic first, then glossary entries in file order, then the newest note items).
 
+### Obsidian vault context
+
+RTT can also draw on an Obsidian vault through the `bitefoundry-obsidian` CLI. The vault is only read, and this adds no extra API calls or translation delay.
+
+- **Which vault** (chosen at launch): `rtt --vault <name>` for one run (not saved), else `"context_vault"` in `config.json`, else the vault you export notes to (`Settings -> Notes -> Export to -> Obsidian`). `off` in either place (`rtt --vault off`, `"context_vault": "off"`) turns vault context off. With none of these set, RTT does not read any vault.
+- **Vault Auto-Glossary**: at startup, note titles and aliases join the glossary (`glossary.json` entries first, then up to 15 vault terms per request, terms mentioned in the session first). RTT session notes, `Review/` drafts, and `YYYY-MM-DD` daily notes are skipped.
+- **Background context**: as the topic, notes, and captions change, RTT searches the vault in the background (FTS5 full-text search on up to 3 terms, at most every 10 seconds) and adds short excerpts from the top matches and one linked note to the prompt.
+- If `bitefoundry-obsidian` is not installed or the vault cannot be read, RTT shows one startup notice and continues without vault context.
+
 ## History
 
 On startup, RTT loads the last 300 saved translation lines above the current run so you can pick up where you left off. Older lines are separated from new lines by a muted `── Earlier ──` divider (or a date divider such as `── Nov 28 ──` when crossing midnight). When you scroll to the top of the `Live` translation pane (`↑`, `PgUp`, or mouse wheel), RTT loads older pages across days within `history_retention_days` until it reaches the beginning (`Start of saved history`). Up to 20,000 lines are kept in memory; when exceeded, the oldest lines are trimmed and loaded again if you scroll back up.

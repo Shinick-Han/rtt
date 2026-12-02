@@ -10,12 +10,12 @@ use std::time::Duration;
 
 use rtt_core::{
     CaptionEvent, CaptionSink, CaptionSource, Clock, Config, DestinationLister, GlossaryEntry,
-    LlmAvailability, NoteSink, NoteTaker, Phase, ReplySuggester, ReviewDbLister, ReviewTrigger,
-    SentenceId, SentenceUpdate, SharedNotesSettings, SharedPriceTable, StopToken, SystemClock,
-    Timestamp, Translator, UiCommand, UiCommandSink, UiSink,
+    LlmAvailability, NoteSink, NoteTaker, NotesExport, Phase, ReplySuggester, ReviewDbLister,
+    ReviewTrigger, SentenceId, SentenceUpdate, SharedNotesSettings, SharedPriceTable, StopToken,
+    SystemClock, Timestamp, Translator, UiCommand, UiCommandSink, UiSink, VaultContextSource,
 };
 use rtt_llm::{resolve_key, KeySource, KeyStore, LlmSwitch, OpenAiClient};
-use rtt_notes::NotesService;
+use rtt_notes::{resolve_context_vault, NotesService, ObsidianContextSource};
 use rtt_pipeline::{spawn_pipeline_with_prices, PipelineDeps, PipelineHandle};
 use rtt_session_core::KeyHint;
 use rtt_store::{load_config, load_glossary, DataStore, UtcOffset};
@@ -52,6 +52,9 @@ pub struct AssemblyConfig {
     pub session_id: Option<String>,
     /// Entries loaded from `glossary.json` and fed into live prompts (`m1-context-plan` M1-C5).
     pub glossary: Vec<GlossaryEntry>,
+    /// Obsidian vault context source feeding vault glossary and background excerpts into live
+    /// prompts; `None` keeps M1-only context (`m2-obsidian-rag-plan` M2-C6).
+    pub vault_context: Option<Arc<dyn VaultContextSource>>,
 }
 
 /// Output of [`prepare_assembly`]: runtime config plus shared [`LlmSwitch`],
@@ -67,6 +70,25 @@ pub struct PreparedAssembly {
     pub notes_settings: SharedNotesSettings,
     /// Non-secret summary of the API key resolved at startup, if any.
     pub initial_key: Option<KeyHint>,
+}
+
+/// Builds the Obsidian vault context source for `config`. `cli_vault` (`rtt --vault`) wins over
+/// `context_vault` and the Obsidian export vault; `None` when no vault resolves or it is `"off"`
+/// (`m2-obsidian-rag-plan` section 2, M2-C6).
+#[must_use]
+pub fn build_obsidian_context_source(
+    config: &Config,
+    cli_vault: Option<&str>,
+) -> Option<Arc<dyn VaultContextSource>> {
+    let vault = resolve_context_vault(cli_vault, &config.context_vault, &config.notes_export)?;
+    let review_folder = match &config.notes_export {
+        NotesExport::Obsidian { folder, .. } => Some(folder.clone()),
+        _ => None,
+    };
+    Some(Arc::new(ObsidianContextSource::system(
+        vault,
+        review_folder,
+    )))
 }
 
 /// Loads `config.json` and `glossary.json` from `data_dir`, resolves the API key via
@@ -109,6 +131,7 @@ pub fn prepare_assembly(
     let shared_prices = SharedPriceTable::new(loaded.config.prices.clone());
     let notes_settings = SharedNotesSettings::new(loaded.config.notes_settings());
 
+    let vault_context = build_obsidian_context_source(&loaded.config, None);
     let assembly = AssemblyConfig {
         data_dir: data_dir.to_path_buf(),
         config: loaded.config,
@@ -122,6 +145,7 @@ pub fn prepare_assembly(
         utc_offset: PipelineDeps::default_utc_offset(),
         session_id: None,
         glossary: loaded_glossary.entries,
+        vault_context,
     };
 
     PreparedAssembly {
@@ -286,6 +310,9 @@ impl AssembledRuntime {
         .with_note_sink(Arc::clone(&notes_service) as Arc<dyn NoteSink>)
         .with_notes_settings(cfg.notes_settings)
         .with_glossary(cfg.glossary);
+        if let Some(source) = cfg.vault_context {
+            deps = deps.with_vault_context(source);
+        }
         deps.clock = cfg.clock;
         // L-1: Start with a clean live view while history retention pruning still runs.
         deps.history_load_limit = 0;
