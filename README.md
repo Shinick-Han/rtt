@@ -43,7 +43,7 @@ npm update -g @bitefoundry/rtt
 
 ## Supported providers
 
-All chat calls use the OpenAI-compatible Chat Completions format.
+All chat calls use the OpenAI-compatible Chat Completions format. HTTPS certificate verification uses the Windows certificate store (including enterprise root and intermediate CAs).
 
 | Provider | Code | Key prefix | API keys page |
 |---|---|---|---|
