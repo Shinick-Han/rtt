@@ -189,6 +189,7 @@ fn build_deps(
         notes: settings,
         translate_me: None,
         glossary: Vec::new(),
+        vault_context: None,
     }
 }
 

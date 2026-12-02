@@ -23,6 +23,10 @@ use crate::notes::{
 };
 use crate::range_summary::{RangeSummaryController, RangeSummaryRequestCtx};
 use crate::speaker::{attribution_window, judge, SpeakerAttribution};
+use crate::vault::{
+    extract_query_terms, merge_prompt_glossary, VaultPhase, VaultState, QUERY_CAPTIONS,
+    VAULT_REFRESH_COOLDOWN_MS,
+};
 use crate::CostMeter;
 
 /// Default number of recent history entries pushed to the UI at startup (T4.6).
@@ -286,6 +290,20 @@ pub enum PipelineInput {
         /// Annotations within the requested `[from, to]` range, ordered chronologically.
         annotations: Vec<Annotation>,
     },
+    /// Startup vault glossary load finished on the I/O lane (`m2-obsidian-rag-plan` M2-C5).
+    VaultGlossaryLoaded {
+        /// Vault note titles and aliases in vault priority order.
+        entries: Vec<GlossaryEntry>,
+        /// User-facing notice when the configured vault could not be queried.
+        notice: Option<String>,
+    },
+    /// Background vault search finished on the I/O lane (M2-C5).
+    VaultContextLoaded {
+        /// `ClearLive` generation the search was dispatched in.
+        generation: u64,
+        /// Background excerpts, most relevant first.
+        background: Vec<String>,
+    },
     /// Periodic timer tick driving retries, stats snapshots, usage persistence, and budget rechecks.
     Tick,
     /// External one-line notice forwarded to the UI (e.g., hotkey failure or worker panic).
@@ -370,6 +388,15 @@ pub enum PipelineAction {
         request: ComposeRequest,
         /// Cancellation token checked by `Translator::compose`.
         cancel: CancelToken,
+    },
+    /// Load the vault glossary once on the I/O lane (`m2-obsidian-rag-plan` M2-C5).
+    LoadVaultGlossary,
+    /// Search the vault for background excerpts on the I/O lane (M2-C5).
+    SearchVaultContext {
+        /// `ClearLive` generation at dispatch; results from an older generation are dropped.
+        generation: u64,
+        /// Individual query terms (at most `VAULT_MAX_QUERY_TERMS`).
+        terms: Vec<String>,
     },
     /// Launch an off-thread older history read (`keep-plan` 3.2).
     LoadOlderHistory {
@@ -685,6 +712,7 @@ pub struct PipelineEngine {
     notes: NotesManager,
     range_summary: RangeSummaryController,
     glossary: Vec<GlossaryEntry>,
+    vault: VaultState,
 }
 
 impl PipelineEngine {
@@ -756,6 +784,7 @@ impl PipelineEngine {
             notes,
             range_summary: RangeSummaryController::new(),
             glossary: Vec::new(),
+            vault: VaultState::new(false),
         }
     }
 
@@ -842,6 +871,14 @@ impl PipelineEngine {
     #[must_use]
     pub fn with_glossary(mut self, glossary: Vec<GlossaryEntry>) -> Self {
         self.glossary = glossary;
+        self
+    }
+
+    /// Enables background vault glossary loading and context searches (`m2-obsidian-rag-plan`
+    /// M2-C5); the runtime must then serve `LoadVaultGlossary` and `SearchVaultContext`.
+    #[must_use]
+    pub fn with_vault_context_enabled(mut self, enabled: bool) -> Self {
+        self.vault = VaultState::new(enabled);
         self
     }
 
@@ -949,6 +986,10 @@ impl PipelineEngine {
         self.enforce_translation_disabled();
 
         let mut actions = Vec::new();
+        if self.vault.phase == VaultPhase::Idle {
+            self.vault.phase = VaultPhase::Loading;
+            actions.push(PipelineAction::LoadVaultGlossary);
+        }
         match input {
             PipelineInput::Caption(ev) => self.on_caption_event(ev, &mut actions),
             PipelineInput::Ui(cmd) => self.on_ui_command(cmd, &mut actions),
@@ -1041,6 +1082,25 @@ impl PipelineEngine {
             }
             PipelineInput::AnnotationsLoaded { annotations } => {
                 self.ui.send(UiUpdate::Annotations(annotations));
+            }
+            PipelineInput::VaultGlossaryLoaded { entries, notice } => {
+                if let Some(msg) = notice {
+                    self.ui.send(UiUpdate::Notice(msg));
+                    self.vault.phase = VaultPhase::Off;
+                } else {
+                    self.vault.glossary = entries;
+                    self.vault.phase = VaultPhase::Ready;
+                    self.maybe_dispatch_vault_search(&mut actions);
+                }
+            }
+            PipelineInput::VaultContextLoaded {
+                generation,
+                background,
+            } => {
+                self.vault.in_flight = false;
+                if generation == self.vault.generation {
+                    self.vault.background = background;
+                }
             }
             PipelineInput::Tick => self.on_tick(&mut actions),
             PipelineInput::Notice(msg) => self.ui.send(UiUpdate::Notice(msg)),
@@ -1301,6 +1361,7 @@ impl PipelineEngine {
                 // N-E2: Record closed sentences (excluding pre-clear IDs and HistoryLoaded)
                 // into the active note regardless of translation mode or history retention cap.
                 if id >= self.reply_floor {
+                    self.vault.dirty = true;
                     if let Some((at, speaker, text)) = self
                         .sentences
                         .get(&id)
@@ -1530,10 +1591,12 @@ impl PipelineEngine {
             UiCommand::AddMemo { at, text } => {
                 let now = self.clock.now();
                 self.notes.on_add_memo(at, &text, now, self.ui.as_ref());
+                self.vault.dirty = true;
             }
             UiCommand::PinKeynote { at, text } => {
                 let now = self.clock.now();
                 self.notes.on_pin_keynote(at, &text, now, self.ui.as_ref());
+                self.vault.dirty = true;
             }
             UiCommand::RemoveNoteItem { note, at, text } => {
                 let now = self.clock.now();
@@ -1557,6 +1620,7 @@ impl PipelineEngine {
                     now,
                     self.ui.as_ref(),
                 );
+                self.vault.dirty = true;
             }
             UiCommand::LoadAnnotations { from, to } => {
                 self.on_load_annotations(from, to, actions);
@@ -1715,17 +1779,89 @@ impl PipelineEngine {
         }
     }
 
-    /// Topic hint, note items, and glossary shared by live translate, reply, and Say prompts
-    /// (M1-C4); `None` when all three are empty.
+    /// Topic hint, note items, glossary (manual plus session-promoted vault entries), and vault
+    /// background shared by live translate, reply, and Say prompts (M1-C4, M2-C5); `None` when
+    /// all are empty.
     fn build_prompt_context(&self) -> Option<PromptContext> {
         let topic = self.config.context_hint.trim();
+        let notes = self.notes.context_notes();
+        let glossary = if self.vault.glossary.is_empty() {
+            self.glossary.clone()
+        } else {
+            let active = format!(
+                "{topic}\n{}\n{}",
+                notes.join("\n"),
+                self.recent_caption_texts().join("\n")
+            );
+            merge_prompt_glossary(&self.glossary, &self.vault.glossary, &active)
+        };
         let ctx = PromptContext {
             topic: (!topic.is_empty()).then(|| topic.to_string()),
-            notes: self.notes.context_notes(),
-            glossary: self.glossary.clone(),
-            background: Vec::new(),
+            notes,
+            glossary,
+            background: self.vault.background.clone(),
         };
         (!ctx.is_empty()).then_some(ctx)
+    }
+
+    /// Newest non-empty caption lines since the last `ClearLive`, oldest-first.
+    fn recent_caption_texts(&self) -> Vec<String> {
+        let mut texts: Vec<String> = self
+            .sentence_order
+            .iter()
+            .rev()
+            .filter(|id| **id >= self.reply_floor)
+            .filter_map(|id| self.sentences.get(id))
+            .map(|s| s.latest_text.trim())
+            .filter(|t| !t.is_empty())
+            .take(QUERY_CAPTIONS)
+            .map(str::to_string)
+            .collect();
+        texts.reverse();
+        texts
+    }
+
+    /// Dispatches one background vault search when new session signals changed the extracted
+    /// query and the cooldown has passed (M2-C5).
+    fn maybe_dispatch_vault_search(&mut self, actions: &mut Vec<PipelineAction>) {
+        let now = self.clock.now();
+        if self.vault.phase != VaultPhase::Ready
+            || self.vault.in_flight
+            || !self.vault.dirty
+            || self
+                .vault
+                .last_query_at
+                .is_some_and(|prev| now.saturating_elapsed_ms(prev) < VAULT_REFRESH_COOLDOWN_MS)
+        {
+            return;
+        }
+        self.vault.dirty = false;
+        let known: Vec<GlossaryEntry> = self
+            .glossary
+            .iter()
+            .chain(&self.vault.glossary)
+            .cloned()
+            .collect();
+        let topic = self.config.context_hint.trim();
+        let terms = extract_query_terms(
+            (!topic.is_empty()).then_some(topic),
+            &self.notes.context_notes(),
+            &self.recent_caption_texts(),
+            &known,
+        );
+        let mut key: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
+        key.sort();
+        let key = key.join("\n");
+        if key.is_empty() || key == self.vault.last_query_key {
+            return;
+        }
+        self.vault.in_flight = true;
+        self.vault.last_query_at = Some(now);
+        self.vault.last_query_key = key;
+        actions.push(PipelineAction::SearchVaultContext {
+            generation: self.vault.generation,
+            terms,
+        });
     }
 
     fn on_compose(&mut self, id: ComposeId, text: String, actions: &mut Vec<PipelineAction>) {
@@ -1986,6 +2122,9 @@ impl PipelineEngine {
         // C-3: Drop pre-clear pairs from closed translation context.
         self.completed_closed_context.retain(|c| c.id >= floor);
 
+        // M2-C5: Drop vault background and stale in-flight results; keep the vault glossary.
+        self.vault.clear_live();
+
         // C-4: Cancel any in-flight reply and emit ReplyState::Idle; late deltas/results
         // from the cancelled worker are ignored by job_id matching.
         if let Some(reply) = self.in_flight_reply.take() {
@@ -2101,6 +2240,7 @@ impl PipelineEngine {
             self.ui.as_ref(),
         );
         self.apply_note_call_effect(effect, now);
+        self.vault.dirty = true;
     }
 
     fn on_summary_delta(&mut self, job_id: u64, note_id: &NoteId, text: String) {
@@ -2689,6 +2829,7 @@ impl PipelineEngine {
         self.maybe_dispatch_closed(actions);
         self.maybe_dispatch_partial(actions);
         self.maybe_dispatch_notes_keynotes(actions);
+        self.maybe_dispatch_vault_search(actions);
 
         // Push StatsSnapshot once per second (T4.5).
         let should_send_stats = match self.last_stats_sent_at {

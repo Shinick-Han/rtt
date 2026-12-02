@@ -12,6 +12,7 @@ pub mod notes;
 pub mod range_summary;
 pub mod runtime;
 pub mod speaker;
+pub mod vault;
 
 pub use cost::CostMeter;
 pub use engine::{
@@ -36,3 +37,7 @@ pub use runtime::{
     WorkerKind, WorkerSpawner,
 };
 pub use speaker::SpeakerAttribution;
+pub use vault::{
+    extract_query_terms, merge_prompt_glossary, VAULT_MAX_QUERY_TERMS, VAULT_PROMPT_GLOSSARY_CAP,
+    VAULT_REFRESH_COOLDOWN_MS,
+};

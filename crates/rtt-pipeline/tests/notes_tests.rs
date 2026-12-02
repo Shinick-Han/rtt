@@ -232,6 +232,7 @@ fn make_deps(
         notes,
         translate_me: None,
         glossary: Vec::new(),
+        vault_context: None,
     }
 }
 
@@ -933,6 +934,7 @@ fn nt3_notes_lane_does_not_block_translation_on_thread_spawner() {
         }),
         translate_me: None,
         glossary: Vec::new(),
+        vault_context: None,
     };
 
     let handle = spawn_pipeline(deps).expect("spawn pipeline");
