@@ -512,6 +512,7 @@ fn w3_say_click_copy_wheel_scroll_and_clear_live_preserves_say_list() {
         state: EntryState::Done,
         speaker: None,
         lang: None,
+        speaker_label: None,
     }));
 
     // Submit 5 Say entries so list overflows the 4-row Say list viewport at 80x24.
@@ -716,6 +717,7 @@ fn w3_say_live_captures_before_and_after_at_120x30_and_80x24() {
             state: EntryState::Done,
             speaker: None,
             lang: Some(Lang::En),
+            speaker_label: None,
         },
         LogEntry {
             id: SentenceId(2),
@@ -725,6 +727,7 @@ fn w3_say_live_captures_before_and_after_at_120x30_and_80x24() {
             state: EntryState::Done,
             speaker: None,
             lang: Some(Lang::En),
+            speaker_label: None,
         },
     ];
 

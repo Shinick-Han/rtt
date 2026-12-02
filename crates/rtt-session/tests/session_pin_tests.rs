@@ -187,6 +187,7 @@ fn transcript_line(
         translation: translation.map(ToOwned::to_owned),
         speaker: None,
         lang: None,
+        speaker_label: None,
     }
 }
 
@@ -1328,6 +1329,7 @@ fn pin_session_s_p7_close_player_with_dirty_transcript_refreshes_list() {
         state: EntryState::Done,
         speaker: None,
         lang: None,
+        speaker_label: None,
     }));
 
     // ClosePlayer refreshes summaries (:1591) before emitting Player(Closed).

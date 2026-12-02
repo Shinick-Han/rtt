@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rtt_core::{Lang, SentenceId, Speaker};
-use rtt_store::{load_recent_history, parse_rfc3339_timestamp, DataStore};
+use rtt_store::{load_recent_history, parse_rfc3339_timestamp, render_live_markdown, DataStore};
 use time::UtcOffset;
 
 static SPEAKER_HIST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -151,4 +151,72 @@ fn e_t7_store_roundtrips_lang_and_reads_legacy_lines_without_lang() {
     assert_eq!(loaded.entries[1].lang, None);
     assert_eq!(loaded.entries[2].lang, Some(Lang::ZhHans));
     assert_eq!(loaded.entries[2].speaker, Some(Speaker::Them));
+}
+
+#[test]
+fn m3_history_roundtrips_speaker_label_and_markdown_renders_it() {
+    let dir = TempDir::new("m3-label");
+    let base = parse_rfc3339_timestamp("2026-12-03T10:00:00.000+09:00").expect("ts");
+    let store = DataStore::with_offset(dir.path(), "sess-m3", kst());
+
+    store
+        .append_history_with_speaker_label(
+            SentenceId(1),
+            base,
+            "Can we ship?",
+            "t1",
+            "m",
+            Some(Speaker::Them),
+            None,
+            Some("Alice".to_string()),
+        )
+        .expect("append alice");
+    store
+        .append_history_with_meta(
+            SentenceId(2),
+            base.add_ms(1_000),
+            "Plain.",
+            "t2",
+            "m",
+            Some(Speaker::Them),
+            None,
+        )
+        .expect("append plain");
+    store
+        .append_history_with_speaker_label(
+            SentenceId(3),
+            base.add_ms(2_000),
+            "Yes.",
+            "",
+            "",
+            Some(Speaker::Me),
+            None,
+            Some("Speaker 1".to_string()),
+        )
+        .expect("append me");
+
+    let raw = fs::read_to_string(dir.path().join("history").join("2026-12-03.jsonl"))
+        .expect("read jsonl");
+    let lines: Vec<&str> = raw.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert!(
+        lines[0].contains(r#""speaker_label":"Alice""#),
+        "{}",
+        lines[0]
+    );
+    assert!(!lines[1].contains("speaker_label"), "{}", lines[1]);
+
+    let loaded = load_recent_history(dir.path(), 10);
+    assert!(loaded.notices.is_empty());
+    let labels: Vec<Option<&str>> = loaded
+        .entries
+        .iter()
+        .map(|e| e.speaker_label.as_deref())
+        .collect();
+    assert_eq!(labels, vec![Some("Alice"), None, Some("Speaker 1")]);
+
+    let md = render_live_markdown(&loaded.entries, kst());
+    assert!(md.contains("** (Alice) Can we ship?\n"), "{md}");
+    assert!(md.contains("** Plain.\n"), "{md}");
+    assert!(md.contains("** (Me) Yes.\n"), "{md}");
 }

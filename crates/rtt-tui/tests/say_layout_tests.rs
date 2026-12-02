@@ -854,6 +854,7 @@ fn make_m2_live_state() -> TuiState {
             lang: Some(Lang::En),
             state: EntryState::Done,
             speaker: Some(Speaker::Them),
+            speaker_label: None,
         },
         LogEntry {
             id: SentenceId(2),
@@ -863,6 +864,7 @@ fn make_m2_live_state() -> TuiState {
             lang: Some(Lang::En),
             state: EntryState::Done,
             speaker: Some(Speaker::Them),
+            speaker_label: None,
         },
     ]));
     st.apply_update(UiUpdate::Notes(NotesView {

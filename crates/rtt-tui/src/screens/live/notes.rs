@@ -1152,6 +1152,7 @@ mod tests {
                     translation: Some("We will revisit this topic tomorrow.".to_string()),
                     lang: Some(Lang::Ko),
                     speaker: None,
+                    speaker_label: None,
                 }],
                 reached_start: true,
             });

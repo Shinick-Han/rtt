@@ -21,7 +21,7 @@ pub use rtt_core::{
 };
 
 /// Monotonically incremented contract version for `rtt-session-core`.
-pub const SESSION_CONTRACT_VERSION: u32 = 7;
+pub const SESSION_CONTRACT_VERSION: u32 = 8;
 
 // ---- Mode
 
@@ -209,6 +209,25 @@ pub trait ActivityMeter: Send + Sync {
 
     /// Asynchronous failure (for example, device removed), reported once.
     fn take_failure(&self) -> Option<AudioError>;
+
+    /// Starts metering the system output only, leaving the microphone closed (idempotent).
+    ///
+    /// # Errors
+    /// Returns an error when the system output cannot be opened.
+    fn start_system_only(&self) -> Result<(), AudioError> {
+        self.start()
+    }
+
+    /// 16 kHz mono PCM of the system output in `[from, to)`, trimmed to voiced audio and
+    /// capped at `max_ms`; empty when too little voiced audio is buffered.
+    fn system_pcm_16k(
+        &self,
+        _from: rtt_core::Timestamp,
+        _to: rtt_core::Timestamp,
+        _max_ms: u64,
+    ) -> Vec<f32> {
+        Vec::new()
+    }
 }
 
 /// One track of a multi-track playback.
@@ -697,6 +716,9 @@ pub struct TranscriptLine {
     /// Language copied from `LogEntry.lang`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang: Option<Lang>,
+    /// Speaker label copied from `LogEntry.speaker_label`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_label: Option<String>,
 }
 
 /// User commands processed by a [`SessionBackend`].
@@ -1157,6 +1179,7 @@ mod tests {
             translation: None,
             speaker: None,
             lang: None,
+            speaker_label: None,
         };
         let json_none = serde_json::to_string(&line_none).unwrap();
         assert!(!json_none.contains("speaker"));
@@ -1362,7 +1385,7 @@ mod tests {
 
     #[test]
     fn defaults_match_contract() {
-        assert_eq!(SESSION_CONTRACT_VERSION, 7);
+        assert_eq!(SESSION_CONTRACT_VERSION, 8);
         assert_eq!(WorkMode::default(), WorkMode::Translate);
         assert_eq!(MicMode::default(), MicMode::Off);
         assert_eq!(MicCaptionsState::default(), MicCaptionsState::Off);
@@ -1409,7 +1432,7 @@ mod tests {
 
     #[test]
     fn nt1_session_notes_settings_contract_roundtrip() {
-        assert_eq!(SESSION_CONTRACT_VERSION, 7);
+        assert_eq!(SESSION_CONTRACT_VERSION, 8);
 
         let status = SettingsStatus {
             provider: Provider::OpenAi,

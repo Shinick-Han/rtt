@@ -266,6 +266,7 @@ fn pin_history_h_p2_recent_three_days_limit_midfile_corrupt_dedup_nonhistory() {
                     state: EntryState::Done,
                     speaker: Some(Speaker::Me),
                     lang: Some(Lang::En),
+                    speaker_label: None,
                 },
                 LogEntry {
                     id: SentenceId(HISTORY_ID_BASE + 1),
@@ -275,6 +276,7 @@ fn pin_history_h_p2_recent_three_days_limit_midfile_corrupt_dedup_nonhistory() {
                     state: EntryState::Done,
                     speaker: Some(Speaker::Them),
                     lang: Some(Lang::Ja),
+                    speaker_label: None,
                 },
                 LogEntry {
                     id: SentenceId(HISTORY_ID_BASE + 2),
@@ -284,6 +286,7 @@ fn pin_history_h_p2_recent_three_days_limit_midfile_corrupt_dedup_nonhistory() {
                     state: EntryState::Done,
                     speaker: None,
                     lang: None,
+                    speaker_label: None,
                 },
                 LogEntry {
                     id: SentenceId(HISTORY_ID_BASE + 3),
@@ -293,6 +296,7 @@ fn pin_history_h_p2_recent_three_days_limit_midfile_corrupt_dedup_nonhistory() {
                     state: EntryState::Done,
                     speaker: None,
                     lang: None,
+                    speaker_label: None,
                 },
             ],
             notices: vec!["Skipped 2 corrupted history lines.".to_string()],
@@ -348,6 +352,7 @@ fn pin_history_h_p3_recent_two_unreadable_date_dirs() {
                 state: EntryState::Done,
                 speaker: None,
                 lang: None,
+                speaker_label: None,
             }],
             notices: vec![format!("Could not read some history files: {err_24}")],
         }
@@ -744,6 +749,7 @@ fn pin_history_h_p6_range_calendar_boundary_cross_session_dedup_and_corrupt() {
                 state: EntryState::Done,
                 speaker: None,
                 lang: None,
+                speaker_label: None,
             },
             LogEntry {
                 id: SentenceId(HISTORY_ID_BASE + 1),
@@ -753,6 +759,7 @@ fn pin_history_h_p6_range_calendar_boundary_cross_session_dedup_and_corrupt() {
                 state: EntryState::Done,
                 speaker: None,
                 lang: None,
+                speaker_label: None,
             },
             LogEntry {
                 id: SentenceId(HISTORY_ID_BASE + 2),
@@ -762,6 +769,7 @@ fn pin_history_h_p6_range_calendar_boundary_cross_session_dedup_and_corrupt() {
                 state: EntryState::Done,
                 speaker: None,
                 lang: None,
+                speaker_label: None,
             },
             LogEntry {
                 id: SentenceId(HISTORY_ID_BASE + 3),
@@ -771,6 +779,7 @@ fn pin_history_h_p6_range_calendar_boundary_cross_session_dedup_and_corrupt() {
                 state: EntryState::Done,
                 speaker: None,
                 lang: None,
+                speaker_label: None,
             },
             LogEntry {
                 id: SentenceId(HISTORY_ID_BASE + 4),
@@ -780,6 +789,7 @@ fn pin_history_h_p6_range_calendar_boundary_cross_session_dedup_and_corrupt() {
                 state: EntryState::Done,
                 speaker: None,
                 lang: None,
+                speaker_label: None,
             },
         ]
     );

@@ -151,6 +151,7 @@ fn sample_entries() -> Vec<LogEntry> {
             state: EntryState::Done,
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
         LogEntry {
             id: SentenceId(2),
@@ -160,6 +161,7 @@ fn sample_entries() -> Vec<LogEntry> {
             state: EntryState::Done,
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
         LogEntry {
             id: SentenceId(3),
@@ -169,6 +171,7 @@ fn sample_entries() -> Vec<LogEntry> {
             state: EntryState::Done,
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
     ]
 }
@@ -383,6 +386,7 @@ fn w4_a2_pin_keynote_uses_selection_start_time_normalizes_text_or_warns_when_emp
         state: EntryState::Done,
         speaker: None,
         lang: None,
+        speaker_label: None,
     }));
     let buf_long = render_buf(&mut st, 120, 30);
     let (lx, ly) = find_text(&buf_long, "word word").expect("long entry");

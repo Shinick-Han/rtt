@@ -258,6 +258,7 @@ fn render_live_markdown_matches_spec_snapshot_and_rules() {
             state: EntryState::Done,
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
         LogEntry {
             id: SentenceId(2),
@@ -267,6 +268,7 @@ fn render_live_markdown_matches_spec_snapshot_and_rules() {
             state: EntryState::Done,
             speaker: Some(Speaker::Me),
             lang: None,
+            speaker_label: None,
         },
         LogEntry {
             id: SentenceId(3),
@@ -276,6 +278,7 @@ fn render_live_markdown_matches_spec_snapshot_and_rules() {
             state: EntryState::Done,
             speaker: Some(Speaker::Them),
             lang: None,
+            speaker_label: None,
         },
         LogEntry {
             id: SentenceId(4),
@@ -285,6 +288,7 @@ fn render_live_markdown_matches_spec_snapshot_and_rules() {
             state: EntryState::Failed,
             speaker: Some(Speaker::Unknown),
             lang: None,
+            speaker_label: None,
         },
         LogEntry {
             id: SentenceId(5),
@@ -294,6 +298,7 @@ fn render_live_markdown_matches_spec_snapshot_and_rules() {
             state: EntryState::Done,
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
     ];
 
@@ -337,6 +342,7 @@ fn save_live_file_naming_duplicates_folder_creation_empty_and_write_failure() {
             state: EntryState::Done,
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
         LogEntry {
             id: SentenceId(2),
@@ -346,6 +352,7 @@ fn save_live_file_naming_duplicates_folder_creation_empty_and_write_failure() {
             state: EntryState::Done,
             speaker: Some(Speaker::Me),
             lang: None,
+            speaker_label: None,
         },
     ];
 

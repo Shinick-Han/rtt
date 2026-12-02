@@ -124,6 +124,7 @@ fn make_transcript(count: usize) -> Vec<TranscriptLine> {
             translation: Some(format!(
                 "Translated line {i:02} for playback scrolling test."
             )),
+            speaker_label: None,
         })
         .collect()
 }

@@ -61,6 +61,7 @@ fn mk_entry(id: u64, at_ms: i64, source: &str, translation: Option<&str>) -> Log
         state: EntryState::Done,
         speaker: None,
         lang: Some(Lang::En),
+        speaker_label: None,
     }
 }
 

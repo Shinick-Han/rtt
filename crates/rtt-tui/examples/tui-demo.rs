@@ -106,6 +106,7 @@ fn initial_dialogue_entries(base_ms: i64) -> Vec<LogEntry> {
             state: EntryState::Done,
             speaker: Some(Speaker::Them),
             lang: None,
+            speaker_label: None,
         },
         LogEntry {
             id: SentenceId(2),
@@ -115,6 +116,7 @@ fn initial_dialogue_entries(base_ms: i64) -> Vec<LogEntry> {
             state: EntryState::Done,
             speaker: Some(Speaker::Me),
             lang: None,
+            speaker_label: None,
         },
         LogEntry {
             id: SentenceId(3),
@@ -124,6 +126,7 @@ fn initial_dialogue_entries(base_ms: i64) -> Vec<LogEntry> {
             state: EntryState::Done,
             speaker: Some(Speaker::Unknown),
             lang: None,
+            speaker_label: None,
         },
         LogEntry {
             id: SentenceId(4),
@@ -133,6 +136,7 @@ fn initial_dialogue_entries(base_ms: i64) -> Vec<LogEntry> {
             state: EntryState::Done,
             speaker: Some(Speaker::Them),
             lang: None,
+            speaker_label: None,
         },
         LogEntry {
             id: SentenceId(5),
@@ -142,6 +146,7 @@ fn initial_dialogue_entries(base_ms: i64) -> Vec<LogEntry> {
             state: EntryState::Done,
             speaker: Some(Speaker::Me),
             lang: None,
+            speaker_label: None,
         },
     ]
 }
@@ -156,6 +161,7 @@ fn initial_classic_entries(base_ms: i64) -> Vec<LogEntry> {
             state: EntryState::Done,
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
         LogEntry {
             id: SentenceId(2),
@@ -167,6 +173,7 @@ fn initial_classic_entries(base_ms: i64) -> Vec<LogEntry> {
             state: EntryState::Done,
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
         LogEntry {
             id: SentenceId(3),
@@ -176,6 +183,7 @@ fn initial_classic_entries(base_ms: i64) -> Vec<LogEntry> {
             state: EntryState::Done,
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
     ]
 }
@@ -369,7 +377,8 @@ fn main() -> ExitCode {
                                 | UiCommand::PinKeynote { .. }
                                 | UiCommand::RemoveNoteItem { .. }
                                 | UiCommand::EditNoteItem { .. }
-                                | UiCommand::LoadAnnotations { .. },
+                                | UiCommand::LoadAnnotations { .. }
+                                | UiCommand::RenameSpeaker { .. },
                             )
                             | Err(mpsc::RecvTimeoutError::Timeout) => {
                                 elapsed = elapsed.saturating_add(50);
@@ -391,7 +400,8 @@ fn main() -> ExitCode {
                     | UiCommand::PinKeynote { .. }
                     | UiCommand::RemoveNoteItem { .. }
                     | UiCommand::EditNoteItem { .. }
-                    | UiCommand::LoadAnnotations { .. },
+                    | UiCommand::LoadAnnotations { .. }
+                    | UiCommand::RenameSpeaker { .. },
                 ) => {}
                 Ok(UiCommand::ClearLive { .. }) => {
                     reply_sink.send(UiUpdate::Reply(ReplyState::Idle));
@@ -462,6 +472,7 @@ fn main() -> ExitCode {
                 state: EntryState::Open,
                 speaker: step.speaker,
                 lang: None,
+                speaker_label: None,
             }));
             if !sleep_interruptible(&feed_stop, 800) {
                 break;
@@ -476,6 +487,7 @@ fn main() -> ExitCode {
                     state: EntryState::Translating,
                     speaker: step.speaker,
                     lang: None,
+                    speaker_label: None,
                 }));
                 if !sleep_interruptible(&feed_stop, 900) {
                     break;
@@ -503,6 +515,7 @@ fn main() -> ExitCode {
                 state: final_state,
                 speaker: step.speaker,
                 lang: None,
+                speaker_label: None,
             }));
             feed_sink.send(UiUpdate::Stats(stats.clone()));
 

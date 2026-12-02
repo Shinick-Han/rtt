@@ -87,6 +87,7 @@ fn make_live_state_with_entries() -> TuiState {
             state: EntryState::Done,
             speaker: None,
             lang: None,
+            speaker_label: None,
         }));
     }
     state

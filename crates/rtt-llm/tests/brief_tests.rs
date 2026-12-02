@@ -149,11 +149,13 @@ fn sample_brief_request() -> BriefRequest {
                 at: Timestamp::from_millis(1_000),
                 speaker: Some(Speaker::Them),
                 text: "Let us ship v0.7 on Monday. / 월요일에 v0.7을 출시하자.".to_string(),
+                speaker_label: None,
             },
             NoteLine {
                 at: Timestamp::from_millis(2_000),
                 speaker: Some(Speaker::Me),
                 text: "I will draft the release notes. / 내가 릴리스 노트를 쓸게.".to_string(),
+                speaker_label: None,
             },
         ],
     }
@@ -471,16 +473,19 @@ The team finalized the v0.7.0 release checklist for next Wednesday.
                 at: Timestamp::from_millis(1_000),
                 speaker: Some(Speaker::Them),
                 text: "Let us lock v0.7.0 for Wednesday, December 2.".to_string(),
+                speaker_label: None,
             },
             NoteLine {
                 at: Timestamp::from_millis(2_000),
                 speaker: Some(Speaker::Them),
                 text: "Mina, can you publish the changelog by Tuesday afternoon?".to_string(),
+                speaker_label: None,
             },
             NoteLine {
                 at: Timestamp::from_millis(3_000),
                 speaker: Some(Speaker::Me),
                 text: "We should also clean up the old staging buckets soon, and we still need to decide enterprise add-on pricing.".to_string(),
+                speaker_label: None,
             },
         ],
     };

@@ -1199,6 +1199,7 @@ fn mu4_mu8_dialogue_layout_widths_40_80_120_right_edge_highlight_and_mic_off_equ
                 state,
                 speaker,
                 lang: None,
+                speaker_label: None,
             }
         };
 

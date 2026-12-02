@@ -85,6 +85,7 @@ fn make_transcript(count: usize, dialogue: bool) -> Vec<TranscriptLine> {
                 translation: Some(format!("Translated line number {i:02} rendered above.")),
                 speaker,
                 lang: None,
+                speaker_label: None,
             }
         })
         .collect()

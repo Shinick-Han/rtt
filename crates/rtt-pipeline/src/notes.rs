@@ -276,6 +276,7 @@ impl ActiveNote {
                     at: entry.at,
                     speaker: entry.speaker,
                     text,
+                    speaker_label: None,
                 },
                 translation,
                 char_len,
@@ -344,7 +345,12 @@ impl ActiveNote {
             self.lines.push_back(StoredNoteLine {
                 sentence_id,
                 seq,
-                line: NoteLine { at, speaker, text },
+                line: NoteLine {
+                    at,
+                    speaker,
+                    text,
+                    speaker_label: None,
+                },
                 translation: None,
                 char_len: new_len,
             });
@@ -458,6 +464,7 @@ impl ActiveNote {
                         at: entry.line.at,
                         speaker: entry.line.speaker,
                         text: combined.chars().take(NOTES_MAX_TRANSCRIPT_CHARS).collect(),
+                        speaker_label: None,
                     });
                 }
                 break;
@@ -467,6 +474,7 @@ impl ActiveNote {
                 at: entry.line.at,
                 speaker: entry.line.speaker,
                 text: combined,
+                speaker_label: None,
             });
         }
         selected.reverse();

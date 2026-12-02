@@ -84,6 +84,7 @@ fn sample_entry(id: u64, source: &str, translation: Option<&str>, state: EntrySt
         state,
         speaker: None,
         lang: None,
+        speaker_label: None,
     }
 }
 

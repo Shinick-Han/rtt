@@ -170,6 +170,7 @@ mod tests {
             state: EntryState::Done,
             speaker: None,
             lang: None,
+            speaker_label: None,
         }
     }
 

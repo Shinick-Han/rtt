@@ -54,6 +54,9 @@ pub struct HistoryRecord {
     /// Optional heard language (`None` if unknown or legacy record, E-L6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang: Option<Lang>,
+    /// Optional diarization speaker label (`None` when diarization was off, M3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_label: Option<String>,
 }
 
 /// Result of loading recent caption history from disk.
@@ -437,6 +440,7 @@ struct ParsedHistoryRow {
     translation: String,
     speaker: Option<Speaker>,
     lang: Option<Lang>,
+    speaker_label: Option<String>,
 }
 
 fn row_to_log_entry(id: SentenceId, row: ParsedHistoryRow) -> LogEntry {
@@ -453,6 +457,7 @@ fn row_to_log_entry(id: SentenceId, row: ParsedHistoryRow) -> LogEntry {
         state: EntryState::Done,
         speaker: row.speaker,
         lang: row.lang,
+        speaker_label: row.speaker_label,
     }
 }
 
@@ -489,6 +494,7 @@ fn read_daily_file(
             translation: record.translation,
             speaker: record.speaker,
             lang: record.lang,
+            speaker_label: record.speaker_label,
         };
         if let Some(&idx) = index_by_key.get(&key) {
             rows[idx] = row;

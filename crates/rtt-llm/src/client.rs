@@ -886,10 +886,11 @@ const fn supports_json_object_mode(provider: Provider) -> bool {
 }
 
 fn format_note_line(line: &NoteLine) -> String {
-    match line.speaker {
-        Some(Speaker::Me) => format!("Me: {}", line.text),
-        Some(Speaker::Them | Speaker::Unknown) => format!("Them: {}", line.text),
-        None => line.text.clone(),
+    match (line.speaker, line.speaker_label.as_deref()) {
+        (Some(Speaker::Me), _) => format!("Me: {}", line.text),
+        (_, Some(label)) if !label.is_empty() => format!("{label}: {}", line.text),
+        (Some(Speaker::Them | Speaker::Unknown), _) => format!("Them: {}", line.text),
+        (None, _) => line.text.clone(),
     }
 }
 

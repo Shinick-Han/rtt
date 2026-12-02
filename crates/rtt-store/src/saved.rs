@@ -108,9 +108,10 @@ pub fn render_live_markdown(entries: &[LogEntry], offset: UtcOffset) -> String {
 
     for entry in entries {
         let dt = timestamp_to_offset_datetime(entry.at, offset);
-        let speaker_prefix = match entry.speaker {
-            Some(Speaker::Me) => "(Me) ",
-            Some(Speaker::Them) | Some(Speaker::Unknown) | None => "",
+        let speaker_prefix = match (entry.speaker, entry.speaker_label.as_deref()) {
+            (Some(Speaker::Me), _) => "(Me) ".to_string(),
+            (_, Some(label)) if !label.is_empty() => format!("({label}) "),
+            _ => String::new(),
         };
         let source = sanitize_single_line(&entry.source);
         let _ = writeln!(
@@ -339,7 +340,7 @@ fn pick_unique_markdown_path(saved_dir: &Path, stem: &str) -> PathBuf {
     }
 }
 
-fn write_file_atomic(final_path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+pub(crate) fn write_file_atomic(final_path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     let seq = SAVE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(".live-save.tmp.{}.{seq}", std::process::id());
     let tmp_path = final_path.with_file_name(tmp_name);

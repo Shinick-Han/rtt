@@ -52,6 +52,7 @@ fn mk_entry_at(id: u64, at: Timestamp, src: &str, ko: &str) -> LogEntry {
         state: EntryState::Done,
         speaker: None,
         lang: None,
+        speaker_label: None,
     }
 }
 
@@ -70,6 +71,7 @@ fn mk_dialogue_entry(
         state: EntryState::Done,
         speaker: Some(speaker),
         lang: None,
+        speaker_label: None,
     }
 }
 
@@ -618,6 +620,7 @@ fn w1_k1_k2_startup_older_request_and_restarting_sentence_ids_never_overwrite_ol
         state: EntryState::Open,
         speaker: None,
         lang: None,
+        speaker_label: None,
     }));
     assert_eq!(st.rows().len(), 3);
     assert_eq!(st.rows()[0].source, "Old sentence one.");

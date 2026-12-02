@@ -28,6 +28,7 @@ pub(crate) fn entry(id: u64, src: &str, ko: Option<&str>, state: EntryState) -> 
         state,
         speaker: None,
         lang: None,
+        speaker_label: None,
     }
 }
 
@@ -95,6 +96,7 @@ pub(crate) fn mk_entry(id: u64, src: &str, ko: Option<&str>, state: EntryState) 
         state,
         speaker: None,
         lang: None,
+        speaker_label: None,
     }
 }
 
@@ -2054,6 +2056,7 @@ mod keymap_invariants {
             state: rtt_core::EntryState::Done,
             speaker: None,
             lang: None,
+            speaker_label: None,
         }));
         let _ = crate::test_support::render_to_buffer(&mut st, 80, 24);
         st.live.selection.selection = Some(crate::selection::Selection {

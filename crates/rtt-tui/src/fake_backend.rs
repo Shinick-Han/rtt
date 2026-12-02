@@ -98,6 +98,7 @@ impl FakeSessionBackend {
                 ),
                 speaker: None,
                 lang: None,
+                speaker_label: None,
             },
             TranscriptLine {
                 sentence: 2,
@@ -114,6 +115,7 @@ impl FakeSessionBackend {
                 ),
                 speaker: None,
                 lang: None,
+                speaker_label: None,
             },
             TranscriptLine {
                 sentence: 3,
@@ -131,6 +133,7 @@ impl FakeSessionBackend {
                 ),
                 speaker: None,
                 lang: None,
+                speaker_label: None,
             },
             TranscriptLine {
                 sentence: 4,
@@ -147,6 +150,7 @@ impl FakeSessionBackend {
                 ),
                 speaker: None,
                 lang: None,
+                speaker_label: None,
             },
             TranscriptLine {
                 sentence: 5,
@@ -162,6 +166,7 @@ impl FakeSessionBackend {
                 ),
                 speaker: None,
                 lang: None,
+                speaker_label: None,
             },
         ];
         // hangul-ok-end
@@ -256,6 +261,7 @@ impl FakeSessionBackend {
                 translation: Some("안녕, 방송에 다시 온 걸 환영해. 주말은 어땠어?".to_string()),
                 speaker: Some(Speaker::Them),
                 lang: None,
+                speaker_label: None,
             },
             TranscriptLine {
                 sentence: 2,
@@ -269,6 +275,7 @@ impl FakeSessionBackend {
                 translation: None,
                 speaker: Some(Speaker::Me),
                 lang: None,
+                speaker_label: None,
             },
             TranscriptLine {
                 sentence: 3,
@@ -283,6 +290,7 @@ impl FakeSessionBackend {
                 translation: Some("엔딩이 좀 호불호가 갈린다던데, 너는 어땠어?".to_string()),
                 speaker: Some(Speaker::Unknown),
                 lang: None,
+                speaker_label: None,
             },
             TranscriptLine {
                 sentence: 4,
@@ -296,6 +304,7 @@ impl FakeSessionBackend {
                 translation: Some("너무 쉽다고? 난 그 보스에서 열 번은 죽었는데.".to_string()),
                 speaker: Some(Speaker::Them),
                 lang: None,
+                speaker_label: None,
             },
             TranscriptLine {
                 sentence: 5,
@@ -309,6 +318,7 @@ impl FakeSessionBackend {
                 translation: None,
                 speaker: Some(Speaker::Me),
                 lang: None,
+                speaker_label: None,
             },
         ];
         // hangul-ok-end
@@ -861,6 +871,7 @@ impl SessionBackend for FakeSessionBackend {
             },
             speaker: entry.speaker,
             lang: entry.lang,
+            speaker_label: None,
         };
 
         if let Some(session) = self
@@ -1572,6 +1583,7 @@ mod tests {
             state: EntryState::Done,
             speaker: None,
             lang: None,
+            speaker_label: None,
         }));
         assert!(up
             .iter()

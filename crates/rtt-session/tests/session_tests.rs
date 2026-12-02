@@ -128,6 +128,7 @@ fn entry_upsert(
         state,
         speaker: None,
         lang: None,
+        speaker_label: None,
     })
 }
 
@@ -247,6 +248,7 @@ fn s4_transcript_jsonl_append_dedup_last_wins_and_sort_order() {
             translation: Some("두번째 초안".to_string()),
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
         TranscriptLine {
             sentence: 1,
@@ -260,6 +262,7 @@ fn s4_transcript_jsonl_append_dedup_last_wins_and_sort_order() {
             translation: Some("첫번째".to_string()),
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
         TranscriptLine {
             sentence: 2,
@@ -273,6 +276,7 @@ fn s4_transcript_jsonl_append_dedup_last_wins_and_sort_order() {
             translation: Some("두번째 최종".to_string()),
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
         TranscriptLine {
             sentence: 3,
@@ -286,6 +290,7 @@ fn s4_transcript_jsonl_append_dedup_last_wins_and_sort_order() {
             translation: None,
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
     ];
     for line in &lines {
@@ -356,6 +361,7 @@ fn s5_transcript_txt_format_cumulative_time_and_part_boundary() {
             translation: Some("좋은 아침입니다.".to_string()),
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
         TranscriptLine {
             sentence: 2,
@@ -369,6 +375,7 @@ fn s5_transcript_txt_format_cumulative_time_and_part_boundary() {
             translation: None,
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
         TranscriptLine {
             sentence: 3,
@@ -382,6 +389,7 @@ fn s5_transcript_txt_format_cumulative_time_and_part_boundary() {
             translation: Some("파트 2로 돌아왔습니다.".to_string()),
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
     ];
 
@@ -549,6 +557,7 @@ fn s8_startup_recovery_probes_wav_and_flac_and_skips_corrupt_with_single_notice(
         translation: None,
         speaker: None,
         lang: None,
+        speaker_label: None,
     };
     store
         .append_transcript_line(&m_wav.id, &valid_line)
@@ -1118,6 +1127,7 @@ fn c8_current_line_tracking_across_boundaries_and_empty() {
             translation: None,
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
         TranscriptLine {
             sentence: 2,
@@ -1131,6 +1141,7 @@ fn c8_current_line_tracking_across_boundaries_and_empty() {
             translation: None,
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
         TranscriptLine {
             sentence: 3,
@@ -1144,6 +1155,7 @@ fn c8_current_line_tracking_across_boundaries_and_empty() {
             translation: None,
             speaker: None,
             lang: None,
+            speaker_label: None,
         },
     ];
 
@@ -1463,6 +1475,7 @@ fn scenario_08_corrupt_manifest_and_jsonl_still_lists_valid_sessions() {
                 translation: None,
                 speaker: None,
                 lang: None,
+                speaker_label: None,
             },
         )
         .unwrap();

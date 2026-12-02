@@ -87,6 +87,8 @@ pub struct Config {
     /// Obsidian vault queried for prompt context (`""` = reuse the Obsidian notes export vault,
     /// `"off"` = disabled; `m2-obsidian-rag-plan` M2-C1).
     pub context_vault: String,
+    /// Whether other-side speakers are separated by voice (M3). Default `true`.
+    pub speaker_diarization: bool,
 }
 
 impl Default for Config {
@@ -128,6 +130,7 @@ impl Default for Config {
             review_poll_s: DEFAULT_REVIEW_POLL_S,
             context_hint: String::new(),
             context_vault: String::new(),
+            speaker_diarization: true,
         }
     }
 }
@@ -236,6 +239,7 @@ mod tests {
         assert_eq!(cfg.review_poll_s, DEFAULT_REVIEW_POLL_S);
         assert_eq!(cfg.context_hint, "");
         assert_eq!(cfg.context_vault, "");
+        assert!(cfg.speaker_diarization);
     }
 
     #[test]

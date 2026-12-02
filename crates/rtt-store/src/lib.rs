@@ -10,6 +10,7 @@ pub mod config;
 pub mod glossary;
 pub mod history;
 pub mod saved;
+pub mod speakers;
 pub mod usage;
 
 use std::path::{Path, PathBuf};
@@ -32,6 +33,7 @@ pub use saved::{
     save_range_summary_markdown, write_live_markdown, write_range_summary_markdown,
     RangeSummaryFile, SavedLiveFile,
 };
+pub use speakers::{FileSpeakerStore, SPEAKERS_FILE_NAME};
 pub use time::UtcOffset;
 pub use usage::{load_usage, round_usd_6, save_day_cost, save_usage_map, UsageLoadResult};
 
@@ -149,6 +151,7 @@ pub(crate) struct HistoryEntryInput {
     pub(crate) model: String,
     pub(crate) speaker: Option<Speaker>,
     pub(crate) lang: Option<Lang>,
+    pub(crate) speaker_label: Option<String>,
 }
 
 /// Handle bound to a single RTT data directory, session identifier, and local UTC offset.
@@ -238,6 +241,7 @@ impl DataStore {
             model: model.into(),
             speaker: None,
             lang: None,
+            speaker_label: None,
         })
     }
 
@@ -259,6 +263,7 @@ impl DataStore {
             model: model.into(),
             speaker,
             lang: None,
+            speaker_label: None,
         })
     }
 
@@ -284,6 +289,33 @@ impl DataStore {
             model: model.into(),
             speaker,
             lang,
+            speaker_label: None,
+        })
+    }
+
+    /// Appends one closed sentence record with optional speaker, heard language and
+    /// diarization speaker label (M3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_history_with_speaker_label(
+        &self,
+        id: SentenceId,
+        at: Timestamp,
+        source: impl Into<String>,
+        translation: impl Into<String>,
+        model: impl Into<String>,
+        speaker: Option<Speaker>,
+        lang: Option<Lang>,
+        speaker_label: Option<String>,
+    ) -> Result<(), StoreError> {
+        self.append_history_entry(HistoryEntryInput {
+            id,
+            at,
+            source: source.into(),
+            translation: translation.into(),
+            model: model.into(),
+            speaker,
+            lang,
+            speaker_label,
         })
     }
 
@@ -297,6 +329,7 @@ impl DataStore {
             model: entry.model,
             speaker: entry.speaker,
             lang: entry.lang,
+            speaker_label: entry.speaker_label,
         };
         append_history(&self.data_dir, &record, entry.at, self.utc_offset)
     }

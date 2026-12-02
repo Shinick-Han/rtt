@@ -39,6 +39,8 @@ pub struct FormattedRow {
     pub state_kind: RowStateKind,
     /// Optional speaker attribution copied from `LogEntry.speaker` (`None` when off).
     pub speaker: Option<Speaker>,
+    /// Diarization speaker label copied from `LogEntry.speaker_label` (`None` when off).
+    pub speaker_label: Option<String>,
 }
 
 /// Formatted view model for the reply dock.
@@ -112,6 +114,7 @@ pub fn format_entry(entry: &LogEntry, offset: UtcOffset) -> FormattedRow {
         translation,
         state_kind,
         speaker: entry.speaker,
+        speaker_label: entry.speaker_label.clone(),
     }
 }
 
@@ -215,12 +218,22 @@ mod tests {
             state: EntryState::Open,
             speaker: None,
             lang: None,
+            speaker_label: None,
         };
 
         // Untranslated open entry omits Korean text so only English renders.
         let open = format_entry(&base, utc);
         assert_eq!(open.translation, "");
         assert_eq!(open.state_kind, RowStateKind::Pending);
+        assert_eq!(open.speaker_label, None);
+        let labelled = LogEntry {
+            speaker_label: Some("Alice".to_string()),
+            ..base.clone()
+        };
+        assert_eq!(
+            format_entry(&labelled, utc).speaker_label.as_deref(),
+            Some("Alice")
+        );
 
         // Live partial translation renders without trailing ellipsis suffix.
         let mut partial = base.clone();

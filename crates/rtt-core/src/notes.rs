@@ -31,6 +31,9 @@ pub struct NoteLine {
     pub speaker: Option<Speaker>,
     /// Closed caption text.
     pub text: String,
+    /// Display label of the other-side speaker when diarization labelled the sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_label: Option<String>,
 }
 
 /// Origin kind of a note entry stored in a keynotes block (`annot-plan` A-3).
@@ -578,7 +581,7 @@ mod tests {
     #[test]
     fn nt1_notes_export_serde_and_labels() {
         assert_eq!(NOTES_MAX_TRANSCRIPT_CHARS, 300_000);
-        assert_eq!(CONTRACT_VERSION, 9);
+        assert_eq!(CONTRACT_VERSION, 10);
         assert_eq!(NotesExport::default(), NotesExport::Off);
         assert_eq!(NotesExport::Off.label(), "Off");
         assert_eq!(
@@ -685,6 +688,7 @@ mod tests {
                 at: Timestamp::from_millis(1_000),
                 speaker: Some(Speaker::Them),
                 text: "Let us finalize the schedule.".to_string(),
+                speaker_label: None,
             }],
             target: Lang::Ko,
         };

@@ -934,6 +934,7 @@ fn ut3_f8_switches_to_live_and_temporary_notes_pane_renders_in_live() {
         state: EntryState::Done,
         speaker: Some(Speaker::Them),
         lang: None,
+        speaker_label: None,
     }));
 
     st.set_active_tab(ActiveTab::Sessions);

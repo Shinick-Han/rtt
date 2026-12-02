@@ -299,16 +299,19 @@ fn nt4_keynotes_and_summary_request_bodies_model_extra_speakers_and_truncated() 
             at: Timestamp::from_millis(1_000),
             speaker: Some(Speaker::Them),
             text: "Median latency is 185ms.".to_string(),
+            speaker_label: None,
         },
         NoteLine {
             at: Timestamp::from_millis(2_000),
             speaker: Some(Speaker::Me),
             text: "Great, let us target April 14.".to_string(),
+            speaker_label: None,
         },
         NoteLine {
             at: Timestamp::from_millis(3_000),
             speaker: None,
             text: "Plain line without speaker.".to_string(),
+            speaker_label: None,
         },
     ];
 
@@ -415,6 +418,7 @@ fn nt4_empty_notes_model_falls_back_to_translate_model_and_extra() {
                     at: Timestamp::from_millis(1_000),
                     speaker: None,
                     text: "Hello there.".to_string(),
+                    speaker_label: None,
                 }],
                 target: Lang::En,
             },
@@ -460,6 +464,7 @@ fn nt4_empty_summary_stream_returns_bad_response() {
                     at: Timestamp::from_millis(1_000),
                     speaker: None,
                     text: "Line one.".to_string(),
+                    speaker_label: None,
                 }],
                 truncated: false,
                 target: Lang::Ko,
@@ -513,6 +518,7 @@ fn ni_1_live_keynotes_and_summary_from_fixture() {
             at: Timestamp::from_millis(1_795_700_000_000 + (i as i64) * 5_000),
             speaker: None,
             text: text.to_string(),
+            speaker_label: None,
         })
         .collect();
     assert!(all_lines.len() >= 70, "expected ~80 fixture lines");

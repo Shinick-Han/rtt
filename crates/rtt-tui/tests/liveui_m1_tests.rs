@@ -80,6 +80,7 @@ fn sample_entries(count: usize) -> Vec<LogEntry> {
             state: EntryState::Done,
             speaker: Some(Speaker::Them),
             lang: Some(Lang::En),
+            speaker_label: None,
         })
         .collect()
 }

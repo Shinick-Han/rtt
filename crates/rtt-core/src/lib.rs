@@ -12,6 +12,7 @@ pub mod lang;
 pub mod llm;
 pub mod notes;
 pub mod provider;
+pub mod speaker;
 pub mod ui;
 
 use std::fmt;
@@ -36,13 +37,15 @@ pub use provider::{
     FixedAvailability, KeyOrigin, LlmAvailability, ModelInfo, ModelKind, ModelPurpose, Provider,
     SecretText,
 };
+pub use speaker::{SpeakerEmbedder, SpeakerProfile, SpeakerProfileStore};
 pub use ui::{
     ComposeId, ComposeState, EntryState, LogEntry, RangeSummaryState, RangeSummaryView, ReplyState,
-    SaveOutcome, SaveRange, Speaker, StatsSnapshot, UiCommand, UiCommandSink, UiSink, UiUpdate,
+    SaveOutcome, SaveRange, Speaker, SpeakerSummary, StatsSnapshot, UiCommand, UiCommandSink,
+    UiSink, UiUpdate,
 };
 
 /// Monotonically incremented contract version for `rtt-core`.
-pub const CONTRACT_VERSION: u32 = 9;
+pub const CONTRACT_VERSION: u32 = 10;
 
 /// Identifier of a caption sentence, incrementing from 1 within a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -204,8 +207,8 @@ mod tests {
     }
 
     #[test]
-    fn contract_version_is_nine_and_speaker_and_clear_live_roundtrip() {
-        assert_eq!(CONTRACT_VERSION, 9);
+    fn contract_version_is_ten_and_speaker_and_clear_live_roundtrip() {
+        assert_eq!(CONTRACT_VERSION, 10);
 
         let clear_cmd = UiCommand::ClearLive {
             keep_from: SentenceId(7),
@@ -233,6 +236,7 @@ mod tests {
             state: EntryState::Done,
             speaker: None,
             lang: None,
+            speaker_label: None,
         };
         let json_none = serde_json::to_string(&entry_none).unwrap();
         assert!(!json_none.contains("speaker"));
@@ -497,6 +501,7 @@ mod tests {
                 state: EntryState::Done,
                 speaker: Some(Speaker::Them),
                 lang: Some(Lang::En),
+                speaker_label: None,
             }],
             reached_start: true,
         };

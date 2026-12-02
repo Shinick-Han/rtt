@@ -621,6 +621,7 @@ fn pin_pipeline_p1_disable_translation_finalizes_in_flight_queued_and_open_prese
                 state: EntryState::Open,
                 speaker: None,
                 lang: Some(Lang::En),
+                speaker_label: None,
             }),
             UiUpdate::EntryUpsert(LogEntry {
                 id: SentenceId(3),
@@ -630,6 +631,7 @@ fn pin_pipeline_p1_disable_translation_finalizes_in_flight_queued_and_open_prese
                 state: EntryState::Done,
                 speaker: None,
                 lang: Some(Lang::En),
+                speaker_label: None,
             }),
             UiUpdate::EntryUpsert(LogEntry {
                 id: SentenceId(4),
@@ -639,6 +641,7 @@ fn pin_pipeline_p1_disable_translation_finalizes_in_flight_queued_and_open_prese
                 state: EntryState::Done,
                 speaker: None,
                 lang: Some(Lang::En),
+                speaker_label: None,
             }),
             UiUpdate::EntryUpsert(LogEntry {
                 id: SentenceId(5),
@@ -648,6 +651,7 @@ fn pin_pipeline_p1_disable_translation_finalizes_in_flight_queued_and_open_prese
                 state: EntryState::Done,
                 speaker: None,
                 lang: Some(Lang::En),
+                speaker_label: None,
             }),
         ]
     );
@@ -823,6 +827,7 @@ fn pin_pipeline_p1_disable_translation_finalizes_pending_closed_retry_and_queued
                 state: EntryState::Open,
                 speaker: None,
                 lang: Some(Lang::En),
+                speaker_label: None,
             }),
             UiUpdate::EntryUpsert(LogEntry {
                 id: SentenceId(1),
@@ -832,6 +837,7 @@ fn pin_pipeline_p1_disable_translation_finalizes_pending_closed_retry_and_queued
                 state: EntryState::Done,
                 speaker: None,
                 lang: Some(Lang::En),
+                speaker_label: None,
             }),
             UiUpdate::EntryUpsert(LogEntry {
                 id: SentenceId(2),
@@ -841,6 +847,7 @@ fn pin_pipeline_p1_disable_translation_finalizes_pending_closed_retry_and_queued
                 state: EntryState::Done,
                 speaker: None,
                 lang: Some(Lang::En),
+                speaker_label: None,
             }),
             UiUpdate::EntryUpsert(LogEntry {
                 id: SentenceId(3),
@@ -850,6 +857,7 @@ fn pin_pipeline_p1_disable_translation_finalizes_pending_closed_retry_and_queued
                 state: EntryState::Done,
                 speaker: None,
                 lang: Some(Lang::En),
+                speaker_label: None,
             }),
         ]
     );
@@ -978,6 +986,7 @@ fn pin_pipeline_p2_reopen_drops_from_closed_queue_and_updates_backlog_guard() {
                 state: EntryState::Open,
                 speaker: None,
                 lang: Some(Lang::En),
+                speaker_label: None,
             }),
             UiUpdate::EntryUpsert(LogEntry {
                 id: SentenceId(3),
@@ -987,6 +996,7 @@ fn pin_pipeline_p2_reopen_drops_from_closed_queue_and_updates_backlog_guard() {
                 state: EntryState::Open,
                 speaker: None,
                 lang: Some(Lang::En),
+                speaker_label: None,
             }),
             UiUpdate::EntryUpsert(LogEntry {
                 id: SentenceId(4),
@@ -996,6 +1006,7 @@ fn pin_pipeline_p2_reopen_drops_from_closed_queue_and_updates_backlog_guard() {
                 state: EntryState::Open,
                 speaker: None,
                 lang: Some(Lang::En),
+                speaker_label: None,
             }),
             UiUpdate::EntryUpsert(LogEntry {
                 id: SentenceId(4),
@@ -1005,6 +1016,7 @@ fn pin_pipeline_p2_reopen_drops_from_closed_queue_and_updates_backlog_guard() {
                 state: EntryState::Translating,
                 speaker: None,
                 lang: Some(Lang::En),
+                speaker_label: None,
             }),
         ]
     );
@@ -1106,6 +1118,7 @@ fn pin_pipeline_p2_reopen_clears_pending_closed_retry_and_dispatches_next() {
                 state: EntryState::Open,
                 speaker: None,
                 lang: Some(Lang::En),
+                speaker_label: None,
             }),
             UiUpdate::EntryUpsert(LogEntry {
                 id: SentenceId(2),
@@ -1115,6 +1128,7 @@ fn pin_pipeline_p2_reopen_clears_pending_closed_retry_and_dispatches_next() {
                 state: EntryState::Translating,
                 speaker: None,
                 lang: Some(Lang::En),
+                speaker_label: None,
             }),
         ]
     );
@@ -1200,6 +1214,7 @@ fn pin_pipeline_p2_same_text_reclose_drops_from_closed_queue_without_retranslati
             state: EntryState::Done,
             speaker: None,
             lang: Some(Lang::En),
+            speaker_label: None,
         })]
     );
 
@@ -1304,6 +1319,7 @@ fn pin_pipeline_p2_same_text_reclose_clears_pending_closed_retry_and_dispatches_
                 state: EntryState::Done,
                 speaker: None,
                 lang: Some(Lang::En),
+                speaker_label: None,
             }),
             UiUpdate::EntryUpsert(LogEntry {
                 id: SentenceId(2),
@@ -1313,6 +1329,7 @@ fn pin_pipeline_p2_same_text_reclose_clears_pending_closed_retry_and_dispatches_
                 state: EntryState::Translating,
                 speaker: None,
                 lang: Some(Lang::En),
+                speaker_label: None,
             }),
         ]
     );
@@ -1409,6 +1426,7 @@ fn pin_pipeline_p2_skipped_me_drops_from_closed_queue() {
             state: EntryState::Done,
             speaker: Some(Speaker::Me),
             lang: Some(Lang::En),
+            speaker_label: None,
         })]
     );
 
@@ -1521,6 +1539,7 @@ fn pin_pipeline_p2_skipped_me_clears_pending_closed_retry_and_dispatches_next() 
                 state: EntryState::Done,
                 speaker: Some(Speaker::Me),
                 lang: Some(Lang::En),
+                speaker_label: None,
             }),
             UiUpdate::EntryUpsert(LogEntry {
                 id: SentenceId(2),
@@ -1530,6 +1549,7 @@ fn pin_pipeline_p2_skipped_me_clears_pending_closed_retry_and_dispatches_next() 
                 state: EntryState::Translating,
                 speaker: Some(Speaker::Them),
                 lang: Some(Lang::En),
+                speaker_label: None,
             }),
         ]
     );
@@ -1753,6 +1773,7 @@ fn pin_pipeline_p3_job_id_note_lines_loaded_and_resumed_summary() {
                 state: EntryState::Done,
                 speaker: None,
                 lang: Some(Lang::En),
+                speaker_label: None,
             }]),
         });
         assert_eq!(

@@ -166,6 +166,7 @@ fn cp4_ctrl_l_without_previous_note_preserves_normal_clear_behavior() {
             state: EntryState::Done,
             speaker: None,
             lang: Some(Lang::En),
+            speaker_label: None,
         },
         LogEntry {
             id: SentenceId(2),
@@ -175,6 +176,7 @@ fn cp4_ctrl_l_without_previous_note_preserves_normal_clear_behavior() {
             state: EntryState::Open,
             speaker: None,
             lang: Some(Lang::En),
+            speaker_label: None,
         },
     ]));
     assert!(!st.is_showing_previous_note());

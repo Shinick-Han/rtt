@@ -793,6 +793,35 @@ fn m2_t2_config_with_utf8_bom_loads_instead_of_falling_back_to_defaults() {
 }
 
 #[test]
+fn m3_update_config_keys_accepts_utf8_bom_and_speaker_diarization_parses() {
+    let dir = TempDir::new("m3-config-update-bom");
+    fs::write(
+        dir.path().join("config.json"),
+        "\u{feff}{\"context_vault\": \"Work\"}\r\n",
+    )
+    .expect("write config");
+    update_config_keys(
+        dir.path(),
+        &[("speaker_diarization", serde_json::json!(false))],
+    )
+    .expect("update config with BOM");
+    let loaded = load_config(dir.path());
+    assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
+    assert_eq!(loaded.config.context_vault, "Work");
+    assert!(!loaded.config.speaker_diarization);
+
+    let missing = parse_config_str("{}");
+    assert!(missing.config.speaker_diarization);
+    assert!(missing.notices.is_empty());
+
+    let wrong = parse_config_str(r#"{"speaker_diarization": "yes", "context_pairs": 4}"#);
+    assert!(wrong.config.speaker_diarization);
+    assert_eq!(wrong.config.context_pairs, 4);
+    assert_eq!(wrong.notices.len(), 1);
+    assert!(wrong.notices[0].contains("'speaker_diarization'"));
+}
+
+#[test]
 fn m2_t2_config_context_vault_trimmed_missing_default_and_wrong_type_notice() {
     let loaded = parse_config_str(r#"{"context_vault": "  Agent-Knowledge  "}"#);
     assert_eq!(loaded.config.context_vault, "Agent-Knowledge");

@@ -1341,6 +1341,7 @@ impl SessionController {
                 translation,
                 speaker: entry.speaker,
                 lang: entry.lang,
+                speaker_label: entry.speaker_label,
             };
             self.commit_transcript_line(&session_id, line, updates);
         }
@@ -2339,6 +2340,7 @@ impl SessionBackend for SessionController {
                     translation,
                     speaker: entry.speaker,
                     lang: entry.lang,
+                    speaker_label: entry.speaker_label.clone(),
                 };
                 self.commit_transcript_line(&session_id, line, &mut updates);
             }

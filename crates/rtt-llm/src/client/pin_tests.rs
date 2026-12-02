@@ -11,6 +11,37 @@ use serde_json::{json, Value};
 
 use super::*;
 
+#[test]
+fn m3_format_note_line_prefers_me_then_speaker_label_then_legacy() {
+    let line = |speaker: Option<Speaker>, label: Option<&str>| NoteLine {
+        at: Timestamp::from_millis(0),
+        speaker,
+        text: "Ship it.".to_string(),
+        speaker_label: label.map(str::to_string),
+    };
+    assert_eq!(
+        format_note_line(&line(Some(Speaker::Me), Some("Alice"))),
+        "Me: Ship it."
+    );
+    assert_eq!(
+        format_note_line(&line(Some(Speaker::Them), Some("Alice"))),
+        "Alice: Ship it."
+    );
+    assert_eq!(
+        format_note_line(&line(None, Some("Speaker 2"))),
+        "Speaker 2: Ship it."
+    );
+    assert_eq!(
+        format_note_line(&line(Some(Speaker::Them), Some(""))),
+        "Them: Ship it."
+    );
+    assert_eq!(
+        format_note_line(&line(Some(Speaker::Unknown), None)),
+        "Them: Ship it."
+    );
+    assert_eq!(format_note_line(&line(None, None)), "Ship it.");
+}
+
 fn full_extra_with_reserved_and_response_format() -> BTreeMap<String, Value> {
     let mut extra = BTreeMap::new();
     extra.insert("model".to_string(), json!("override-model"));
@@ -182,16 +213,19 @@ fn u1_build_keynotes_body_custom_and_openai() {
                 at: Timestamp::from_millis(1_000),
                 speaker: Some(Speaker::Me),
                 text: "Let us cut beta tomorrow.".to_string(),
+                speaker_label: None,
             },
             NoteLine {
                 at: Timestamp::from_millis(2_000),
                 speaker: Some(Speaker::Them),
                 text: "Sounds good.".to_string(),
+                speaker_label: None,
             },
             NoteLine {
                 at: Timestamp::from_millis(3_000),
                 speaker: None,
                 text: "Agenda moved on.".to_string(),
+                speaker_label: None,
             },
         ],
     };
@@ -230,6 +264,7 @@ fn u1_build_summary_body_custom_and_openai() {
             at: Timestamp::from_millis(1_000),
             speaker: Some(Speaker::Unknown),
             text: "Release notes are ready.".to_string(),
+            speaker_label: None,
         }],
         truncated: true,
     };
@@ -275,6 +310,7 @@ fn u1_build_brief_body_custom_and_openai() {
             at: Timestamp::from_millis(2_000),
             speaker: Some(Speaker::Me),
             text: "I will tag v0.9.".to_string(),
+            speaker_label: None,
         }],
     };
     // Both Custom and OpenAi must have extra's response_format win over default json_object.
@@ -318,6 +354,7 @@ fn u2_build_brief_body_retry_hint_false_and_true() {
             at: Timestamp::from_millis(2_000),
             speaker: Some(Speaker::Them),
             text: "Confirmed.".to_string(),
+            speaker_label: None,
         }],
     };
 

@@ -506,6 +506,7 @@ impl SentenceState {
             state: self.entry_state,
             speaker: self.speaker,
             lang: self.lang,
+            speaker_label: None,
         }
     }
 }
@@ -1625,6 +1626,7 @@ impl PipelineEngine {
             UiCommand::LoadAnnotations { from, to } => {
                 self.on_load_annotations(from, to, actions);
             }
+            UiCommand::RenameSpeaker { .. } => {}
         }
     }
 

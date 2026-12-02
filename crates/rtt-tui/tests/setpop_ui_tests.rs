@@ -78,6 +78,7 @@ fn make_demo_state() -> (TuiState, FakeSettingsBackend) {
         state: EntryState::Done,
         speaker: None,
         lang: None,
+        speaker_label: None,
     }]));
     (st, fb)
 }
@@ -607,6 +608,7 @@ fn setpop_live_updates_render_behind_popup_and_tiny_screen_uses_full_area() {
             state: EntryState::Done,
             speaker: None,
             lang: None,
+            speaker_label: None,
         });
     }
     st.apply_update(UiUpdate::HistoryLoaded(entries));

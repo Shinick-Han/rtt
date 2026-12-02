@@ -86,6 +86,7 @@ fn mk_entry(id: u64, at_ms: i64, source: &str, translation: Option<&str>) -> Log
         state: EntryState::Done,
         speaker: None,
         lang: None,
+        speaker_label: None,
     }
 }
 
@@ -784,6 +785,7 @@ fn w3_selection_time_range_returns_inclusive_entry_timestamps_for_translation_on
             state: EntryState::Done,
             speaker: Some(Speaker::Me),
             lang: None,
+            speaker_label: None,
         },
         mk_entry(4, 40_000, "Fourth line", Some("네 번째")),
     ]));

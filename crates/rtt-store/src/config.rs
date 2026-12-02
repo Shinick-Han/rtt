@@ -192,6 +192,12 @@ pub fn parse_config_str(raw: &str) -> ConfigLoadResult {
     );
     parse_trimmed_string_allow_empty(obj, "context_hint", &mut cfg.context_hint, &mut notices);
     parse_trimmed_string_allow_empty(obj, "context_vault", &mut cfg.context_vault, &mut notices);
+    parse_bool(
+        obj,
+        "speaker_diarization",
+        &mut cfg.speaker_diarization,
+        &mut notices,
+    );
 
     ConfigLoadResult {
         config: cfg,
@@ -210,18 +216,20 @@ pub fn update_config_keys(data_dir: &Path, updates: &[(&str, Value)]) -> Result<
     let final_path = data_dir.join("config.json");
 
     let mut map = match fs::read_to_string(&final_path) {
-        Ok(raw) => match serde_json::from_str::<Value>(&raw)? {
-            Value::Object(obj) => obj,
-            _ => {
-                return Err(StoreError::Io {
-                    path: final_path,
-                    source: io::Error::new(
-                        ErrorKind::InvalidData,
-                        "config.json root must be a JSON object",
-                    ),
-                });
+        Ok(raw) => {
+            match serde_json::from_str::<Value>(raw.strip_prefix('\u{feff}').unwrap_or(&raw))? {
+                Value::Object(obj) => obj,
+                _ => {
+                    return Err(StoreError::Io {
+                        path: final_path,
+                        source: io::Error::new(
+                            ErrorKind::InvalidData,
+                            "config.json root must be a JSON object",
+                        ),
+                    });
+                }
             }
-        },
+        }
         Err(err) if err.kind() == ErrorKind::NotFound => Map::new(),
         Err(source) => {
             return Err(StoreError::Io {

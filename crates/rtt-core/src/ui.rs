@@ -92,6 +92,23 @@ pub struct LogEntry {
     /// appeared); `None` if unknown. Stored, not displayed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang: Option<Lang>,
+    /// Display label of the other-side speaker (`"Speaker 1"`, `"Alice"`, `"Alice?"`);
+    /// `None` when diarization is off or has not labelled this sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_label: Option<String>,
+}
+
+/// One other-side speaker detected in the current live session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeakerSummary {
+    /// Session-local cluster identifier.
+    pub cluster_id: u32,
+    /// Display label (`"Speaker 1"`, `"Alice"`, `"Alice?"`).
+    pub label: String,
+    /// True when the label is a tentative profile match.
+    pub tentative: bool,
+    /// Most recent sentence text attributed to this speaker.
+    pub sample_text: String,
 }
 
 /// State of the reply suggestion panel.
@@ -255,6 +272,8 @@ pub enum UiUpdate {
     RangeSummary(RangeSummaryView),
     /// Persisted note annotations loaded for a requested timeline range (`annot-plan` H-1).
     Annotations(Vec<Annotation>),
+    /// Other-side speakers detected in the current live session.
+    Speakers(Vec<SpeakerSummary>),
 }
 
 /// User-initiated command sent from the UI to the pipeline.
@@ -340,6 +359,13 @@ pub enum UiCommand {
         from: Timestamp,
         /// Inclusive upper UTC timestamp bound.
         to: Timestamp,
+    },
+    /// Name (or confirm) a session speaker cluster; merges into an existing profile of that name.
+    RenameSpeaker {
+        /// Session-local cluster identifier.
+        cluster_id: u32,
+        /// New display name.
+        name: String,
     },
 }
 

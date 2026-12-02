@@ -61,6 +61,7 @@ fn entry_upsert(
         state,
         speaker: None,
         lang: None,
+        speaker_label: None,
     })
 }
 

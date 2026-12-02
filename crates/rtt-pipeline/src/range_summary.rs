@@ -106,6 +106,7 @@ pub(crate) fn build_range_summary_request(
                 at: entry.at,
                 speaker: entry.speaker,
                 text,
+                speaker_label: None,
             },
             char_len,
         ));

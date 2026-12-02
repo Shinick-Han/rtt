@@ -1050,6 +1050,7 @@ impl TuiState {
                 }
                 self.live.annot_version = self.live.annot_version.wrapping_add(1);
             }
+            UiUpdate::Speakers(_) => {}
         }
     }
 

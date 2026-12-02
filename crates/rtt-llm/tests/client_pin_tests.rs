@@ -423,11 +423,13 @@ fn sample_keynote_req() -> KeynoteRequest {
                 at: Timestamp::from_millis(1_000),
                 speaker: Some(Speaker::Me),
                 text: "Ship on Monday.".to_string(),
+                speaker_label: None,
             },
             NoteLine {
                 at: Timestamp::from_millis(2_000),
                 speaker: Some(Speaker::Them),
                 text: "Agreed.".to_string(),
+                speaker_label: None,
             },
         ],
     }
@@ -443,11 +445,13 @@ fn sample_summary_req() -> SummaryRequest {
                 at: Timestamp::from_millis(1_000),
                 speaker: Some(Speaker::Me),
                 text: "All tests pass.".to_string(),
+                speaker_label: None,
             },
             NoteLine {
                 at: Timestamp::from_millis(2_000),
                 speaker: Some(Speaker::Them),
                 text: "Let us release.".to_string(),
+                speaker_label: None,
             },
         ],
         truncated: true,
@@ -468,6 +472,7 @@ fn sample_brief_req() -> BriefRequest {
             at: Timestamp::from_millis(2_000),
             speaker: Some(Speaker::Me),
             text: "I will draft the notes.".to_string(),
+            speaker_label: None,
         }],
     }
 }

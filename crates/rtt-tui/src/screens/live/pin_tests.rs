@@ -39,6 +39,7 @@ fn make_entry(
         state: EntryState::Done,
         speaker,
         lang: None,
+        speaker_label: None,
     }
 }
 

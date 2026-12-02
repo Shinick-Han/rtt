@@ -276,6 +276,7 @@ fn s_t4_transcript_line_copies_log_entry_lang_and_startup_applies_target_languag
         state: EntryState::Done,
         speaker: None,
         lang: Some(Lang::Ja),
+        speaker_label: None,
     }));
 
     // Pending sentence with lang = Some(Lang::Ko), flushed on ToggleRecording (stop)
@@ -287,6 +288,7 @@ fn s_t4_transcript_line_copies_log_entry_lang_and_startup_applies_target_languag
         state: EntryState::Open,
         speaker: None,
         lang: Some(Lang::Ko),
+        speaker_label: None,
     }));
 
     let _ = h.ctrl.handle(SessionCommand::ToggleRecording);

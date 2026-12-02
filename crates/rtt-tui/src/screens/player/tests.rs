@@ -104,6 +104,7 @@ fn session_update_transcript_upsert_replaces_and_sorts_by_position() {
         translation: ko.map(str::to_string),
         speaker: None,
         lang: None,
+        speaker_label: None,
     };
 
     assert!(

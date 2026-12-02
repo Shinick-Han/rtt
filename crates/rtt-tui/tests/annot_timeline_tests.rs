@@ -56,6 +56,7 @@ fn mk_entry(id: u64, at: Timestamp, source: &str, translation: Option<&str>) -> 
         state: EntryState::Done,
         speaker: None,
         lang: Some(Lang::En),
+        speaker_label: None,
     }
 }
 

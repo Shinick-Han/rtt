@@ -90,6 +90,7 @@ fn make_live_state_with_summary() -> TuiState {
         translation: Some("We will finalize the release layout today.".to_string()),
         lang: Some(Lang::Ko),
         speaker: None,
+        speaker_label: None,
     }]));
     st.apply_update(UiUpdate::NotesExport(ExportState::Local));
     st.apply_update(UiUpdate::Notes(sample_notes_with_summary(
