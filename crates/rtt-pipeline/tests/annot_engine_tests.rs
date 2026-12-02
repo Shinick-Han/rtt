@@ -160,6 +160,7 @@ fn in_memory_deps(
             export: NotesExport::Off,
             review: false,
         }),
+        translate_me: None,
     }
 }
 

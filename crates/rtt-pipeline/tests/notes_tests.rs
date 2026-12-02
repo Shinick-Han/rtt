@@ -230,6 +230,7 @@ fn make_deps(
         note_taker,
         note_sink,
         notes,
+        translate_me: None,
     }
 }
 
@@ -929,6 +930,7 @@ fn nt3_notes_lane_does_not_block_translation_on_thread_spawner() {
             export: NotesExport::Off,
             review: false,
         }),
+        translate_me: None,
     };
 
     let handle = spawn_pipeline(deps).expect("spawn pipeline");

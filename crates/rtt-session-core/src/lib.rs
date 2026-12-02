@@ -21,7 +21,7 @@ pub use rtt_core::{
 };
 
 /// Monotonically incremented contract version for `rtt-session-core`.
-pub const SESSION_CONTRACT_VERSION: u32 = 6;
+pub const SESSION_CONTRACT_VERSION: u32 = 7;
 
 // ---- Mode
 
@@ -344,6 +344,16 @@ impl CaptionLocaleSwitch {
         *guard
     }
 
+    /// Takes and clears the most recently requested caption locale, if any.
+    #[must_use]
+    pub fn take_desired(&self) -> Option<CaptionLocale> {
+        let mut guard = self
+            .desired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.take()
+    }
+
     /// Sets the applied caption locale state, written by the caption source.
     pub fn set_state(&self, state: CaptionLocaleState) {
         let mut guard = self
@@ -607,6 +617,14 @@ pub trait EngineGate: Send + Sync {
 
     /// Returns the currently selected translation and reply-gloss language.
     fn target_language(&self) -> Lang;
+
+    /// Enables or disables translating lines attributed to `Speaker::Me`.
+    fn set_translate_me(&self, _on: bool) {}
+
+    /// Returns whether lines attributed to `Speaker::Me` are translated.
+    fn translate_me(&self) -> bool {
+        false
+    }
 }
 
 // ---- Session
@@ -696,6 +714,8 @@ pub enum SessionCommand {
     SetCaptionLocale(CaptionLocale),
     /// Sets the translation and reply-gloss language.
     SetTarget(Lang),
+    /// Enables or disables translating lines attributed to `Speaker::Me`.
+    SetTranslateMe(bool),
     /// Starts or stops recording.
     ToggleRecording,
     /// Starts a new session (continuing recording immediately if currently recording).
@@ -793,6 +813,8 @@ pub enum SessionUpdate {
     },
     /// Caption recognition language and translation target language status.
     Languages(LanguageStatus),
+    /// Whether lines attributed to `Speaker::Me` are translated.
+    TranslateMe(bool),
     /// Recording status changed.
     Recording(RecordingStatus),
     /// Full session list sorted newest-first.
@@ -1196,6 +1218,14 @@ mod tests {
 
         sw.set_state(CaptionLocaleState::Set(CaptionLocale::KoKr));
         assert_eq!(sw.state(), CaptionLocaleState::Set(CaptionLocale::KoKr));
+
+        assert_eq!(sw.take_desired(), Some(CaptionLocale::KoKr));
+        assert_eq!(sw.desired(), None);
+        assert_eq!(sw.take_desired(), None);
+
+        // LF-T4: requesting the same locale again makes it takeable again.
+        sw.request(CaptionLocale::KoKr);
+        assert_eq!(sw.take_desired(), Some(CaptionLocale::KoKr));
     }
 
     #[test]
@@ -1332,7 +1362,7 @@ mod tests {
 
     #[test]
     fn defaults_match_contract() {
-        assert_eq!(SESSION_CONTRACT_VERSION, 6);
+        assert_eq!(SESSION_CONTRACT_VERSION, 7);
         assert_eq!(WorkMode::default(), WorkMode::Translate);
         assert_eq!(MicMode::default(), MicMode::Off);
         assert_eq!(MicCaptionsState::default(), MicCaptionsState::Off);
@@ -1379,7 +1409,7 @@ mod tests {
 
     #[test]
     fn nt1_session_notes_settings_contract_roundtrip() {
-        assert_eq!(SESSION_CONTRACT_VERSION, 6);
+        assert_eq!(SESSION_CONTRACT_VERSION, 7);
 
         let status = SettingsStatus {
             provider: Provider::OpenAi,

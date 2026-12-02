@@ -15,7 +15,9 @@ use rtt_session_core::{
 };
 use time::UtcOffset;
 
-use crate::config::{update_tui_config_key, TuiConfig, DEFAULT_CAPTION_LATENCY_MS};
+use crate::config::{
+    update_tui_config_key, update_tui_speaker_translate_me, TuiConfig, DEFAULT_CAPTION_LATENCY_MS,
+};
 use crate::media_probe::probe_audio_file;
 use crate::storage::{
     effective_part_durations_from_lines, mic_part_filename, normalize_external_path, part_filename,
@@ -50,6 +52,8 @@ pub struct SessionControllerConfig {
     pub installed_caption_locales: Vec<CaptionLocale>,
     /// Initial translation and reply-gloss language.
     pub target_language: Lang,
+    /// Initial `speaker.translate_me` setting (LF-M1).
+    pub translate_me: bool,
 }
 
 impl SessionControllerConfig {
@@ -68,6 +72,7 @@ impl SessionControllerConfig {
             utc_offset: crate::local_utc_offset(),
             installed_caption_locales: Vec::new(),
             target_language: Lang::Ko,
+            translate_me: false,
         }
     }
 
@@ -92,6 +97,7 @@ impl SessionControllerConfig {
             utc_offset,
             installed_caption_locales: Vec::new(),
             target_language: tui.target_language,
+            translate_me: tui.speaker.translate_me,
         }
     }
 }
@@ -318,6 +324,7 @@ pub struct SessionController {
     clock: Arc<dyn Clock>,
     mode: WorkMode,
     mic_mode: MicMode,
+    translate_me: bool,
     last_emitted_mic_mode: MicMode,
     last_emitted_mic_state: MicCaptionsState,
     last_emitted_caption_locale: CaptionLocaleState,
@@ -347,6 +354,7 @@ impl SessionController {
         let scan = store.scan_sessions(true);
         let mode = cfg.initial_mode;
         let mic_mode = cfg.initial_mic;
+        let translate_me = cfg.translate_me;
 
         let mut ctrl = Self {
             cfg,
@@ -358,6 +366,7 @@ impl SessionController {
             clock,
             mode,
             mic_mode,
+            translate_me,
             last_emitted_mic_mode: mic_mode,
             last_emitted_mic_state: MicCaptionsState::Off,
             last_emitted_caption_locale: CaptionLocaleState::Unknown,
@@ -372,8 +381,9 @@ impl SessionController {
             flac_fallback_notified: false,
             mic_primary_notice_emitted: false,
         };
-        // S-L5: apply configured target language to gate on startup.
+        // S-L5 / LF-M1: apply configured target language and translate_me to gate on startup.
         ctrl.gate.set_target_language(ctrl.cfg.target_language);
+        ctrl.gate.set_translate_me(ctrl.translate_me);
         ctrl.sync_gate();
         ctrl.last_emitted_mic_state = ctrl.gate.mic_captions_state();
         ctrl.last_emitted_caption_locale = ctrl.gate.caption_locale_state();
@@ -482,6 +492,17 @@ impl SessionController {
         self.poll_language_state(true, &mut updates);
         self.poll_mic_captions_state(false, &mut updates);
         updates
+    }
+
+    fn set_translate_me(&mut self, on: bool) -> Vec<SessionUpdate> {
+        self.translate_me = on;
+        self.gate.set_translate_me(on);
+        if let Some(data_dir) = &self.cfg.data_dir {
+            if let Err(err) = update_tui_speaker_translate_me(data_dir, on) {
+                log::warn!("failed to persist speaker.translate_me in tui.json: {err}");
+            }
+        }
+        vec![SessionUpdate::TranslateMe(on)]
     }
 
     fn set_caption_locale(&mut self, locale: CaptionLocale) -> Vec<SessionUpdate> {
@@ -2252,6 +2273,7 @@ impl SessionBackend for SessionController {
             SessionCommand::CycleMic => return self.set_mic(self.mic_mode.next()),
             SessionCommand::SetCaptionLocale(locale) => return self.set_caption_locale(locale),
             SessionCommand::SetTarget(lang) => return self.set_target_language(lang),
+            SessionCommand::SetTranslateMe(on) => return self.set_translate_me(on),
             SessionCommand::ToggleRecording => self.handle_toggle_recording(&mut updates),
             SessionCommand::NewSession => self.handle_new_session(&mut updates),
             SessionCommand::ContinueSession(id) => self.handle_continue_session(id, &mut updates),
@@ -2368,6 +2390,7 @@ impl SessionBackend for SessionController {
                 installed: self.cfg.installed_caption_locales.clone(),
                 target: self.gate.target_language(),
             }),
+            SessionUpdate::TranslateMe(self.translate_me),
             SessionUpdate::Recording(self.current_recording_status()),
             SessionUpdate::List(self.summaries.clone()),
             SessionUpdate::Player(self.current_player_status()),

@@ -88,6 +88,7 @@ fn e_t1_starts_without_key_then_translates_only_subsequent_sentences_when_availa
             export: rtt_core::NotesExport::Off,
             review: false,
         }),
+        translate_me: None,
     };
 
     let mut driver = PipelineDriver::new(deps, Arc::new(InlineSpawner));
@@ -196,6 +197,7 @@ fn e_t2_missing_key_notices_and_reply_failures_are_provider_neutral() {
             export: rtt_core::NotesExport::Off,
             review: false,
         }),
+        translate_me: None,
     };
 
     let mut driver = PipelineDriver::new(deps, Arc::new(InlineSpawner));

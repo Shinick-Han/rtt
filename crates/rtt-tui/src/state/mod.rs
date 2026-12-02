@@ -1153,6 +1153,7 @@ impl TuiState {
                 changed
             }
             SessionUpdate::Languages(status) => self.apply_languages_update(status),
+            SessionUpdate::TranslateMe(_) => false,
             SessionUpdate::Error(text) => self.apply_alert_update(text, true),
         }
     }

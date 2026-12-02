@@ -17,11 +17,14 @@ use std::time::{Duration, Instant};
 
 use rtt_core::StopToken;
 use thiserror::Error;
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::core::{w, BOOL, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowLongW, GetWindowRect, IsIconic, IsWindow, MoveWindow, PostMessageW,
-    SetWindowLongW, ShowWindow, GWL_EXSTYLE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WS_EX_TOOLWINDOW,
+    FindWindowW, GetWindowLongW, GetWindowPlacement, GetWindowRect, IsIconic, IsWindow, MoveWindow,
+    PostMessageW, SetLayeredWindowAttributes, SetWindowLongW, SetWindowPlacement, ShowWindow,
+    GWL_EXSTYLE, LWA_ALPHA, SW_RESTORE, SW_SHOWMINNOACTIVE, WINDOWPLACEMENT, WM_CLOSE,
+    WPF_SETMINPOSITION, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
 };
 
 /// Win32 class name of the Windows Live Captions top-level window.
@@ -30,7 +33,12 @@ pub const LIVE_CAPTIONS_WINDOW_CLASS: &str = "LiveCaptionsDesktopWindow";
 /// Executable name of Windows Live Captions.
 pub const LIVE_CAPTIONS_EXE: &str = "LiveCaptions.exe";
 
+const LAUNCH_POLL_SLICE: Duration = Duration::from_millis(10);
 const STOP_POLL_SLICE: Duration = Duration::from_millis(50);
+const HIDDEN_MIN_POSITION: POINT = POINT {
+    x: -32_000,
+    y: -32_000,
+};
 
 /// Errors returned by [`LiveCaptionsController`].
 #[derive(Debug, Error)]
@@ -113,7 +121,7 @@ impl LiveCaptionsController {
                 controller.was_minimized = is_window_minimized(hwnd);
                 return Ok(controller);
             }
-            thread::sleep(STOP_POLL_SLICE);
+            thread::sleep(LAUNCH_POLL_SLICE);
         }
 
         Err(ControllerError::StartupTimeout(timeout))
@@ -149,8 +157,22 @@ impl LiveCaptionsController {
         unsafe { IsWindow(Some(self.hwnd)).as_bool() }
     }
 
-    /// Fixes off-screen or undersized window bounds and then minimizes the window with
-    /// `WS_EX_TOOLWINDOW` (specification section 7.1, T1.2).
+    /// Applies DWM transition suppression and zero-alpha tool-window styling before first UIA read
+    /// (LF-H1).
+    pub(crate) fn stealth_hide(&mut self) {
+        if !self.is_alive() {
+            return;
+        }
+        if self.original_ex_style.is_none() {
+            // SAFETY: `self.hwnd` is verified alive above; reading `GWL_EXSTYLE` is safe.
+            self.original_ex_style = Some(unsafe { GetWindowLongW(self.hwnd, GWL_EXSTYLE) });
+        }
+        apply_stealth_to_hwnd(self.hwnd);
+        self.hid_window = true;
+    }
+
+    /// Ensures minimum bounds, keeps stealth styles, and minimizes the window in place off-screen
+    /// without activation or animation (T1.2, LF-H1).
     pub fn fix_and_hide(&mut self) -> Result<(), ControllerError> {
         if !self.is_alive() {
             return Err(ControllerError::Win32(
@@ -159,24 +181,33 @@ impl LiveCaptionsController {
         }
 
         self.fix_window_bounds()?;
+        self.stealth_hide();
 
-        // SAFETY: `self.hwnd` is verified alive above; reading `GWL_EXSTYLE` is safe.
-        let ex_style = unsafe { GetWindowLongW(self.hwnd, GWL_EXSTYLE) };
-        if self.original_ex_style.is_none() {
-            self.original_ex_style = Some(ex_style);
-        }
-
-        // SAFETY: `self.hwnd` is a valid Live Captions top-level window handle.
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
-            SetWindowLongW(self.hwnd, GWL_EXSTYLE, ex_style | WS_EX_TOOLWINDOW.0 as i32);
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `self.hwnd` is verified alive and `wp.length` matches `WINDOWPLACEMENT`.
+        if unsafe { GetWindowPlacement(self.hwnd, &mut wp) }.is_ok() {
+            wp.flags |= WPF_SETMINPOSITION;
+            wp.ptMinPosition = HIDDEN_MIN_POSITION;
+            wp.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+            // SAFETY: Minimizing a valid Live Captions top-level window in place off-screen.
+            unsafe {
+                let _ = SetWindowPlacement(self.hwnd, &wp);
+            }
+        } else {
+            // SAFETY: Fallback non-activating minimize on a live HWND.
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
+            }
         }
         self.hid_window = true;
         Ok(())
     }
 
-    /// Moves the Live Captions window to `(800, 600, 600x200)` if it is off-screen (`x < 0` or
-    /// `y < 0`) or smaller than `100px` in either dimension (T1.2).
+    /// Resizes an undersized (`< 100px`) Live Captions window in place without relocating
+    /// off-screen coordinates onto the visible desktop (T1.2, LF-H1).
     pub fn fix_window_bounds(&self) -> Result<(), ControllerError> {
         let mut rect = RECT::default();
         // SAFETY: `self.hwnd` is a top-level HWND and `rect` is an initialized stack local.
@@ -185,19 +216,33 @@ impl LiveCaptionsController {
 
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
-        if rect.left < 0 || rect.top < 0 || width < 100 || height < 100 {
-            // SAFETY: Moving a valid top-level window to visible on-screen coordinates.
-            unsafe { MoveWindow(self.hwnd, 800, 600, 600, 200, true) }
-                .map_err(|e| ControllerError::Win32(format!("MoveWindow failed: {e}")))?;
+        if width < 100 || height < 100 {
+            // SAFETY: Resizing an undersized top-level window in place without forcing a repaint.
+            unsafe {
+                MoveWindow(
+                    self.hwnd,
+                    rect.left,
+                    rect.top,
+                    width.max(600),
+                    height.max(200),
+                    false,
+                )
+            }
+            .map_err(|e| ControllerError::Win32(format!("MoveWindow failed: {e}")))?;
         }
         Ok(())
     }
 
-    /// Restores the window style and visibility if this controller hid an existing instance.
+    /// Restores opacity, window style, DWM transitions, and visibility if this controller hid an
+    /// existing instance (LF-H1).
     pub fn restore_if_hidden(&mut self) {
         if !self.hid_window || !self.is_alive() {
             self.hid_window = false;
             return;
+        }
+        // SAFETY: Restoring full opacity on a live HWND before removing `WS_EX_LAYERED`.
+        unsafe {
+            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA);
         }
         if let Some(orig_style) = self.original_ex_style.take() {
             // SAFETY: Restoring the exact previous `GWL_EXSTYLE` value on a live HWND.
@@ -205,15 +250,25 @@ impl LiveCaptionsController {
                 SetWindowLongW(self.hwnd, GWL_EXSTYLE, orig_style);
             }
         } else {
-            // SAFETY: Clearing `WS_EX_TOOLWINDOW` on a live HWND.
+            // SAFETY: Clearing `WS_EX_TOOLWINDOW | WS_EX_LAYERED` on a live HWND.
             unsafe {
                 let current = GetWindowLongW(self.hwnd, GWL_EXSTYLE);
                 SetWindowLongW(
                     self.hwnd,
                     GWL_EXSTYLE,
-                    current & !(WS_EX_TOOLWINDOW.0 as i32),
+                    current & !(WS_EX_TOOLWINDOW.0 as i32 | WS_EX_LAYERED.0 as i32),
                 );
             }
+        }
+        let enable_transitions = BOOL::from(false);
+        // SAFETY: `self.hwnd` is verified alive and `enable_transitions` is a valid 4-byte `BOOL`.
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&raw const enable_transitions).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            );
         }
         if !self.was_minimized {
             // SAFETY: Restoring a previously non-minimized window.
@@ -233,14 +288,48 @@ impl LiveCaptionsController {
         crate::mic_menu::win32_include_microphone(self.hwnd, self.hid_window)
     }
 
+    /// Sets Windows Live Captions' "Include microphone audio" option in a single menu pass and
+    /// returns the previous value (LF-H2).
+    pub fn set_include_microphone_returning_prev(
+        &mut self,
+        on: bool,
+    ) -> Result<bool, ControllerError> {
+        crate::mic_menu::win32_set_include_microphone_returning_prev(self.hwnd, self.hid_window, on)
+    }
+
     /// Sets Windows Live Captions' "Include microphone audio" option (CAP-1).
     ///
-    /// Reads the current toggle state first, toggles only when it differs from `on`, and verifies
-    /// the updated state before closing opened menus. If this controller hid the window,
-    /// temporarily reveals it without stealing focus (`SW_SHOWNOACTIVATE`) and restores the
-    /// hidden state afterwards even on error.
+    /// Reads the current toggle state first, toggles only when it differs from `on`, and closes
+    /// opened menus. If this controller hid the window, temporarily reveals it without stealing
+    /// focus (`SW_SHOWNOACTIVATE`) and restores the hidden state afterwards even on error.
     pub fn set_include_microphone(&mut self, on: bool) -> Result<(), ControllerError> {
-        crate::mic_menu::win32_set_include_microphone(self.hwnd, self.hid_window, on)
+        self.set_include_microphone_returning_prev(on).map(|_| ())
+    }
+
+    /// Closes Live Captions so a requested recognition locale change can take effect on restart
+    /// (LF-C2). Returns `true` when the window is closed, or `false` if an external instance
+    /// stayed alive past the 3-second wait.
+    pub fn close_for_restart(&mut self) -> bool {
+        if self.launched_by_us {
+            self.shutdown();
+            return !self.is_alive();
+        }
+        if self.is_alive() {
+            // SAFETY: User explicitly requested a caption language switch; request graceful close.
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && self.is_alive() {
+                thread::sleep(STOP_POLL_SLICE);
+            }
+        }
+        if !self.is_alive() {
+            self.hid_window = false;
+            true
+        } else {
+            false
+        }
     }
 
     /// Releases resources cleanly: closes `LiveCaptions.exe` only if launched by this controller,
@@ -274,6 +363,31 @@ impl LiveCaptionsController {
 impl Drop for LiveCaptionsController {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Disables DWM transitions and styles `hwnd` as a transparent (`alpha = 0`) tool window
+/// (LF-H1, LF-H2).
+pub(crate) fn apply_stealth_to_hwnd(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let disable = BOOL::from(true);
+    // SAFETY: `hwnd` is non-null; `disable` is a valid 4-byte `BOOL` for `DwmSetWindowAttribute`.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const disable).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        SetWindowLongW(
+            hwnd,
+            GWL_EXSTYLE,
+            ex_style | WS_EX_TOOLWINDOW.0 as i32 | WS_EX_LAYERED.0 as i32,
+        );
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
     }
 }
 

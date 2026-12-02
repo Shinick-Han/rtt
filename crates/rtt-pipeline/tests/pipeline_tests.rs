@@ -106,6 +106,7 @@ fn make_deps(
             export: rtt_core::NotesExport::Off,
             review: false,
         }),
+        translate_me: None,
     }
 }
 
@@ -1120,6 +1121,7 @@ fn r4_reply_deltas_throttled_to_at_most_once_per_100ms() {
             export: rtt_core::NotesExport::Off,
             review: false,
         }),
+        translate_me: None,
     };
 
     // Use ManualSpawner so deltas are emitted into inbox as clock advances, then processed individually!
@@ -1228,6 +1230,7 @@ fn r5_reply_runs_on_separate_thread_without_blocking_translation() {
             export: rtt_core::NotesExport::Off,
             review: false,
         }),
+        translate_me: None,
     };
 
     let handle = spawn_pipeline(deps).expect("spawn pipeline");
