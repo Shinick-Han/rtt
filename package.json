@@ -1,6 +1,6 @@
 {
   "name": "@bitefoundry/rtt",
-  "version": "0.11.2",
+  "version": "0.11.3",
   "description": "Real-time captions, translation and reply suggestions for Windows Live Captions (terminal app)",
   "license": "MIT",
   "os": [
