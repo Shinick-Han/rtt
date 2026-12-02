@@ -60,7 +60,7 @@ Offline tests (`src/tests.rs`, local `TcpListener` HTTP server on 127.0.0.1):
 - **No SHA-256 re-check of the cached file at load.** Load stays at polyvoice's ~39 ms; the file was verified when it was downloaded.
 - **No explicit remove-before-rename** (brief 2.2 step 3). `std::fs::rename` already replaces an existing destination on Windows (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`) and Unix, and the download only runs when the file is missing.
 - **No retry, backoff, resume or progress bar.** A failed download is attempted again on the next `warm_up` / `embed` call (per plan: next launch).
-- **No `.proxy(None)`** (unlike `rtt-llm/src/transport.rs:147`). ureq's default reads `HTTPS_PROXY` / `NO_PROXY`, so a corporate proxy works for this public, hash-checked file; no secret is sent.
+- **No `.proxy(None)`** (unlike `rtt-llm/src/transport.rs:148`). ureq's default reads `HTTPS_PROXY` / `NO_PROXY`, so a corporate proxy works for this public, hash-checked file; no secret is sent.
 - **No test for the 20 MiB cap.** It needs a >20 MiB local body; the cap is ureq's own `BodyWithConfig::limit`.
 - **No `embed_batch`, no `ort`/`infer`/`download` polyvoice features** (brief).
 
