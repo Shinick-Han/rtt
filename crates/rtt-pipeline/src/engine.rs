@@ -11,12 +11,14 @@ use rtt_core::{
     FixedLanguages, GlossaryEntry, KeynoteOutput, KeynoteRequest, Lang, LanguageSettings,
     LanguageView, LlmAvailability, LlmError, LogEntry, NoteId, NoteSink, Phase, PromptContext,
     ReplyOutput, ReplyRequest, ReplyState, SaveOutcome, SaveRange, SentenceId, SentenceUpdate,
-    SharedNotesSettings, SharedPriceTable, Speaker, SummaryOutput, SummaryRequest, Timestamp,
-    TranslateOutput, TranslateRequest, UiCommand, UiSink, UiUpdate,
+    SharedNotesSettings, SharedPriceTable, Speaker, SpeakerEmbedder, SpeakerProfile,
+    SpeakerProfileStore, SummaryOutput, SummaryRequest, Timestamp, TranslateOutput,
+    TranslateRequest, UiCommand, UiSink, UiUpdate,
 };
 use rtt_session_core::{CaptureSource, MicCaptionsState};
 use rtt_store::{local_date_string, local_day_bounds, DataStore, RangeSummaryFile, UtcOffset};
 
+use crate::diarize::{DiarizeState, SpeakerTracker, MAX_EMBED_AUDIO_MS};
 use crate::notes::{
     BriefDispatchCtx, BriefResultInput, EditNoteItemInput, KeynotesResultInput, NoteCallEffect,
     NotesDispatchCtx, NotesManager, SummaryResultInput,
@@ -25,7 +27,7 @@ use crate::range_summary::{RangeSummaryController, RangeSummaryRequestCtx};
 use crate::speaker::{attribution_window, judge, SpeakerAttribution};
 use crate::vault::{
     extract_query_terms, merge_prompt_glossary, VaultPhase, VaultState, QUERY_CAPTIONS,
-    VAULT_REFRESH_COOLDOWN_MS,
+    VAULT_MAX_QUERY_TERMS, VAULT_REFRESH_COOLDOWN_MS,
 };
 use crate::CostMeter;
 
@@ -304,6 +306,17 @@ pub enum PipelineInput {
         /// Background excerpts, most relevant first.
         background: Vec<String>,
     },
+    /// Speaker model warm-up finished on the diarize lane (M3).
+    DiarizerReady(Result<(), String>),
+    /// Speaker embedding of one closed sentence computed on the diarize lane (M3).
+    SentenceEmbedded {
+        /// Embedded sentence.
+        id: SentenceId,
+        /// `ClearLive` generation the embedding was requested in.
+        generation: u64,
+        /// Speaker embedding of the sentence audio.
+        embedding: Vec<f32>,
+    },
     /// Periodic timer tick driving retries, stats snapshots, usage persistence, and budget rechecks.
     Tick,
     /// External one-line notice forwarded to the UI (e.g., hotkey failure or worker panic).
@@ -468,6 +481,19 @@ pub enum PipelineAction {
         /// Inclusive upper UTC timestamp bound.
         to: Timestamp,
     },
+    /// Load or download the speaker model on the diarize lane (M3).
+    WarmUpDiarizer,
+    /// Compute the speaker embedding of one closed sentence on the diarize lane (M3).
+    EmbedSentence {
+        /// Sentence the audio belongs to.
+        id: SentenceId,
+        /// `ClearLive` generation at dispatch.
+        generation: u64,
+        /// 16 kHz mono system-output PCM of the sentence.
+        pcm: Vec<f32>,
+    },
+    /// Persist speaker profiles on the I/O lane (M3).
+    SaveSpeakerProfiles(Vec<SpeakerProfile>),
     /// Stop the pipeline loop cleanly (triggered by `UiCommand::Quit`).
     Shutdown,
 }
@@ -494,6 +520,9 @@ struct SentenceState {
     persisted_seq: u64,
     completed_without_translation: bool,
     min_valid_translate_job_id: u64,
+    speaker_label: Option<String>,
+    diarize_requested: bool,
+    persisted_model: String,
 }
 
 impl SentenceState {
@@ -506,7 +535,7 @@ impl SentenceState {
             state: self.entry_state,
             speaker: self.speaker,
             lang: self.lang,
-            speaker_label: None,
+            speaker_label: self.speaker_label.clone(),
         }
     }
 }
@@ -577,12 +606,14 @@ struct ReplySeedLine {
     at: Timestamp,
     speaker: Option<Speaker>,
     text: String,
+    speaker_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct ReplyCandidate<'a> {
     speaker: Option<Speaker>,
     text: &'a str,
+    label: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -714,6 +745,7 @@ pub struct PipelineEngine {
     range_summary: RangeSummaryController,
     glossary: Vec<GlossaryEntry>,
     vault: VaultState,
+    diarize: Option<DiarizeState>,
 }
 
 impl PipelineEngine {
@@ -786,6 +818,7 @@ impl PipelineEngine {
             range_summary: RangeSummaryController::new(),
             glossary: Vec::new(),
             vault: VaultState::new(false),
+            diarize: None,
         }
     }
 
@@ -883,6 +916,26 @@ impl PipelineEngine {
         self
     }
 
+    /// Attaches the speaker embedder and profile store (M3); the runtime must then serve
+    /// `WarmUpDiarizer`, `EmbedSentence` and `SaveSpeakerProfiles`.
+    #[must_use]
+    pub fn with_diarizer(
+        mut self,
+        embedder: Arc<dyn SpeakerEmbedder>,
+        store: Arc<dyn SpeakerProfileStore>,
+    ) -> Self {
+        self.diarize = Some(DiarizeState {
+            embedder,
+            store,
+            tracker: SpeakerTracker::default(),
+            warm_up_sent: false,
+            downloading: false,
+            ready: false,
+            generation: 0,
+        });
+        self
+    }
+
     /// Returns whether all SP-1 speaker attribution preconditions currently hold.
     #[must_use]
     pub fn is_speaker_attribution_active(&self) -> bool {
@@ -950,6 +1003,7 @@ impl PipelineEngine {
                         at: e.at,
                         speaker: e.speaker,
                         text: e.source,
+                        speaker_label: e.speaker_label,
                     })
                     .collect();
             } else {
@@ -977,6 +1031,20 @@ impl PipelineEngine {
         if !self.sync_llm_availability() {
             self.notify_missing_key_once();
         }
+
+        if let Some(d) = self.diarize.as_mut() {
+            let (profiles, notices) = d.store.load();
+            d.tracker = SpeakerTracker::new(profiles);
+            for notice in notices {
+                self.ui.send(UiUpdate::Notice(notice));
+            }
+            if !d.embedder.is_model_cached() {
+                d.downloading = true;
+                self.ui.send(UiUpdate::Notice(
+                    "Downloading speaker model (6.5 MB)...".to_string(),
+                ));
+            }
+        }
     }
 
     /// Handles a single [`PipelineInput`] and returns any side-effect [`PipelineAction`]s.
@@ -990,6 +1058,10 @@ impl PipelineEngine {
         if self.vault.phase == VaultPhase::Idle {
             self.vault.phase = VaultPhase::Loading;
             actions.push(PipelineAction::LoadVaultGlossary);
+        }
+        if let Some(d) = self.diarize.as_mut().filter(|d| !d.warm_up_sent) {
+            d.warm_up_sent = true;
+            actions.push(PipelineAction::WarmUpDiarizer);
         }
         match input {
             PipelineInput::Caption(ev) => self.on_caption_event(ev, &mut actions),
@@ -1103,6 +1175,12 @@ impl PipelineEngine {
                     self.vault.background = background;
                 }
             }
+            PipelineInput::DiarizerReady(result) => self.on_diarizer_ready(result),
+            PipelineInput::SentenceEmbedded {
+                id,
+                generation,
+                embedding,
+            } => self.on_sentence_embedded(id, generation, embedding),
             PipelineInput::Tick => self.on_tick(&mut actions),
             PipelineInput::Notice(msg) => self.ui.send(UiUpdate::Notice(msg)),
         }
@@ -1308,6 +1386,9 @@ impl PipelineEngine {
                     persisted_seq: 0,
                     completed_without_translation: translation_off && phase == Phase::Closed,
                     min_valid_translate_job_id: 0,
+                    speaker_label: None,
+                    diarize_requested: false,
+                    persisted_model: String::new(),
                 },
             );
         } else if let Some(state) = self.sentences.get_mut(&id) {
@@ -1379,6 +1460,7 @@ impl PipelineEngine {
                         );
                         self.maybe_dispatch_notes_keynotes(actions);
                     }
+                    self.maybe_dispatch_embedding(id, actions);
                 }
             }
         }
@@ -1626,7 +1708,9 @@ impl PipelineEngine {
             UiCommand::LoadAnnotations { from, to } => {
                 self.on_load_annotations(from, to, actions);
             }
-            UiCommand::RenameSpeaker { .. } => {}
+            UiCommand::RenameSpeaker { cluster_id, name } => {
+                self.on_rename_speaker(cluster_id, &name, actions);
+            }
         }
     }
 
@@ -1787,7 +1871,7 @@ impl PipelineEngine {
     fn build_prompt_context(&self) -> Option<PromptContext> {
         let topic = self.config.context_hint.trim();
         let notes = self.notes.context_notes();
-        let glossary = if self.vault.glossary.is_empty() {
+        let mut glossary = if self.vault.glossary.is_empty() {
             self.glossary.clone()
         } else {
             let active = format!(
@@ -1797,6 +1881,25 @@ impl PipelineEngine {
             );
             merge_prompt_glossary(&self.glossary, &self.vault.glossary, &active)
         };
+        // M3: the active named speaker's profile note leads the glossary unless glossary.json
+        // already defines that name.
+        if let Some((name, Some(note))) = self.active_confirmed_speaker() {
+            if !self
+                .glossary
+                .iter()
+                .any(|e| e.term.eq_ignore_ascii_case(name))
+            {
+                glossary.retain(|e| !e.term.eq_ignore_ascii_case(name));
+                glossary.insert(
+                    0,
+                    GlossaryEntry {
+                        term: name.to_string(),
+                        aliases: Vec::new(),
+                        note: Some(note.to_string()),
+                    },
+                );
+            }
+        }
         let ctx = PromptContext {
             topic: (!topic.is_empty()).then(|| topic.to_string()),
             notes,
@@ -1845,12 +1948,18 @@ impl PipelineEngine {
             .cloned()
             .collect();
         let topic = self.config.context_hint.trim();
-        let terms = extract_query_terms(
+        let mut terms = extract_query_terms(
             (!topic.is_empty()).then_some(topic),
             &self.notes.context_notes(),
             &self.recent_caption_texts(),
             &known,
         );
+        // M3: the active named speaker is always the first search term.
+        if let Some((name, _)) = self.active_confirmed_speaker() {
+            terms.retain(|t| !t.eq_ignore_ascii_case(name));
+            terms.insert(0, name.to_string());
+            terms.truncate(VAULT_MAX_QUERY_TERMS);
+        }
         let mut key: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
         key.sort();
         let key = key.join("\n");
@@ -1864,6 +1973,129 @@ impl PipelineEngine {
             generation: self.vault.generation,
             terms,
         });
+    }
+
+    /// Name and profile note of the most recent session speaker when it is a confirmed saved
+    /// profile (M3).
+    fn active_confirmed_speaker(&self) -> Option<(&str, Option<&str>)> {
+        self.diarize
+            .as_ref()
+            .and_then(|d| d.tracker.active_confirmed_speaker())
+    }
+
+    /// Dispatches one speaker embedding for a closed remote sentence once the speaker model is
+    /// ready (M3). Uses the attached meter even while Me/Them attribution is off.
+    fn maybe_dispatch_embedding(&mut self, id: SentenceId, actions: &mut Vec<PipelineAction>) {
+        let (Some(d), Some(attr)) = (self.diarize.as_ref(), self.speaker_attribution.as_ref())
+        else {
+            return;
+        };
+        let Some(state) = self.sentences.get_mut(&id) else {
+            return;
+        };
+        if !d.ready || state.diarize_requested || state.speaker == Some(Speaker::Me) {
+            return;
+        }
+        let Some((from, to, _)) =
+            attribution_window(state.first_at, state.last_growth_at, &attr.params)
+        else {
+            return;
+        };
+        let pcm = attr.meter.system_pcm_16k(from, to, MAX_EMBED_AUDIO_MS);
+        if pcm.is_empty() {
+            return;
+        }
+        state.diarize_requested = true;
+        actions.push(PipelineAction::EmbedSentence {
+            id,
+            generation: d.generation,
+            pcm,
+        });
+    }
+
+    fn on_diarizer_ready(&mut self, result: Result<(), String>) {
+        let Some(d) = self.diarize.as_mut() else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                d.ready = true;
+                if d.downloading {
+                    self.ui
+                        .send(UiUpdate::Notice("Speaker separation ready.".to_string()));
+                }
+            }
+            Err(err) => self.ui.send(UiUpdate::Notice(format!(
+                "Speaker separation unavailable: {err}"
+            ))),
+        }
+    }
+
+    fn on_sentence_embedded(&mut self, id: SentenceId, generation: u64, embedding: Vec<f32>) {
+        let (Some(d), Some(state)) = (self.diarize.as_mut(), self.sentences.get(&id)) else {
+            return;
+        };
+        if generation != d.generation {
+            return;
+        }
+        let text = state.latest_text.trim().to_string();
+        if let Some(outcome) = d.tracker.assign(id, embedding, text, state.at) {
+            self.apply_speaker_label(&outcome.updated_sentences, &outcome.label);
+        }
+    }
+
+    fn on_rename_speaker(
+        &mut self,
+        cluster_id: u32,
+        name: &str,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        let now = self.clock.now();
+        let Some(outcome) = self
+            .diarize
+            .as_mut()
+            .and_then(|d| d.tracker.rename_cluster(cluster_id, name, now))
+        else {
+            return;
+        };
+        actions.push(PipelineAction::SaveSpeakerProfiles(outcome.profiles));
+        self.apply_speaker_label(&outcome.updated_sentences, &outcome.label);
+    }
+
+    /// Shows `label` on the given live rows, note lines and history records, then refreshes
+    /// the speaker list and the vault query (M3).
+    fn apply_speaker_label(&mut self, ids: &[SentenceId], label: &str) {
+        for &id in ids {
+            let Some(state) = self.sentences.get_mut(&id) else {
+                continue;
+            };
+            state.speaker_label = Some(label.to_string());
+            self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+            self.notes.set_speaker_label(id, label);
+            if state.persisted_seq == 0 || !self.config.history_enabled {
+                continue;
+            }
+            let Some(ref store) = self.store else {
+                continue;
+            };
+            // Same (session, id): history loading keeps only this newest record.
+            if let Err(err) = store.append_history_with_speaker_label(
+                id,
+                state.at,
+                state.latest_text.clone(),
+                state.translation.clone().unwrap_or_default(),
+                state.persisted_model.as_str(),
+                state.speaker,
+                state.lang,
+                state.speaker_label.clone(),
+            ) {
+                log::warn!("failed to append history id={id}: {err}");
+            }
+        }
+        if let Some(d) = self.diarize.as_ref() {
+            self.ui.send(UiUpdate::Speakers(d.tracker.summaries()));
+        }
+        self.vault.dirty = true;
     }
 
     fn on_compose(&mut self, id: ComposeId, text: String, actions: &mut Vec<PipelineAction>) {
@@ -2127,6 +2359,13 @@ impl PipelineEngine {
         // M2-C5: Drop vault background and stale in-flight results; keep the vault glossary.
         self.vault.clear_live();
 
+        // M3: Forget session speakers and drop in-flight embeddings; keep saved profiles.
+        if let Some(d) = self.diarize.as_mut() {
+            d.generation += 1;
+            d.tracker.clear_session();
+            self.ui.send(UiUpdate::Speakers(Vec::new()));
+        }
+
         // C-4: Cancel any in-flight reply and emit ReplyState::Idle; late deltas/results
         // from the cancelled worker are ignored by job_id matching.
         if let Some(reply) = self.in_flight_reply.take() {
@@ -2387,6 +2626,7 @@ impl PipelineEngine {
             let cand = ReplyCandidate {
                 speaker: seed.speaker,
                 text: seed.text.as_str(),
+                label: seed.speaker_label.as_deref(),
             };
             all.push(cand);
             if now.saturating_elapsed_ms(seed.at) <= max_age_ms {
@@ -2405,6 +2645,7 @@ impl PipelineEngine {
                 let cand = ReplyCandidate {
                     speaker: s.speaker,
                     text: s.latest_text.as_str(),
+                    label: s.speaker_label.as_deref(),
                 };
                 all.push(cand);
                 if now.saturating_elapsed_ms(s.at) <= max_age_ms {
@@ -2426,8 +2667,9 @@ impl PipelineEngine {
             &all[start..]
         };
 
-        // SP-7: When speaker attribution is inactive, preserve exact byte-for-byte behavior.
-        if !self.is_speaker_attribution_active() {
+        // SP-7: When speaker attribution is inactive and no line has a diarization label (M3),
+        // preserve exact byte-for-byte behavior.
+        if !self.is_speaker_attribution_active() && selected.iter().all(|c| c.label.is_none()) {
             return selected.iter().map(|c| c.text.to_string()).collect();
         }
 
@@ -2442,12 +2684,12 @@ impl PipelineEngine {
         selected[..=last_them_idx]
             .iter()
             .map(|c| {
-                let prefix = if c.speaker == Some(Speaker::Me) {
-                    "Me: "
-                } else {
-                    "Them: "
+                let prefix = match (c.speaker, c.label) {
+                    (Some(Speaker::Me), _) => "Me",
+                    (_, Some(label)) => label,
+                    _ => "Them",
                 };
-                format!("{prefix}{}", c.text)
+                format!("{prefix}: {}", c.text)
             })
             .collect()
     }
@@ -3361,10 +3603,16 @@ impl PipelineEngine {
         let Some(ref store) = self.store else {
             return;
         };
-        let Some((at, speaker, lang, already_persisted)) = self
-            .sentences
-            .get(&id)
-            .map(|s| (s.at, s.speaker, s.lang, s.persisted_seq >= seq))
+        let Some((at, speaker, lang, label, already_persisted)) =
+            self.sentences.get(&id).map(|s| {
+                (
+                    s.at,
+                    s.speaker,
+                    s.lang,
+                    s.speaker_label.clone(),
+                    s.persisted_seq >= seq,
+                )
+            })
         else {
             return;
         };
@@ -3372,10 +3620,20 @@ impl PipelineEngine {
             return;
         }
 
-        match store.append_history_with_meta(id, at, source, translation, model, speaker, lang) {
+        match store.append_history_with_speaker_label(
+            id,
+            at,
+            source,
+            translation,
+            model,
+            speaker,
+            lang,
+            label,
+        ) {
             Ok(()) => {
                 if let Some(s) = self.sentences.get_mut(&id) {
                     s.persisted_seq = seq;
+                    s.persisted_model = model.to_string();
                 }
             }
             Err(err) => {

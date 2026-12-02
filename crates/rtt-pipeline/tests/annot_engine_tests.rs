@@ -163,6 +163,8 @@ fn in_memory_deps(
         translate_me: None,
         glossary: Vec::new(),
         vault_context: None,
+        speaker_embedder: None,
+        speaker_profiles: None,
     }
 }
 

@@ -12,8 +12,8 @@ use rtt_core::{
     CaptionEvent, CaptionSink, Clock, Config, FixedAvailability, FixedLanguages, GlossaryEntry,
     LanguageSettings, LanguageView, LlmAvailability, NoteSink, NoteTaker, NotesExport,
     NotesSettings, NullNoteSink, NullNoteTaker, ReplySuggester, SharedNotesSettings,
-    SharedPriceTable, StopToken, SystemClock, Translator, UiCommand, UiCommandSink, UiSink,
-    VaultContextSource,
+    SharedPriceTable, SpeakerEmbedder, SpeakerProfileStore, StopToken, SystemClock, Translator,
+    UiCommand, UiCommandSink, UiSink, VaultContextSource,
 };
 use rtt_store::{local_utc_offset, DataStore, UtcOffset};
 
@@ -58,6 +58,13 @@ pub trait WorkerSpawner: Send + Sync {
     fn spawn_io(&self, task: Box<dyn FnOnce() + Send + 'static>) {
         self.spawn(WorkerKind::Notes, task);
     }
+
+    /// Schedules a speaker model warm-up or embedding task (M3).
+    ///
+    /// Defaults to forwarding to [`WorkerSpawner::spawn_io`].
+    fn spawn_diarize(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        self.spawn_io(task);
+    }
 }
 
 type WorkerTask = Box<dyn FnOnce() + Send + 'static>;
@@ -76,11 +83,13 @@ pub struct ThreadSpawner {
     notes_tx: WorkerSlot,
     compose_tx: WorkerSlot,
     io_tx: WorkerSlot,
+    diarize_tx: WorkerSlot,
     handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl ThreadSpawner {
-    /// Spawns the dedicated worker threads (including 2 concurrent compose workers and 1 I/O worker).
+    /// Spawns the dedicated worker threads (including 2 concurrent compose workers, 1 I/O worker
+    /// and 1 speaker diarization worker).
     #[must_use]
     pub fn new() -> Self {
         let (closed_tx, closed_rx) = mpsc::channel::<WorkerTask>();
@@ -89,15 +98,17 @@ impl ThreadSpawner {
         let (notes_tx, notes_rx) = mpsc::channel::<WorkerTask>();
         let (compose_tx, compose_rx) = mpsc::channel::<WorkerTask>();
         let (io_tx, io_rx) = mpsc::channel::<WorkerTask>();
+        let (diarize_tx, diarize_rx) = mpsc::channel::<WorkerTask>();
         let compose_rx = Arc::new(Mutex::new(compose_rx));
 
-        let mut handles = Vec::with_capacity(7);
+        let mut handles = Vec::with_capacity(8);
         for (name, rx) in [
             ("rtt-translate-closed", closed_rx),
             ("rtt-translate-partial", partial_rx),
             ("rtt-reply", reply_rx),
             ("rtt-notes", notes_rx),
             ("rtt-io", io_rx),
+            ("rtt-diarize", diarize_rx),
         ] {
             match thread::Builder::new()
                 .name(name.to_string())
@@ -138,6 +149,7 @@ impl ThreadSpawner {
             notes_tx: Mutex::new(Some(notes_tx)),
             compose_tx: Mutex::new(Some(compose_tx)),
             io_tx: Mutex::new(Some(io_tx)),
+            diarize_tx: Mutex::new(Some(diarize_tx)),
             handles: Mutex::new(handles),
         }
     }
@@ -160,6 +172,9 @@ impl ThreadSpawner {
             guard.take();
         }
         if let Ok(mut guard) = self.io_tx.lock() {
+            guard.take();
+        }
+        if let Ok(mut guard) = self.diarize_tx.lock() {
             guard.take();
         }
         if let Ok(mut guard) = self.handles.lock() {
@@ -208,6 +223,16 @@ impl WorkerSpawner for ThreadSpawner {
             if let Some(ref tx) = *guard {
                 if tx.send(task).is_err() {
                     log::warn!("worker channel closed for io lane");
+                }
+            }
+        }
+    }
+
+    fn spawn_diarize(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        if let Ok(guard) = self.diarize_tx.lock() {
+            if let Some(ref tx) = *guard {
+                if tx.send(task).is_err() {
+                    log::warn!("worker channel closed for diarize lane");
                 }
             }
         }
@@ -417,6 +442,11 @@ pub struct PipelineDeps {
     /// Optional vault glossary and background source (`m2-obsidian-rag-plan` M2-C5); `None`
     /// keeps M1-only prompts with zero vault calls.
     pub vault_context: Option<Arc<dyn VaultContextSource>>,
+    /// Optional speaker embedder (M3); diarization runs only when this and
+    /// `speaker_profiles` are both set.
+    pub speaker_embedder: Option<Arc<dyn SpeakerEmbedder>>,
+    /// Optional saved speaker profile store (M3).
+    pub speaker_profiles: Option<Arc<dyn SpeakerProfileStore>>,
 }
 
 impl PipelineDeps {
@@ -457,7 +487,21 @@ impl PipelineDeps {
             translate_me: None,
             glossary: Vec::new(),
             vault_context: None,
+            speaker_embedder: None,
+            speaker_profiles: None,
         }
+    }
+
+    /// Attaches the speaker embedder and saved profile store that enable diarization (M3).
+    #[must_use]
+    pub fn with_diarizer(
+        mut self,
+        embedder: Arc<dyn SpeakerEmbedder>,
+        store: Arc<dyn SpeakerProfileStore>,
+    ) -> Self {
+        self.speaker_embedder = Some(embedder);
+        self.speaker_profiles = Some(store);
+        self
     }
 
     /// Overrides the live `speaker.translate_me` flag read by [`PipelineEngine`] (LF-M1).
@@ -656,6 +700,9 @@ fn build_engine(
     .with_notes_settings(deps.notes)
     .with_glossary(deps.glossary)
     .with_vault_context_enabled(deps.vault_context.is_some());
+    if let Some((embedder, store)) = deps.speaker_embedder.zip(deps.speaker_profiles) {
+        engine = engine.with_diarizer(embedder, store);
+    }
     if let Some(attr) = speaker_attribution {
         engine = engine.with_speaker_attribution(attr);
     }
@@ -684,6 +731,7 @@ pub fn spawn_pipeline_with_prices(
     let reply_suggester = Arc::clone(&deps.reply_suggester);
     let note_taker = Arc::clone(&deps.note_taker);
     let vault_context = deps.vault_context.clone();
+    let diarizer = diarizer_of(&deps);
 
     let mut engine = build_engine(deps, translation_switch, speaker_attribution, shared_prices);
 
@@ -709,6 +757,7 @@ pub fn spawn_pipeline_with_prices(
                         &reply_suggester,
                         &note_taker,
                         vault_context.as_ref(),
+                        diarizer.as_ref(),
                         loop_spawner.as_ref(),
                     ) {
                         should_stop = true;
@@ -738,6 +787,7 @@ pub struct PipelineDriver<S: WorkerSpawner> {
     reply_suggester: Arc<dyn ReplySuggester>,
     note_taker: Arc<dyn NoteTaker>,
     vault_context: Option<Arc<dyn VaultContextSource>>,
+    diarizer: Option<Diarizer>,
     spawner: Arc<S>,
     tx: Sender<PipelineInput>,
     rx: mpsc::Receiver<PipelineInput>,
@@ -794,6 +844,7 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
         let reply_suggester = Arc::clone(&deps.reply_suggester);
         let note_taker = Arc::clone(&deps.note_taker);
         let vault_context = deps.vault_context.clone();
+        let diarizer = diarizer_of(&deps);
         let mut engine = build_engine(deps, translation_switch, speaker_attribution, shared_prices);
         engine.start();
 
@@ -803,6 +854,7 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
             reply_suggester,
             note_taker,
             vault_context,
+            diarizer,
             spawner,
             tx,
             rx,
@@ -860,6 +912,7 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
                 &self.reply_suggester,
                 &self.note_taker,
                 self.vault_context.as_ref(),
+                self.diarizer.as_ref(),
                 self.spawner.as_ref(),
             ) {
                 self.shutdown_requested = true;
@@ -868,6 +921,16 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
     }
 }
 
+/// Speaker embedder and saved profile store executing the M3 diarization actions.
+type Diarizer = (Arc<dyn SpeakerEmbedder>, Arc<dyn SpeakerProfileStore>);
+
+fn diarizer_of(deps: &PipelineDeps) -> Option<Diarizer> {
+    deps.speaker_embedder
+        .clone()
+        .zip(deps.speaker_profiles.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dispatch_action(
     action: PipelineAction,
     tx: &Sender<PipelineInput>,
@@ -875,6 +938,7 @@ fn dispatch_action(
     reply_suggester: &Arc<dyn ReplySuggester>,
     note_taker: &Arc<dyn NoteTaker>,
     vault_context: Option<&Arc<dyn VaultContextSource>>,
+    diarizer: Option<&Diarizer>,
     spawner: &dyn WorkerSpawner,
 ) -> bool {
     match action {
@@ -1065,6 +1129,48 @@ fn dispatch_action(
             }
             false
         }
+        PipelineAction::WarmUpDiarizer => {
+            if let Some((embedder, _)) = diarizer.cloned() {
+                let tx = tx.clone();
+                spawner.spawn_diarize(Box::new(move || {
+                    let _ = tx.send(PipelineInput::DiarizerReady(embedder.warm_up()));
+                }));
+            }
+            false
+        }
+        PipelineAction::EmbedSentence {
+            id,
+            generation,
+            pcm,
+        } => {
+            if let Some((embedder, _)) = diarizer.cloned() {
+                let tx = tx.clone();
+                spawner.spawn_diarize(Box::new(move || match embedder.embed(&pcm) {
+                    Ok(embedding) => {
+                        let _ = tx.send(PipelineInput::SentenceEmbedded {
+                            id,
+                            generation,
+                            embedding,
+                        });
+                    }
+                    Err(err) => log::debug!("speaker embedding failed id={id}: {err}"),
+                }));
+            }
+            false
+        }
+        PipelineAction::SaveSpeakerProfiles(profiles) => {
+            if let Some((_, store)) = diarizer.cloned() {
+                let tx = tx.clone();
+                spawner.spawn_io(Box::new(move || {
+                    if let Err(err) = store.save(&profiles) {
+                        let _ = tx.send(PipelineInput::Notice(format!(
+                            "Could not save speaker profiles: {err}"
+                        )));
+                    }
+                }));
+            }
+            false
+        }
         PipelineAction::Shutdown => true,
     }
 }
@@ -1185,6 +1291,9 @@ fn dispatch_notes_action(
         | PipelineAction::LoadAnnotations { .. }
         | PipelineAction::LoadVaultGlossary
         | PipelineAction::SearchVaultContext { .. }
+        | PipelineAction::WarmUpDiarizer
+        | PipelineAction::EmbedSentence { .. }
+        | PipelineAction::SaveSpeakerProfiles(_)
         | PipelineAction::Shutdown => {}
     }
 }

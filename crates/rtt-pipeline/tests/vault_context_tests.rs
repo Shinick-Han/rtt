@@ -232,6 +232,8 @@ fn start(topic: &str, manual: Vec<GlossaryEntry>, vault: Option<Arc<FakeVault>>)
         translate_me: None,
         glossary: manual,
         vault_context: vault.map(|v| v as Arc<dyn VaultContextSource>),
+        speaker_embedder: None,
+        speaker_profiles: None,
     };
     Harness {
         driver: PipelineDriver::new(deps, spawner.clone()),
