@@ -363,3 +363,119 @@ fn rt1_g6_debounce_preserves_caption_source_and_reconciles_meter() {
     assert_eq!(report.captions, ThreadExit::Completed);
     assert!(!meter.running.load(Ordering::SeqCst));
 }
+
+#[test]
+fn lf_t6_shared_engine_gate_and_runtime_wire_live_translate_me() {
+    use std::sync::mpsc;
+
+    struct ChannelSource {
+        rx: Arc<Mutex<mpsc::Receiver<(u64, String)>>>,
+    }
+
+    impl CaptionSource for ChannelSource {
+        fn run(self: Box<Self>, sink: CaptionSink, stop: StopToken) {
+            sink(CaptionEvent::Status(SourceStatus::Starting));
+            sink(CaptionEvent::Status(SourceStatus::Ready));
+            while !stop.is_stopped() {
+                let next = self
+                    .rx
+                    .lock()
+                    .expect("lock")
+                    .recv_timeout(Duration::from_millis(10));
+                if let Ok((id, text)) = next {
+                    sink(CaptionEvent::Sentence(SentenceUpdate {
+                        id: SentenceId(id),
+                        text,
+                        phase: Phase::Closed,
+                        at: Timestamp::from_millis(1_795_700_005_000 + (id as i64) * 2_000),
+                    }));
+                }
+            }
+        }
+    }
+
+    let dir = TempDir::new("lf_t6_runtime");
+    let meter = Arc::new(StubMeter::new(
+        Activity {
+            voiced_ms: 0,
+            covered_ms: 1_500,
+        },
+        Activity {
+            voiced_ms: 900,
+            covered_ms: 1_500,
+        },
+    ));
+    let gate = Arc::new(SharedEngineGate::new(true, true).with_speaker(
+        meter.clone(),
+        SpeakerParams {
+            translate_me: false,
+            ..SpeakerParams::default()
+        },
+    ));
+    assert!(!gate.translate_me());
+    gate.set_mic_captions(true);
+    gate.mic_switch().set_state(MicCaptionsState::On);
+
+    let translator = Arc::new(FakeTranslator::new());
+    translator.push_ok("translated live");
+    let ui = Arc::new(RecordingUiSink::new());
+    let (tx, rx) = mpsc::channel::<(u64, String)>();
+    let rx = Arc::new(Mutex::new(rx));
+
+    let cfg = AssemblyConfig {
+        data_dir: dir.path(),
+        config: Config {
+            partial_translation: false,
+            ..Default::default()
+        },
+        startup_notices: Vec::new(),
+        translator: translator.clone(),
+        reply_suggester: Arc::new(FakeReplySuggester::new()),
+        note_taker: Arc::new(rtt_core::NullNoteTaker),
+        notes_settings: rtt_core::SharedNotesSettings::new(
+            rtt_core::Config::default().notes_settings(),
+        ),
+        llm_available: Arc::new(rtt_core::FixedAvailability(true)),
+        clock: Arc::new(ManualClock::from_millis(1_795_700_000_000)),
+        utc_offset: UtcOffset::UTC,
+        session_id: Some("lf-t6-live".to_string()),
+    };
+
+    let rx_factory = Arc::clone(&rx);
+    let (runtime, _cmd_sink) = AssembledRuntime::start_gated(
+        cfg,
+        Box::new(move || {
+            Box::new(ChannelSource {
+                rx: Arc::clone(&rx_factory),
+            })
+        }),
+        ui.clone(),
+        Arc::clone(&gate),
+    )
+    .expect("start_gated");
+
+    // 1. translate_me == false -> skips Speaker::Me translation.
+    tx.send((1, "Skipped self line.".to_string())).unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        ui.entries()
+            .iter()
+            .any(|e| e.id == SentenceId(1) && e.state == EntryState::Done)
+    }));
+    assert_eq!(translator.call_count(), 0);
+
+    // 2. Flip gate live -> next Speaker::Me sentence is translated.
+    gate.set_translate_me(true);
+    assert!(gate.translate_me());
+    tx.send((2, "Translated self line.".to_string())).unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        ui.entries().iter().any(|e| {
+            e.id == SentenceId(2)
+                && e.state == EntryState::Done
+                && e.translation.as_deref() == Some("translated live")
+        })
+    }));
+    assert_eq!(translator.call_count(), 1);
+
+    let report = runtime.shutdown();
+    assert_eq!(report.captions, ThreadExit::Completed);
+}

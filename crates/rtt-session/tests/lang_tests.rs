@@ -371,3 +371,121 @@ fn s_t6_snapshot_includes_languages_update() {
         }
     );
 }
+
+#[test]
+fn lf_t6_set_translate_me_updates_gate_persists_speaker_key_and_includes_snapshot() {
+    use rtt_session::update_tui_speaker_translate_me;
+    use std::sync::atomic::AtomicBool;
+
+    struct TranslateMeGate {
+        inner: FakeEngineGate,
+        translate_me: Arc<AtomicBool>,
+    }
+
+    impl EngineGate for TranslateMeGate {
+        fn set_captions(&self, on: bool) {
+            self.inner.set_captions(on);
+        }
+        fn set_translation(&self, on: bool) {
+            self.inner.set_translation(on);
+        }
+        fn captions(&self) -> bool {
+            self.inner.captions()
+        }
+        fn translation(&self) -> bool {
+            self.inner.translation()
+        }
+        fn set_mic_captions(&self, on: bool) {
+            self.inner.set_mic_captions(on);
+        }
+        fn mic_captions(&self) -> bool {
+            self.inner.mic_captions()
+        }
+        fn mic_captions_state(&self) -> rtt_session_core::MicCaptionsState {
+            self.inner.mic_captions_state()
+        }
+        fn request_caption_locale(&self, locale: CaptionLocale) {
+            self.inner.request_caption_locale(locale);
+        }
+        fn caption_locale_state(&self) -> CaptionLocaleState {
+            self.inner.caption_locale_state()
+        }
+        fn set_target_language(&self, lang: Lang) {
+            self.inner.set_target_language(lang);
+        }
+        fn target_language(&self) -> Lang {
+            self.inner.target_language()
+        }
+        fn set_translate_me(&self, on: bool) {
+            self.translate_me.store(on, Ordering::SeqCst);
+        }
+        fn translate_me(&self) -> bool {
+            self.translate_me.load(Ordering::SeqCst)
+        }
+    }
+
+    let dir = TempDir::new("lf-t6");
+    let data_dir = dir.path().join("data");
+    let sessions_dir = dir.path().join("sessions");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(
+        data_dir.join("tui.json"),
+        "{\n  \"custom_top\": \"keep\",\n  \"speaker\": {\n    \"lag_max_ms\": 2100,\n    \"dominance\": 2.5,\n    \"translate_me\": false\n  }\n}\n",
+    )
+    .unwrap();
+
+    let loaded = load_tui_config(&data_dir);
+    let cfg =
+        SessionControllerConfig::from_tui_config(&loaded.config, None, data_dir.clone(), kst());
+    assert!(!cfg.translate_me);
+
+    let flag = Arc::new(AtomicBool::new(true));
+    let gate = Arc::new(TranslateMeGate {
+        inner: FakeEngineGate::new(),
+        translate_me: Arc::clone(&flag),
+    });
+    let mut ctrl = SessionController::new(
+        SessionControllerConfig {
+            sessions_dir,
+            ..cfg
+        },
+        Box::new(FakeRecorder::new()),
+        Box::new(FakePlayer::new()),
+        gate,
+        Arc::new(ManualClock::from_millis(BASE_TS_MS)),
+    );
+
+    // new() synced cfg.translate_me (false) to gate and snapshot includes TranslateMe(false).
+    assert!(!flag.load(Ordering::SeqCst));
+    assert!(ctrl.snapshot().contains(&SessionUpdate::TranslateMe(false)));
+
+    // Enable live: updates gate, persists speaker.translate_me while preserving sibling & top keys.
+    let u_on = ctrl.handle(SessionCommand::SetTranslateMe(true));
+    assert_eq!(u_on, vec![SessionUpdate::TranslateMe(true)]);
+    assert!(flag.load(Ordering::SeqCst));
+    assert!(ctrl.snapshot().contains(&SessionUpdate::TranslateMe(true)));
+
+    let raw = fs::read_to_string(data_dir.join("tui.json")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(json["custom_top"], "keep");
+    assert_eq!(json["speaker"]["lag_max_ms"], 2100);
+    assert_eq!(json["speaker"]["dominance"], 2.5);
+    assert_eq!(json["speaker"]["translate_me"], true);
+
+    // Disable live: updates gate and persists false while keeping siblings.
+    let u_off = ctrl.handle(SessionCommand::SetTranslateMe(false));
+    assert_eq!(u_off, vec![SessionUpdate::TranslateMe(false)]);
+    assert!(!flag.load(Ordering::SeqCst));
+    let reloaded = load_tui_config(&data_dir);
+    assert!(!reloaded.config.speaker.translate_me);
+    assert_eq!(reloaded.config.speaker.lag_max_ms, 2100);
+
+    // Corrupt tui.json is not overwritten.
+    let corrupt_dir = TempDir::new("lf-t6-corrupt");
+    fs::write(corrupt_dir.path().join("tui.json"), "{broken json").unwrap();
+    assert!(!update_tui_speaker_translate_me(corrupt_dir.path(), true).unwrap());
+    assert_eq!(
+        fs::read_to_string(corrupt_dir.path().join("tui.json")).unwrap(),
+        "{broken json"
+    );
+}

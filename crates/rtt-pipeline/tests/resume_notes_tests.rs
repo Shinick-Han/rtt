@@ -216,6 +216,7 @@ fn make_deps(opts: TestDepsConfig) -> PipelineDeps {
         note_taker: opts.note_taker,
         note_sink: opts.note_sink,
         notes: SharedNotesSettings::new(opts.notes_settings),
+        translate_me: None,
     }
 }
 
@@ -994,6 +995,7 @@ fn resume_end_to_end_with_notes_service_appends_summary_to_existing_note_file() 
         note_taker: note_taker.clone(),
         note_sink: notes_service.clone(),
         notes: settings,
+        translate_me: None,
     };
     let mut driver = PipelineDriver::new(deps, Arc::new(InlineSpawner));
 

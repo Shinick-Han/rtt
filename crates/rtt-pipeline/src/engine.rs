@@ -661,6 +661,7 @@ pub struct PipelineEngine {
     languages: Arc<dyn LanguageView>,
 
     speaker_attribution: Option<SpeakerAttribution>,
+    translate_me: Option<Arc<AtomicBool>>,
     meter_failure_notified: bool,
 
     in_flight_reply: Option<InFlightReply>,
@@ -736,6 +737,7 @@ impl PipelineEngine {
             min_valid_translate_job_id: 0,
             languages: Arc::new(FixedLanguages(LanguageSettings::default())),
             speaker_attribution: None,
+            translate_me: None,
             meter_failure_notified: false,
             in_flight_reply: None,
             reply_floor: SentenceId(0),
@@ -810,6 +812,13 @@ impl PipelineEngine {
     #[must_use]
     pub fn with_speaker_attribution(mut self, attribution: SpeakerAttribution) -> Self {
         self.speaker_attribution = Some(attribution);
+        self
+    }
+
+    /// Attaches a live `speaker.translate_me` flag read before `SpeakerParams.translate_me` (LF-M1).
+    #[must_use]
+    pub fn with_translate_me(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.translate_me = Some(flag);
         self
     }
 
@@ -3027,6 +3036,9 @@ impl PipelineEngine {
     fn should_skip_translation_for_speaker(&self, speaker: Option<Speaker>) -> bool {
         if speaker != Some(Speaker::Me) {
             return false;
+        }
+        if let Some(ref flag) = self.translate_me {
+            return !flag.load(Ordering::Acquire);
         }
         self.speaker_attribution
             .as_ref()

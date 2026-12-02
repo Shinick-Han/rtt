@@ -267,6 +267,28 @@ pub fn save_tui_config(data_dir: &Path, config: &TuiConfig) -> Result<(), Sessio
     write_tui_json_value(data_dir, &value)
 }
 
+fn read_tui_json_object(data_dir: &Path) -> Result<Option<Map<String, Value>>, SessionError> {
+    let path = data_dir.join("tui.json");
+    match fs::read_to_string(&path) {
+        Ok(raw) => match serde_json::from_str::<Value>(strip_utf8_bom(&raw)) {
+            Ok(Value::Object(obj)) => Ok(Some(obj)),
+            Ok(_) => {
+                log::warn!("tui.json root is not a JSON object; refusing to overwrite");
+                Ok(None)
+            }
+            Err(_) => {
+                log::warn!("tui.json is corrupt; refusing to overwrite");
+                Ok(None)
+            }
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(Some(Map::new())),
+        Err(source) => Err(SessionError::Io {
+            op: "read(tui.json)",
+            source,
+        }),
+    }
+}
+
 /// Updates a single top-level `key` inside `<data_dir>/tui.json` while preserving unknown keys (R1-10).
 ///
 /// Returns `Ok(true)` if the file was updated, or `Ok(false)` without overwriting if an existing
@@ -276,30 +298,34 @@ pub fn update_tui_config_key(
     key: &str,
     value: Value,
 ) -> Result<bool, SessionError> {
-    let path = data_dir.join("tui.json");
-    let mut map = match fs::read_to_string(&path) {
-        Ok(raw) => match serde_json::from_str::<Value>(strip_utf8_bom(&raw)) {
-            Ok(Value::Object(obj)) => obj,
-            Ok(_) => {
-                log::warn!("tui.json root is not a JSON object; refusing to overwrite");
-                return Ok(false);
-            }
-            Err(_) => {
-                log::warn!("tui.json is corrupt; refusing to overwrite");
-                return Ok(false);
-            }
-        },
-        Err(err) if err.kind() == ErrorKind::NotFound => Map::new(),
-        Err(source) => {
-            return Err(SessionError::Io {
-                op: "read(tui.json)",
-                source,
-            });
-        }
+    let Some(mut map) = read_tui_json_object(data_dir)? else {
+        return Ok(false);
     };
 
     map.insert(key.to_string(), value);
     write_tui_json_value(data_dir, &Value::Object(map))?;
+    Ok(true)
+}
+
+/// Updates `speaker.translate_me` inside `<data_dir>/tui.json` while preserving all other
+/// top-level keys and sibling keys inside `speaker` (`langfix-plan` LF-M1).
+///
+/// Returns `Ok(true)` if the file was updated, or `Ok(false)` without overwriting if an existing
+/// `tui.json` is corrupt or not a JSON object.
+pub fn update_tui_speaker_translate_me(
+    data_dir: &Path,
+    enabled: bool,
+) -> Result<bool, SessionError> {
+    let Some(mut root) = read_tui_json_object(data_dir)? else {
+        return Ok(false);
+    };
+    let mut speaker_map = match root.remove("speaker") {
+        Some(Value::Object(existing)) => existing,
+        _ => Map::new(),
+    };
+    speaker_map.insert("translate_me".to_string(), Value::Bool(enabled));
+    root.insert("speaker".to_string(), Value::Object(speaker_map));
+    write_tui_json_value(data_dir, &Value::Object(root))?;
     Ok(true)
 }
 
@@ -314,26 +340,8 @@ pub fn update_tui_layout_config(
     data_dir: &Path,
     layout: &TuiLayoutConfig,
 ) -> Result<bool, SessionError> {
-    let path = data_dir.join("tui.json");
-    let mut root = match fs::read_to_string(&path) {
-        Ok(raw) => match serde_json::from_str::<Value>(strip_utf8_bom(&raw)) {
-            Ok(Value::Object(obj)) => obj,
-            Ok(_) => {
-                log::warn!("tui.json root is not a JSON object; refusing to overwrite");
-                return Ok(false);
-            }
-            Err(_) => {
-                log::warn!("tui.json is corrupt; refusing to overwrite");
-                return Ok(false);
-            }
-        },
-        Err(err) if err.kind() == ErrorKind::NotFound => Map::new(),
-        Err(source) => {
-            return Err(SessionError::Io {
-                op: "read(tui.json)",
-                source,
-            });
-        }
+    let Some(mut root) = read_tui_json_object(data_dir)? else {
+        return Ok(false);
     };
 
     let mut layout_map = match root.remove("layout") {

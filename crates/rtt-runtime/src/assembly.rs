@@ -276,6 +276,7 @@ impl AssembledRuntime {
         .with_startup_notices(cfg.startup_notices)
         .with_utc_offset(cfg.utc_offset)
         .with_languages(gate.language_view())
+        .with_translate_me(gate.translate_me_flag())
         .with_note_taker(cfg.note_taker)
         .with_note_sink(Arc::clone(&notes_service) as Arc<dyn NoteSink>)
         .with_notes_settings(cfg.notes_settings);

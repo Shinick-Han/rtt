@@ -100,6 +100,7 @@ fn make_deps(
             export: rtt_core::NotesExport::Off,
             review: false,
         }),
+        translate_me: None,
     }
 }
 
@@ -775,4 +776,92 @@ fn rt3_meter_failure_emits_notice_once_and_stops_attribution() {
     // Attribution automatically stops because SP-1 checks is_running for both sources.
     driver.send_caption(sentence_ev(2_000, base, 2, "After fail.", Phase::Closed));
     assert_eq!(final_entries_by_id(&ui)[&SentenceId(2)].speaker, None);
+}
+
+#[test]
+fn lf_t6_live_translate_me_flag_toggles_me_translation_immediately() {
+    let base = Timestamp::from_millis(1_795_700_000_000);
+    let clock = ManualClock::new(base);
+    let translator = Arc::new(FakeTranslator::new());
+    translator.push_ok("translated me");
+    let ui = Arc::new(RecordingUiSink::new());
+    let meter = Arc::new(ScriptedActivityMeter::new(
+        Activity {
+            voiced_ms: 0,
+            covered_ms: 1_500,
+        },
+        Activity {
+            voiced_ms: 900,
+            covered_ms: 1_500,
+        },
+    ));
+    let translate_me = Arc::new(AtomicBool::new(false));
+    let deps = make_deps(
+        Config {
+            partial_translation: false,
+            ..Default::default()
+        },
+        clock,
+        Arc::clone(&translator),
+        Arc::new(FakeReplySuggester::new()),
+        Arc::clone(&ui),
+        None,
+    )
+    .with_translate_me(Arc::clone(&translate_me));
+
+    let mut driver = PipelineDriver::new_with_speaker(
+        deps,
+        Arc::new(InlineSpawner),
+        TranslationSwitch::enabled(),
+        Some(SpeakerAttribution {
+            meter,
+            params: SpeakerParams::default(),
+            mic_switch: active_mic_switch(),
+        }),
+    );
+
+    // 1. translate_me == false -> Me sentence skips translation.
+    driver.send_caption(sentence_ev(
+        2_000,
+        base,
+        1,
+        "First own line.",
+        Phase::Closed,
+    ));
+    let entries = final_entries_by_id(&ui);
+    assert_eq!(entries[&SentenceId(1)].speaker, Some(Speaker::Me));
+    assert_eq!(entries[&SentenceId(1)].translation, None);
+    assert_eq!(translator.call_count(), 0);
+
+    // 2. Toggle live to true -> next Me sentence translates immediately; prior sentence untouched.
+    translate_me.store(true, Ordering::Release);
+    driver.send_caption(sentence_ev(
+        4_000,
+        base,
+        2,
+        "Second own line.",
+        Phase::Closed,
+    ));
+    let entries = final_entries_by_id(&ui);
+    assert_eq!(entries[&SentenceId(1)].translation, None);
+    assert_eq!(entries[&SentenceId(2)].speaker, Some(Speaker::Me));
+    assert_eq!(
+        entries[&SentenceId(2)].translation.as_deref(),
+        Some("translated me")
+    );
+    assert_eq!(translator.call_count(), 1);
+
+    // 3. Toggle live back to false -> next Me sentence skips translation again.
+    translate_me.store(false, Ordering::Release);
+    driver.send_caption(sentence_ev(
+        6_000,
+        base,
+        3,
+        "Third own line.",
+        Phase::Closed,
+    ));
+    let entries = final_entries_by_id(&ui);
+    assert_eq!(entries[&SentenceId(3)].speaker, Some(Speaker::Me));
+    assert_eq!(entries[&SentenceId(3)].translation, None);
+    assert_eq!(translator.call_count(), 1);
 }

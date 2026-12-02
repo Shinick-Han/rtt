@@ -560,6 +560,7 @@ impl SessionBackend for FakeSessionBackend {
                 self.target_language = lang;
                 vec![self.languages_update()]
             }
+            SessionCommand::SetTranslateMe(_) => Vec::new(),
             SessionCommand::ToggleRecording => {
                 if self.player.is_some() {
                     return vec![SessionUpdate::Notice(

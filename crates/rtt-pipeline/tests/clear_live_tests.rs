@@ -91,6 +91,7 @@ fn make_deps(
             export: rtt_core::NotesExport::Off,
             review: false,
         }),
+        translate_me: None,
     }
 }
 

@@ -187,6 +187,7 @@ fn build_deps(
         note_taker,
         note_sink,
         notes: settings,
+        translate_me: None,
     }
 }
 

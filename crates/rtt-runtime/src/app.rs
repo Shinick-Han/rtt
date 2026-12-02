@@ -182,6 +182,7 @@ pub fn prepare_session_with_overrides(
     ctrl_cfg.initial_mode = initial_mode;
     ctrl_cfg.initial_mic = initial_mic;
     ctrl_cfg.target_language = initial_target;
+    ctrl_cfg.translate_me = speaker_params.translate_me;
     ctrl_cfg.installed_caption_locales = installed_caption_locales();
     let sessions_dir_display = ctrl_cfg.sessions_dir.to_string_lossy().into_owned();
 
@@ -448,6 +449,38 @@ mod tests {
             status.translate_model,
             prepared.assembly.config.translate_model
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lf_t6_prepare_session_initializes_translate_me_from_tui_json() {
+        let dir = unique_temp_dir("prepare_translate_me");
+        let sessions_dir = dir.join("sessions");
+        let tui_json = format!(
+            r#"{{"sessions_dir": "{}", "speaker": {{"translate_me": true, "lag_max_ms": 2000}}}}"#,
+            sessions_dir.to_string_lossy().replace('\\', "\\\\")
+        );
+        fs::write(dir.join("tui.json"), tui_json).expect("write tui.json");
+
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_795_521_600_000)));
+        let prepared = prepare_session_with_overrides(
+            &dir,
+            SessionOverrides::default(),
+            SessionDeps {
+                recorder: Box::new(FakeRecorder::new()),
+                mic_recorder: None,
+                player: Box::new(FakePlayer::new()),
+                make_meter: None,
+                clock,
+            },
+        );
+
+        assert!(prepared.gate.translate_me());
+        assert!(prepared
+            .controller
+            .snapshot()
+            .contains(&SessionUpdate::TranslateMe(true)));
 
         let _ = fs::remove_dir_all(&dir);
     }

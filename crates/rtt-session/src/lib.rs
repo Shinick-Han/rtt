@@ -17,8 +17,9 @@ use thiserror::Error;
 
 pub use config::{
     default_sessions_dir, load_tui_config, parse_tui_config_str, save_tui_config,
-    update_tui_config_key, update_tui_layout_config, TuiConfig, TuiConfigLoadResult,
-    TuiLayoutConfig, DEFAULT_CAPTION_LATENCY_MS, LAYOUT_PCT_MAX, LAYOUT_PCT_MIN,
+    update_tui_config_key, update_tui_layout_config, update_tui_speaker_translate_me, TuiConfig,
+    TuiConfigLoadResult, TuiLayoutConfig, DEFAULT_CAPTION_LATENCY_MS, LAYOUT_PCT_MAX,
+    LAYOUT_PCT_MIN,
 };
 pub use controller::{current_line_index, SessionController, SessionControllerConfig};
 pub use media_probe::{probe_audio_file, ProbedAudio};

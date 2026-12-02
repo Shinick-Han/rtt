@@ -153,6 +153,7 @@ pub struct SharedEngineGate {
     locale_store: Arc<dyn CaptionLocaleStore>,
     pending_offline_locale: Mutex<Option<CaptionLocale>>,
     target_language: Arc<Mutex<Lang>>,
+    translate_me_flag: Arc<AtomicBool>,
     speaker: Option<SpeakerGateBinding>,
     meter_state: Mutex<MeterGateState>,
 }
@@ -165,6 +166,7 @@ impl std::fmt::Debug for SharedEngineGate {
             .field("mic_captions", &self.mic_captions())
             .field("locale_state", &self.locale_switch.state())
             .field("target_language", &self.target_language())
+            .field("translate_me", &self.translate_me())
             .finish_non_exhaustive()
     }
 }
@@ -188,6 +190,7 @@ impl SharedEngineGate {
             locale_store: Arc::new(Win32CaptionLocaleStore),
             pending_offline_locale: Mutex::new(None),
             target_language: Arc::new(Mutex::new(Lang::Ko)),
+            translate_me_flag: Arc::new(AtomicBool::new(false)),
             speaker: None,
             meter_state: Mutex::new(MeterGateState::default()),
         }
@@ -202,6 +205,8 @@ impl SharedEngineGate {
     /// Attaches an [`ActivityMeter`] and [`SpeakerParams`] for microphone speaker attribution (RT-1).
     #[must_use]
     pub fn with_speaker(mut self, meter: Arc<dyn ActivityMeter>, params: SpeakerParams) -> Self {
+        self.translate_me_flag
+            .store(params.translate_me, Ordering::Release);
         self.speaker = Some(SpeakerGateBinding { meter, params });
         self
     }
@@ -229,6 +234,11 @@ impl SharedEngineGate {
     #[must_use]
     pub fn locale_switch(&self) -> Arc<CaptionLocaleSwitch> {
         Arc::clone(&self.locale_switch)
+    }
+
+    /// Returns the shared live `speaker.translate_me` atomic flag for `rtt-pipeline` (LF-M1).
+    pub(crate) fn translate_me_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.translate_me_flag)
     }
 
     /// Returns a live read-only [`LanguageView`] for `rtt-pipeline` (`lang-plan` 3.4, G-L1).
@@ -532,6 +542,14 @@ impl EngineGate for SharedEngineGate {
             .target_language
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_translate_me(&self, on: bool) {
+        self.translate_me_flag.store(on, Ordering::Release);
+    }
+
+    fn translate_me(&self) -> bool {
+        self.translate_me_flag.load(Ordering::Acquire)
     }
 }
 

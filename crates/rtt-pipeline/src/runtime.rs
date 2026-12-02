@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -408,6 +409,8 @@ pub struct PipelineDeps {
     pub note_sink: Arc<dyn NoteSink>,
     /// Hot-swappable notes settings shared with settings and exporter.
     pub notes: SharedNotesSettings,
+    /// Optional live `speaker.translate_me` flag overriding `SpeakerParams.translate_me` (LF-M1).
+    pub translate_me: Option<Arc<AtomicBool>>,
 }
 
 impl PipelineDeps {
@@ -445,7 +448,15 @@ impl PipelineDeps {
                 export: NotesExport::Off,
                 review: false,
             }),
+            translate_me: None,
         }
+    }
+
+    /// Overrides the live `speaker.translate_me` flag read by [`PipelineEngine`] (LF-M1).
+    #[must_use]
+    pub fn with_translate_me(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.translate_me = Some(flag);
+        self
     }
 
     /// Overrides the [`NoteTaker`] used for keynotes and summaries.
@@ -623,6 +634,9 @@ fn build_engine(
     .with_notes_settings(deps.notes);
     if let Some(attr) = speaker_attribution {
         engine = engine.with_speaker_attribution(attr);
+    }
+    if let Some(flag) = deps.translate_me {
+        engine = engine.with_translate_me(flag);
     }
     engine
 }
