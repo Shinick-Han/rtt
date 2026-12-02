@@ -443,7 +443,7 @@ fn nt9_settings_notes_section_pickers_and_52x16_scrolling() {
     st.open_settings();
 
     // 1. At 52x16, navigate down to Notes rows -> all 3 rows become visible via scroll!
-    for _ in 0..8 {
+    for _ in 0..9 {
         let _ = st.handle_key(press(KeyCode::Down), t0);
     }
     assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesExport);
@@ -458,7 +458,7 @@ fn nt9_settings_notes_section_pickers_and_52x16_scrolling() {
     );
 
     // Scroll back up to Provider -> API header and Provider visible again.
-    for _ in 0..8 {
+    for _ in 0..9 {
         let _ = st.handle_key(press(KeyCode::Up), t0);
     }
     assert_eq!(st.settings_tab().selected_row, SettingsRow::Provider);

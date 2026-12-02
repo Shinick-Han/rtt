@@ -1301,7 +1301,7 @@ fn perform_live_scroll_end(state: &mut TuiState) -> bool {
     }
 }
 
-fn resolve_lang_panel_caption(
+pub(crate) fn resolve_lang_panel_caption(
     status: &rtt_session_core::LanguageStatus,
 ) -> (
     Option<rtt_core::CaptionLocale>,
@@ -1319,7 +1319,13 @@ fn resolve_lang_panel_caption(
         Some(loc) if status.installed.is_empty() => Some(loc),
         _ => status.installed.first().copied(),
     };
-    let original_caption = current_caption.or(selected_caption);
+    let original_caption = match &status.caption {
+        CaptionLocaleState::Set(loc) => Some(*loc),
+        CaptionLocaleState::Applying { to } => Some(*to),
+        CaptionLocaleState::Unknown
+        | CaptionLocaleState::NeedsRestart { .. }
+        | CaptionLocaleState::Failed { .. } => None,
+    };
     (selected_caption, original_caption)
 }
 
@@ -1347,15 +1353,17 @@ impl TuiState {
 
     /// Synchronizes an open F10 language panel with an incoming `SessionUpdate::Languages`
     /// (`langsync` LS-2): updates `original_*` to the new values and advances any untouched
-    /// `selected_*` (`selected == previous original`) while preserving user-chosen values.
-    pub(crate) fn sync_lang_panel_with_languages(&mut self) -> bool {
+    /// `selected_*` while preserving user-chosen values.
+    pub(crate) fn sync_lang_panel_with_languages(
+        &mut self,
+        prev_selected_caption: Option<rtt_core::CaptionLocale>,
+    ) -> bool {
         let Some(ref mut panel) = self.live.lang_panel else {
             return false;
         };
         let (new_selected_caption, new_original_caption) =
             resolve_lang_panel_caption(&self.language_status);
         let new_target = self.language_status.target;
-        let prev_orig_caption = panel.original_caption;
         let prev_orig_target = panel.original_target;
         let mut changed = false;
 
@@ -1363,7 +1371,7 @@ impl TuiState {
             panel.original_caption = new_original_caption;
             changed = true;
         }
-        if panel.selected_caption == prev_orig_caption
+        if panel.selected_caption == prev_selected_caption
             && panel.selected_caption != new_selected_caption
         {
             panel.selected_caption = new_selected_caption;

@@ -1001,6 +1001,13 @@ fn perform_dropdown(state: &mut TuiState, action: SettingsAction) -> (bool, TuiA
             state.settings.sub_view = SettingsSubView::Overview;
             (true, TuiAction::Session(SessionCommand::SetTarget(lang)))
         }
+        SettingsDropdownAction::SelectTranslateMe(enabled) => {
+            state.settings.sub_view = SettingsSubView::Overview;
+            (
+                true,
+                TuiAction::Session(SessionCommand::SetTranslateMe(enabled)),
+            )
+        }
         SettingsDropdownAction::SelectLiveNotes(enabled) => {
             state.settings.sub_view = SettingsSubView::Overview;
             (
@@ -1087,6 +1094,10 @@ fn cycle_overview_language(state: &mut TuiState, forward: bool) -> (bool, TuiAct
                 TuiAction::Session(SessionCommand::SetTarget(Lang::ALL[next])),
             )
         }
+        SettingsRow::TranslateMe => (
+            true,
+            TuiAction::Session(SessionCommand::SetTranslateMe(!state.translate_me())),
+        ),
         _ => (false, TuiAction::None),
     }
 }
@@ -1133,6 +1144,12 @@ fn activate_overview_row(state: &mut TuiState, now: Instant) -> (bool, TuiAction
         SettingsRow::TargetLang => {
             state.settings.sub_view = SettingsSubView::Dropdown(
                 SettingsDropdownState::target_lang(state.language_status.target),
+            );
+            (true, TuiAction::None)
+        }
+        SettingsRow::TranslateMe => {
+            state.settings.sub_view = SettingsSubView::Dropdown(
+                SettingsDropdownState::translate_me(state.translate_me()),
             );
             (true, TuiAction::None)
         }

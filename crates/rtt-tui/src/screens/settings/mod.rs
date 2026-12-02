@@ -118,6 +118,8 @@ pub enum SettingsRow {
     CaptionLocale,
     /// Translation and reply-gloss language (`Translate to`).
     TargetLang,
+    /// Microphone speech translation toggle (`Translate my speech`, `langfix-plan` LF-U3).
+    TranslateMe,
     /// Automatic live keynotes toggle (`Live notes`, N-U5).
     NotesEnabled,
     /// Notes and summary model (`Notes model`, N-U5).
@@ -129,14 +131,15 @@ pub enum SettingsRow {
 }
 
 impl SettingsRow {
-    /// All ten selectable rows in display order.
-    pub const ALL: [SettingsRow; 10] = [
+    /// All eleven selectable rows in display order.
+    pub const ALL: [SettingsRow; 11] = [
         Self::Provider,
         Self::Key,
         Self::TranslateModel,
         Self::ReplyModel,
         Self::CaptionLocale,
         Self::TargetLang,
+        Self::TranslateMe,
         Self::NotesEnabled,
         Self::NotesModel,
         Self::NotesExport,

@@ -1301,7 +1301,7 @@ fn lang_t4_status_bar_renders_all_language_states_and_drops_lang_first_when_narr
     let x_app = find_substr_x(&b_app, 11, "Korean…").expect("applying");
     assert_eq!(b_app[(x_app, 11)].fg, muted_fg);
 
-    // 6. NeedsRestart: "<to>" (muted) + notice alert
+    // 6. NeedsRestart: "<to> (restart)" (muted) + notice alert (LF-U2)
     let _ = st.apply_session_update(SessionUpdate::Languages(LanguageStatus {
         caption: CaptionLocaleState::NeedsRestart {
             to: CaptionLocale::KoKr,
@@ -1311,14 +1311,14 @@ fn lang_t4_status_bar_renders_all_language_states_and_drops_lang_first_when_narr
     }));
     let (b_nr, r_nr) = status_row(&mut st, 80);
     assert!(
-        r_nr.contains("Translate Korean→English · Today $0.03"),
+        r_nr.contains("Translate Korean (restart)→English · Today $0.03"),
         "got: {r_nr}"
     );
-    let x_nr = find_substr_x(&b_nr, 11, "Korean").expect("needs restart");
+    let x_nr = find_substr_x(&b_nr, 11, "Korean (restart)").expect("needs restart");
     assert_eq!(b_nr[(x_nr, 11)].fg, muted_fg);
     assert!(buffer_to_text(&b_nr).contains("Restart Live Captions to switch to Korean"));
 
-    // 7. Failed: "<to>" (muted) + RED danger alert
+    // 7. Failed: "<to> (failed)" (danger) + RED danger alert (LF-U2)
     let _ = st.apply_session_update(SessionUpdate::Languages(LanguageStatus {
         caption: CaptionLocaleState::Failed {
             to: CaptionLocale::KoKr,
@@ -1329,11 +1329,11 @@ fn lang_t4_status_bar_renders_all_language_states_and_drops_lang_first_when_narr
     }));
     let (b_fl, r_fl) = status_row(&mut st, 80);
     assert!(
-        r_fl.contains("Translate Korean→English · Today $0.03"),
+        r_fl.contains("Translate Korean (failed)→English · Today $0.03"),
         "got: {r_fl}"
     );
-    let x_fl = find_substr_x(&b_fl, 11, "Korean").expect("failed status");
-    assert_eq!(b_fl[(x_fl, 11)].fg, muted_fg);
+    let x_fl = find_substr_x(&b_fl, 11, "Korean (failed)").expect("failed status");
+    assert_eq!(b_fl[(x_fl, 11)].fg, danger_fg);
     let (x_err, y_err) = (0..b_fl.area.height)
         .find_map(|y| {
             find_substr_x(&b_fl, y, "Could not switch to Korean: timeout").map(|x| (x, y))
