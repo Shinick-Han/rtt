@@ -1,27 +1,41 @@
-//! Compiling stub; Wave 2 (W2-m3p-polyvoice) replaces it with the real backend.
-//! It drives the shared harness with an embedder that always fails, so the release binary
-//! links `harness` and its size is the baseline for the backend's own increment.
+//! Candidate A: polyvoice 1.0 `ResNet34Native`, WeSpeaker ResNet34 (256-d) run by the
+//! pure-Rust `polyvoice-kernels` from the shipping `resnet34_int8.onnx` initializers.
+//! No ONNX Runtime; fbank + CMVN + L2 normalisation happen inside polyvoice.
 
-struct Stub;
+use polyvoice::{Embedder, ResNet34Native};
+use std::process::ExitCode;
+use std::time::Instant;
 
-impl harness::SpeakerEmbedder for Stub {
+struct PolyVoice(ResNet34Native);
+
+impl harness::SpeakerEmbedder for PolyVoice {
     fn name(&self) -> &'static str {
-        "stub"
+        "polyvoice-1.0 resnet34-int8 native"
     }
 
     fn dim(&self) -> usize {
-        0
+        self.0.dim()
     }
 
-    fn embed(&mut self, _: &[f32]) -> Result<Vec<f32>, String> {
-        Err("stub".into())
+    fn embed(&mut self, pcm_16k_mono: &[f32]) -> Result<Vec<f32>, String> {
+        self.0.embed(pcm_16k_mono).map_err(|e| e.to_string())
     }
 }
 
-fn main() -> std::process::ExitCode {
-    if let Ok(args) = harness::parse_args() {
-        let _ = harness::run_probe(&args, 0.0, &mut Stub);
+fn run() -> Result<(), String> {
+    let args = harness::parse_args()?;
+    let start = Instant::now();
+    let net = ResNet34Native::from_onnx_path(&args.model).map_err(|e| e.to_string())?;
+    let load_ms = start.elapsed().as_secs_f64() * 1e3;
+    harness::run_probe(&args, load_ms, &mut PolyVoice(net))
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
     }
-    eprintln!("stub");
-    std::process::ExitCode::from(2)
 }

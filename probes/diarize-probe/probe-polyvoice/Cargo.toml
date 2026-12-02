@@ -7,3 +7,4 @@ publish = false
 
 [dependencies]
 harness = { path = "../harness" }
+polyvoice = { version = "1", default-features = false, features = ["embedder-native"] }
