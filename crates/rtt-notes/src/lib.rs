@@ -6,6 +6,7 @@
 pub mod cli;
 pub mod exporter;
 pub mod format;
+pub mod rag;
 pub mod review;
 pub mod storage;
 
@@ -41,6 +42,11 @@ pub use format::{
     note_record_to_view, render_body, render_local_markdown, render_summary_block, split_chunks,
     EditedNoteItem, NoteBlock, NoteExportRecord, NoteRecord, RemovedNoteItem, KEY_POINTS_HEADING,
     OBSIDIAN_MAX_CHUNK_CHARS, SUMMARY_HEADING_PREFIX,
+};
+pub use rag::{
+    resolve_context_vault, ObsidianContextSource, RAG_CLI_TIMEOUT, VAULT_EXCERPT_MAX_CHARS,
+    VAULT_MAX_BACKGROUND_ITEMS, VAULT_PRIMARY_READS, VAULT_SEARCH_LIMIT_PER_TERM,
+    VAULT_SEARCH_MAX_TERMS,
 };
 pub use review::{
     format_notion_db_list_problem, list_review_databases, note_brief_md_path,
