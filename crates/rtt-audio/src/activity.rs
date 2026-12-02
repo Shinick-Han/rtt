@@ -350,6 +350,18 @@ impl SourceMeterCore {
         timeline: &mut ActivityTimeline,
         mut on_frame: impl FnMut(ActivityFrame),
     ) {
+        self.ingest_frames(mono_samples, now, timeline, |frame, _| on_frame(frame));
+    }
+
+    /// Same as [`Self::ingest_samples`], also passing each frame's mono source samples
+    /// (`None` for silence padding).
+    pub fn ingest_frames(
+        &mut self,
+        mono_samples: &[i16],
+        now: Timestamp,
+        timeline: &mut ActivityTimeline,
+        mut on_frame: impl FnMut(ActivityFrame, Option<&[i16]>),
+    ) {
         if !self.active || mono_samples.is_empty() {
             return;
         }
@@ -366,7 +378,7 @@ impl SourceMeterCore {
             for _ in 0..silent_frames {
                 let frame = self.emit_frame(MIN_DB);
                 timeline.push(frame);
-                on_frame(frame);
+                on_frame(frame, None);
             }
         }
 
@@ -379,11 +391,12 @@ impl SourceMeterCore {
                 break;
             }
             let frame_len = self.consume_next_frame_sample_count();
-            let rms_db = mono_rms_dbfs(&self.pending_mono[consumed..consumed + frame_len]);
+            let range = consumed..consumed + frame_len;
+            let rms_db = mono_rms_dbfs(&self.pending_mono[range.clone()]);
             consumed += frame_len;
             let frame = self.emit_frame(rms_db);
             timeline.push(frame);
-            on_frame(frame);
+            on_frame(frame, Some(&self.pending_mono[range]));
         }
 
         if consumed > 0 {

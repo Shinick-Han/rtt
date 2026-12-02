@@ -18,6 +18,7 @@ use crate::convert::{
     convert_frame_f32, convert_frame_f64, convert_frame_i16, convert_frame_i32, convert_frame_u16,
     convert_frame_u8,
 };
+use crate::pcm_ring::{PcmChunk, SystemPcmRing};
 use crate::ring::{audio_ring, AudioRingConsumer, AudioRingProducer};
 
 /// Callback invoked for every analyzed 20ms frame (used by `probes/mic-drill` for `activity.jsonl`).
@@ -44,6 +45,7 @@ impl SourceSlot {
 struct SharedMeter {
     sys: SourceSlot,
     mic: SourceSlot,
+    sys_pcm: Mutex<SystemPcmRing>,
     stop_requested: AtomicBool,
     pending_failure: Mutex<Option<AudioError>>,
     observer: Mutex<Option<FrameObserver>>,
@@ -54,6 +56,7 @@ impl SharedMeter {
         Self {
             sys: SourceSlot::new(),
             mic: SourceSlot::new(),
+            sys_pcm: Mutex::new(SystemPcmRing::new()),
             stop_requested: AtomicBool::new(false),
             pending_failure: Mutex::new(None),
             observer: Mutex::new(None),
@@ -97,6 +100,7 @@ struct MeterRuntime {
     _sys_stream: Option<Stream>,
     _mic_stream: Option<Stream>,
     worker: Option<JoinHandle<()>>,
+    with_mic: bool,
 }
 
 struct OpenedSource {
@@ -132,23 +136,20 @@ impl WasapiActivityMeter {
             runtime: Mutex::new(None),
         }
     }
-}
 
-impl Drop for WasapiActivityMeter {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-impl ActivityMeter for WasapiActivityMeter {
-    fn start(&self) -> Result<(), AudioError> {
+    /// Opens the system output, plus the microphone when `with_mic`. A call in the other mode
+    /// stops and reopens, so the microphone is open only while asked for.
+    fn start_sources(&self, with_mic: bool) -> Result<(), AudioError> {
         let mut rt_guard = self
             .runtime
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if rt_guard.is_some() {
+        if rt_guard.as_ref().is_some_and(|rt| rt.with_mic == with_mic) {
             return Ok(());
+        }
+        if let Some(rt) = rt_guard.take() {
+            self.shutdown(rt);
         }
 
         self.shared.stop_requested.store(false, Ordering::Release);
@@ -161,10 +162,12 @@ impl ActivityMeter for WasapiActivityMeter {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 
         let sys_res = open_meter_source(CaptureSource::SystemOutput, Arc::clone(&self.shared));
-        let mic_res = open_meter_source(CaptureSource::Microphone, Arc::clone(&self.shared));
+        let mic_res = with_mic
+            .then(|| open_meter_source(CaptureSource::Microphone, Arc::clone(&self.shared)));
 
         let (sys_opened, mic_opened) = match (sys_res, mic_res) {
-            (Err(e_sys), Err(e_mic)) => {
+            (Err(e_sys), None) => return Err(e_sys),
+            (Err(e_sys), Some(Err(e_mic))) => {
                 // Neither source opened -> return error (prefer NoDevice if present).
                 if e_sys.kind == AudioErrorKind::NoDevice {
                     return Err(e_sys);
@@ -174,7 +177,7 @@ impl ActivityMeter for WasapiActivityMeter {
                 }
                 return Err(e_sys);
             }
-            (s, m) => (s.ok(), m.ok()),
+            (s, m) => (s.ok(), m.and_then(Result::ok)),
         };
 
         let start_ts = self.clock.now();
@@ -262,20 +265,12 @@ impl ActivityMeter for WasapiActivityMeter {
             _sys_stream: sys_stream,
             _mic_stream: mic_stream,
             worker: Some(worker),
+            with_mic,
         });
         Ok(())
     }
 
-    fn stop(&self) {
-        let mut rt_guard = self
-            .runtime
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(mut rt) = rt_guard.take() else {
-            return;
-        };
-        drop(rt_guard);
-
+    fn shutdown(&self, mut rt: MeterRuntime) {
         self.shared.stop_requested.store(true, Ordering::Release);
         drop(rt._sys_stream.take());
         drop(rt._mic_stream.take());
@@ -284,6 +279,35 @@ impl ActivityMeter for WasapiActivityMeter {
         }
         self.shared.sys.running.store(false, Ordering::Release);
         self.shared.mic.running.store(false, Ordering::Release);
+    }
+}
+
+impl ActivityMeter for WasapiActivityMeter {
+    fn start(&self) -> Result<(), AudioError> {
+        self.start_sources(true)
+    }
+
+    fn start_system_only(&self) -> Result<(), AudioError> {
+        self.start_sources(false)
+    }
+
+    fn system_pcm_16k(&self, from: Timestamp, to: Timestamp, max_ms: u64) -> Vec<f32> {
+        self.shared
+            .sys_pcm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extract_voiced(from, to, max_ms)
+    }
+
+    fn stop(&self) {
+        let rt = self
+            .runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(rt) = rt {
+            self.shutdown(rt);
+        }
     }
 
     fn is_running(&self, source: CaptureSource) -> bool {
@@ -310,6 +334,12 @@ impl ActivityMeter for WasapiActivityMeter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+    }
+}
+
+impl Drop for WasapiActivityMeter {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -396,10 +426,23 @@ fn process_source_tick(
     shared: &SharedMeter,
 ) {
     batch.clear();
+    let keep_pcm = matches!(source, CaptureSource::SystemOutput);
+    // 1-frame scratch timeline: frames are collected here and pushed under the lock below.
+    let mut sink = ActivityTimeline::with_capacity(1);
+    let mut on_frame = |frame: ActivityFrame, pcm: Option<&[i16]>| {
+        batch.push(frame);
+        if keep_pcm {
+            let chunk = PcmChunk::from_frame(frame, pcm);
+            shared
+                .sys_pcm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(chunk);
+        }
+    };
 
     // Drain ring buffer outside the timeline mutex so the lock is held for microseconds only.
     let mut got_audio = false;
-    let mut temp_tl = TempCollector(batch);
     loop {
         let popped = consumer.pop_interleaved(scratch);
         if popped == 0 {
@@ -408,11 +451,11 @@ fn process_source_tick(
         got_audio = true;
         // Account for dropped frames (if any) via silence padding on the next timestamp step.
         let _ = consumer.take_dropped_frames();
-        ingest_into_batch(core, &scratch[..popped], now, &mut temp_tl);
+        core.ingest_frames(&scratch[..popped], now, &mut sink, &mut on_frame);
     }
 
     if !got_audio {
-        tick_idle_into_batch(core, now, &mut temp_tl);
+        core.tick_idle(now, &mut sink, |frame| on_frame(frame, None));
     }
 
     if !batch.is_empty() {
@@ -430,24 +473,6 @@ fn process_source_tick(
             shared.emit_observer(source, frame);
         }
     }
-}
-
-struct TempCollector<'a>(&'a mut Vec<ActivityFrame>);
-
-fn ingest_into_batch(
-    core: &mut SourceMeterCore,
-    samples: &[i16],
-    now: Timestamp,
-    out: &mut TempCollector<'_>,
-) {
-    // Use a minimal 1-frame scratch timeline so we collect emitted frames without holding the lock.
-    let mut sink = ActivityTimeline::with_capacity(1);
-    core.ingest_samples(samples, now, &mut sink, |frame| out.0.push(frame));
-}
-
-fn tick_idle_into_batch(core: &mut SourceMeterCore, now: Timestamp, out: &mut TempCollector<'_>) {
-    let mut sink = ActivityTimeline::with_capacity(1);
-    core.tick_idle(now, &mut sink, |frame| out.0.push(frame));
 }
 
 fn open_meter_source(
@@ -779,5 +804,68 @@ mod tests {
                 .is_none(),
             "second take_failure must be None"
         );
+    }
+
+    #[test]
+    fn m3_system_only_loop_buffers_16k_sine_and_keeps_mic_closed() {
+        use std::f64::consts::TAU;
+
+        let clock = Arc::new(FakeUtcClock::new(10_000));
+        let meter = WasapiActivityMeter::new(SpeakerParams::default(), clock.clone());
+        meter.shared.sys.running.store(true, Ordering::Release);
+
+        let (mut sys_prod, sys_cons) = audio_ring(48_000, 1);
+        let shared_worker = Arc::clone(&meter.shared);
+        let clock_worker: Arc<dyn Clock> = clock.clone();
+        let handle = thread::spawn(move || {
+            run_meter_loop(
+                ActivityConfig::default(),
+                clock_worker,
+                Timestamp::from_millis(10_000),
+                Some((sys_cons, 48_000)),
+                None,
+                shared_worker,
+            );
+        });
+
+        // 300ms silence, 1.2s of 440 Hz at -6 dBFS peak, 300ms silence; 20ms per step.
+        let mut tone_pos = 0usize;
+        for step in 0..90 {
+            let frame: Vec<i16> = if (15..75).contains(&step) {
+                let f = (tone_pos..tone_pos + 960)
+                    .map(|n| ((TAU * 440.0 * n as f64 / 48_000.0).sin() * 16_384.0) as i16)
+                    .collect();
+                tone_pos += 960;
+                f
+            } else {
+                vec![0; 960]
+            };
+            clock.advance(20);
+            sys_prod.push_interleaved(&frame);
+            thread::sleep(Duration::from_millis(2));
+        }
+        thread::sleep(Duration::from_millis(40));
+        assert!(!meter.is_running(CaptureSource::Microphone));
+
+        meter.shared.stop_requested.store(true, Ordering::Release);
+        let _ = handle.join();
+
+        let pcm = meter.system_pcm_16k(
+            Timestamp::from_millis(10_000),
+            Timestamp::from_millis(12_000),
+            8_000,
+        );
+        // 60 voiced chunks plus 2 silent chunks of margin on each side.
+        assert_eq!(pcm.len(), 64 * 320);
+        assert!(pcm[..640].iter().all(|&s| s == 0.0));
+        assert!(pcm[pcm.len() - 640..].iter().all(|&s| s == 0.0));
+        for (m, &s) in pcm[640..640 + 60 * 320].iter().enumerate() {
+            let expected = 0.5 * (TAU * 440.0 * m as f64 / 16_000.0).sin();
+            assert!(
+                (f64::from(s) - expected).abs() < 1e-3,
+                "sample {m}: {s} vs {expected}"
+            );
+        }
+        assert!(!meter.is_running(CaptureSource::Microphone));
     }
 }

@@ -10,6 +10,7 @@ pub mod encoder;
 pub mod error;
 pub mod level;
 pub mod meter;
+pub mod pcm_ring;
 pub mod player;
 pub mod recorder;
 pub mod ring;
