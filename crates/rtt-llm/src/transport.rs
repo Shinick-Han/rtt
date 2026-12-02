@@ -14,6 +14,7 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use rtt_core::CancelToken;
+use ureq::tls::{RootCerts, TlsConfig};
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::time::Duration as UreqDuration;
 use ureq::unversioned::transport::{
@@ -138,13 +139,19 @@ impl Drop for ActiveCallGuard {
 }
 
 /// Builds a `ureq::Agent` configured for keep-alive reuse, no redirects, no env
-/// proxies (C-SEC-3), and cooperative cancellation via [`CancellableConnector`].
+/// proxies (C-SEC-3), Windows OS certificate verification, and cooperative
+/// cancellation via [`CancellableConnector`].
 pub(crate) fn build_agent(active: ActiveCalls, connect_timeout: Duration) -> Agent {
     let config = Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
         .proxy(None)
         .timeout_connect(Some(connect_timeout))
+        .tls_config(
+            TlsConfig::builder()
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
         .build();
 
     let connector =
@@ -292,5 +299,40 @@ impl<T: Transport> Transport for CancellableTransport<T> {
 
     fn is_tls(&self) -> bool {
         self.inner.is_tls()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use ureq::tls::TlsProvider;
+
+    #[test]
+    fn build_agent_uses_platform_verifier_with_verification_enabled() {
+        let agent = build_agent(ActiveCalls::default(), Duration::from_secs(5));
+        let tls = agent.config().tls_config();
+
+        assert!(matches!(tls.root_certs(), RootCerts::PlatformVerifier));
+        assert!(matches!(tls.provider(), TlsProvider::Rustls));
+        assert!(tls.use_sni());
+        assert!(!tls.disable_verification());
+    }
+
+    #[test]
+    fn build_agent_initializes_platform_verifier_on_https_connect() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener local addr");
+        let server = thread::spawn(move || {
+            let _ = listener.accept();
+        });
+
+        let agent = build_agent(ActiveCalls::default(), Duration::from_secs(5));
+        let result = agent
+            .get(&format!("https://127.0.0.1:{}", addr.port()))
+            .call();
+        let _ = server.join();
+
+        assert!(result.is_err());
     }
 }
