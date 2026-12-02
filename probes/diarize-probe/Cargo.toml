@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["harness", "probe-polyvoice", "probe-tract"]
+
+[profile.release]
+lto = true
+strip = true

@@ -1,0 +1,8 @@
+target/
+models/
+fixtures/
+*.onnx
+*.wav
+*.flac
+*.bin
+*.safetensors
