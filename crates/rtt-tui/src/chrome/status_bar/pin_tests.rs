@@ -226,21 +226,35 @@ fn b_p1_applying_translate_and_transcribe_spans_and_widths() {
 
 #[test]
 fn b_p1_needs_restart_and_failed_translate_and_transcribe_spans_and_widths() {
-    let states = [
-        CaptionLocaleState::NeedsRestart {
-            to: CaptionLocale::EnUs,
-        },
-        CaptionLocaleState::Failed {
-            to: CaptionLocale::EnUs,
-            reason: "registry denied".to_string(),
-        },
-    ];
-
     for theme in THEMES {
         let body = theme.body();
         let muted = theme.muted();
+        let danger = theme.danger();
+        let cases = [
+            (
+                CaptionLocaleState::NeedsRestart {
+                    to: CaptionLocale::EnUs,
+                },
+                "English (restart)",
+                muted,
+                34,
+                35,
+                28,
+            ),
+            (
+                CaptionLocaleState::Failed {
+                    to: CaptionLocale::EnUs,
+                    reason: "registry denied".to_string(),
+                },
+                "English (failed)",
+                danger,
+                33,
+                34,
+                27,
+            ),
+        ];
         for (mode_hit, lang_hit) in hit_pairs() {
-            for caption in &states {
+            for (caption, label, label_style, w_diff, w_same, w_transcribe) in &cases {
                 let diff = status_with(caption.clone(), Lang::Ko);
                 let same = status_with(caption.clone(), Lang::En);
 
@@ -256,10 +270,10 @@ fn b_p1_needs_restart_and_failed_translate_and_transcribe_spans_and_widths() {
                         vec![
                             ("Translate".to_string(), body, mode_hit),
                             (" ".to_string(), body, None),
-                            ("English".to_string(), muted, lang_hit),
+                            ((*label).to_string(), *label_style, lang_hit),
                             ("→Korean".to_string(), body, lang_hit),
                         ],
-                        24,
+                        *w_diff,
                     ))
                 );
                 assert_eq!(
@@ -274,10 +288,10 @@ fn b_p1_needs_restart_and_failed_translate_and_transcribe_spans_and_widths() {
                         vec![
                             ("Translate".to_string(), body, mode_hit),
                             (" ".to_string(), body, None),
-                            ("English".to_string(), muted, lang_hit),
+                            ((*label).to_string(), *label_style, lang_hit),
                             ("→English".to_string(), body, lang_hit),
                         ],
-                        25,
+                        *w_same,
                     ))
                 );
 
@@ -294,9 +308,9 @@ fn b_p1_needs_restart_and_failed_translate_and_transcribe_spans_and_widths() {
                             vec![
                                 ("Transcribe".to_string(), body, mode_hit),
                                 (" ".to_string(), body, None),
-                                ("English".to_string(), muted, lang_hit),
+                                ((*label).to_string(), *label_style, lang_hit),
                             ],
-                            18,
+                            *w_transcribe,
                         ))
                     );
                 }

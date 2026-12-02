@@ -73,16 +73,21 @@ fn build_mode_with_lang_spans(
         CaptionLocaleState::Applying { to }
         | CaptionLocaleState::NeedsRestart { to }
         | CaptionLocaleState::Failed { to, .. } => {
-            let p2 = if matches!(languages.caption, CaptionLocaleState::Applying { .. }) {
-                format!("{}…", to.lang().label())
-            } else {
-                to.lang().label().to_string()
+            let (p2, p2_style) = match &languages.caption {
+                CaptionLocaleState::Applying { .. } => (format!("{}…", to.lang().label()), muted),
+                CaptionLocaleState::NeedsRestart { .. } => {
+                    (format!("{} (restart)", to.lang().label()), muted)
+                }
+                CaptionLocaleState::Failed { .. } => {
+                    (format!("{} (failed)", to.lang().label()), theme.danger())
+                }
+                _ => unreachable!(),
             };
             let mut w = mode_w.saturating_add(1).saturating_add(display_width(&p2));
             let mut spans = vec![
                 (mode_label.to_string(), body, mode_hit),
                 (" ".to_string(), body, None),
-                (p2, muted, lang_hit),
+                (p2, p2_style, lang_hit),
             ];
             if mode == DisplayMode::Translate {
                 let p3 = format!("→{}", languages.target.label());

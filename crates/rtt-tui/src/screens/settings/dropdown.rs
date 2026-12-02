@@ -6,7 +6,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
 use rtt_core::{CaptionLocale, Lang, Provider};
-use rtt_session_core::LanguageStatus;
+use rtt_session_core::{CaptionLocaleState, LanguageStatus};
 
 use crate::chrome::ctx::RenderCtx;
 use crate::chrome::SCROLLBAR_THUMB_SYMBOL;
@@ -539,6 +539,11 @@ pub enum SettingsDropdownKind {
         /// Target language active when the dropdown opened.
         original: Lang,
     },
+    /// Microphone speech translation toggle (`On` / `Off`, `langfix-plan` LF-U3).
+    TranslateMe {
+        /// Whether translating user speech was enabled when the dropdown opened.
+        original: bool,
+    },
     /// Automatic live keynotes toggle (`On` / `Off`).
     LiveNotes {
         /// Whether live notes were enabled when the dropdown opened.
@@ -559,6 +564,8 @@ pub enum SettingsDropdownAction {
     SelectCaptionLocale(CaptionLocale),
     /// User chose a translation target language (only emitted when changed).
     SelectTargetLang(Lang),
+    /// User chose Translate my speech On/Off (only emitted when changed).
+    SelectTranslateMe(bool),
     /// User chose Live notes On/Off (only emitted when changed).
     SelectLiveNotes(bool),
     /// User confirmed the already-active value (close dropdown without backend command).
@@ -619,11 +626,15 @@ impl SettingsDropdownState {
         } else {
             Vec::new()
         };
+        let original = match &languages.caption {
+            CaptionLocaleState::Set(loc) => Some(*loc),
+            CaptionLocaleState::Applying { to } => Some(*to),
+            CaptionLocaleState::Unknown
+            | CaptionLocaleState::NeedsRestart { .. }
+            | CaptionLocaleState::Failed { .. } => None,
+        };
         Self {
-            kind: SettingsDropdownKind::CaptionLocale {
-                locales,
-                original: current,
-            },
+            kind: SettingsDropdownKind::CaptionLocale { locales, original },
             items,
             footer_lines,
             selected,
@@ -643,6 +654,22 @@ impl SettingsDropdownState {
         let selected = Lang::ALL.iter().position(|&l| l == current).or(Some(0));
         Self {
             kind: SettingsDropdownKind::TargetLang { original: current },
+            items,
+            footer_lines: Vec::new(),
+            selected,
+            scroll_top: 0,
+            viewport_height: 0,
+            scroll_pinned: false,
+        }
+    }
+
+    /// Builds the `Translate my speech` (`On` / `Off`) dropdown (`langfix-plan` LF-U3).
+    #[must_use]
+    pub fn translate_me(current: bool) -> Self {
+        let items = vec![DropdownItem::enabled("On"), DropdownItem::enabled("Off")];
+        let selected = Some(if current { 0 } else { 1 });
+        Self {
+            kind: SettingsDropdownKind::TranslateMe { original: current },
             items,
             footer_lines: Vec::new(),
             selected,
@@ -869,6 +896,14 @@ impl SettingsDropdownState {
                 Some(_) => SettingsDropdownAction::ConfirmUnchanged,
                 None => SettingsDropdownAction::None,
             },
+            SettingsDropdownKind::TranslateMe { original } => {
+                let chosen = idx == 0;
+                if chosen != *original {
+                    SettingsDropdownAction::SelectTranslateMe(chosen)
+                } else {
+                    SettingsDropdownAction::ConfirmUnchanged
+                }
+            }
             SettingsDropdownKind::LiveNotes { original } => {
                 let chosen = idx == 0;
                 if chosen != *original {

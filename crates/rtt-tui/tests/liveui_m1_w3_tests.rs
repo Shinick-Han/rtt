@@ -113,7 +113,13 @@ fn ut6_settings_overview_click_double_click_and_wheel() {
         SettingsSubView::Dropdown(_)
     ));
     let buf_notes_dd = render_to_buffer(&mut st, 80, 24);
-    let (off_x, off_y) = find_text(&buf_notes_dd, "Off").expect("Live notes Off option");
+    let (off_x, off_y) = (0..buf_notes_dd.area.height)
+        .find_map(|y| {
+            (0..buf_notes_dd.area.width).find_map(|x| {
+                (st.hit_map().hit(x, y) == Some(rtt_tui::HitTarget::PickerRow(1))).then_some((x, y))
+            })
+        })
+        .expect("Live notes Off option");
     assert_eq!(
         click(&mut st, off_x, off_y, t2 + Duration::from_millis(50)),
         (
@@ -161,12 +167,17 @@ fn ut6_settings_overview_click_double_click_and_wheel() {
         wheel(&mut st, reply_x, reply_y, true, t3),
         (true, TuiAction::None)
     );
-    assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesEnabled); // 3 + 3 = 6
+    assert_eq!(st.settings_tab().selected_row, SettingsRow::TranslateMe); // 3 + 3 = 6
     assert_eq!(
         wheel(&mut st, reply_x, reply_y, true, t3),
         (true, TuiAction::None)
     );
-    assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesReview); // clamped to 9
+    assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesExport); // 6 + 3 = 9
+    assert_eq!(
+        wheel(&mut st, reply_x, reply_y, true, t3),
+        (true, TuiAction::None)
+    );
+    assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesReview); // clamped to 10
     assert_eq!(
         wheel(&mut st, reply_x, reply_y, true, t3),
         (false, TuiAction::None)

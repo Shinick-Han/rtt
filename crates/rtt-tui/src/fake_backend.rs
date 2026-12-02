@@ -61,6 +61,7 @@ pub struct FakeSessionBackend {
     caption_locale: CaptionLocaleState,
     installed_locales: Vec<CaptionLocale>,
     target_language: Lang,
+    translate_me: bool,
     sessions: Vec<FakeSession>,
     active_session_id: Option<SessionId>,
     recording: Option<FakeRecording>,
@@ -223,6 +224,7 @@ impl FakeSessionBackend {
             caption_locale: CaptionLocaleState::Set(CaptionLocale::EnUs),
             installed_locales: vec![CaptionLocale::EnUs, CaptionLocale::KoKr],
             target_language: Lang::Ko,
+            translate_me: false,
             sessions,
             active_session_id: None,
             recording: None,
@@ -560,7 +562,10 @@ impl SessionBackend for FakeSessionBackend {
                 self.target_language = lang;
                 vec![self.languages_update()]
             }
-            SessionCommand::SetTranslateMe(_) => Vec::new(),
+            SessionCommand::SetTranslateMe(enabled) => {
+                self.translate_me = enabled;
+                vec![SessionUpdate::TranslateMe(self.translate_me)]
+            }
             SessionCommand::ToggleRecording => {
                 if self.player.is_some() {
                     return vec![SessionUpdate::Notice(
@@ -925,6 +930,7 @@ impl SessionBackend for FakeSessionBackend {
             SessionUpdate::Mode(self.mode),
             self.mic_update(),
             self.languages_update(),
+            SessionUpdate::TranslateMe(self.translate_me),
             SessionUpdate::Recording(self.recording_status()),
             SessionUpdate::List(self.summaries()),
             SessionUpdate::Player(self.player_status()),

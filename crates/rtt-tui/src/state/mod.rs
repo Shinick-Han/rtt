@@ -349,6 +349,7 @@ pub struct TuiState {
     pub(crate) mic_mode: MicMode,
     pub(crate) mic_captions_state: MicCaptionsState,
     pub(crate) language_status: LanguageStatus,
+    pub(crate) translate_me: bool,
     pub(crate) lang_alert_active: bool,
     pub(crate) recording_badge: Option<RecordingBadge>,
     pub(crate) recording_session_id: Option<SessionId>,
@@ -405,6 +406,7 @@ impl TuiState {
                 installed: Vec::new(),
                 target: Lang::Ko,
             },
+            translate_me: false,
             lang_alert_active: false,
             recording_badge: None,
             recording_session_id: None,
@@ -898,6 +900,12 @@ impl TuiState {
         self.language_status = status;
     }
 
+    /// Returns whether microphone (`Me`) speech is translated (`speaker.translate_me`, LF-U3).
+    #[must_use]
+    pub fn translate_me(&self) -> bool {
+        self.translate_me
+    }
+
     /// Returns the active recording badge for the status bar, or `None` when idle.
     #[must_use]
     pub fn recording_badge(&self) -> Option<&RecordingBadge> {
@@ -1153,7 +1161,11 @@ impl TuiState {
                 changed
             }
             SessionUpdate::Languages(status) => self.apply_languages_update(status),
-            SessionUpdate::TranslateMe(_) => false,
+            SessionUpdate::TranslateMe(enabled) => {
+                let changed = self.translate_me != enabled;
+                self.translate_me = enabled;
+                changed
+            }
             SessionUpdate::Error(text) => self.apply_alert_update(text, true),
         }
     }

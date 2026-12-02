@@ -306,9 +306,10 @@ impl TuiState {
     pub(crate) fn apply_languages_update(&mut self, status: LanguageStatus) -> bool {
         let prev_same = self.is_same_language_in_translate();
         let prev_caption = self.language_status.caption.clone();
+        let (prev_selected_caption, _) = keys::resolve_lang_panel_caption(&self.language_status);
         let mut changed = self.language_status != status;
         self.language_status = status;
-        if self.sync_lang_panel_with_languages() {
+        if self.sync_lang_panel_with_languages(prev_selected_caption) {
             changed = true;
         }
 

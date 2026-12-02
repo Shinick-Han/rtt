@@ -53,6 +53,7 @@ pub(crate) type HitSpanLine = Vec<(String, Style, Option<HitTarget>)>;
 pub(crate) struct SettingsTabView<'a> {
     pub(crate) status: &'a SettingsStatus,
     pub(crate) languages: &'a LanguageStatus,
+    pub(crate) translate_me: bool,
     pub(crate) app_version: &'a str,
     pub(crate) exe_path_display: &'a str,
 }
@@ -190,6 +191,7 @@ pub(crate) fn render_settings_popup(area: Rect, state: &mut TuiState, buf: &mut 
     let theme = state.theme();
     let status = state.settings_status().clone();
     let languages = state.language_status().clone();
+    let translate_me = state.translate_me();
     let exe_path = state.exe_path_display().to_string();
     let mut settings_tab = state.settings_tab().clone();
     settings_tab.overview_scrollbar = ScrollbarMetrics::default();
@@ -252,6 +254,7 @@ pub(crate) fn render_settings_popup(area: Rect, state: &mut TuiState, buf: &mut 
     let view = SettingsTabView {
         status: &status,
         languages: &languages,
+        translate_me,
         app_version: APP_VERSION,
         exe_path_display: &exe_path,
     };
@@ -528,7 +531,13 @@ fn render_overview_body(
         render_bottom_notice(text_area, settings_tab, ctx.theme, buf);
 
     let width = usize::from(text_area.width);
-    let overview = build_overview_lines(settings_tab, view.status, view.languages, ctx.theme);
+    let overview = build_overview_lines(
+        settings_tab,
+        view.status,
+        view.languages,
+        view.translate_me,
+        ctx.theme,
+    );
     let version_line = format_version_line(view.app_version, view.exe_path_display, width);
     let viewport = OverviewViewport {
         text_area,
@@ -637,17 +646,18 @@ fn build_overview_lines(
     settings_tab: &SettingsTabState,
     status: &SettingsStatus,
     languages: &LanguageStatus,
+    translate_me: bool,
     theme: Theme,
 ) -> OverviewLines {
     let mut out = OverviewLines {
-        lines: Vec::with_capacity(18),
+        lines: Vec::with_capacity(19),
         selected_line_idx: 0,
         selected_section_idx: 0,
     };
 
     push_api_section_lines(&mut out, settings_tab, status, theme);
     out.lines.push(OverviewLine::Plain(Vec::new()));
-    push_language_section_lines(&mut out, settings_tab, languages, theme);
+    push_language_section_lines(&mut out, settings_tab, languages, translate_me, theme);
     out.lines.push(OverviewLine::Plain(Vec::new()));
     push_notes_section_lines(&mut out, settings_tab, status, theme);
 
@@ -720,6 +730,7 @@ fn push_language_section_lines(
     out: &mut OverviewLines,
     settings_tab: &SettingsTabState,
     languages: &LanguageStatus,
+    translate_me: bool,
     theme: Theme,
 ) {
     let selected = settings_tab.selected_row;
@@ -734,20 +745,28 @@ fn push_language_section_lines(
         out.selected_line_idx = out.lines.len();
         out.selected_section_idx = lang_section_idx;
     }
-    let caption_text = match &languages.caption {
-        CaptionLocaleState::Set(loc) => loc.label().to_string(),
-        CaptionLocaleState::Applying { to } => format!("{}…", to.label()),
-        CaptionLocaleState::NeedsRestart { to } | CaptionLocaleState::Failed { to, .. } => {
-            to.label().to_string()
+    let mut caption_spans: StyledSpanLine = vec![("  Caption language    ".to_string(), muted)];
+    let caption_style = row_val_style(SettingsRow::CaptionLocale);
+    match &languages.caption {
+        CaptionLocaleState::Set(loc) => {
+            caption_spans.push((loc.label().to_string(), caption_style))
         }
-        CaptionLocaleState::Unknown => "-".to_string(),
-    };
+        CaptionLocaleState::Applying { to } => {
+            caption_spans.push((format!("{}…", to.label()), caption_style));
+        }
+        CaptionLocaleState::NeedsRestart { to } => {
+            caption_spans.push((to.label().to_string(), caption_style));
+            caption_spans.push((" (restart Live Captions)".to_string(), muted));
+        }
+        CaptionLocaleState::Failed { to, .. } => {
+            caption_spans.push((to.label().to_string(), caption_style));
+            caption_spans.push((" (failed)".to_string(), theme.danger()));
+        }
+        CaptionLocaleState::Unknown => caption_spans.push(("-".to_string(), caption_style)),
+    }
     out.lines.push(OverviewLine::SettingsRow(
         SettingsRow::CaptionLocale,
-        vec![
-            ("  Caption language    ".to_string(), muted),
-            (caption_text, row_val_style(SettingsRow::CaptionLocale)),
-        ],
+        caption_spans,
     ));
 
     if selected == SettingsRow::TargetLang {
@@ -761,6 +780,21 @@ fn push_language_section_lines(
             (
                 languages.target.label().to_string(),
                 row_val_style(SettingsRow::TargetLang),
+            ),
+        ],
+    ));
+
+    if selected == SettingsRow::TranslateMe {
+        out.selected_line_idx = out.lines.len();
+        out.selected_section_idx = out.lines.len();
+    }
+    out.lines.push(OverviewLine::SettingsRow(
+        SettingsRow::TranslateMe,
+        vec![
+            ("  Translate my speech ".to_string(), muted),
+            (
+                if translate_me { "On" } else { "Off" }.to_string(),
+                row_val_style(SettingsRow::TranslateMe),
             ),
         ],
     ));

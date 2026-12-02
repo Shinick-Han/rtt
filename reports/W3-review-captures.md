@@ -123,13 +123,13 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │─│ Language                                                                 │─│
 │ │   Caption language    English (US)                                       │ │
 │ │   Translate to        Korean                                             │ │
+│ │   Translate my speech Off                                                │ │
 │ │                                                                          │ │
 │ │ Notes                                                                    │ │
-│ │   Live notes          On                                                 │ │
-│─│   Notes model         Same as translation                                │─│
+│─│   Live notes          On                                                 │─│
+│ │   Notes model         Same as translation                                │ │
 │ │   Export to           Obsidian · Work                                    │ │
 │ │   Review              On · RTT/Review                                    │ │
-│ │                                                                          │ │
 │ │ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe                          │ │
 │ ╰──────────────────── ↑↓ Move · Enter Change · Del Delete key · Esc Close ─╯ │
 │ ──────────────────────────────────────────────────────────────────────────── │
@@ -143,9 +143,9 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 ╭ Live · Sessions ────────────────────── Settings ─╮
 │                                                  │
 │ ╭ Settings ────────────────────────────────────╮ │
-│ │ Language                                     │ │
 │ │   Caption language    English (US)           │ │
 │ │   Translate to        Korean                 │ │
+│ │   Translate my speech Off                    │ │
 │ │                                              │ │
 │ │ Notes                                       ││ │
 │ │   Live notes          On                    ││ │
@@ -175,13 +175,13 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │─│ Language                                                                 │─│
 │ │   Caption language    English (US)                                       │ │
 │ │   Translate to        Korean                                             │ │
+│ │   Translate my speech Off                                                │ │
 │ │                                                                          │ │
 │ │ Notes                 ╭──────────────╮                                   │ │
-│ │   Live notes          │ Check now    │                                   │ │
-│─│   Notes model         │ Off          │ion                                │─│
+│─│   Live notes          │ Check now    │                                   │─│
+│ │   Notes model         │ Off          │ion                                │ │
 │ │   Export to           ╰──────────────╯                                   │ │
 │ │   Review              On · RTT/Review                                    │ │
-│ │                                                                          │ │
 │ │ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe                          │ │
 │ ╰─────────────────────────────────────── ↑↓ Select   Enter OK   Esc Close ─╯ │
 │ ──────────────────────────────────────────────────────────────────────────── │
@@ -195,9 +195,9 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 ╭ Live · Sessions ────────────────────── Settings ─╮
 │                                                  │
 │ ╭ Settings ────────────────────────────────────╮ │
-│ │ Language                                     │ │
 │ │   Caption language    English (US)           │ │
 │ │   Translate to        Korean                 │ │
+│ │   Translate my speech Off                    │ │
 │ │                                              │ │
 │ │ Notes                 ╭──────────────╮      ││ │
 │ │   Live notes          │ Check now    │      ││ │
@@ -225,15 +225,15 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │ │   Reply model         gpt-5.4-mini                                       │ │
 │ │                                                                          │ │
 │─│ Language                                                                 │─│
-│ │   Cap╭──────────────────────────────────────────────────────────────────╮│ │
+│ │   Caption language    English (US)                                       │ │
+│ │   Tra╭──────────────────────────────────────────────────────────────────╮│ │
 │ │   Tra│ Meeting Archive                                                  ││ │
 │ │      │ Brief Reviews                                                    ││ │
 │ │ Notes│ Scratch Notes                                                    ││ │
-│ │   Liv│ Team Decisions                                                   ││ │
-│─│   Not│ Needs a Status property with Pending, Approved, Rejected, Merged ││─│
+│─│   Liv│ Team Decisions                                                   ││─│
+│ │   Not│ Needs a Status property with Pending, Approved, Rejected, Merged ││ │
 │ │   Exp╰──────────────────────────────────────────────────────────────────╯│ │
 │ │   Review              Off                                                │ │
-│ │                                                                          │ │
 │ │ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe                          │ │
 │ ╰─────────────────────────────────────── ↑↓ Select   Enter OK   Esc Close ─╯ │
 │ ──────────────────────────────────────────────────────────────────────────── │

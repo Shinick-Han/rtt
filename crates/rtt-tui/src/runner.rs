@@ -90,6 +90,7 @@ impl SessionBackend for NoopSessionBackend {
                 installed: vec![CaptionLocale::EnUs],
                 target: Lang::Ko,
             }),
+            SessionUpdate::TranslateMe(false),
             SessionUpdate::Recording(RecordingStatus::Idle),
             SessionUpdate::List(Vec::new()),
             SessionUpdate::Player(PlayerStatus::Closed),

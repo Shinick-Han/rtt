@@ -96,9 +96,14 @@ pub(crate) fn render_live_content<R: CurrentSentenceRenderer>(
     if let Some(panel) = state.save_panel().cloned() {
         remaining_h = render_save_panel(text_area, remaining_h, &panel, state, buf);
     } else if let Some(panel) = state.lang_panel().cloned() {
-        let installed = state.language_status().installed.clone();
-        let (panel_lines, hint_segments) =
-            build_lang_panel_lines(&panel, &installed, usize::from(text_area.width), theme);
+        let languages = state.language_status();
+        let (panel_lines, hint_segments) = build_lang_panel_lines(
+            &panel,
+            &languages.caption,
+            &languages.installed,
+            usize::from(text_area.width),
+            theme,
+        );
         let panel_h = (panel_lines.len() as u16).min(remaining_h);
         if panel_h > 0 {
             let panel_y = text_area
