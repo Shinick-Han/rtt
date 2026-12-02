@@ -107,6 +107,7 @@ fn make_deps(
             review: false,
         }),
         translate_me: None,
+        glossary: Vec::new(),
     }
 }
 
@@ -1122,6 +1123,7 @@ fn r4_reply_deltas_throttled_to_at_most_once_per_100ms() {
             review: false,
         }),
         translate_me: None,
+        glossary: Vec::new(),
     };
 
     // Use ManualSpawner so deltas are emitted into inbox as clock advances, then processed individually!
@@ -1231,6 +1233,7 @@ fn r5_reply_runs_on_separate_thread_without_blocking_translation() {
             review: false,
         }),
         translate_me: None,
+        glossary: Vec::new(),
     };
 
     let handle = spawn_pipeline(deps).expect("spawn pipeline");

@@ -9,10 +9,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rtt_core::{
-    CaptionEvent, CaptionSink, Clock, Config, FixedAvailability, FixedLanguages, LanguageSettings,
-    LanguageView, LlmAvailability, NoteSink, NoteTaker, NotesExport, NotesSettings, NullNoteSink,
-    NullNoteTaker, ReplySuggester, SharedNotesSettings, SharedPriceTable, StopToken, SystemClock,
-    Translator, UiCommand, UiCommandSink, UiSink,
+    CaptionEvent, CaptionSink, Clock, Config, FixedAvailability, FixedLanguages, GlossaryEntry,
+    LanguageSettings, LanguageView, LlmAvailability, NoteSink, NoteTaker, NotesExport,
+    NotesSettings, NullNoteSink, NullNoteTaker, ReplySuggester, SharedNotesSettings,
+    SharedPriceTable, StopToken, SystemClock, Translator, UiCommand, UiCommandSink, UiSink,
 };
 use rtt_store::{local_utc_offset, DataStore, UtcOffset};
 
@@ -411,6 +411,8 @@ pub struct PipelineDeps {
     pub notes: SharedNotesSettings,
     /// Optional live `speaker.translate_me` flag overriding `SpeakerParams.translate_me` (LF-M1).
     pub translate_me: Option<Arc<AtomicBool>>,
+    /// Local `glossary.json` entries fed into live prompts (`m1-context-plan` M1-C4).
+    pub glossary: Vec<GlossaryEntry>,
 }
 
 impl PipelineDeps {
@@ -449,6 +451,7 @@ impl PipelineDeps {
                 review: false,
             }),
             translate_me: None,
+            glossary: Vec::new(),
         }
     }
 
@@ -456,6 +459,13 @@ impl PipelineDeps {
     #[must_use]
     pub fn with_translate_me(mut self, flag: Arc<AtomicBool>) -> Self {
         self.translate_me = Some(flag);
+        self
+    }
+
+    /// Attaches local `glossary.json` entries fed into live prompts (M1-C4).
+    #[must_use]
+    pub fn with_glossary(mut self, glossary: Vec<GlossaryEntry>) -> Self {
+        self.glossary = glossary;
         self
     }
 
@@ -631,7 +641,8 @@ fn build_engine(
     .with_languages(deps.languages)
     .with_shared_prices(shared_prices)
     .with_note_sink(deps.note_sink)
-    .with_notes_settings(deps.notes);
+    .with_notes_settings(deps.notes)
+    .with_glossary(deps.glossary);
     if let Some(attr) = speaker_attribution {
         engine = engine.with_speaker_attribution(attr);
     }

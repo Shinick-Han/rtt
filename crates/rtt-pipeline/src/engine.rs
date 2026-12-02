@@ -8,11 +8,11 @@ use std::sync::Arc;
 use rtt_core::{
     Annotation, BriefOutput, BriefRequest, CancelToken, CaptionEvent, Clock, ComposeId,
     ComposeRequest, ComposeState, Config, ContextPair, EntryState, FixedAvailability,
-    FixedLanguages, KeynoteOutput, KeynoteRequest, Lang, LanguageSettings, LanguageView,
-    LlmAvailability, LlmError, LogEntry, NoteId, NoteSink, Phase, ReplyOutput, ReplyRequest,
-    ReplyState, SaveOutcome, SaveRange, SentenceId, SentenceUpdate, SharedNotesSettings,
-    SharedPriceTable, Speaker, SummaryOutput, SummaryRequest, Timestamp, TranslateOutput,
-    TranslateRequest, UiCommand, UiSink, UiUpdate,
+    FixedLanguages, GlossaryEntry, KeynoteOutput, KeynoteRequest, Lang, LanguageSettings,
+    LanguageView, LlmAvailability, LlmError, LogEntry, NoteId, NoteSink, Phase, PromptContext,
+    ReplyOutput, ReplyRequest, ReplyState, SaveOutcome, SaveRange, SentenceId, SentenceUpdate,
+    SharedNotesSettings, SharedPriceTable, Speaker, SummaryOutput, SummaryRequest, Timestamp,
+    TranslateOutput, TranslateRequest, UiCommand, UiSink, UiUpdate,
 };
 use rtt_session_core::{CaptureSource, MicCaptionsState};
 use rtt_store::{local_date_string, local_day_bounds, DataStore, RangeSummaryFile, UtcOffset};
@@ -684,6 +684,7 @@ pub struct PipelineEngine {
 
     notes: NotesManager,
     range_summary: RangeSummaryController,
+    glossary: Vec<GlossaryEntry>,
 }
 
 impl PipelineEngine {
@@ -754,6 +755,7 @@ impl PipelineEngine {
             last_clear_at: None,
             notes,
             range_summary: RangeSummaryController::new(),
+            glossary: Vec::new(),
         }
     }
 
@@ -833,6 +835,13 @@ impl PipelineEngine {
     #[must_use]
     pub fn with_notes_settings(mut self, notes: SharedNotesSettings) -> Self {
         self.notes.set_settings(notes);
+        self
+    }
+
+    /// Attaches local `glossary.json` entries fed into live prompts (`m1-context-plan` M1-C4).
+    #[must_use]
+    pub fn with_glossary(mut self, glossary: Vec<GlossaryEntry>) -> Self {
+        self.glossary = glossary;
         self
     }
 
@@ -1706,6 +1715,18 @@ impl PipelineEngine {
         }
     }
 
+    /// Topic hint, note items, and glossary shared by live translate, reply, and Say prompts
+    /// (M1-C4); `None` when all three are empty.
+    fn build_prompt_context(&self) -> Option<PromptContext> {
+        let topic = self.config.context_hint.trim();
+        let ctx = PromptContext {
+            topic: (!topic.is_empty()).then(|| topic.to_string()),
+            notes: self.notes.context_notes(),
+            glossary: self.glossary.clone(),
+        };
+        (!ctx.is_empty()).then_some(ctx)
+    }
+
     fn on_compose(&mut self, id: ComposeId, text: String, actions: &mut Vec<PipelineAction>) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -1756,7 +1777,7 @@ impl PipelineEngine {
             context: self.collect_compose_context(),
             source,
             target,
-            prompt_context: None,
+            prompt_context: self.build_prompt_context(),
         };
         self.ui.send(UiUpdate::Compose {
             id,
@@ -2205,7 +2226,7 @@ impl PipelineEngine {
                 lines,
                 conversation: langs.heard,
                 gloss: langs.target,
-                prompt_context: None,
+                prompt_context: self.build_prompt_context(),
             },
             cancel,
         });
@@ -2823,7 +2844,7 @@ impl PipelineEngine {
                 context,
                 source: langs.heard,
                 target: langs.target,
-                prompt_context: None,
+                prompt_context: self.build_prompt_context(),
             },
             cancel,
         });
@@ -2926,7 +2947,7 @@ impl PipelineEngine {
                 context: Vec::new(), // P3: no context for partial translations
                 source: langs.heard,
                 target: langs.target,
-                prompt_context: None,
+                prompt_context: self.build_prompt_context(),
             },
             cancel,
         });

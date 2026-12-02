@@ -50,6 +50,12 @@ pub const MEMO_MAX_CHARS: usize = 500;
 /// Maximum character length of a user-pinned key point (`annot-plan` A-2).
 pub const PIN_MAX_CHARS: usize = 300;
 
+/// Most recent active-note items fed into live prompts (`m1-context-plan` M1-C4).
+pub(crate) const ACTIVE_CONTEXT_MAX_NOTES: usize = 10;
+
+/// Most recent previous-note items fed into live prompts until the active note has items (M1-C4).
+pub(crate) const PREVIOUS_NOTE_CONTEXT_MAX_NOTES: usize = 6;
+
 const NOTES_LINES_UI_INTERVAL_MS: u64 = 1_000;
 const SUMMARY_DELTA_MIN_INTERVAL_MS: u64 = 100;
 
@@ -861,6 +867,37 @@ impl NotesManager {
 
     pub(crate) fn current_id(&self) -> Option<&NoteId> {
         self.current.as_ref().map(|note| &note.id)
+    }
+
+    /// Note items for the live prompt context, oldest-first (M1-C4): the active note's last
+    /// items, or the previous note's last items until the active note has any.
+    pub(crate) fn context_notes(&self) -> Vec<String> {
+        if let Some(note) = self.current.as_ref().filter(|n| !n.keynotes.is_empty()) {
+            let skip = note.keynotes.len().saturating_sub(ACTIVE_CONTEXT_MAX_NOTES);
+            return note.keynotes[skip..]
+                .iter()
+                .map(|k| k.text.clone())
+                .collect();
+        }
+        let Some(record) = &self.resume_candidate else {
+            return Vec::new();
+        };
+        let texts: Vec<&str> = record
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                NoteBlock::Keynotes { items } => Some(items),
+                NoteBlock::Summary { .. } => None,
+            })
+            .flatten()
+            .map(|k| k.text.as_str())
+            .filter(|text| !text.trim().is_empty())
+            .collect();
+        let skip = texts.len().saturating_sub(PREVIOUS_NOTE_CONTEXT_MAX_NOTES);
+        texts[skip..]
+            .iter()
+            .map(|text| (*text).to_string())
+            .collect()
     }
 
     /// Records a closed caption sentence for the active note (N-E2).

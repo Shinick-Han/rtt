@@ -231,6 +231,7 @@ fn make_deps(
         note_sink,
         notes,
         translate_me: None,
+        glossary: Vec::new(),
     }
 }
 
@@ -931,6 +932,7 @@ fn nt3_notes_lane_does_not_block_translation_on_thread_spawner() {
             review: false,
         }),
         translate_me: None,
+        glossary: Vec::new(),
     };
 
     let handle = spawn_pipeline(deps).expect("spawn pipeline");

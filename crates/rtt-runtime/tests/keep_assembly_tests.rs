@@ -148,6 +148,7 @@ fn assembled_runtime_emits_previous_note_loads_older_history_and_saves_to_inject
             clock: Arc::new(ManualClock::new(now)),
             utc_offset: kst(),
             session_id: Some("keep-test-run".to_string()),
+            glossary: Vec::new(),
         },
         Box::new(|| {
             Box::new(ReplaySource::new(Vec::new(), ReplayMode::Immediate)) as Box<dyn CaptionSource>

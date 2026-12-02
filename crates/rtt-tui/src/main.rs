@@ -88,12 +88,13 @@ fn main() -> ExitCode {
 
     log::info!(
         target: "rtt_tui",
-        "starting rtt (mode_override={:?}, mic_override={:?}, from_override={:?}, to_override={:?}, has_play_file={})",
+        "starting rtt (mode_override={:?}, mic_override={:?}, from_override={:?}, to_override={:?}, has_play_file={}, has_topic_override={})",
         cli.mode.map(|m| m.as_str()),
         cli.mic.map(|m| m.as_str()),
         cli.from.map(|l| l.tag()),
         cli.to.map(|l| l.code()),
-        cli.play_file.is_some()
+        cli.play_file.is_some(),
+        cli.topic.is_some()
     );
 
     let launch = TuiLaunchConfig {
@@ -103,6 +104,7 @@ fn main() -> ExitCode {
         to_override: cli.to,
         from_override: cli.from,
         play_file: cli.play_file,
+        topic_override: cli.topic,
     };
 
     match run_tui_app(

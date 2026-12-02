@@ -90,6 +90,7 @@ fn make_deps(
             review: false,
         }),
         translate_me: None,
+        glossary: Vec::new(),
     }
 }
 

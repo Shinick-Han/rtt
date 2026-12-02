@@ -120,6 +120,7 @@ fn make_cfg(
         clock: Arc::new(ManualClock::from_millis(1_795_650_000_000)),
         utc_offset: UtcOffset::UTC,
         session_id: Some("r1-test".to_string()),
+        glossary: Vec::new(),
     }
 }
 

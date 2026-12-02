@@ -115,6 +115,23 @@ rtt --merge-reviews
 
 It prints one line per merged, rejected, or failed brief followed by `pending <n>`, exiting `0` when all checks succeed (including when nothing is pending) and `1` if any item fails.
 
+## Context & Glossary
+
+RTT adds a short session context to live translations (including partial ones), reply suggestions, and `Say`, so names and terms stay consistent and common speech-to-text mishearings resolve to the right word. This uses no extra API calls.
+
+- **Active Context Card**: the last 10 items (key points, pins, and memos) of the current note. Until the current note has an item, the last 6 items of the previous note shown at startup are used instead. Edits and deletions apply to the next request, and `Ctrl+L` clears the items.
+- **Topic**: set `context_hint` in `%LOCALAPPDATA%\RTT\config.json` (for example `"context_hint": "Weekly product sync"`), or run `rtt --topic "<text>"` to use a different topic for one run without saving it.
+- **Glossary**: list proper nouns and domain terms in `%LOCALAPPDATA%\RTT\glossary.json`. Each item is a term string or an object with `term`, optional `aliases` (known mishearings), and an optional `note`:
+
+```json
+[
+  "Kubernetes",
+  { "term": "Stackbite", "aliases": ["stack byte", "stack bite"], "note": "multi-agent workspace" }
+]
+```
+
+Glossary changes apply on the next launch. Invalid entries are skipped with a startup notice while the rest still load. Large glossaries are trimmed to a fixed prompt budget (topic first, then glossary entries in file order, then the newest note items).
+
 ## History
 
 On startup, RTT loads the last 300 saved translation lines above the current run so you can pick up where you left off. Older lines are separated from new lines by a muted `── Earlier ──` divider (or a date divider such as `── Nov 28 ──` when crossing midnight). When you scroll to the top of the `Live` translation pane (`↑`, `PgUp`, or mouse wheel), RTT loads older pages across days within `history_retention_days` until it reaches the beginning (`Start of saved history`). Up to 20,000 lines are kept in memory; when exceeded, the oldest lines are trimmed and loaded again if you scroll back up.
@@ -265,7 +282,7 @@ Entries that are not integers in `10`–`90` are ignored individually with a sta
 
 ## Data locations
 
-- Settings, daily usage, caption history, notes, and logs: `%LOCALAPPDATA%\RTT` (`config.json`, `tui.json`, `usage.json`, `history\`, `notes\`, `rtt.log`)
+- Settings, daily usage, caption history, notes, and logs: `%LOCALAPPDATA%\RTT` (`config.json`, `tui.json`, `glossary.json`, `usage.json`, `history\`, `notes\`, `rtt.log`)
 - Recorded sessions, audio files, transcripts, and saved `Live` Markdown exports: `Documents\RTT` (`Documents\RTT\Saved` for `Ctrl+S` exports; base folder configurable in `tui.json`)
 - API key: Windows Credential Manager generic credential `RTT/api-key` (never saved in `config.json` or logs)
 
