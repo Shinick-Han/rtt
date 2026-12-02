@@ -7,6 +7,7 @@
 //! Depends only on `rtt-core` traits/types and `rtt-store` persistence.
 
 pub mod cost;
+pub mod diarize;
 pub mod engine;
 pub mod notes;
 pub mod range_summary;
@@ -15,6 +16,10 @@ pub mod speaker;
 pub mod vault;
 
 pub use cost::CostMeter;
+pub use diarize::{
+    AssignOutcome, RenameOutcome, SpeakerTracker, CLUSTER_MERGE_THRESHOLD, MAX_EMBED_AUDIO_MS,
+    MAX_PROTOTYPES_PER_PROFILE, PROFILE_CONFIRM_THRESHOLD, PROFILE_TENTATIVE_THRESHOLD,
+};
 pub use engine::{
     resolve_compose_languages, PipelineAction, PipelineEngine, PipelineInput, TranslateKind,
     TranslationSwitch, COMPOSE_SET_LISTENING_LANGUAGE_MESSAGE, DEFAULT_HISTORY_LOAD_LIMIT,

@@ -233,6 +233,8 @@ fn make_deps(
         translate_me: None,
         glossary: Vec::new(),
         vault_context: None,
+        speaker_embedder: None,
+        speaker_profiles: None,
     }
 }
 
@@ -935,6 +937,8 @@ fn nt3_notes_lane_does_not_block_translation_on_thread_spawner() {
         translate_me: None,
         glossary: Vec::new(),
         vault_context: None,
+        speaker_embedder: None,
+        speaker_profiles: None,
     };
 
     let handle = spawn_pipeline(deps).expect("spawn pipeline");

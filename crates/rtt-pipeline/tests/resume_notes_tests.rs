@@ -219,6 +219,8 @@ fn make_deps(opts: TestDepsConfig) -> PipelineDeps {
         translate_me: None,
         glossary: Vec::new(),
         vault_context: None,
+        speaker_embedder: None,
+        speaker_profiles: None,
     }
 }
 
@@ -1000,6 +1002,8 @@ fn resume_end_to_end_with_notes_service_appends_summary_to_existing_note_file() 
         translate_me: None,
         glossary: Vec::new(),
         vault_context: None,
+        speaker_embedder: None,
+        speaker_profiles: None,
     };
     let mut driver = PipelineDriver::new(deps, Arc::new(InlineSpawner));
 

@@ -248,6 +248,8 @@ fn build_deps(opts: TestDeps) -> PipelineDeps {
         translate_me: None,
         glossary: Vec::new(),
         vault_context: None,
+        speaker_embedder: None,
+        speaker_profiles: None,
     }
 }
 

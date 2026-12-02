@@ -464,7 +464,7 @@ impl ActiveNote {
                         at: entry.line.at,
                         speaker: entry.line.speaker,
                         text: combined.chars().take(NOTES_MAX_TRANSCRIPT_CHARS).collect(),
-                        speaker_label: None,
+                        speaker_label: entry.line.speaker_label.clone(),
                     });
                 }
                 break;
@@ -474,7 +474,7 @@ impl ActiveNote {
                 at: entry.line.at,
                 speaker: entry.line.speaker,
                 text: combined,
-                speaker_label: None,
+                speaker_label: entry.line.speaker_label.clone(),
             });
         }
         selected.reverse();
@@ -930,6 +930,18 @@ impl NotesManager {
         note.upsert_line(sentence_id, at, speaker, trimmed.to_string());
         self.lines_ui_dirty = true;
         self.maybe_flush_lines_ui(now, ui);
+    }
+
+    /// Sets the diarization speaker label of a sentence already in the active note (M3).
+    pub(crate) fn set_speaker_label(&mut self, sentence_id: SentenceId, label: &str) {
+        if let Some(stored) = self.current.as_mut().and_then(|note| {
+            note.lines
+                .iter_mut()
+                .rev()
+                .find(|l| l.sentence_id == sentence_id)
+        }) {
+            stored.line.speaker_label = Some(label.to_string());
+        }
     }
 
     /// Attaches a completed closed-sentence translation to the active note for brief input (R-2).
