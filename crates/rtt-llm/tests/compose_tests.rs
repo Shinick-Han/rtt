@@ -181,6 +181,7 @@ fn openai_client_compose_sends_system_prompt_and_optional_context_and_parses_usa
                 context: Vec::new(),
                 source: Lang::Ko,
                 target: Lang::En,
+                prompt_context: None,
             },
             &cancel,
         )
@@ -202,6 +203,7 @@ fn openai_client_compose_sends_system_prompt_and_optional_context_and_parses_usa
                 ],
                 source: Lang::Ko,
                 target: Lang::En,
+                prompt_context: None,
             },
             &cancel,
         )
@@ -245,6 +247,7 @@ fn llm_switch_compose_returns_missing_key_when_empty_and_forwards_to_client_comp
         context: Vec::new(),
         source: Lang::Ko,
         target: Lang::En,
+        prompt_context: None,
     };
     let cancel = CancelToken::new();
 

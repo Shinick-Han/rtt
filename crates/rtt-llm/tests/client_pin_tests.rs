@@ -388,6 +388,7 @@ fn sample_translate_req() -> TranslateRequest {
         }],
         source: Some(Lang::En),
         target: Lang::Ja,
+        prompt_context: None,
     }
 }
 
@@ -397,6 +398,7 @@ fn sample_compose_req() -> ComposeRequest {
         context: vec!["Everyone joined.".to_string(), "Mic check ok.".to_string()],
         source: Lang::Ko,
         target: Lang::En,
+        prompt_context: None,
     }
 }
 
@@ -408,6 +410,7 @@ fn sample_reply_req() -> ReplyRequest {
         ],
         conversation: Some(Lang::En),
         gloss: Lang::Ko,
+        prompt_context: None,
     }
 }
 

@@ -27,6 +27,43 @@ pub struct ContextPair {
     pub translation: String,
 }
 
+/// One terminology / proper-noun entry from `glossary.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlossaryEntry {
+    /// Canonical term or proper noun (e.g. "Stackbite").
+    pub term: String,
+    /// Known speech-to-text mishearings or aliases (e.g. ["stack byte", "stack bite"]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    /// Optional short domain hint (e.g. "multi-agent workspace").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Session context shared across translation, reply, and Say prompts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptContext {
+    /// Session topic or domain hint (CLI `--topic` or `config.json` `context_hint`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// Compact bullet points from active session notes (or recent previous note on cold start).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// Local terminology and ASR-alias entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub glossary: Vec<GlossaryEntry>,
+}
+
+impl PromptContext {
+    /// Returns `true` when there is no non-blank topic, no notes, and no glossary entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.topic.as_deref().is_none_or(|t| t.trim().is_empty())
+            && self.notes.is_empty()
+            && self.glossary.is_empty()
+    }
+}
+
 /// Request to translate a single caption sentence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranslateRequest {
@@ -40,6 +77,9 @@ pub struct TranslateRequest {
     pub source: Option<Lang>,
     /// Language to translate into.
     pub target: Lang,
+    /// Session context (topic, notes, glossary) for the system prompt; `None` adds nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_context: Option<PromptContext>,
 }
 
 /// Successful translation result.
@@ -62,6 +102,9 @@ pub struct ReplyRequest {
     pub conversation: Option<Lang>,
     /// Language of the glosses (translations of the target sentence and of each reply).
     pub gloss: Lang,
+    /// Session context (topic, notes, glossary) for the system prompt; `None` adds nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_context: Option<PromptContext>,
 }
 
 /// One suggested reply in the conversation language with an optional gloss translation.
@@ -141,6 +184,9 @@ pub struct ComposeRequest {
     pub source: Lang,
     /// Conversation language to translate into.
     pub target: Lang,
+    /// Session context (topic, notes, glossary) for the system prompt; `None` adds nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_context: Option<PromptContext>,
 }
 
 /// Synchronous translator interface.
@@ -155,7 +201,8 @@ pub trait Translator: Send + Sync {
     /// Translates what the user wants to say (`Say` pane).
     ///
     /// Default implementation delegates to [`Translator::translate`] with
-    /// `SentenceId(0)`, empty context, `source: Some(req.source)`, and `target: req.target`.
+    /// `SentenceId(0)`, empty context, `source: Some(req.source)`, `target: req.target`,
+    /// and the request's `prompt_context`.
     fn compose(
         &self,
         req: &ComposeRequest,
@@ -167,6 +214,7 @@ pub trait Translator: Send + Sync {
             context: Vec::new(),
             source: Some(req.source),
             target: req.target,
+            prompt_context: req.prompt_context.clone(),
         };
         self.translate(&fallback, cancel)
     }

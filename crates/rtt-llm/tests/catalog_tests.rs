@@ -566,6 +566,7 @@ fn c_t6_llm_switch_hot_swaps_clients_and_preserves_in_flight_calls() {
         context: Vec::new(),
         source: Some(Lang::En),
         target: Lang::Ko,
+        prompt_context: None,
     };
     let cancel = CancelToken::new();
     assert_eq!(
@@ -579,6 +580,7 @@ fn c_t6_llm_switch_hot_swaps_clients_and_preserves_in_flight_calls() {
                     lines: vec!["Hello.".to_string()],
                     conversation: Some(Lang::En),
                     gloss: Lang::Ko,
+                    prompt_context: None,
                 },
                 &mut |_| {},
                 &cancel,

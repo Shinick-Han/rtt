@@ -282,6 +282,7 @@ fn a2_1_translate_success_and_context_body_shape() {
         ],
         source: Some(Lang::En),
         target: Lang::Ko,
+        prompt_context: None,
     };
 
     let out = client
@@ -359,6 +360,7 @@ fn a2_1_rate_limited_429_and_server_error_500() {
         context: vec![],
         source: Some(Lang::En),
         target: Lang::Ko,
+        prompt_context: None,
     };
 
     let err_429 = client
@@ -410,6 +412,7 @@ fn a2_1_timeout_and_broken_json_and_missing_key() {
         context: vec![],
         source: Some(Lang::En),
         target: Lang::Ko,
+        prompt_context: None,
     };
 
     let slow_client = test_client(slow_server.base_url(), "sk-fake-timeout", fast_timeouts);
@@ -451,6 +454,7 @@ fn a2_1_timeout_and_broken_json_and_missing_key() {
                 lines: vec!["hi".to_string()],
                 conversation: Some(Lang::En),
                 gloss: Lang::Ko,
+                prompt_context: None,
             },
             &mut |_| {},
             &CancelToken::new()
@@ -485,6 +489,7 @@ fn a2_1_and_u5_cancel_in_flight_translate_within_2s() {
         context: vec![],
         source: Some(Lang::En),
         target: Lang::Ko,
+        prompt_context: None,
     };
 
     let started = Instant::now();
@@ -533,6 +538,7 @@ fn t2_1_keep_alive_reuses_connection_and_reconnects_once_on_stale_close() {
         context: vec![],
         source: Some(Lang::En),
         target: Lang::Ko,
+        prompt_context: None,
     };
 
     let r1 = client.translate(&req, &CancelToken::new()).expect("req 1");
@@ -625,6 +631,7 @@ fn a2_2_sse_streaming_mid_line_mid_utf8_usage_and_done() {
         ],
         conversation: Some(Lang::En),
         gloss: Lang::Ko,
+        prompt_context: None,
     };
 
     let mut snapshots: Vec<String> = Vec::new();
@@ -707,6 +714,7 @@ fn u5_sse_mid_stream_cancellation_completes_within_2s() {
         lines: vec!["Still talking...".to_string()],
         conversation: Some(Lang::En),
         gloss: Lang::Ko,
+        prompt_context: None,
     };
 
     let mut saw_first_chunk = false;
@@ -757,6 +765,7 @@ fn a2_2_sse_broken_json_returns_bad_response() {
         lines: vec!["Hello".to_string()],
         conversation: Some(Lang::En),
         gloss: Lang::Ko,
+        prompt_context: None,
     };
     let err = client
         .suggest(&req, &mut |_| {}, &CancelToken::new())
@@ -833,6 +842,7 @@ fn a2_4_key_never_leaks_in_any_error_debug_or_log() {
         context: vec![],
         source: Some(Lang::En),
         target: Lang::Ko,
+        prompt_context: None,
     };
 
     // 401, 500, broken JSON, 429 on translate
@@ -849,6 +859,7 @@ fn a2_4_key_never_leaks_in_any_error_debug_or_log() {
         lines: vec!["Private reply line should not leak".to_string()],
         conversation: Some(Lang::En),
         gloss: Lang::Ko,
+        prompt_context: None,
     };
     errors.push(
         client
@@ -993,6 +1004,7 @@ fn l_t5_requests_use_dynamic_system_prompts_for_requested_languages() {
         context: vec![],
         source: Some(Lang::Ja),
         target: Lang::Ko,
+        prompt_context: None,
     };
     let out1 = client
         .translate(&tx_ja_ko, &CancelToken::new())
@@ -1006,6 +1018,7 @@ fn l_t5_requests_use_dynamic_system_prompts_for_requested_languages() {
         context: vec![],
         source: None,
         target: Lang::En,
+        prompt_context: None,
     };
     let out2 = client
         .translate(&tx_none_en, &CancelToken::new())
@@ -1017,6 +1030,7 @@ fn l_t5_requests_use_dynamic_system_prompts_for_requested_languages() {
         lines: vec!["もう一戦行く？".to_string()],
         conversation: Some(Lang::Ja),
         gloss: Lang::En,
+        prompt_context: None,
     };
     let out3 = client
         .suggest(&rp_ja_en, &mut |_| {}, &CancelToken::new())
@@ -1035,6 +1049,7 @@ fn l_t5_requests_use_dynamic_system_prompts_for_requested_languages() {
         lines: vec!["한 판만 더 돌리고 잘래?".to_string()],
         conversation: Some(Lang::Ko),
         gloss: Lang::Ko,
+        prompt_context: None,
     };
     let out4 = client
         .suggest(&rp_ko_ko, &mut |_| {}, &CancelToken::new())
@@ -1130,6 +1145,7 @@ fn l_5_live_multilang_verification() {
             context: vec![],
             source: *source,
             target: *target,
+            prompt_context: None,
         };
         let out = client
             .translate(&req, &CancelToken::new())
@@ -1156,6 +1172,7 @@ fn l_5_live_multilang_verification() {
         ],
         conversation: Some(Lang::En),
         gloss: Lang::Ko,
+        prompt_context: None,
     };
     let t5 = Instant::now();
     let out5 = client
@@ -1187,6 +1204,7 @@ fn l_5_live_multilang_verification() {
         ],
         conversation: Some(Lang::Ko),
         gloss: Lang::Ko,
+        prompt_context: None,
     };
     let t6 = Instant::now();
     let out6 = client
@@ -1244,6 +1262,7 @@ fn a2_5_live_openai_smoke_test() {
         context: vec![],
         source: Some(Lang::En),
         target: Lang::Ko,
+        prompt_context: None,
     };
     let tx_out = client
         .translate(&tx_req, &CancelToken::new())
@@ -1264,6 +1283,7 @@ fn a2_5_live_openai_smoke_test() {
         ],
         conversation: Some(Lang::En),
         gloss: Lang::Ko,
+        prompt_context: None,
     };
     let mut delta_count = 0usize;
     let reply_out = client

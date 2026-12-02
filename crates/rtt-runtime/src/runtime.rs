@@ -186,6 +186,7 @@ mod tests {
                             context: Vec::new(),
                             source: Some(Lang::En),
                             target: Lang::Ko,
+                            prompt_context: None,
                         };
                         let translation = translator_worker
                             .translate(&req, &cancel)
@@ -323,6 +324,7 @@ mod tests {
                                     context: Vec::new(),
                                     source: Some(Lang::En),
                                     target: Lang::Ko,
+                                    prompt_context: None,
                                 },
                                 &cancel,
                             )
@@ -339,6 +341,7 @@ mod tests {
                                     context: Vec::new(),
                                     source: Some(Lang::En),
                                     target: Lang::Ko,
+                                    prompt_context: None,
                                 },
                                 &cancel,
                             )

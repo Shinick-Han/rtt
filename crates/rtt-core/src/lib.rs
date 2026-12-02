@@ -27,8 +27,8 @@ pub use config::Config;
 pub use cost::{Price, PriceTable, SharedPriceTable};
 pub use lang::{CaptionLocale, FixedLanguages, Lang, LanguageSettings, LanguageView};
 pub use llm::{
-    ComposeRequest, ContextPair, LlmError, ReplyOutput, ReplyPair, ReplyRequest, ReplySet,
-    ReplySuggester, TranslateOutput, TranslateRequest, Translator, Usage,
+    ComposeRequest, ContextPair, GlossaryEntry, LlmError, PromptContext, ReplyOutput, ReplyPair,
+    ReplyRequest, ReplySet, ReplySuggester, TranslateOutput, TranslateRequest, Translator, Usage,
 };
 pub use notes::*;
 pub use provider::{
@@ -41,7 +41,7 @@ pub use ui::{
 };
 
 /// Monotonically incremented contract version for `rtt-core`.
-pub const CONTRACT_VERSION: u32 = 7;
+pub const CONTRACT_VERSION: u32 = 8;
 
 /// Identifier of a caption sentence, incrementing from 1 within a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -203,8 +203,8 @@ mod tests {
     }
 
     #[test]
-    fn contract_version_is_seven_and_speaker_and_clear_live_roundtrip() {
-        assert_eq!(CONTRACT_VERSION, 7);
+    fn contract_version_is_eight_and_speaker_and_clear_live_roundtrip() {
+        assert_eq!(CONTRACT_VERSION, 8);
 
         let clear_cmd = UiCommand::ClearLive {
             keep_from: SentenceId(7),
@@ -303,6 +303,7 @@ mod tests {
             context: vec!["Ready?".to_string()],
             source: Lang::Ko,
             target: Lang::En,
+            prompt_context: None,
         };
         let req_json = serde_json::to_string(&req).unwrap();
         assert_eq!(
@@ -333,6 +334,127 @@ mod tests {
             .compose(&req, &CancelToken::new())
             .expect("default compose delegates to translate");
         assert_eq!(out.text, "fallback:잠깐만");
+    }
+
+    #[test]
+    fn m1_t1_prompt_context_contracts_roundtrip_and_omit_when_none() {
+        let entry = GlossaryEntry {
+            term: "Stackbite".to_string(),
+            aliases: vec!["stack byte".to_string(), "stack bite".to_string()],
+            note: Some("multi-agent workspace".to_string()),
+        };
+        let entry_json = serde_json::to_string(&entry).unwrap();
+        assert_eq!(
+            entry_json,
+            r#"{"term":"Stackbite","aliases":["stack byte","stack bite"],"note":"multi-agent workspace"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<GlossaryEntry>(&entry_json).unwrap(),
+            entry
+        );
+        let bare: GlossaryEntry = serde_json::from_str(r#"{"term":"RTT"}"#).unwrap();
+        assert!(bare.aliases.is_empty());
+        assert_eq!(bare.note, None);
+        assert_eq!(serde_json::to_string(&bare).unwrap(), r#"{"term":"RTT"}"#);
+
+        let ctx = PromptContext {
+            topic: Some("Release planning".to_string()),
+            notes: vec!["Ship v0.12 on Friday".to_string()],
+            glossary: vec![entry],
+        };
+        let ctx_json = serde_json::to_string(&ctx).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PromptContext>(&ctx_json).unwrap(),
+            ctx
+        );
+        assert_eq!(
+            serde_json::to_string(&PromptContext::default()).unwrap(),
+            "{}"
+        );
+
+        assert!(PromptContext::default().is_empty());
+        assert!(PromptContext {
+            topic: Some("  ".to_string()),
+            ..PromptContext::default()
+        }
+        .is_empty());
+        assert!(!ctx.is_empty());
+        assert!(!PromptContext {
+            topic: Some("Release".to_string()),
+            ..PromptContext::default()
+        }
+        .is_empty());
+        assert!(!PromptContext {
+            notes: vec!["n".to_string()],
+            ..PromptContext::default()
+        }
+        .is_empty());
+        assert!(!PromptContext {
+            glossary: vec![bare],
+            ..PromptContext::default()
+        }
+        .is_empty());
+
+        let tx = TranslateRequest {
+            id: SentenceId(3),
+            text: "hello".to_string(),
+            context: Vec::new(),
+            source: None,
+            target: Lang::Ko,
+            prompt_context: None,
+        };
+        let tx_json = serde_json::to_string(&tx).unwrap();
+        assert!(!tx_json.contains("prompt_context"));
+        assert_eq!(
+            serde_json::from_str::<TranslateRequest>(&tx_json).unwrap(),
+            tx
+        );
+        let tx_ctx = TranslateRequest {
+            prompt_context: Some(ctx.clone()),
+            ..tx
+        };
+        let tx_ctx_json = serde_json::to_string(&tx_ctx).unwrap();
+        assert!(tx_ctx_json.contains("prompt_context"));
+        assert_eq!(
+            serde_json::from_str::<TranslateRequest>(&tx_ctx_json).unwrap(),
+            tx_ctx
+        );
+
+        let reply = ReplyRequest {
+            lines: vec!["Ready?".to_string()],
+            conversation: None,
+            gloss: Lang::Ko,
+            prompt_context: None,
+        };
+        let reply_json = serde_json::to_string(&reply).unwrap();
+        assert!(!reply_json.contains("prompt_context"));
+        assert_eq!(
+            serde_json::from_str::<ReplyRequest>(&reply_json).unwrap(),
+            reply
+        );
+
+        let compose = ComposeRequest {
+            text: "Wait".to_string(),
+            context: Vec::new(),
+            source: Lang::Ko,
+            target: Lang::En,
+            prompt_context: None,
+        };
+        let compose_json = serde_json::to_string(&compose).unwrap();
+        assert!(!compose_json.contains("prompt_context"));
+        assert_eq!(
+            serde_json::from_str::<ComposeRequest>(&compose_json).unwrap(),
+            compose
+        );
+        let compose_ctx = ComposeRequest {
+            prompt_context: Some(ctx),
+            ..compose
+        };
+        assert_eq!(
+            serde_json::from_str::<ComposeRequest>(&serde_json::to_string(&compose_ctx).unwrap())
+                .unwrap(),
+            compose_ctx
+        );
     }
 
     #[test]

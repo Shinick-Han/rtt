@@ -70,6 +70,7 @@ mod tests {
                     context: Vec::new(),
                     source: Some(Lang::En),
                     target: Lang::Ko,
+                    prompt_context: None,
                 },
                 &cancel,
             )
@@ -83,6 +84,7 @@ mod tests {
                     lines: vec!["Hello.".to_string()],
                     conversation: Some(Lang::En),
                     gloss: Lang::Ko,
+                    prompt_context: None,
                 },
                 &mut |_| {},
                 &cancel,

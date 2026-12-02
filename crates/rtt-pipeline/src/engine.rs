@@ -1756,6 +1756,7 @@ impl PipelineEngine {
             context: self.collect_compose_context(),
             source,
             target,
+            prompt_context: None,
         };
         self.ui.send(UiUpdate::Compose {
             id,
@@ -2204,6 +2205,7 @@ impl PipelineEngine {
                 lines,
                 conversation: langs.heard,
                 gloss: langs.target,
+                prompt_context: None,
             },
             cancel,
         });
@@ -2821,6 +2823,7 @@ impl PipelineEngine {
                 context,
                 source: langs.heard,
                 target: langs.target,
+                prompt_context: None,
             },
             cancel,
         });
@@ -2923,6 +2926,7 @@ impl PipelineEngine {
                 context: Vec::new(), // P3: no context for partial translations
                 source: langs.heard,
                 target: langs.target,
+                prompt_context: None,
             },
             cancel,
         });

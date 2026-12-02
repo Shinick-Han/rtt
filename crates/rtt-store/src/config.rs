@@ -189,6 +189,7 @@ pub fn parse_config_str(raw: &str) -> ConfigLoadResult {
         &mut cfg.review_poll_s,
         &mut notices,
     );
+    parse_trimmed_string_allow_empty(obj, "context_hint", &mut cfg.context_hint, &mut notices);
 
     ConfigLoadResult {
         config: cfg,

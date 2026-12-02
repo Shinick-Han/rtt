@@ -556,6 +556,7 @@ mod tests {
             }],
             source: Some(Lang::En),
             target: Lang::Ko,
+            prompt_context: None,
         }
     }
 
@@ -636,6 +637,7 @@ mod tests {
             lines: vec!["That was awesome!".to_string()],
             conversation: Some(Lang::En),
             gloss: Lang::Ko,
+            prompt_context: None,
         };
         let out = fake
             .suggest(
@@ -675,6 +677,7 @@ mod tests {
                     lines: vec!["hi".to_string()],
                     conversation: Some(Lang::En),
                     gloss: Lang::Ko,
+                    prompt_context: None,
                 },
                 &mut |_| {},
                 &cancel2_worker,
@@ -699,6 +702,7 @@ mod tests {
             context: vec!["Are you ready?".to_string()],
             source: Lang::Ko,
             target: Lang::En,
+            prompt_context: None,
         };
         let cancel = CancelToken::new();
 

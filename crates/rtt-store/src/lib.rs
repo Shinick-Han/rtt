@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-//! Local configuration loading, daily caption history JSONL storage, and daily usage persistence.
+//! Local configuration and glossary loading, daily caption history JSONL storage, and daily usage
+//! persistence.
 //!
 //! All storage APIs take the data directory explicitly so tests never touch `%LOCALAPPDATA%\RTT`.
 
 pub mod config;
+pub mod glossary;
 pub mod history;
 pub mod saved;
 pub mod usage;
@@ -18,6 +20,7 @@ use time::format_description::well_known::Rfc3339;
 use time::{Date, OffsetDateTime, Time};
 
 pub use config::{load_config, parse_config_str, update_config_keys, ConfigLoadResult};
+pub use glossary::{load_glossary, parse_glossary_str, GlossaryLoadResult, GLOSSARY_FILE_NAME};
 pub use history::{
     append_history, load_history_in_range, load_older_history, load_recent_history, prune_history,
     HistoryLoadResult, HistoryRecord, OlderHistoryLoadResult, HISTORY_ID_BASE,

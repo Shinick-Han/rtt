@@ -3,10 +3,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rtt_core::{Config, EntryState, NotesExport, Price, Provider, SentenceId, Timestamp};
+use rtt_core::{
+    Config, EntryState, GlossaryEntry, NotesExport, Price, Provider, SentenceId, Timestamp,
+};
 use rtt_store::{
-    format_rfc3339_millis, load_config, load_recent_history, load_usage, parse_rfc3339_timestamp,
-    prune_history, round_usd_6, save_day_cost, update_config_keys, DataStore, HISTORY_ID_BASE,
+    format_rfc3339_millis, load_config, load_glossary, load_recent_history, load_usage,
+    parse_config_str, parse_glossary_str, parse_rfc3339_timestamp, prune_history, round_usd_6,
+    save_day_cost, update_config_keys, DataStore, GLOSSARY_FILE_NAME, HISTORY_ID_BASE,
 };
 use time::UtcOffset;
 
@@ -738,4 +741,143 @@ fn m0_review_config_keys_clamping_and_legacy_notion_compat() {
     assert!(loaded_bad.config.notes_review);
     assert_eq!(loaded_bad.config.review_poll_s, 300);
     assert_eq!(loaded_bad.notices.len(), 2);
+}
+
+#[test]
+fn m1_t2_config_context_hint_trimmed_missing_default_and_wrong_type_notice() {
+    let loaded = parse_config_str(r#"{"context_hint": "  RTT release planning  "}"#);
+    assert_eq!(loaded.config.context_hint, "RTT release planning");
+    assert!(loaded.notices.is_empty());
+
+    let missing = parse_config_str(r#"{"context_pairs": 4}"#);
+    assert_eq!(missing.config.context_hint, "");
+    assert!(missing.notices.is_empty());
+
+    let wrong = parse_config_str(r#"{"context_hint": 42, "context_pairs": 4}"#);
+    assert_eq!(wrong.config.context_hint, "");
+    assert_eq!(wrong.config.context_pairs, 4);
+    assert_eq!(wrong.notices.len(), 1);
+    assert!(wrong.notices[0].contains("'context_hint'"));
+}
+
+#[test]
+fn m1_t2_config_context_hint_survives_settings_update() {
+    let dir = TempDir::new("m1-context-hint-update");
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"context_hint": "Quarterly review"}"#,
+    )
+    .expect("write config");
+    update_config_keys(
+        dir.path(),
+        &[("translate_model", serde_json::json!("gpt-5.4-nano"))],
+    )
+    .expect("update config");
+    let loaded = load_config(dir.path());
+    assert_eq!(loaded.config.context_hint, "Quarterly review");
+    assert_eq!(loaded.config.translate_model, "gpt-5.4-nano");
+}
+
+fn term(term: &str) -> GlossaryEntry {
+    GlossaryEntry {
+        term: term.to_string(),
+        aliases: Vec::new(),
+        note: None,
+    }
+}
+
+#[test]
+fn m1_t2_glossary_missing_file_is_silent_and_not_created() {
+    let dir = TempDir::new("m1-glossary-missing");
+    let loaded = load_glossary(dir.path());
+    assert!(loaded.entries.is_empty());
+    assert!(loaded.notices.is_empty());
+    assert!(!dir.path().join(GLOSSARY_FILE_NAME).exists());
+}
+
+#[test]
+fn m1_t2_glossary_loads_string_and_object_forms_with_bom() {
+    let dir = TempDir::new("m1-glossary-valid");
+    let raw = "\u{feff}[\n  \"  RTT  \",\n  {\"term\": \" Stackbite \", \"aliases\": [\" stack byte \", \"\", \"stack bite\"], \"note\": \" multi-agent workspace \", \"extra\": 1},\n  {\"term\": \"Live Captions\", \"note\": \"  \"}\n]\n";
+    fs::write(dir.path().join(GLOSSARY_FILE_NAME), raw).expect("write glossary");
+
+    let loaded = load_glossary(dir.path());
+    assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
+    assert_eq!(
+        loaded.entries,
+        vec![
+            term("RTT"),
+            GlossaryEntry {
+                term: "Stackbite".to_string(),
+                aliases: vec!["stack byte".to_string(), "stack bite".to_string()],
+                note: Some("multi-agent workspace".to_string()),
+            },
+            term("Live Captions"),
+        ]
+    );
+
+    let empty = parse_glossary_str("[]");
+    assert!(empty.entries.is_empty());
+    assert!(empty.notices.is_empty());
+}
+
+#[test]
+fn m1_t2_glossary_malformed_json_non_array_root_and_unreadable_file_emit_one_notice() {
+    for raw in ["[\"RTT\",", "{\"term\": \"RTT\"}", "\"RTT\""] {
+        let loaded = parse_glossary_str(raw);
+        assert!(loaded.entries.is_empty(), "{raw}");
+        assert_eq!(loaded.notices.len(), 1, "{raw}");
+        assert!(loaded.notices[0].contains("glossary.json"), "{raw}");
+    }
+
+    let dir = TempDir::new("m1-glossary-unreadable");
+    fs::create_dir(dir.path().join(GLOSSARY_FILE_NAME)).expect("create blocking dir");
+    let loaded = load_glossary(dir.path());
+    assert!(loaded.entries.is_empty());
+    assert_eq!(loaded.notices.len(), 1);
+    assert!(loaded.notices[0].starts_with("Could not read glossary.json"));
+}
+
+#[test]
+fn m1_t2_glossary_skips_invalid_entries_and_fields_with_indexed_notices() {
+    let raw = r#"[
+        "RTT",
+        42,
+        {"aliases": ["x"]},
+        {"term": "   "},
+        "",
+        {"term": "Stackbite", "aliases": "stack byte", "note": "workspace"},
+        {"term": "Conduit", "aliases": ["con duit", 7], "note": 3},
+        null
+    ]"#;
+    let loaded = parse_glossary_str(raw);
+    assert_eq!(
+        loaded.entries,
+        vec![
+            term("RTT"),
+            GlossaryEntry {
+                term: "Stackbite".to_string(),
+                aliases: Vec::new(),
+                note: Some("workspace".to_string()),
+            },
+            GlossaryEntry {
+                term: "Conduit".to_string(),
+                aliases: vec!["con duit".to_string()],
+                note: None,
+            },
+        ]
+    );
+    assert_eq!(
+        loaded.notices,
+        vec![
+            "Skipped glossary.json entry #2 (expected a term string or an object with a non-empty \"term\").".to_string(),
+            "Skipped glossary.json entry #3 (expected a term string or an object with a non-empty \"term\").".to_string(),
+            "Skipped glossary.json entry #4 (expected a term string or an object with a non-empty \"term\").".to_string(),
+            "Skipped glossary.json entry #5 (expected a term string or an object with a non-empty \"term\").".to_string(),
+            "Ignored invalid 'aliases' in glossary.json entry #6 (expected an array of strings).".to_string(),
+            "Ignored non-string aliases in glossary.json entry #7.".to_string(),
+            "Ignored invalid 'note' in glossary.json entry #7 (expected a string).".to_string(),
+            "Skipped glossary.json entry #8 (expected a term string or an object with a non-empty \"term\").".to_string(),
+        ]
+    );
 }

@@ -61,6 +61,7 @@ fn u1_build_translate_body_custom_and_openai() {
         }],
         source: Some(Lang::En),
         target: Lang::Ja,
+        prompt_context: None,
     };
     let expected = json!({
         "messages": [
@@ -104,6 +105,7 @@ fn u1_build_compose_body_custom_and_openai() {
         context: vec!["Are we ready for launch?".to_string()],
         source: Lang::Ko,
         target: Lang::En,
+        prompt_context: None,
     };
     let expected = json!({
         "messages": [
@@ -141,6 +143,7 @@ fn u1_build_reply_body_custom_and_openai() {
         ],
         conversation: Some(Lang::En),
         gloss: Lang::Ko,
+        prompt_context: None,
     };
     let expected = json!({
         "messages": [

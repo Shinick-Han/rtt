@@ -82,6 +82,8 @@ pub struct Config {
     pub notes_review: bool,
     /// Polling interval in seconds for checking pending brief reviews (60..=3600, `review-plan` 4.1).
     pub review_poll_s: u64,
+    /// Session topic or domain hint added to translation, reply, and Say prompts (`""` = none).
+    pub context_hint: String,
 }
 
 impl Default for Config {
@@ -121,6 +123,7 @@ impl Default for Config {
             notes_export: NotesExport::Off,
             notes_review: true,
             review_poll_s: DEFAULT_REVIEW_POLL_S,
+            context_hint: String::new(),
         }
     }
 }
@@ -227,6 +230,7 @@ mod tests {
         assert_eq!(cfg.notes_export, NotesExport::Off);
         assert!(cfg.notes_review);
         assert_eq!(cfg.review_poll_s, DEFAULT_REVIEW_POLL_S);
+        assert_eq!(cfg.context_hint, "");
     }
 
     #[test]
@@ -291,5 +295,17 @@ mod tests {
             .expect("valid partial config");
         assert_eq!(cfg.context_pairs, 5);
         assert_eq!(cfg.translate_model, "gpt-5.4-mini");
+        assert_eq!(cfg.context_hint, "");
+    }
+
+    #[test]
+    fn m1_t1_context_hint_roundtrips() {
+        let cfg = Config {
+            context_hint: "RTT release planning".to_string(),
+            ..Config::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains(r#""context_hint":"RTT release planning""#));
+        assert_eq!(serde_json::from_str::<Config>(&json).unwrap(), cfg);
     }
 }
