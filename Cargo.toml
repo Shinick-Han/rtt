@@ -32,9 +32,14 @@ hound = "3.5.1"
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "wav", "flac", "mp3", "mp4", "vorbis"] }
 rtrb = "0.3.6"
 
+# Speaker diarization (M3, docs/m3-diarization-plan.md)
+polyvoice = { version = "1", default-features = false, features = ["embedder-native"] }
+sha2 = "0.10"
+
 # Internal workspace crates
 rtt-audio = { path = "crates/rtt-audio" }
 rtt-core = { path = "crates/rtt-core" }
+rtt-diarize = { path = "crates/rtt-diarize" }
 rtt-testkit = { path = "crates/rtt-testkit" }
 rtt-captions = { path = "crates/rtt-captions" }
 rtt-llm = { path = "crates/rtt-llm" }
