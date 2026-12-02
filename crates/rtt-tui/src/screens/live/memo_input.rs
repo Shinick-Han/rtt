@@ -274,12 +274,26 @@ pub(crate) fn render_memo_input_row(
     theme: Theme,
     buf: &mut Buffer,
 ) -> Option<(u16, u16)> {
+    let prompt = memo.prompt(local_offset);
+    render_prompted_input_row(x, y, width, &prompt, memo, theme, buf)
+}
+
+/// Renders `prompt` followed by the editable text of `memo` and returns the terminal cursor
+/// position `(x, y)` inside that row (shared by the memo line and the speaker name popup).
+pub(crate) fn render_prompted_input_row(
+    x: u16,
+    y: u16,
+    width: usize,
+    prompt: &str,
+    memo: &mut MemoInputState,
+    theme: Theme,
+    buf: &mut Buffer,
+) -> Option<(u16, u16)> {
     if width == 0 {
         return None;
     }
 
-    let prompt = memo.prompt(local_offset);
-    let prompt_clipped = truncate_to_width(&prompt, width);
+    let prompt_clipped = truncate_to_width(prompt, width);
     let prompt_w = display_width(&prompt_clipped);
     if prompt_w > 0 {
         buf.set_stringn(x, y, &prompt_clipped, prompt_w, theme.primary_bold());

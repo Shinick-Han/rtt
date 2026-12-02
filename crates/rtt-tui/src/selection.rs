@@ -17,6 +17,7 @@ use crate::notes_layout::{
     NotesLineRole,
 };
 use crate::screens::live::say::{SayEntry, SAY_TRANSLATING_TEXT};
+use crate::screens::live::speakers::speaker_header;
 use crate::screens::live::{format_date_divider_ymd, local_ymd, RowMeta, HISTORY_EARLIER_DIVIDER};
 use crate::state::{format_review_state, TuiAction, TuiState, COPIED_LABEL};
 use crate::theme::Theme;
@@ -885,6 +886,9 @@ fn fill_standard_selectable_lines(
             out.push_non_copyable(truncate_to_width(&div, width));
             out.push_non_copyable(String::new());
         }
+        if let Some(label) = speaker_header(rows, idx) {
+            out.push_non_copyable(truncate_to_width(label, width));
+        }
         let ts = row_meta.get(idx).map(|m| m.at);
         if !row.translation.is_empty() {
             let wrapped = wrap_text(&row.translation, width);
@@ -910,6 +914,9 @@ fn fill_dialogue_selectable_lines(
         if let Some(div) = date_divider_for_row(row_meta, idx, local_offset) {
             out.push_non_copyable(truncate_to_width(&div, width));
             out.push_non_copyable(String::new());
+        }
+        if let Some(label) = speaker_header(rows, idx) {
+            out.push_non_copyable(truncate_to_width(label, width));
         }
         let ts = row_meta.get(idx).map(|m| m.at);
         if row.speaker == Some(Speaker::Me) {

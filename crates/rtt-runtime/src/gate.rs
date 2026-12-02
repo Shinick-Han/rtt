@@ -118,9 +118,20 @@ impl std::fmt::Debug for SpeakerGateBinding {
     }
 }
 
+/// What the activity meter is currently opened for.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum MeterMode {
+    #[default]
+    Off,
+    /// System output only, for speaker diarization while microphone captions are off (M3).
+    SystemOnly,
+    /// System output and microphone, for microphone captions (RT-1).
+    Full,
+}
+
 #[derive(Debug, Default)]
 struct MeterGateState {
-    effect_active: bool,
+    mode: MeterMode,
     start_failed: bool,
 }
 
@@ -156,6 +167,7 @@ pub struct SharedEngineGate {
     translate_me_flag: Arc<AtomicBool>,
     speaker: Option<SpeakerGateBinding>,
     meter_state: Mutex<MeterGateState>,
+    diarization_enabled: AtomicBool,
 }
 
 impl std::fmt::Debug for SharedEngineGate {
@@ -193,6 +205,7 @@ impl SharedEngineGate {
             translate_me_flag: Arc::new(AtomicBool::new(false)),
             speaker: None,
             meter_state: Mutex::new(MeterGateState::default()),
+            diarization_enabled: AtomicBool::new(false),
         }
     }
 
@@ -307,57 +320,74 @@ impl SharedEngineGate {
         })
     }
 
-    /// Reconciles `meter.start()`/`stop()` and `mic_switch.set_desired(...)` against the
-    /// effective condition `captions() && mic_captions()` (RT-1).
+    /// Turns speaker diarization metering on or off (M3) and reconciles the meter.
+    pub fn set_diarization_enabled(&self, on: bool) {
+        self.diarization_enabled.store(on, Ordering::SeqCst);
+        self.reconcile_mic_effect();
+    }
+
+    /// Reconciles the activity meter and `mic_switch.set_desired(...)` (RT-1, M3): captions with
+    /// microphone captions meter both sources; captions with diarization meter the system output
+    /// only and never open the microphone; anything else stops the meter.
     pub(crate) fn reconcile_mic_effect(&self) {
-        let desired_mic = self.mic_captions();
-        let desired_captions = self.captions();
-        let want_effect = desired_captions && desired_mic;
+        let mic = self.mic_captions();
+        let want = if self.captions() && mic {
+            MeterMode::Full
+        } else if self.captions() && self.diarization_enabled.load(Ordering::SeqCst) {
+            MeterMode::SystemOnly
+        } else {
+            MeterMode::Off
+        };
 
         let mut guard = self
             .meter_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if !desired_mic {
+        if !mic {
             guard.start_failed = false;
         }
-
-        if want_effect {
-            let Some(ref binding) = self.speaker else {
-                guard.effect_active = false;
-                self.mic_switch.set_desired(false);
-                return;
-            };
-            if !guard.effect_active {
-                match binding.meter.start() {
-                    Ok(()) => {
-                        guard.effect_active = true;
-                        guard.start_failed = false;
-                        self.mic_switch.set_desired(true);
-                        if matches!(
-                            self.mic_switch.state(),
-                            MicCaptionsState::Off | MicCaptionsState::Failed(_)
-                        ) {
-                            self.mic_switch.set_state(MicCaptionsState::Pending);
-                        }
-                    }
-                    Err(err) => {
-                        log::warn!("failed to start activity meter: {err}");
-                        guard.effect_active = false;
-                        guard.start_failed = true;
-                        self.mic_switch.set_desired(false);
+        if want != MeterMode::Full {
+            self.mic_switch.set_desired(false);
+        }
+        let Some(ref binding) = self.speaker else {
+            guard.mode = MeterMode::Off;
+            self.mic_switch.set_desired(false);
+            return;
+        };
+        if guard.mode == want {
+            return;
+        }
+        let result = match want {
+            MeterMode::Full => binding.meter.start(),
+            MeterMode::SystemOnly => binding.meter.start_system_only(),
+            MeterMode::Off => {
+                binding.meter.stop();
+                Ok(())
+            }
+        };
+        match result {
+            Ok(()) => {
+                guard.mode = want;
+                if want == MeterMode::Full {
+                    guard.start_failed = false;
+                    self.mic_switch.set_desired(true);
+                    if matches!(
+                        self.mic_switch.state(),
+                        MicCaptionsState::Off | MicCaptionsState::Failed(_)
+                    ) {
+                        self.mic_switch.set_state(MicCaptionsState::Pending);
                     }
                 }
             }
-        } else if guard.effect_active {
-            self.mic_switch.set_desired(false);
-            if let Some(ref binding) = self.speaker {
-                binding.meter.stop();
+            Err(err) => {
+                log::warn!("failed to start activity meter: {err}");
+                guard.mode = MeterMode::Off;
+                if want == MeterMode::Full {
+                    guard.start_failed = true;
+                    self.mic_switch.set_desired(false);
+                }
             }
-            guard.effect_active = false;
-        } else {
-            self.mic_switch.set_desired(false);
         }
     }
 
@@ -368,11 +398,11 @@ impl SharedEngineGate {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.mic_switch.set_desired(false);
-        if guard.effect_active {
+        if guard.mode != MeterMode::Off {
             if let Some(ref binding) = self.speaker {
                 binding.meter.stop();
             }
-            guard.effect_active = false;
+            guard.mode = MeterMode::Off;
         }
     }
 
@@ -565,6 +595,7 @@ mod tests {
     struct FakeMeter {
         fail_start: AtomicBool,
         starts: AtomicUsize,
+        sys_only_starts: AtomicUsize,
         stops: AtomicUsize,
         running: AtomicBool,
     }
@@ -574,6 +605,7 @@ mod tests {
             Self {
                 fail_start: AtomicBool::new(fail_start),
                 starts: AtomicUsize::new(0),
+                sys_only_starts: AtomicUsize::new(0),
                 stops: AtomicUsize::new(0),
                 running: AtomicBool::new(false),
             }
@@ -587,6 +619,11 @@ mod tests {
                 return Err(AudioError::new(AudioErrorKind::NoDevice, "no mic"));
             }
             self.running.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn start_system_only(&self) -> Result<(), AudioError> {
+            self.sys_only_starts.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -680,6 +717,44 @@ mod tests {
             gate_fail.mic_captions_state(),
             MicCaptionsState::Failed(METER_UNAVAILABLE_REASON.to_string())
         );
+    }
+
+    #[test]
+    fn m3_diarization_with_mic_off_meters_system_output_only() {
+        let meter = Arc::new(FakeMeter::new(false));
+        let gate =
+            SharedEngineGate::new(true, true).with_speaker(meter.clone(), SpeakerParams::default());
+
+        gate.set_diarization_enabled(true);
+        assert_eq!(meter.sys_only_starts.load(Ordering::SeqCst), 1);
+        assert_eq!(meter.starts.load(Ordering::SeqCst), 0);
+        assert!(!gate.mic_switch().desired());
+        assert_eq!(gate.mic_captions_state(), MicCaptionsState::Off);
+
+        // Mic on opens both sources; mic off goes back to system output only.
+        gate.set_mic_captions(true);
+        assert_eq!(meter.starts.load(Ordering::SeqCst), 1);
+        assert!(gate.mic_switch().desired());
+        gate.set_mic_captions(false);
+        assert_eq!(meter.sys_only_starts.load(Ordering::SeqCst), 2);
+        assert_eq!(meter.starts.load(Ordering::SeqCst), 1);
+        assert!(!gate.mic_switch().desired());
+
+        // Captions off stops the meter.
+        gate.set_captions(false);
+        assert_eq!(meter.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn m3_diarization_off_with_mic_off_never_starts_the_meter() {
+        let meter = Arc::new(FakeMeter::new(false));
+        let gate = SharedEngineGate::new(false, true)
+            .with_speaker(meter.clone(), SpeakerParams::default());
+        gate.set_diarization_enabled(false);
+        gate.set_captions(true);
+        assert_eq!(meter.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(meter.sys_only_starts.load(Ordering::SeqCst), 0);
+        assert!(!gate.mic_switch().desired());
     }
 
     struct FakeLocaleStore {

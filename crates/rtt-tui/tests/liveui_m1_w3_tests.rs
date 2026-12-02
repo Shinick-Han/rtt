@@ -172,12 +172,12 @@ fn ut6_settings_overview_click_double_click_and_wheel() {
         wheel(&mut st, reply_x, reply_y, true, t3),
         (true, TuiAction::None)
     );
-    assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesExport); // 6 + 3 = 9
+    assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesModel); // 6 + 3 = 9
     assert_eq!(
         wheel(&mut st, reply_x, reply_y, true, t3),
         (true, TuiAction::None)
     );
-    assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesReview); // clamped to 10
+    assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesReview); // clamped to 11
     assert_eq!(
         wheel(&mut st, reply_x, reply_y, true, t3),
         (false, TuiAction::None)
@@ -204,16 +204,19 @@ fn ut6_settings_overview_click_double_click_and_wheel() {
     let buf_narrow1 = render_to_buffer(&mut narrow, 52, 16);
     let (prov_x, prov_y) = find_text(&buf_narrow1, "Provider").expect("Provider in 52x16");
     let _ = wheel(&mut narrow, prov_x, prov_y, true, t4); // -> ReplyModel (3)
-    let _ = wheel(&mut narrow, prov_x, prov_y, true, t4); // -> NotesEnabled (6)
-    let _ = wheel(&mut narrow, prov_x, prov_y, true, t4); // -> NotesExport (8)
+    let _ = wheel(&mut narrow, prov_x, prov_y, true, t4); // -> TranslateMe (6)
+    let _ = wheel(&mut narrow, prov_x, prov_y, true, t4); // -> NotesModel (9)
     let buf_narrow2 = render_to_buffer(&mut narrow, 52, 16);
     assert!(narrow.settings_tab().overview_scroll_top > 0);
-    let (nm_x, nm_y) = find_text(&buf_narrow2, "Notes model").expect("scrolled Notes model");
+    let (sv_x, sv_y) = find_text(&buf_narrow2, "Speaker voices").expect("scrolled Speaker voices");
     assert_eq!(
-        click(&mut narrow, nm_x, nm_y, t4 + Duration::from_secs(1)),
+        click(&mut narrow, sv_x, sv_y, t4 + Duration::from_secs(1)),
         (true, TuiAction::None)
     );
-    assert_eq!(narrow.settings_tab().selected_row, SettingsRow::NotesModel);
+    assert_eq!(
+        narrow.settings_tab().selected_row,
+        SettingsRow::SpeakerVoices
+    );
 }
 
 // ============================================================================

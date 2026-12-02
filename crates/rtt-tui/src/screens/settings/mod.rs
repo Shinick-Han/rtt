@@ -120,6 +120,8 @@ pub enum SettingsRow {
     TargetLang,
     /// Microphone speech translation toggle (`Translate my speech`, `langfix-plan` LF-U3).
     TranslateMe,
+    /// Speaker voice separation toggle saved for the next launch (`Speaker voices`, M3).
+    SpeakerVoices,
     /// Automatic live keynotes toggle (`Live notes`, N-U5).
     NotesEnabled,
     /// Notes and summary model (`Notes model`, N-U5).
@@ -131,8 +133,8 @@ pub enum SettingsRow {
 }
 
 impl SettingsRow {
-    /// All eleven selectable rows in display order.
-    pub const ALL: [SettingsRow; 11] = [
+    /// All twelve selectable rows in display order.
+    pub const ALL: [SettingsRow; 12] = [
         Self::Provider,
         Self::Key,
         Self::TranslateModel,
@@ -140,6 +142,7 @@ impl SettingsRow {
         Self::CaptionLocale,
         Self::TargetLang,
         Self::TranslateMe,
+        Self::SpeakerVoices,
         Self::NotesEnabled,
         Self::NotesModel,
         Self::NotesExport,
@@ -620,7 +623,7 @@ impl TuiState {
             && self.live.save_panel.is_none()
             && !text.is_empty()
         {
-            if let Some(ref mut memo) = self.live.memo_input {
+            if let Some(memo) = self.live.active_input_mut() {
                 return memo.paste(text);
             }
             if self.is_say_pane_visible() {

@@ -339,6 +339,17 @@ pub enum TuiAction {
     Settings(SettingsCommand),
 }
 
+/// `Speaker voices` setting (M3): the `config.json` value and whether this run uses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SpeakerVoices {
+    /// Saved `speaker_diarization` value, applied on the next launch.
+    pub saved: bool,
+    /// Whether this run separates speakers (`false` with `--no-diarize`).
+    pub running: bool,
+    /// Value waiting to be written to `config.json`.
+    pub pending_save: Option<bool>,
+}
+
 /// In-memory view state for the RTT terminal UI.
 #[derive(Debug)]
 pub struct TuiState {
@@ -350,6 +361,8 @@ pub struct TuiState {
     pub(crate) mic_captions_state: MicCaptionsState,
     pub(crate) language_status: LanguageStatus,
     pub(crate) translate_me: bool,
+    /// Saved `speaker_diarization` setting and whether this run uses it (M3).
+    pub(crate) speaker_voices: SpeakerVoices,
     pub(crate) lang_alert_active: bool,
     pub(crate) recording_badge: Option<RecordingBadge>,
     pub(crate) recording_session_id: Option<SessionId>,
@@ -407,6 +420,11 @@ impl TuiState {
                 target: Lang::Ko,
             },
             translate_me: false,
+            speaker_voices: SpeakerVoices {
+                saved: true,
+                running: true,
+                pending_save: None,
+            },
             lang_alert_active: false,
             recording_badge: None,
             recording_session_id: None,
@@ -701,7 +719,7 @@ impl TuiState {
         if self.live.lang_panel.is_some() {
             return matches!(target, HitTarget::LangPanelRow(_));
         }
-        if self.live.memo_input.is_some() {
+        if self.live.memo_input.is_some() || self.live.speaker_popup.is_some() {
             return false;
         }
         true
@@ -904,6 +922,33 @@ impl TuiState {
     #[must_use]
     pub fn translate_me(&self) -> bool {
         self.translate_me
+    }
+
+    /// Sets the saved `Speaker voices` setting and whether this run separates speakers (M3).
+    pub fn set_speaker_voices(&mut self, saved: bool, running: bool) {
+        self.speaker_voices = SpeakerVoices {
+            saved,
+            running,
+            pending_save: None,
+        };
+    }
+
+    /// Returns the `Speaker voices` setting state (M3).
+    #[must_use]
+    pub fn speaker_voices(&self) -> SpeakerVoices {
+        self.speaker_voices
+    }
+
+    /// Flips the saved `Speaker voices` setting and queues it for `config.json` (M3).
+    pub(crate) fn toggle_speaker_voices(&mut self) -> bool {
+        self.speaker_voices.saved = !self.speaker_voices.saved;
+        self.speaker_voices.pending_save = Some(self.speaker_voices.saved);
+        true
+    }
+
+    /// Takes the queued `Speaker voices` value to write to `config.json` (M3).
+    pub fn take_pending_speaker_voices_save(&mut self) -> Option<bool> {
+        self.speaker_voices.pending_save.take()
     }
 
     /// Returns the active recording badge for the status bar, or `None` when idle.
@@ -1361,7 +1406,7 @@ impl TuiState {
         }
         match self.active_tab {
             ActiveTab::Live => {
-                if self.live.memo_input.is_some() {
+                if self.live.memo_input.is_some() || self.live.speaker_popup.is_some() {
                     KeyContext::LiveMemo
                 } else if self.live_focus() == LiveFocus::Say {
                     KeyContext::LiveSay

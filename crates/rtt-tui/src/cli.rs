@@ -2,7 +2,7 @@
 //! docs/lang-plan.md U-L5).
 //!
 //! Supported invocation forms:
-//! - `rtt [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>]`
+//! - `rtt [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [--no-diarize]`
 //! - `rtt [--theme ...] [--mode ...] [--mic ...] [--from <tag>] [--to <code>] play <file>`
 
 use std::path::PathBuf;
@@ -36,6 +36,8 @@ pub struct CliArgs {
     /// Optional Obsidian context vault (`--vault <name>`, `"off"` disables, `m2-obsidian-rag-plan`
     /// M2-C6). Overrides `config.json` `context_vault` for this run only.
     pub vault: Option<String>,
+    /// Whether `--no-diarize` turns off speaker voices for this run only (M3); never saved.
+    pub no_diarize: bool,
     /// Optional audio file path to open immediately in the player (`play <file>`).
     pub play_file: Option<PathBuf>,
     /// Whether `--merge-reviews` was requested (`review-plan` 4.3, R-16).
@@ -48,7 +50,7 @@ pub struct CliArgs {
     pub help: bool,
 }
 
-const USAGE: &str = "Usage: rtt [--help] [--version] [--keys] [--merge-reviews] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [play <file>]";
+const USAGE: &str = "Usage: rtt [--help] [--version] [--keys] [--merge-reviews] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [--no-diarize] [play <file>]";
 
 /// Returns the formatted `--help` text for `rtt` (`en-plan` 11.3 H-3, H-4).
 #[must_use]
@@ -73,6 +75,7 @@ pub fn help_text() -> String {
          \x20\x20--to <code>      Translate to, this run only (see below)\n\
          \x20\x20--topic <text>   Session topic or domain hint, this run only\n\
          \x20\x20--vault <name>   Obsidian vault for context (\"off\" to disable), this run only\n\
+         \x20\x20--no-diarize     Turn off speaker voices, this run only\n\
          \x20\x20--theme <name>   Colors: auto, dark, light, plain\n\
          \x20\x20--merge-reviews  Merge approved meeting briefs and exit\n\
          \x20\x20--keys           Print active key bindings and exit\n\
@@ -142,6 +145,8 @@ where
             out.version = true;
         } else if s == "--keys" {
             out.keys = true;
+        } else if s == "--no-diarize" {
+            out.no_diarize = true;
         } else if s == "--merge-reviews" {
             out.merge_reviews = true;
         } else if s == "--theme" {
@@ -313,6 +318,7 @@ mod tests {
                 from: None,
                 topic: None,
                 vault: None,
+                no_diarize: false,
                 play_file: Some(PathBuf::from("C:\\audio\\회의 녹음.flac")),
                 merge_reviews: false,
                 keys: false,
@@ -332,6 +338,7 @@ mod tests {
                 from: None,
                 topic: None,
                 vault: None,
+                no_diarize: false,
                 play_file: Some(PathBuf::from("sample.wav")),
                 merge_reviews: false,
                 keys: false,
@@ -472,6 +479,22 @@ mod tests {
         assert!(parse_cli_args(["--bogus"])
             .unwrap_err()
             .contains("[--vault <name>]"));
+    }
+
+    #[test]
+    fn m3_parses_no_diarize_flag() {
+        assert_eq!(
+            parse_cli_args(Vec::<&str>::new()).map(|c| c.no_diarize),
+            Ok(false)
+        );
+        assert_eq!(
+            parse_cli_args(["--mode=translate", "--no-diarize"]).map(|c| (c.no_diarize, c.mode)),
+            Ok((true, Some(WorkMode::Translate)))
+        );
+        assert!(help_text().contains("  --no-diarize     Turn off speaker voices, this run only\n"));
+        assert!(parse_cli_args(["--bogus"])
+            .unwrap_err()
+            .contains("[--no-diarize]"));
     }
 
     #[test]

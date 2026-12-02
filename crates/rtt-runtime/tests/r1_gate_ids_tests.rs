@@ -122,6 +122,8 @@ fn make_cfg(
         session_id: Some("r1-test".to_string()),
         glossary: Vec::new(),
         vault_context: None,
+        speaker_embedder: None,
+        speaker_profiles: None,
     }
 }
 

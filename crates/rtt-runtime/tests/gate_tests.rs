@@ -151,6 +151,8 @@ fn base_assembly_cfg(
         session_id: Some("gate-test".to_string()),
         glossary: Vec::new(),
         vault_context: None,
+        speaker_embedder: None,
+        speaker_profiles: None,
     }
 }
 

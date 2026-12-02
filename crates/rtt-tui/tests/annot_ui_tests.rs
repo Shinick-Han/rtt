@@ -714,8 +714,9 @@ fn w4_rebindable_memo_and_pin_keys_15_actions_and_cli_keys_output() {
     assert!(report.contains("memo          m           m"), "{report}");
     assert!(report.contains("pin           k           k"), "{report}");
 
-    // Rebind memo -> 't' (jamo 'ㅅ') and pin -> 'p' (jamo 'ㅔ'): old 'm'/'k' disabled.
-    let res = RuntimeKeymap::from_overrides(&overrides(&[("memo", "t"), ("pin", "p")]));
+    // Rebind memo -> 't' (jamo 'ㅅ') and pin -> 'j' (jamo 'ㅓ'): old 'm'/'k' disabled.
+    // ('p' is the default Speakers key since M3.)
+    let res = RuntimeKeymap::from_overrides(&overrides(&[("memo", "t"), ("pin", "j")]));
     assert!(res.notices.is_empty(), "{:?}", res.notices);
     let t0 = Instant::now();
     let mut st = make_live_state(Theme::Dark);
@@ -736,7 +737,7 @@ fn w4_rebindable_memo_and_pin_keys_15_actions_and_cli_keys_output() {
     assert!(st.is_memo_input_open());
     let _ = st.handle_key(press(KeyCode::Esc), t0);
     assert_eq!(
-        st.handle_key(press(KeyCode::Char('ㅔ')), t0),
+        st.handle_key(press(KeyCode::Char('ㅓ')), t0),
         (true, TuiAction::None)
     );
     assert_eq!(

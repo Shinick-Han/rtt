@@ -17,7 +17,9 @@ use rtt_runtime::app::{
     load_tui_config, new_settings_controller, save_tui_config, system_session_deps,
     update_tui_layout_config, KeySource, KeyStore, TuiLayoutConfig,
 };
-use rtt_runtime::assembly::{build_obsidian_context_source, prepare_assembly, AssembledRuntime};
+use rtt_runtime::assembly::{
+    build_obsidian_context_source, prepare_assembly, save_speaker_diarization, AssembledRuntime,
+};
 use rtt_session_core::{
     CaptionLocaleState, CaptionLocaleSwitch, LanguageStatus, MicCaptionsSwitch, MicMode,
     PlayerStatus, RecordingStatus, SessionBackend, SessionCommand, SessionUpdate, SettingsBackend,
@@ -220,6 +222,8 @@ pub struct TuiLaunchConfig {
     /// Optional Obsidian context vault (`--vault`, M2-C6; `"off"` disables); replaces the
     /// `config.json` vault selection in memory for this run and is never saved.
     pub vault_override: Option<String>,
+    /// Turns speaker voices off for this run only (`--no-diarize`, M3); never saved.
+    pub no_diarize: bool,
 }
 
 /// Errors returned while starting or running the RTT terminal application.
@@ -353,6 +357,7 @@ pub fn run_tui_loop_with_backends(
             pane_sizes: PaneSizes::default(),
             tui_config_dir: None,
             keymap: RuntimeKeymap::new_default(),
+            speaker_voices: (true, true),
         },
     )
 }
@@ -712,6 +717,8 @@ struct TuiLoopParams {
     pane_sizes: PaneSizes,
     tui_config_dir: Option<PathBuf>,
     keymap: RuntimeKeymap,
+    /// `(saved, running)` `Speaker voices` state (M3).
+    speaker_voices: (bool, bool),
 }
 
 struct TuiLoopRunner {
@@ -743,6 +750,7 @@ impl TuiLoopRunner {
             pane_sizes,
             tui_config_dir,
             keymap,
+            speaker_voices,
         } = params;
 
         let mut state = TuiState::with_theme(current_local_offset(), options.theme);
@@ -750,6 +758,7 @@ impl TuiLoopRunner {
         state.set_notes_pane(notes_pane);
         state.set_pane_sizes(pane_sizes);
         state.set_keymap(keymap);
+        state.set_speaker_voices(speaker_voices.0, speaker_voices.1);
         state.set_settings_status(settings_backend.status());
         if let Ok(exe_path) = std::env::current_exe() {
             state.set_exe_path_display(exe_path.to_string_lossy().into_owned());
@@ -919,6 +928,13 @@ impl TuiLoopRunner {
         if let Some(sizes) = self.state.take_pending_layout_save() {
             if let Some(ref dir) = self.tui_config_dir {
                 persist_layout_config(dir, sizes);
+            }
+        }
+        if let Some(on) = self.state.take_pending_speaker_voices_save() {
+            if let Some(ref dir) = self.tui_config_dir {
+                if let Err(err) = save_speaker_diarization(dir, on) {
+                    log::warn!(target: "rtt_tui", "could not save speaker_diarization: {err}");
+                }
             }
         }
         apply_tui_action(
@@ -1164,6 +1180,10 @@ pub fn run_tui_app(
         assembly_cfg.vault_context =
             build_obsidian_context_source(&assembly_cfg.config, Some(vault));
     }
+    if launch.no_diarize {
+        assembly_cfg.speaker_embedder = None;
+        assembly_cfg.speaker_profiles = None;
+    }
     log::info!(
         target: "rtt_tui",
         "prompt context (has_topic={}, glossary_entries={}, has_vault_context={})",
@@ -1225,6 +1245,10 @@ pub fn run_tui_app(
         initial_session_updates: prepared.initial_session_updates,
     };
 
+    let speaker_voices = (
+        assembly_cfg.config.speaker_diarization,
+        assembly_cfg.speaker_embedder.is_some(),
+    );
     let (cmd_slot, on_command) = build_command_forwarder();
     let (tui_sink, updates_rx) = TuiSink::channel();
     let shared_ui_sink: Arc<dyn UiSink> = Arc::new(tui_sink);
@@ -1265,6 +1289,7 @@ pub fn run_tui_app(
             pane_sizes: initial_pane_sizes,
             tui_config_dir: Some(data_dir.to_path_buf()),
             keymap: keymap_loaded.keymap,
+            speaker_voices,
         },
     );
 

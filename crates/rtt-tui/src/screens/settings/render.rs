@@ -29,14 +29,14 @@ use crate::screens::settings::{
     format_review_setting_value, ScrollbarMetrics, SettingsRow, SettingsSubView, SettingsTabState,
     KEY_REMOVE_CONFIRM_TEXT, SAME_AS_TRANSLATION_LABEL,
 };
-use crate::state::TuiState;
+use crate::state::{SpeakerVoices, TuiState};
 use crate::theme::Theme;
 use crate::wrap::{
     display_width, middle_truncate_path, render_span_line_clipped, truncate_to_width, wrap_text,
 };
 
 /// Number of inner lines in the full Settings overview (15 section/row lines + spacer + version).
-const OVERVIEW_CONTENT_LINES: u16 = 17;
+const OVERVIEW_CONTENT_LINES: u16 = 18;
 
 /// Maximum width of the centered Settings popup (`setpop-plan` 3.2).
 const POPUP_MAX_WIDTH: u16 = 78;
@@ -54,6 +54,7 @@ pub(crate) struct SettingsTabView<'a> {
     pub(crate) status: &'a SettingsStatus,
     pub(crate) languages: &'a LanguageStatus,
     pub(crate) translate_me: bool,
+    pub(crate) speaker_voices: SpeakerVoices,
     pub(crate) app_version: &'a str,
     pub(crate) exe_path_display: &'a str,
 }
@@ -192,6 +193,7 @@ pub(crate) fn render_settings_popup(area: Rect, state: &mut TuiState, buf: &mut 
     let status = state.settings_status().clone();
     let languages = state.language_status().clone();
     let translate_me = state.translate_me();
+    let speaker_voices = state.speaker_voices();
     let exe_path = state.exe_path_display().to_string();
     let mut settings_tab = state.settings_tab().clone();
     settings_tab.overview_scrollbar = ScrollbarMetrics::default();
@@ -255,6 +257,7 @@ pub(crate) fn render_settings_popup(area: Rect, state: &mut TuiState, buf: &mut 
         status: &status,
         languages: &languages,
         translate_me,
+        speaker_voices,
         app_version: APP_VERSION,
         exe_path_display: &exe_path,
     };
@@ -536,6 +539,7 @@ fn render_overview_body(
         view.status,
         view.languages,
         view.translate_me,
+        view.speaker_voices,
         ctx.theme,
     );
     let version_line = format_version_line(view.app_version, view.exe_path_display, width);
@@ -647,6 +651,7 @@ fn build_overview_lines(
     status: &SettingsStatus,
     languages: &LanguageStatus,
     translate_me: bool,
+    speaker_voices: SpeakerVoices,
     theme: Theme,
 ) -> OverviewLines {
     let mut out = OverviewLines {
@@ -657,7 +662,14 @@ fn build_overview_lines(
 
     push_api_section_lines(&mut out, settings_tab, status, theme);
     out.lines.push(OverviewLine::Plain(Vec::new()));
-    push_language_section_lines(&mut out, settings_tab, languages, translate_me, theme);
+    push_language_section_lines(
+        &mut out,
+        settings_tab,
+        languages,
+        translate_me,
+        speaker_voices,
+        theme,
+    );
     out.lines.push(OverviewLine::Plain(Vec::new()));
     push_notes_section_lines(&mut out, settings_tab, status, theme);
 
@@ -731,6 +743,7 @@ fn push_language_section_lines(
     settings_tab: &SettingsTabState,
     languages: &LanguageStatus,
     translate_me: bool,
+    speaker_voices: SpeakerVoices,
     theme: Theme,
 ) {
     let selected = settings_tab.selected_row;
@@ -797,6 +810,25 @@ fn push_language_section_lines(
                 row_val_style(SettingsRow::TranslateMe),
             ),
         ],
+    ));
+
+    if selected == SettingsRow::SpeakerVoices {
+        out.selected_line_idx = out.lines.len();
+        out.selected_section_idx = out.lines.len();
+    }
+    let mut voices_spans: StyledSpanLine = vec![
+        ("  Speaker voices      ".to_string(), muted),
+        (
+            if speaker_voices.saved { "On" } else { "Off" }.to_string(),
+            row_val_style(SettingsRow::SpeakerVoices),
+        ),
+    ];
+    if speaker_voices.saved != speaker_voices.running {
+        voices_spans.push((" (next launch)".to_string(), muted));
+    }
+    out.lines.push(OverviewLine::SettingsRow(
+        SettingsRow::SpeakerVoices,
+        voices_spans,
     ));
 }
 

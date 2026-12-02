@@ -169,7 +169,7 @@ fn settings_key_input_subview_pins_in_pane_hints_and_hits() {
     st.settings_tab_mut().sub_view = SettingsSubView::KeyInput(KeyInputState::new());
 
     let buf = render_to_buffer(&mut st, 80, 24);
-    let popup_bottom_line = row_text(&buf, 20);
+    let popup_bottom_line = row_text(&buf, 21);
     assert!(
         popup_bottom_line.contains(&format!("╰{}╯", "─".repeat(74))),
         "KeyInput must leave popup bottom border empty: {popup_bottom_line}"

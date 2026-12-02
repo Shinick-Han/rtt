@@ -1098,6 +1098,7 @@ fn cycle_overview_language(state: &mut TuiState, forward: bool) -> (bool, TuiAct
             true,
             TuiAction::Session(SessionCommand::SetTranslateMe(!state.translate_me())),
         ),
+        SettingsRow::SpeakerVoices => (state.toggle_speaker_voices(), TuiAction::None),
         _ => (false, TuiAction::None),
     }
 }
@@ -1153,6 +1154,7 @@ fn activate_overview_row(state: &mut TuiState, now: Instant) -> (bool, TuiAction
             );
             (true, TuiAction::None)
         }
+        SettingsRow::SpeakerVoices => (state.toggle_speaker_voices(), TuiAction::None),
         SettingsRow::NotesEnabled => {
             state.settings.sub_view = SettingsSubView::Dropdown(SettingsDropdownState::live_notes(
                 state.settings_status.notes_enabled,

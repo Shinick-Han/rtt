@@ -2070,6 +2070,7 @@ dependencies = [
  "rtt-audio",
  "rtt-captions",
  "rtt-core",
+ "rtt-diarize",
  "rtt-llm",
  "rtt-notes",
  "rtt-pipeline",
@@ -2077,6 +2078,7 @@ dependencies = [
  "rtt-session-core",
  "rtt-store",
  "rtt-testkit",
+ "serde_json",
  "time",
  "windows",
 ]

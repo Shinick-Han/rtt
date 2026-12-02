@@ -59,6 +59,9 @@ pub(crate) enum LiveBinding {
     MemoBackspace,
     MemoDelete,
     MemoClearLine,
+    Speakers,
+    SpeakerPrev,
+    SpeakerNext,
     LangClose,
     LangPrevRow,
     LangNextRow,
@@ -212,6 +215,21 @@ const BINDING_PIN: Binding = Binding {
     action: Action::Pin,
 };
 
+const BINDING_SPEAKERS: Binding = Binding {
+    id: BindingId::Live(LiveBinding::Speakers),
+    keys: &[
+        KeyMatch::new(KeyCode::Char('p'), ModMatch::NoCtrlAlt),
+        KeyMatch::new(KeyCode::Char('P'), ModMatch::NoCtrlAlt),
+        // hangul-ok-begin: Korean IME key alias for p (M3)
+        KeyMatch::new(KeyCode::Char('ㅔ'), ModMatch::NoCtrlAlt),
+        // hangul-ok-end
+    ],
+    hint_key: "p",
+    hint_label: " Speakers",
+    clickable: true,
+    action: Action::OpenSpeakerPopup,
+};
+
 const BINDING_SAY: Binding = Binding {
     id: B_I_SAY,
     keys: &[
@@ -316,6 +334,7 @@ const LIVE_IDLE_BINDINGS: &[Binding] = &[
     BINDING_NOTES_PANE,
     BINDING_MEMO,
     BINDING_PIN,
+    BINDING_SPEAKERS,
     BINDING_SAY,
     BINDING_FOCUS_TRANSLATION,
     BINDING_FOCUS_NOTES,
@@ -368,6 +387,7 @@ const LIVE_REPLY_OPEN_BINDINGS: &[Binding] = &[
     BINDING_NOTES_PANE,
     BINDING_MEMO,
     BINDING_PIN,
+    BINDING_SPEAKERS,
     BINDING_SAY,
     Binding {
         id: B_CLOSE_REPLY,
@@ -394,6 +414,7 @@ const LIVE_REPLY_GENERATING_BINDINGS: &[Binding] = &[
     BINDING_NOTES_PANE,
     BINDING_MEMO,
     BINDING_PIN,
+    BINDING_SPEAKERS,
     BINDING_SAY,
     BINDING_FOCUS_TRANSLATION,
     BINDING_FOCUS_NOTES,
@@ -588,6 +609,22 @@ const LIVE_MEMO_BINDINGS: &[Binding] = &[
         hint_label: " Clear",
         clickable: true,
         action: Action::MemoClearLine,
+    },
+    Binding {
+        id: BindingId::Live(LiveBinding::SpeakerPrev),
+        keys: &[KeyMatch::new(KeyCode::Up, ModMatch::NoCtrlAlt)],
+        hint_key: "↑",
+        hint_label: "",
+        clickable: false,
+        action: Action::SpeakerSelect(false),
+    },
+    Binding {
+        id: BindingId::Live(LiveBinding::SpeakerNext),
+        keys: &[KeyMatch::new(KeyCode::Down, ModMatch::NoCtrlAlt)],
+        hint_key: "↓",
+        hint_label: "",
+        clickable: false,
+        action: Action::SpeakerSelect(true),
     },
 ];
 
@@ -1166,53 +1203,42 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
         Action::SayClearLine => (state.live.say.clear_line(), TuiAction::None),
         Action::SayScrollUp => (state.live.say.scroll_up(1), TuiAction::None),
         Action::SayScrollDown => (state.live.say.scroll_down(1), TuiAction::None),
+        Action::MemoSubmit if state.live.speaker_popup.is_some() => state.submit_speaker_popup(),
         Action::MemoSubmit => state.submit_memo_input(),
+        Action::OpenSpeakerPopup => (state.open_speaker_popup(), TuiAction::None),
+        Action::SpeakerSelect(forward) => (state.move_speaker_selection(forward), TuiAction::None),
         Action::MemoCancel => (state.cancel_memo_input(), TuiAction::None),
         Action::MemoCursorLeft => (
-            state
-                .live
-                .memo_input
-                .as_mut()
-                .is_some_and(|m| m.move_left()),
+            state.live.active_input_mut().is_some_and(|m| m.move_left()),
             TuiAction::None,
         ),
         Action::MemoCursorRight => (
             state
                 .live
-                .memo_input
-                .as_mut()
+                .active_input_mut()
                 .is_some_and(|m| m.move_right()),
             TuiAction::None,
         ),
         Action::MemoCursorHome => (
-            state
-                .live
-                .memo_input
-                .as_mut()
-                .is_some_and(|m| m.move_home()),
+            state.live.active_input_mut().is_some_and(|m| m.move_home()),
             TuiAction::None,
         ),
         Action::MemoCursorEnd => (
-            state.live.memo_input.as_mut().is_some_and(|m| m.move_end()),
+            state.live.active_input_mut().is_some_and(|m| m.move_end()),
             TuiAction::None,
         ),
         Action::MemoBackspace => (
-            state
-                .live
-                .memo_input
-                .as_mut()
-                .is_some_and(|m| m.backspace()),
+            state.live.active_input_mut().is_some_and(|m| m.backspace()),
             TuiAction::None,
         ),
         Action::MemoDelete => (
-            state.live.memo_input.as_mut().is_some_and(|m| m.delete()),
+            state.live.active_input_mut().is_some_and(|m| m.delete()),
             TuiAction::None,
         ),
         Action::MemoClearLine => (
             state
                 .live
-                .memo_input
-                .as_mut()
+                .active_input_mut()
                 .is_some_and(|m| m.clear_line()),
             TuiAction::None,
         ),

@@ -14,6 +14,7 @@ use crate::screens::live::lang_panel::build_lang_panel_lines;
 use crate::screens::live::memo_input::render_memo_input_row;
 use crate::screens::live::reply::build_reply_lines;
 use crate::screens::live::save::{build_save_panel_lines, SavePanelState};
+use crate::screens::live::speakers::{render_speaker_popup, speaker_header, speaker_style};
 use crate::selection::{
     apply_selection_highlight, sync_translation_selectable_lines, PaneViewport, SelectablePane,
 };
@@ -140,6 +141,8 @@ pub(crate) fn render_live_content<R: CurrentSentenceRenderer>(
             }
             remaining_h = remaining_h.saturating_sub(panel_h);
         }
+    } else if state.live.speaker_popup.is_some() {
+        remaining_h = render_speaker_popup(text_area, remaining_h, state, buf);
     } else if state.is_reply_open() {
         let reply_lines = build_reply_lines(
             state.reply_options(),
@@ -320,6 +323,16 @@ fn build_dialogue_row_lines(
     }
 }
 
+/// Speaker header line above `rows[idx]` on a turn change (M3).
+fn header_positioned_line(state: &TuiState, idx: usize, width: usize) -> Option<PositionedLine> {
+    let label = speaker_header(state.rows(), idx)?;
+    Some(PositionedLine {
+        text: truncate_to_width(label, width),
+        x_offset: 0,
+        style: speaker_style(label, state.theme()),
+    })
+}
+
 fn blank_positioned_line() -> PositionedLine {
     PositionedLine {
         text: String::new(),
@@ -360,6 +373,7 @@ fn build_dialogue_before_lines(
             before_lines.push(blank_positioned_line());
         }
         row_line_starts.push(before_lines.len());
+        before_lines.extend(header_positioned_line(state, idx, width));
         before_lines.extend(build_dialogue_row_lines(row, width, item_w, theme));
     }
     if let Some(hi) = highlight_idx {
@@ -375,6 +389,7 @@ fn build_dialogue_before_lines(
             before_lines.push(blank_positioned_line());
         }
         row_line_starts.push(before_lines.len());
+        before_lines.extend(header_positioned_line(state, hi, width));
     }
     before_lines
 }
@@ -403,6 +418,7 @@ fn build_dialogue_after_lines(
                 after_lines.push(blank_positioned_line());
             }
             row_line_starts.push(cur_end_h.saturating_add(after_lines.len()));
+            after_lines.extend(header_positioned_line(state, idx, width));
             after_lines.extend(build_dialogue_row_lines(row, width, item_w, theme));
         }
     }
@@ -654,6 +670,9 @@ fn render_history<R: CurrentSentenceRenderer>(
             past_lines.push((String::new(), Style::default()));
         }
         row_line_starts.push(past_lines.len());
+        if let Some(label) = speaker_header(state.rows(), idx) {
+            past_lines.push((truncate_to_width(label, width), speaker_style(label, theme)));
+        }
         let entry_lines = build_past_entry_lines(&state.rows()[idx], width, theme);
         past_lines.extend(entry_lines);
         past_lines.push((String::new(), Style::default()));
@@ -663,6 +682,9 @@ fn render_history<R: CurrentSentenceRenderer>(
         past_lines.push((String::new(), Style::default()));
     }
     row_line_starts.push(past_lines.len());
+    if let Some(label) = speaker_header(state.rows(), row_count - 1) {
+        past_lines.push((truncate_to_width(label, width), speaker_style(label, theme)));
+    }
     state.live.row_line_starts = row_line_starts;
 
     let current_h = {

@@ -429,8 +429,8 @@ fn rt7_settings_review_row_values_menu_and_toggle_keyboard() {
     assert!(txt_80.contains("Review"), "{txt_80}");
     assert!(txt_80.contains("On · RTT/Review"), "{txt_80}");
 
-    // Navigate down 10 times from Provider (index 0) -> NotesReview (index 10).
-    for _ in 0..10 {
+    // Navigate down 11 times from Provider (index 0) -> NotesReview (index 11).
+    for _ in 0..11 {
         let _ = st.handle_key(press(KeyCode::Down), t0);
     }
     assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesReview);

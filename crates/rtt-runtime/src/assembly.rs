@@ -11,14 +11,18 @@ use std::time::Duration;
 use rtt_core::{
     CaptionEvent, CaptionSink, CaptionSource, Clock, Config, DestinationLister, GlossaryEntry,
     LlmAvailability, NoteSink, NoteTaker, NotesExport, Phase, ReplySuggester, ReviewDbLister,
-    ReviewTrigger, SentenceId, SentenceUpdate, SharedNotesSettings, SharedPriceTable, StopToken,
-    SystemClock, Timestamp, Translator, UiCommand, UiCommandSink, UiSink, VaultContextSource,
+    ReviewTrigger, SentenceId, SentenceUpdate, SharedNotesSettings, SharedPriceTable,
+    SpeakerEmbedder, SpeakerProfileStore, StopToken, SystemClock, Timestamp, Translator, UiCommand,
+    UiCommandSink, UiSink, VaultContextSource,
 };
+use rtt_diarize::PolyVoiceEmbedder;
 use rtt_llm::{resolve_key, KeySource, KeyStore, LlmSwitch, OpenAiClient};
 use rtt_notes::{resolve_context_vault, NotesService, ObsidianContextSource};
 use rtt_pipeline::{spawn_pipeline_with_prices, PipelineDeps, PipelineHandle};
 use rtt_session_core::KeyHint;
-use rtt_store::{load_config, load_glossary, DataStore, UtcOffset};
+use rtt_store::{
+    load_config, load_glossary, update_config_keys, DataStore, FileSpeakerStore, UtcOffset,
+};
 
 use crate::gate::{GateAction, SharedEngineGate, CAPTION_GATE_DEBOUNCE};
 use crate::panic_guard::{spawn_guarded, GuardedThread, ThreadExit};
@@ -55,6 +59,42 @@ pub struct AssemblyConfig {
     /// Obsidian vault context source feeding vault glossary and background excerpts into live
     /// prompts; `None` keeps M1-only context (`m2-obsidian-rag-plan` M2-C6).
     pub vault_context: Option<Arc<dyn VaultContextSource>>,
+    /// Speaker embedder that turns on M3 diarization together with `speaker_profiles`;
+    /// `None` keeps it off.
+    pub speaker_embedder: Option<Arc<dyn SpeakerEmbedder>>,
+    /// Saved speaker profile store (`speakers.json`) used with `speaker_embedder`.
+    pub speaker_profiles: Option<Arc<dyn SpeakerProfileStore>>,
+}
+
+/// Speaker embedder and profile store attached to [`AssemblyConfig`] (M3).
+pub type DiarizerParts = (
+    Option<Arc<dyn SpeakerEmbedder>>,
+    Option<Arc<dyn SpeakerProfileStore>>,
+);
+
+/// Builds the M3 speaker embedder (model cached in `<data_dir>/models`) and the
+/// `<data_dir>/speakers.json` store when `enabled`; `(None, None)` otherwise.
+#[must_use]
+pub fn build_diarizer(data_dir: &Path, enabled: bool) -> DiarizerParts {
+    if !enabled {
+        return (None, None);
+    }
+    (
+        Some(Arc::new(PolyVoiceEmbedder::new(data_dir.join("models")))),
+        Some(Arc::new(FileSpeakerStore::new(data_dir))),
+    )
+}
+
+/// Saves the `speaker_diarization` toggle to `config.json`; it applies on the next launch (M3).
+///
+/// # Errors
+/// Returns the store error text when `config.json` cannot be read or written.
+pub fn save_speaker_diarization(data_dir: &Path, enabled: bool) -> Result<(), String> {
+    update_config_keys(
+        data_dir,
+        &[("speaker_diarization", serde_json::Value::Bool(enabled))],
+    )
+    .map_err(|err| err.to_string())
 }
 
 /// Output of [`prepare_assembly`]: runtime config plus shared [`LlmSwitch`],
@@ -132,6 +172,8 @@ pub fn prepare_assembly(
     let notes_settings = SharedNotesSettings::new(loaded.config.notes_settings());
 
     let vault_context = build_obsidian_context_source(&loaded.config, None);
+    let (speaker_embedder, speaker_profiles) =
+        build_diarizer(data_dir, loaded.config.speaker_diarization);
     let assembly = AssemblyConfig {
         data_dir: data_dir.to_path_buf(),
         config: loaded.config,
@@ -146,6 +188,8 @@ pub fn prepare_assembly(
         session_id: None,
         glossary: loaded_glossary.entries,
         vault_context,
+        speaker_embedder,
+        speaker_profiles,
     };
 
     PreparedAssembly {
@@ -312,6 +356,11 @@ impl AssembledRuntime {
         .with_glossary(cfg.glossary);
         if let Some(source) = cfg.vault_context {
             deps = deps.with_vault_context(source);
+        }
+        let diarizer = cfg.speaker_embedder.zip(cfg.speaker_profiles);
+        gate.set_diarization_enabled(diarizer.is_some());
+        if let Some((embedder, profiles)) = diarizer {
+            deps = deps.with_diarizer(embedder, profiles);
         }
         deps.clock = cfg.clock;
         // L-1: Start with a clean live view while history retention pruning still runs.

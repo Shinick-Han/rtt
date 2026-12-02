@@ -175,6 +175,8 @@ pub(crate) enum Action {
     MemoBackspace,
     MemoDelete,
     MemoClearLine,
+    OpenSpeakerPopup,
+    SpeakerSelect(bool),
 
     // Sessions / Rename / Explorer / Player actions
     OpenExplorer,       // W2

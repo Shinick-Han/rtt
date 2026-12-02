@@ -11,6 +11,7 @@ pub(crate) mod render;
 pub(crate) mod reply;
 pub(crate) mod save;
 pub(crate) mod say;
+pub(crate) mod speakers;
 #[cfg(test)]
 mod tests;
 pub(crate) mod timeline_bar;
@@ -21,7 +22,8 @@ use std::time::Instant;
 use ratatui::layout::Rect;
 use rtt_core::{
     Annotation, ComposeId, EntryState, ExportState, KeynoteKind, LogEntry, NotesView, ReplyState,
-    ReviewState, ReviewStatus, SentenceId, SummaryState, Timestamp, UiCommand, UiUpdate,
+    ReviewState, ReviewStatus, SentenceId, SpeakerSummary, SummaryState, Timestamp, UiCommand,
+    UiUpdate,
 };
 use rtt_session_core::{CaptionLocaleState, LanguageStatus};
 use rtt_uicommon::format::{
@@ -36,6 +38,7 @@ use crate::layout::{LiveLayoutFlags, PaneSizes, Splitter};
 use crate::screens::live::memo_input::{normalize_pin_text, MemoInputState, PIN_EMPTY_NOTICE};
 use crate::screens::live::save::{format_save_outcome, SavePanelState};
 use crate::screens::live::say::{SayEntry, SayState};
+use crate::screens::live::speakers::SpeakerPopupState;
 use crate::screens::live::timeline_bar::{
     TimelineBarLayout, TimelineCache, TimelineDragState, TimelinePopover,
 };
@@ -185,6 +188,10 @@ pub(crate) struct LiveScreen {
     pub(crate) say: SayState,
     pub(crate) memo_input: Option<MemoInputState>,
     pub(crate) memo_cursor_pos: Option<(u16, u16)>,
+    /// Other-side speakers of the current session, most recent first (M3).
+    pub(crate) speakers: Vec<SpeakerSummary>,
+    /// Open `p` speaker naming popup (M3).
+    pub(crate) speaker_popup: Option<SpeakerPopupState>,
     pub(crate) selected_note_item: Option<usize>,
     pub(crate) pending_note_delete: Option<usize>,
     pub(crate) note_item_line_ranges: Vec<(usize, usize)>,
@@ -208,6 +215,15 @@ impl Default for LiveScreen {
 }
 
 impl LiveScreen {
+    /// Text editor fed by `KeyContext::LiveMemo`: the speaker popup's name input, else the memo
+    /// input line.
+    pub(crate) fn active_input_mut(&mut self) -> Option<&mut MemoInputState> {
+        match self.speaker_popup.as_mut() {
+            Some(popup) => Some(&mut popup.input),
+            None => self.memo_input.as_mut(),
+        }
+    }
+
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
@@ -277,6 +293,8 @@ impl LiveScreen {
             say: SayState::new(),
             memo_input: None,
             memo_cursor_pos: None,
+            speakers: Vec::new(),
+            speaker_popup: None,
             selected_note_item: None,
             pending_note_delete: None,
             note_item_line_ranges: Vec::new(),
@@ -1050,7 +1068,7 @@ impl TuiState {
                 }
                 self.live.annot_version = self.live.annot_version.wrapping_add(1);
             }
-            UiUpdate::Speakers(_) => {}
+            UiUpdate::Speakers(speakers) => self.apply_speakers(speakers),
         }
     }
 
@@ -1893,7 +1911,7 @@ impl TuiState {
 
     /// Inserts a plain character into the open memo input line (`KeyContext::LiveMemo`).
     pub(crate) fn handle_memo_char(&mut self, ch: char) -> (bool, TuiAction) {
-        if let Some(ref mut memo) = self.live.memo_input {
+        if let Some(memo) = self.live.active_input_mut() {
             (memo.insert_char(ch), TuiAction::None)
         } else {
             (false, TuiAction::None)
@@ -1903,7 +1921,8 @@ impl TuiState {
     /// Cancels and closes the open memo input line (`Esc`, A-1).
     pub(crate) fn cancel_memo_input(&mut self) -> bool {
         self.live.memo_cursor_pos = None;
-        self.live.memo_input.take().is_some()
+        let popup = self.live.speaker_popup.take().is_some();
+        self.live.memo_input.take().is_some() || popup
     }
 
     /// Submits the open memo input (`Enter`, A-1 / D-3), closing it and emitting `AddMemo` or

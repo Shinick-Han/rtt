@@ -141,6 +141,17 @@ RTT can also draw on an Obsidian vault through the `bitefoundry-obsidian` CLI. T
 - **Background context**: as the topic, notes, and captions change, RTT searches the vault in the background (FTS5 full-text search on up to 3 terms, at most every 10 seconds) and adds short excerpts from the top matches and one linked note to the prompt.
 - If `bitefoundry-obsidian` is not installed or the vault cannot be read, RTT shows one startup notice and continues without vault context.
 
+### Speaker voices
+
+RTT tells the other side's voices apart and puts a speaker header (`Speaker 1`, `Speaker 2`, ...) above each turn in `Live`. It listens to the system audio only, so it also works with `Mic: Off` and never opens the microphone for it.
+
+- **Name, confirm, merge**: press `p` in `Live` to open the `Name speaker` popup on the most recent speaker. `Up`/`Down` picks another speaker, type a name, and `Enter` saves it (`Esc` cancels). A returning voice shows as a tentative match such as `Alice?` with the name already filled in, so `p` then `Enter` confirms it. Typing a name that already exists merges the voice into that profile, which also fixes one person split into two speakers.
+- **Profiles stay local**: named voices are saved only in `%LOCALAPPDATA%\RTT\speakers.json` and never leave your PC. Add an optional one-line `note` to a profile (for example `"note": "VP Eng, prefers concise bullets"`) and RTT adds it to the prompt context while that speaker is talking. Edit or delete profiles in that file directly.
+- **Turning it off**: `rtt --no-diarize` turns speaker voices off for one run without saving. `F1` Settings -> `Speaker voices` saves On/Off to `config.json` (`speaker_diarization`) for the next launch.
+- Two people talking over each other at the same moment are labelled as the dominant speaker.
+
+On first use RTT downloads the speaker model `resnet34_int8.onnx` (6.5 MB) once, checks its SHA-256, and caches it in `%LOCALAPPDATA%\RTT\models\`. Speaker voices are powered by [polyvoice](https://github.com/ekhodzitsky/polyvoice) (MIT) and the WeSpeaker VoxCeleb ResNet34 pretrained weights (**CC-BY-4.0**).
+
 ## History
 
 On startup, RTT loads the last 300 saved translation lines above the current run so you can pick up where you left off. Older lines are separated from new lines by a muted `── Earlier ──` divider (or a date divider such as `── Nov 28 ──` when crossing midnight). When you scroll to the top of the `Live` translation pane (`↑`, `PgUp`, or mouse wheel), RTT loads older pages across days within `history_retention_days` until it reaches the beginning (`Start of saved history`). Up to 20,000 lines are kept in memory; when exceeded, the oldest lines are trimmed and loaded again if you scroll back up.
@@ -204,6 +215,7 @@ Inside the range summary popup, scroll with `↑` / `↓` / `PgUp` / `PgDn` / `H
 | `n` | Show or hide the `Live` notes pane |
 | `m` | Open the `Live` inline memo input anchored to the selected lines or latest caption (rebindable via `memo`) |
 | `k` | Pin the selected `Live` translation lines as a key point (rebindable via `pin`) |
+| `p` | Name or confirm the most recent other-side speaker (see [Speaker voices](#speaker-voices)) |
 | `e` / `Del` | Edit a picked memo or pinned key point (`e`), or delete any picked note item (`Del` then `Enter`) |
 | `i` | Focus the `Live` Say pane to type and translate what you want to say |
 | `←` / `→` | Switch scroll focus between the `Live` translation and notes panes |
@@ -291,7 +303,7 @@ Entries that are not integers in `10`–`90` are ignored individually with a sta
 
 ## Data locations
 
-- Settings, daily usage, caption history, notes, and logs: `%LOCALAPPDATA%\RTT` (`config.json`, `tui.json`, `glossary.json`, `usage.json`, `history\`, `notes\`, `rtt.log`)
+- Settings, daily usage, caption history, notes, speaker profiles, and logs: `%LOCALAPPDATA%\RTT` (`config.json`, `tui.json`, `glossary.json`, `speakers.json`, `usage.json`, `history\`, `notes\`, `models\`, `rtt.log`)
 - Recorded sessions, audio files, transcripts, and saved `Live` Markdown exports: `Documents\RTT` (`Documents\RTT\Saved` for `Ctrl+S` exports; base folder configurable in `tui.json`)
 - API key: Windows Credential Manager generic credential `RTT/api-key` (never saved in `config.json` or logs)
 

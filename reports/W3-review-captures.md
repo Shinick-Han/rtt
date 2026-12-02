@@ -124,15 +124,15 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │ │   Caption language    English (US)                                       │ │
 │ │   Translate to        Korean                                             │ │
 │ │   Translate my speech Off                                                │ │
+│ │   Speaker voices      On                                                 │ │
 │ │                                                                          │ │
-│ │ Notes                                                                    │ │
-│─│   Live notes          On                                                 │─│
+│─│ Notes                                                                    │─│
+│ │   Live notes          On                                                 │ │
 │ │   Notes model         Same as translation                                │ │
 │ │   Export to           Obsidian · Work                                    │ │
 │ │   Review              On · RTT/Review                                    │ │
 │ │ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe                          │ │
 │ ╰──────────────────── ↑↓ Move · Enter Change · Del Delete key · Esc Close ─╯ │
-│ ──────────────────────────────────────────────────────────────────────────── │
 ╰── Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear ─╯
                                          Translate English→Korean · Today $0.00
 ```
@@ -143,9 +143,9 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 ╭ Live · Sessions ────────────────────── Settings ─╮
 │                                                  │
 │ ╭ Settings ────────────────────────────────────╮ │
-│ │   Caption language    English (US)           │ │
 │ │   Translate to        Korean                 │ │
 │ │   Translate my speech Off                    │ │
+│ │   Speaker voices      On                     │ │
 │ │                                              │ │
 │ │ Notes                                       ││ │
 │ │   Live notes          On                    ││ │
@@ -176,15 +176,15 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │ │   Caption language    English (US)                                       │ │
 │ │   Translate to        Korean                                             │ │
 │ │   Translate my speech Off                                                │ │
+│ │   Speaker voices      On                                                 │ │
 │ │                                                                          │ │
-│ │ Notes                 ╭──────────────╮                                   │ │
-│─│   Live notes          │ Check now    │                                   │─│
+│─│ Notes                 ╭──────────────╮                                   │─│
+│ │   Live notes          │ Check now    │                                   │ │
 │ │   Notes model         │ Off          │ion                                │ │
 │ │   Export to           ╰──────────────╯                                   │ │
 │ │   Review              On · RTT/Review                                    │ │
 │ │ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe                          │ │
 │ ╰─────────────────────────────────────── ↑↓ Select   Enter OK   Esc Close ─╯ │
-│ ──────────────────────────────────────────────────────────────────────────── │
 ╰── Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear ─╯
                                          Translate English→Korean · Today $0.00
 ```
@@ -195,9 +195,9 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 ╭ Live · Sessions ────────────────────── Settings ─╮
 │                                                  │
 │ ╭ Settings ────────────────────────────────────╮ │
-│ │   Caption language    English (US)           │ │
 │ │   Translate to        Korean                 │ │
 │ │   Translate my speech Off                    │ │
+│ │   Speaker voices      On                     │ │
 │ │                                              │ │
 │ │ Notes                 ╭──────────────╮      ││ │
 │ │   Live notes          │ Check now    │      ││ │
@@ -226,17 +226,17 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 │ │                                                                          │ │
 │─│ Language                                                                 │─│
 │ │   Caption language    English (US)                                       │ │
+│ │   Translate to        Korean                                             │ │
 │ │   Tra╭──────────────────────────────────────────────────────────────────╮│ │
-│ │   Tra│ Meeting Archive                                                  ││ │
+│ │   Spe│ Meeting Archive                                                  ││ │
 │ │      │ Brief Reviews                                                    ││ │
-│ │ Notes│ Scratch Notes                                                    ││ │
-│─│   Liv│ Team Decisions                                                   ││─│
+│─│ Notes│ Scratch Notes                                                    ││─│
+│ │   Liv│ Team Decisions                                                   ││ │
 │ │   Not│ Needs a Status property with Pending, Approved, Rejected, Merged ││ │
 │ │   Exp╰──────────────────────────────────────────────────────────────────╯│ │
 │ │   Review              Off                                                │ │
 │ │ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe                          │ │
 │ ╰─────────────────────────────────────── ↑↓ Select   Enter OK   Esc Close ─╯ │
-│ ──────────────────────────────────────────────────────────────────────────── │
 ╰── Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear ─╯
                                          Translate English→Korean · Today $0.00
 ```

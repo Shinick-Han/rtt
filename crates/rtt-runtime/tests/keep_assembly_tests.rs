@@ -150,6 +150,8 @@ fn assembled_runtime_emits_previous_note_loads_older_history_and_saves_to_inject
             session_id: Some("keep-test-run".to_string()),
             glossary: Vec::new(),
             vault_context: None,
+            speaker_embedder: None,
+            speaker_profiles: None,
         },
         Box::new(|| {
             Box::new(ReplaySource::new(Vec::new(), ReplayMode::Immediate)) as Box<dyn CaptionSource>

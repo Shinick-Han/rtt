@@ -107,6 +107,7 @@ fn main() -> ExitCode {
         play_file: cli.play_file,
         topic_override: cli.topic,
         vault_override: cli.vault,
+        no_diarize: cli.no_diarize,
     };
 
     match run_tui_app(
