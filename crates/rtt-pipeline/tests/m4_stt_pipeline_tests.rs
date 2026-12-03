@@ -250,6 +250,29 @@ fn translates_english_with_openai_and_korean_with_live_captions() {
 }
 
 #[test]
+fn streaming_does_not_use_the_live_captions_locale_as_a_detected_language() {
+    let s = Session::new("auto");
+    let langs = rtt_core::FixedLanguages(LanguageSettings {
+        heard: Some(Lang::En),
+        target: Lang::En,
+    });
+    let deps = s.deps(SttBackend::OpenAi).with_languages(Arc::new(langs));
+    let mut driver = PipelineDriver::new(deps, Arc::new(InlineSpawner));
+    driver.send_caption(CaptionEvent::Sentence(s.sentence(1, KOREAN, Phase::Open)));
+    assert_eq!(s.translator.call_count(), 1);
+    driver.send_caption(CaptionEvent::Sentence(s.sentence(1, KOREAN, Phase::Closed)));
+    driver.send_caption(CaptionEvent::Sentence(s.sentence(
+        2,
+        ENGLISH,
+        Phase::Closed,
+    )));
+    assert_eq!(s.translator.call_count(), 3);
+    for req in s.translator.requests() {
+        assert_eq!((req.source, req.target), (None, Lang::En));
+    }
+}
+
+#[test]
 fn detected_language_survives_closure_and_can_be_corrected() {
     let s = Session::new("detection");
     let mut driver = PipelineDriver::new(s.deps(SttBackend::Soniox), Arc::new(InlineSpawner));

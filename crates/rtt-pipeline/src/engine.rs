@@ -1242,7 +1242,7 @@ impl PipelineEngine {
             && !self.partial_paused_by_budget
             && self.is_llm_available()
             && self.is_translation_enabled()
-            && !self.languages.current().same_language()
+            && !self.caption_languages().same_language()
     }
 
     /// Returns the number of closed sentences currently waiting in the FIFO queue.
@@ -1328,7 +1328,7 @@ impl PipelineEngine {
         let text_len = update.text.chars().count();
         log::debug!("sentence update id={id} phase={phase:?} len={text_len} seq={seq}");
 
-        let langs = self.languages.current();
+        let langs = self.caption_languages();
         let same_language = langs.same_language();
         let translation_enabled = self.is_translation_enabled();
         let llm_available = self.sync_llm_availability();
@@ -2873,7 +2873,7 @@ impl PipelineEngine {
                 }
                 self.evaluate_budget_guard(now);
                 let (source_lang, target_lang) = finished_langs.unwrap_or_else(|| {
-                    let cur = self.languages.current();
+                    let cur = self.caption_languages();
                     (cur.heard, cur.target)
                 });
                 self.apply_translation_success(TranslationSuccess {
@@ -3154,7 +3154,7 @@ impl PipelineEngine {
             return;
         }
 
-        let langs = self.languages.current();
+        let langs = self.caption_languages();
 
         // P8: Honor an active closed retry before advancing to later queued sentences.
         if let Some(ref retry) = self.pending_closed_retry {
@@ -3299,7 +3299,7 @@ impl PipelineEngine {
             return;
         }
 
-        let langs = self.languages.current();
+        let langs = self.caption_languages();
         if langs.same_language() {
             return;
         }
@@ -3494,6 +3494,15 @@ impl PipelineEngine {
                 self.budget_recheck_at = Some(now.add_ms(BUDGET_RECHECK_INTERVAL_MS));
             }
         }
+    }
+
+    fn caption_languages(&self) -> LanguageSettings {
+        let mut langs = self.languages.current();
+        if self.config.stt_backend.is_streaming() {
+            // The configured Live Captions locale is independent of the language of an STT turn.
+            langs.heard = None;
+        }
+        langs
     }
 
     fn should_skip_same_language_sentence(&self, state: &SentenceState, target: Lang) -> bool {
