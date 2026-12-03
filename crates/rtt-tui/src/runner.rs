@@ -10,15 +10,16 @@ use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event};
 use rtt_core::{
-    CaptionLocale, CaptionSource, Clock, Config, Lang, Provider, StopToken, SystemClock, Timestamp,
-    UiCommand, UiCommandSink, UiSink, UiUpdate,
+    CaptionLocale, CaptionSource, Clock, Config, Lang, Provider, StopToken, SttBackend,
+    SystemClock, Timestamp, UiCommand, UiCommandSink, UiSink, UiUpdate,
 };
 use rtt_runtime::app::{
     load_tui_config, new_settings_controller, save_tui_config, system_session_deps,
     update_tui_layout_config, KeySource, KeyStore, TuiLayoutConfig,
 };
 use rtt_runtime::assembly::{
-    build_obsidian_context_source, prepare_assembly, save_speaker_diarization, AssembledRuntime,
+    build_obsidian_context_source, build_streaming_caption_source, prepare_assembly,
+    resolve_openai_stt_key, save_speaker_diarization, save_stt_backend, AssembledRuntime,
 };
 use rtt_session_core::{
     CaptionLocaleState, CaptionLocaleSwitch, LanguageStatus, MicCaptionsSwitch, MicMode,
@@ -224,6 +225,8 @@ pub struct TuiLaunchConfig {
     pub vault_override: Option<String>,
     /// Turns speaker voices off for this run only (`--no-diarize`, M3); never saved.
     pub no_diarize: bool,
+    /// Caption engine override for this run only.
+    pub stt_override: Option<SttBackend>,
 }
 
 /// Errors returned while starting or running the RTT terminal application.
@@ -358,6 +361,7 @@ pub fn run_tui_loop_with_backends(
             tui_config_dir: None,
             keymap: RuntimeKeymap::new_default(),
             speaker_voices: (true, true),
+            caption_engines: Default::default(),
         },
     )
 }
@@ -719,6 +723,7 @@ struct TuiLoopParams {
     keymap: RuntimeKeymap,
     /// `(saved, running)` `Speaker voices` state (M3).
     speaker_voices: (bool, bool),
+    caption_engines: (SttBackend, SttBackend),
 }
 
 struct TuiLoopRunner {
@@ -751,9 +756,13 @@ impl TuiLoopRunner {
             tui_config_dir,
             keymap,
             speaker_voices,
+            caption_engines,
         } = params;
 
         let mut state = TuiState::with_theme(current_local_offset(), options.theme);
+        state
+            .settings
+            .set_caption_engines(caption_engines.0, caption_engines.1);
         state.set_mouse_enabled(mouse_enabled);
         state.set_notes_pane(notes_pane);
         state.set_pane_sizes(pane_sizes);
@@ -930,6 +939,19 @@ impl TuiLoopRunner {
                 persist_layout_config(dir, sizes);
             }
         }
+        if let (Some(dir), Some((previous, backend))) = (
+            &self.tui_config_dir,
+            self.state.settings.take_caption_engine_save(),
+        ) {
+            if let Err(err) = save_stt_backend(dir, backend) {
+                self.state.settings.saved_engine = previous;
+                self.state.settings.alert = Some(crate::state::AlertLine {
+                    text: format!("Could not save caption engine: {err}"),
+                    is_error: true,
+                    is_raw: false,
+                });
+            }
+        }
         if let Some(on) = self.state.take_pending_speaker_voices_save() {
             if let Some(ref dir) = self.tui_config_dir {
                 if let Err(err) = save_speaker_diarization(dir, on) {
@@ -1047,6 +1069,7 @@ fn run_tui_loop_on_terminal(mut live: LiveTerminal, params: TuiLoopParams) -> Re
 }
 
 fn run_first_run_phase(
+    backend: SttBackend,
     data_dir: &Path,
     theme: Theme,
     settings_controller: &mut dyn SettingsBackend,
@@ -1056,7 +1079,11 @@ fn run_first_run_phase(
     // 2.2 / U-1: run only needed first-run steps BEFORE starting AssembledRuntime so Live Captions
     // consent runs visibly prior to hidden caption capture, and Ctrl+C exits cleanly.
     let mut first_run = SystemFirstRunCaptions;
-    let availability = first_run.availability();
+    let availability = if backend.is_streaming() {
+        rtt_runtime::app::LiveCaptionsAvailability::Ready
+    } else {
+        first_run.availability()
+    };
     let has_key = settings_controller.status().key.is_some();
     let initial_mouse = load_tui_config(data_dir).config.mouse;
     let mut onboarding = OnboardingState::new(availability, has_key, theme, Instant::now());
@@ -1098,8 +1125,9 @@ fn run_first_run_phase(
 fn build_caption_source_factory(
     caption_cfg: Config,
     caption_clock: Arc<dyn Clock>,
-    mic_switch: Arc<MicCaptionsSwitch>,
-    locale_switch: Arc<CaptionLocaleSwitch>,
+    gate: Arc<rtt_runtime::SharedEngineGate>,
+    glossary: Vec<rtt_core::GlossaryEntry>,
+    openai_key: Option<rtt_core::SecretText>,
     make_caption_source: impl Fn(
             &Config,
             Arc<dyn Clock>,
@@ -1110,12 +1138,21 @@ fn build_caption_source_factory(
         + 'static,
 ) -> Box<dyn Fn() -> Box<dyn CaptionSource> + Send> {
     Box::new(move || {
-        make_caption_source(
+        build_streaming_caption_source(
             &caption_cfg,
+            &glossary,
+            &gate,
+            openai_key.clone(),
             Arc::clone(&caption_clock),
-            Arc::clone(&mic_switch),
-            Arc::clone(&locale_switch),
         )
+        .unwrap_or_else(|| {
+            make_caption_source(
+                &caption_cfg,
+                Arc::clone(&caption_clock),
+                gate.mic_switch(),
+                gate.locale_switch(),
+            )
+        })
     })
 }
 
@@ -1169,10 +1206,18 @@ pub fn run_tui_app(
 
     // 3.4 wiring: construct SettingsController BEFORE starting the runtime so first-run steps
     // can configure API keys and models prior to launching live captions and the pipeline.
-    let mut settings_controller =
-        new_settings_controller(data_dir, &prepared_asm, Arc::clone(&key_store), key_source);
+    let mut settings_controller = new_settings_controller(
+        data_dir,
+        &prepared_asm,
+        Arc::clone(&key_store),
+        key_source.clone(),
+    );
     let mut assembly_cfg = prepared_asm.assembly;
     let shared_prices = prepared_asm.shared_prices;
+    let saved_backend = assembly_cfg.config.stt_backend;
+    let running_backend = launch.stt_override.unwrap_or(saved_backend);
+    assembly_cfg.config.stt_backend = running_backend;
+    let caption_engines = (saved_backend, running_backend);
     if let Some(topic) = launch.topic_override {
         assembly_cfg.config.context_hint = topic;
     }
@@ -1194,6 +1239,7 @@ pub fn run_tui_app(
 
     let mut effective_mode_override = launch.mode_override;
     let Some(live_terminal) = run_first_run_phase(
+        running_backend,
         data_dir,
         launch.theme,
         &mut settings_controller,
@@ -1210,7 +1256,9 @@ pub fn run_tui_app(
             mode: effective_mode_override,
             mic: launch.mic_override,
             to: launch.to_override,
-            from: launch.from_override,
+            from: launch
+                .from_override
+                .filter(|_| !running_backend.is_streaming()),
             play_file: launch.play_file,
         },
         system_session_deps(Arc::clone(&clock)),
@@ -1227,11 +1275,19 @@ pub fn run_tui_app(
         loaded_tui.config.layout.summary_width,
     );
 
+    let openai_key = if running_backend == SttBackend::OpenAi {
+        prepared_asm
+            .openai_stt_key
+            .or_else(|| resolve_openai_stt_key(key_store.as_ref(), &key_source))
+    } else {
+        None
+    };
     let source_factory = build_caption_source_factory(
         assembly_cfg.config.clone(),
-        Arc::clone(&clock),
-        prepared.gate.mic_switch(),
-        prepared.gate.locale_switch(),
+        clock,
+        Arc::clone(&prepared.gate),
+        assembly_cfg.glossary.clone(),
+        openai_key,
         make_caption_source,
     );
 
@@ -1290,6 +1346,7 @@ pub fn run_tui_app(
             tui_config_dir: Some(data_dir.to_path_buf()),
             keymap: keymap_loaded.keymap,
             speaker_voices,
+            caption_engines,
         },
     );
 
@@ -1306,6 +1363,25 @@ mod tests {
     use super::*;
     use crate::fake_backend::FakeSessionBackend;
     use time::UtcOffset;
+
+    #[test]
+    fn streaming_gate_reopens_without_invoking_live_captions() {
+        for stt_backend in [SttBackend::OpenAi, SttBackend::Soniox] {
+            let factory = build_caption_source_factory(
+                Config {
+                    stt_backend,
+                    ..Config::default()
+                },
+                Arc::new(SystemClock),
+                Arc::new(rtt_runtime::SharedEngineGate::default()),
+                Vec::new(),
+                None,
+                |_, _, _, _| panic!("streaming invoked the Live Captions factory"),
+            );
+            drop(factory());
+            drop(factory());
+        }
+    }
 
     #[test]
     fn redraw_rule_produces_zero_ticks_when_idle_and_caps_at_4hz_when_active() {

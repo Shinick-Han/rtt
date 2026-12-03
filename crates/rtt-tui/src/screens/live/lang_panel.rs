@@ -16,6 +16,7 @@ pub(crate) fn build_lang_panel_lines(
     panel: &LangPanelState,
     caption_state: &CaptionLocaleState,
     installed: &[CaptionLocale],
+    streaming: bool,
     width: usize,
     theme: Theme,
 ) -> (Vec<StyledSpanLine>, Vec<HintSegment>) {
@@ -38,6 +39,7 @@ pub(crate) fn build_lang_panel_lines(
     };
     let mut caption_spans = vec![("Caption language   ".to_string(), muted)];
     match panel.selected_caption {
+        _ if streaming => caption_spans.push(("Auto".into(), caption_style)),
         None => caption_spans.push(("-".to_string(), caption_style)),
         Some(sel) => match caption_state {
             CaptionLocaleState::Applying { to } if *to == sel => {
@@ -70,7 +72,7 @@ pub(crate) fn build_lang_panel_lines(
         (panel.selected_target.label().to_string(), target_style),
     ]);
 
-    if installed.len() <= 1 {
+    if !streaming && installed.len() <= 1 {
         for line in wrap_text(
             "Other languages appear after you install their speech language pack in Windows Settings",
             width,

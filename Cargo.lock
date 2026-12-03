@@ -2260,6 +2260,7 @@ dependencies = [
  "rtt-session",
  "rtt-session-core",
  "rtt-store",
+ "rtt-stt",
  "rtt-testkit",
  "serde_json",
  "time",

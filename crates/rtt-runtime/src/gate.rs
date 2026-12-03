@@ -168,6 +168,7 @@ pub struct SharedEngineGate {
     speaker: Option<SpeakerGateBinding>,
     meter_state: Mutex<MeterGateState>,
     diarization_enabled: AtomicBool,
+    stt_needs_audio: AtomicBool,
 }
 
 impl std::fmt::Debug for SharedEngineGate {
@@ -206,6 +207,7 @@ impl SharedEngineGate {
             speaker: None,
             meter_state: Mutex::new(MeterGateState::default()),
             diarization_enabled: AtomicBool::new(false),
+            stt_needs_audio: AtomicBool::new(false),
         }
     }
 
@@ -274,7 +276,10 @@ impl SharedEngineGate {
     /// Leaves already-settled states such as `NeedsRestart` or `Failed` untouched unless a new
     /// offline request was queued while stopping or an `Applying` switch was interrupted by stop.
     pub(crate) fn apply_pending_locale_if_offline(&self) {
-        if self.captions() || self.source_running.load(Ordering::Acquire) {
+        if self.stt_needs_audio.load(Ordering::Acquire)
+            || self.captions()
+            || self.source_running.load(Ordering::Acquire)
+        {
             return;
         }
         let queued = self
@@ -320,6 +325,19 @@ impl SharedEngineGate {
         })
     }
 
+    /// Enables system-output metering for streaming captions, including when the mic is off.
+    pub fn set_stt_needs_audio(&self, on: bool) {
+        self.stt_needs_audio.store(on, Ordering::Release);
+        self.reconcile_mic_effect();
+    }
+
+    /// Subscribes a newly opened caption source to the activity meter's mixed audio.
+    pub fn subscribe_stt_audio(
+        &self,
+    ) -> Option<std::sync::mpsc::Receiver<rtt_session_core::SttAudioFrame>> {
+        self.speaker.as_ref()?.meter.subscribe_stt_audio()
+    }
+
     /// Turns speaker diarization metering on or off (M3) and reconciles the meter.
     pub fn set_diarization_enabled(&self, on: bool) {
         self.diarization_enabled.store(on, Ordering::SeqCst);
@@ -327,13 +345,15 @@ impl SharedEngineGate {
     }
 
     /// Reconciles the activity meter and `mic_switch.set_desired(...)` (RT-1, M3): captions with
-    /// microphone captions meter both sources; captions with diarization meter the system output
+    /// microphone captions meter both sources; captions with diarization or streaming STT meter system output
     /// only and never open the microphone; anything else stops the meter.
     pub(crate) fn reconcile_mic_effect(&self) {
         let mic = self.mic_captions();
+        let streaming = self.stt_needs_audio.load(Ordering::Acquire);
         let want = if self.captions() && mic {
             MeterMode::Full
-        } else if self.captions() && self.diarization_enabled.load(Ordering::SeqCst) {
+        } else if self.captions() && (self.diarization_enabled.load(Ordering::SeqCst) || streaming)
+        {
             MeterMode::SystemOnly
         } else {
             MeterMode::Off
@@ -355,6 +375,9 @@ impl SharedEngineGate {
             self.mic_switch.set_desired(false);
             return;
         };
+        if streaming && guard.mode == MeterMode::Full && want == MeterMode::Full {
+            self.mic_switch.set_state(MicCaptionsState::On);
+        }
         if guard.mode == want {
             return;
         }
@@ -372,7 +395,9 @@ impl SharedEngineGate {
                 if want == MeterMode::Full {
                     guard.start_failed = false;
                     self.mic_switch.set_desired(true);
-                    if matches!(
+                    if streaming {
+                        self.mic_switch.set_state(MicCaptionsState::On);
+                    } else if matches!(
                         self.mic_switch.state(),
                         MicCaptionsState::Off | MicCaptionsState::Failed(_)
                     ) {
@@ -530,6 +555,9 @@ impl EngineGate for SharedEngineGate {
     }
 
     fn request_caption_locale(&self, locale: CaptionLocale) {
+        if self.stt_needs_audio.load(Ordering::Acquire) {
+            return;
+        }
         self.locale_switch.request(locale);
         // C-L8: When captions are off and no caption source is active, write registry directly
         // and immediately report Set(locale). If captions were just turned off while the source
@@ -755,6 +783,29 @@ mod tests {
         assert_eq!(meter.starts.load(Ordering::SeqCst), 0);
         assert_eq!(meter.sys_only_starts.load(Ordering::SeqCst), 0);
         assert!(!gate.mic_switch().desired());
+    }
+
+    #[test]
+    fn streaming_captions_meter_system_audio_and_leave_live_captions_locale_alone() {
+        let meter = Arc::new(FakeMeter::new(false));
+        let registry = Arc::new(FakeLocaleStore::new(false));
+        let gate = SharedEngineGate::new(true, true)
+            .with_speaker(meter.clone(), SpeakerParams::default())
+            .with_locale_store(registry.clone());
+
+        gate.set_stt_needs_audio(true);
+        assert_eq!(meter.sys_only_starts.load(Ordering::SeqCst), 1);
+        assert_eq!(meter.starts.load(Ordering::SeqCst), 0);
+        gate.request_caption_locale(CaptionLocale::KoKr);
+        gate.set_mic_captions(true);
+        assert_eq!(meter.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(gate.mic_captions_state(), MicCaptionsState::On);
+        gate.set_captions(false);
+        gate.request_caption_locale(CaptionLocale::KoKr);
+        gate.apply_pending_locale_if_offline();
+        assert!(registry.written.lock().unwrap().is_empty());
+        assert_eq!(gate.caption_locale_state(), CaptionLocaleState::Unknown);
+        assert_eq!(meter.stops.load(Ordering::SeqCst), 1);
     }
 
     struct FakeLocaleStore {

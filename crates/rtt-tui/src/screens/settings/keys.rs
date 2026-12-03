@@ -1060,6 +1060,9 @@ fn step_overview_row(state: &mut TuiState, delta: isize) -> (bool, TuiAction) {
 
 fn cycle_overview_language(state: &mut TuiState, forward: bool) -> (bool, TuiAction) {
     match state.settings.selected_row {
+        SettingsRow::CaptionLocale if state.settings.running_engine.is_streaming() => {
+            (false, TuiAction::None)
+        }
         SettingsRow::CaptionLocale => {
             let installed = &state.language_status.installed;
             if installed.len() <= 1 {
@@ -1098,6 +1101,10 @@ fn cycle_overview_language(state: &mut TuiState, forward: bool) -> (bool, TuiAct
             true,
             TuiAction::Session(SessionCommand::SetTranslateMe(!state.translate_me())),
         ),
+        SettingsRow::CaptionEngine => {
+            state.settings.cycle_caption_engine();
+            (true, TuiAction::None)
+        }
         SettingsRow::SpeakerVoices => (state.toggle_speaker_voices(), TuiAction::None),
         _ => (false, TuiAction::None),
     }
@@ -1135,6 +1142,9 @@ fn activate_overview_row(state: &mut TuiState, now: Instant) -> (bool, TuiAction
             state.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
             (true, TuiAction::Settings(SettingsCommand::Refresh))
         }
+        SettingsRow::CaptionLocale if state.settings.running_engine.is_streaming() => {
+            (false, TuiAction::None)
+        }
         SettingsRow::CaptionLocale => {
             let cur = state.current_caption_locale();
             state.settings.sub_view = SettingsSubView::Dropdown(
@@ -1152,6 +1162,10 @@ fn activate_overview_row(state: &mut TuiState, now: Instant) -> (bool, TuiAction
             state.settings.sub_view = SettingsSubView::Dropdown(
                 SettingsDropdownState::translate_me(state.translate_me()),
             );
+            (true, TuiAction::None)
+        }
+        SettingsRow::CaptionEngine => {
+            state.settings.cycle_caption_engine();
             (true, TuiAction::None)
         }
         SettingsRow::SpeakerVoices => (state.toggle_speaker_voices(), TuiAction::None),

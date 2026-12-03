@@ -19,6 +19,7 @@ use crate::wrap::{display_width, render_span_line_clipped, truncate_to_width};
 fn build_mode_with_lang_spans(
     mode: DisplayMode,
     languages: &LanguageStatus,
+    streaming: bool,
     theme: Theme,
     mode_hit: Option<HitTarget>,
     lang_hit: Option<HitTarget>,
@@ -32,12 +33,16 @@ fn build_mode_with_lang_spans(
     let mode_label = mode.label();
     let mode_w = display_width(mode_label);
 
-    match &languages.caption {
-        CaptionLocaleState::Unknown => None,
-        CaptionLocaleState::Set(loc) => match mode {
+    let heard = match &languages.caption {
+        _ if streaming => Some("Auto"),
+        CaptionLocaleState::Set(loc) => Some(loc.lang().label()),
+        _ => None,
+    };
+    if let Some(heard) = heard {
+        return match mode {
             DisplayMode::Translate => {
-                let lang_text = format!("{}→{}", loc.lang().label(), languages.target.label());
-                let style = if loc.lang() == languages.target {
+                let lang_text = format!("{heard}→{}", languages.target.label());
+                let style = if heard == languages.target.label() {
                     muted
                 } else {
                     body
@@ -55,7 +60,7 @@ fn build_mode_with_lang_spans(
                 ))
             }
             DisplayMode::Transcribe => {
-                let lang_text = loc.lang().label().to_string();
+                let lang_text = heard.to_string();
                 let w = mode_w
                     .saturating_add(1)
                     .saturating_add(display_width(&lang_text));
@@ -69,7 +74,10 @@ fn build_mode_with_lang_spans(
                 ))
             }
             DisplayMode::RecordOnly => None,
-        },
+        };
+    }
+    match &languages.caption {
+        CaptionLocaleState::Unknown | CaptionLocaleState::Set(_) => None,
         CaptionLocaleState::Applying { to }
         | CaptionLocaleState::NeedsRestart { to }
         | CaptionLocaleState::Failed { to, .. } => {
@@ -104,6 +112,7 @@ pub(crate) struct StatusBarState<'a> {
     pub(crate) recording: Option<&'a RecordingBadge>,
     pub(crate) mode: DisplayMode,
     pub(crate) languages: &'a LanguageStatus,
+    pub(crate) streaming: bool,
     pub(crate) mic_mode: MicMode,
     pub(crate) mic_captions: &'a MicCaptionsState,
     pub(crate) pending_reviews: usize,
@@ -199,7 +208,14 @@ fn build_right_candidates(bar: &StatusBarState<'_>, theme: Theme) -> StatusRight
     let mode_w = display_width(mode_label);
     let mic = build_mic_segment(bar.mode, bar.mic_mode, bar.mic_captions, theme)
         .map(|(label, style)| (label, style, display_width(label)));
-    let mode_lang = build_mode_with_lang_spans(bar.mode, bar.languages, theme, mode_hit, lang_hit);
+    let mode_lang = build_mode_with_lang_spans(
+        bar.mode,
+        bar.languages,
+        bar.streaming,
+        theme,
+        mode_hit,
+        lang_hit,
+    );
     let cost = (bar.cost_text, display_width(bar.cost_text));
     let review_label =
         (bar.pending_reviews > 0).then(|| format!("{} in review", bar.pending_reviews));

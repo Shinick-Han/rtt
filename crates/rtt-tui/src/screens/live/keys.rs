@@ -1421,7 +1421,7 @@ impl TuiState {
         match panel.selected_row {
             LangPanelRow::Caption => {
                 let installed = &self.language_status.installed;
-                if installed.len() <= 1 {
+                if self.settings.running_engine.is_streaming() || installed.len() <= 1 {
                     return false;
                 }
                 let cur = panel
@@ -1463,7 +1463,7 @@ impl TuiState {
         };
         let mut cmds = Vec::new();
         if let Some(loc) = panel.selected_caption {
-            if panel.original_caption != Some(loc) {
+            if !self.settings.running_engine.is_streaming() && panel.original_caption != Some(loc) {
                 cmds.push(SessionCommand::SetCaptionLocale(loc));
             }
         }

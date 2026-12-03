@@ -1,10 +1,10 @@
 # RTT
 
-Real-time captions, translation, reply suggestions, live notes, and audio recording/playback for Windows Live Captions in the terminal.
+Real-time captions, translation, reply suggestions, live notes, and audio recording/playback in the Windows terminal.
 
 ## Requirements
 
-- Windows 11 22H2 or later with Live Captions (without Live Captions, only recording and playback work)
+- Windows 11 22H2 or later with Live Captions for the default caption engine. Streaming captions use the selected provider instead.
 - Node.js 18 or later (used only to install and update; `rtt` runs `rtt.exe` directly)
 - A supported LLM API key (optional; transcription, recording, and playback work without a key)
 
@@ -22,7 +22,7 @@ npm i -g @bitefoundry/rtt
 rtt
 ```
 
-3. **Live Captions setup**: On a Windows account that has not used Live Captions before, the Live Captions window opens. Accept the prompt to download speech files; setup continues automatically when ready. Press `Esc` to skip and run in record-only mode for that run.
+3. **Live Captions setup**: With the default caption engine, on a Windows account that has not used Live Captions before, the Live Captions window opens. Accept the prompt to download speech files; setup continues automatically when ready. Press `Esc` to skip and run in record-only mode for that run.
 4. **API key**: Paste an API key and press `Enter`. RTT detects the provider from the key prefix (or use `←` / `→` to choose a provider) and loads available chat models. Press `Esc` to start without a key (transcription only).
 5. **Select model**: Choose a model for translation and press `Enter` to run a short model test, save the setting, and open the `Live` tab.
 
@@ -32,6 +32,8 @@ Check the installed version or list command-line options:
 rtt --version
 rtt --help
 ```
+
+Use `--stt <backend>` to select `live-captions`, `openai`, or `soniox` for one run.
 
 ## Updating
 
@@ -60,6 +62,26 @@ Model prices and cost estimates are resolved from the OpenRouter model list (Ope
 ## Languages
 
 Press `F10` (or open `Settings` with `F1` / clicking `Settings` in the top border) to change `Caption language` and `Translate to` via dropdowns or `←` / `→`. The default target language is `Korean`. Additional caption languages appear after you install their speech language pack in Windows Settings.
+
+### Streaming STT (multilingual auto-detect)
+
+Windows Live Captions is the default and runs locally for free. For multilingual
+meetings, run `rtt --stt openai` or `rtt --stt soniox`. To save a choice for
+future launches, open Settings with `F1` and change `Caption engine`.
+
+| Engine | Default model | Credential | RTT estimate per hour of sent audio |
+|---|---|---|---|
+| OpenAI Realtime | `gpt-4o-mini-transcribe` with `server_vad` | Saved OpenAI key or `OPENAI_API_KEY` | $0.18 |
+| Soniox | `stt-rt-v6` | `SONIOX_API_KEY` environment variable | $0.12 |
+
+Both engines receive system audio, plus microphone audio when mic transcription
+is on. After three seconds of silence, RTT pauses audio transmission to avoid
+idle audio charges. Up to 50 terms from `glossary.json` guide recognition.
+`Caption language` shows `Auto`. When RTT recognizes speech in the `Translate to`
+language, it shows the original line and skips the translation call.
+
+In `config.json`, `stt_backend` selects the saved engine. Set `stt_model` to
+override its model, or leave it empty to use the engine default.
 
 ## Say
 

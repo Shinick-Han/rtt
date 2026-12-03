@@ -145,6 +145,7 @@ fn render_framed<R: CurrentSentenceRenderer>(
     let mic_mode = state.mic_mode();
     let mic_captions = state.mic_captions_state().clone();
     let languages = state.language_status().clone();
+    let streaming = state.settings.running_engine.is_streaming();
     let recording = state.recording_badge().cloned();
     let pending_reviews = if active_tab == ActiveTab::Live {
         state.review_status().pending
@@ -157,6 +158,7 @@ fn render_framed<R: CurrentSentenceRenderer>(
         recording: recording.as_ref(),
         mode,
         languages: &languages,
+        streaming,
         mic_mode,
         mic_captions: &mic_captions,
         pending_reviews,

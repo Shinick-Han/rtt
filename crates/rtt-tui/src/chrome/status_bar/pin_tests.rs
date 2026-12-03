@@ -55,7 +55,9 @@ fn b_p1_unknown_and_record_only_return_none() {
                 let unknown = status_with(CaptionLocaleState::Unknown, target);
                 for mode in all_modes {
                     assert_eq!(
-                        build_mode_with_lang_spans(mode, &unknown, theme, mode_hit, lang_hit),
+                        build_mode_with_lang_spans(
+                            mode, &unknown, false, theme, mode_hit, lang_hit
+                        ),
                         None
                     );
                 }
@@ -66,6 +68,7 @@ fn b_p1_unknown_and_record_only_return_none() {
                         build_mode_with_lang_spans(
                             DisplayMode::RecordOnly,
                             &languages,
+                            false,
                             theme,
                             mode_hit,
                             lang_hit,
@@ -91,6 +94,7 @@ fn b_p1_set_translate_and_transcribe_spans_and_widths() {
                 build_mode_with_lang_spans(
                     DisplayMode::Translate,
                     &diff,
+                    false,
                     theme,
                     mode_hit,
                     lang_hit
@@ -108,6 +112,7 @@ fn b_p1_set_translate_and_transcribe_spans_and_widths() {
                 build_mode_with_lang_spans(
                     DisplayMode::Translate,
                     &same,
+                    false,
                     theme,
                     mode_hit,
                     lang_hit
@@ -127,6 +132,7 @@ fn b_p1_set_translate_and_transcribe_spans_and_widths() {
                     build_mode_with_lang_spans(
                         DisplayMode::Transcribe,
                         languages,
+                        false,
                         theme,
                         mode_hit,
                         lang_hit,
@@ -168,6 +174,7 @@ fn b_p1_applying_translate_and_transcribe_spans_and_widths() {
                 build_mode_with_lang_spans(
                     DisplayMode::Translate,
                     &diff,
+                    false,
                     theme,
                     mode_hit,
                     lang_hit
@@ -186,6 +193,7 @@ fn b_p1_applying_translate_and_transcribe_spans_and_widths() {
                 build_mode_with_lang_spans(
                     DisplayMode::Translate,
                     &same,
+                    false,
                     theme,
                     mode_hit,
                     lang_hit
@@ -206,6 +214,7 @@ fn b_p1_applying_translate_and_transcribe_spans_and_widths() {
                     build_mode_with_lang_spans(
                         DisplayMode::Transcribe,
                         languages,
+                        false,
                         theme,
                         mode_hit,
                         lang_hit,
@@ -262,6 +271,7 @@ fn b_p1_needs_restart_and_failed_translate_and_transcribe_spans_and_widths() {
                     build_mode_with_lang_spans(
                         DisplayMode::Translate,
                         &diff,
+                        false,
                         theme,
                         mode_hit,
                         lang_hit,
@@ -280,6 +290,7 @@ fn b_p1_needs_restart_and_failed_translate_and_transcribe_spans_and_widths() {
                     build_mode_with_lang_spans(
                         DisplayMode::Translate,
                         &same,
+                        false,
                         theme,
                         mode_hit,
                         lang_hit,
@@ -300,6 +311,7 @@ fn b_p1_needs_restart_and_failed_translate_and_transcribe_spans_and_widths() {
                         build_mode_with_lang_spans(
                             DisplayMode::Transcribe,
                             languages,
+                            false,
                             theme,
                             mode_hit,
                             lang_hit,

@@ -172,12 +172,12 @@ fn ut6_settings_overview_click_double_click_and_wheel() {
         wheel(&mut st, reply_x, reply_y, true, t3),
         (true, TuiAction::None)
     );
-    assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesModel); // 6 + 3 = 9
+    assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesEnabled); // 6 + 3 = 9
     assert_eq!(
         wheel(&mut st, reply_x, reply_y, true, t3),
         (true, TuiAction::None)
     );
-    assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesReview); // clamped to 11
+    assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesReview); // last row (12)
     assert_eq!(
         wheel(&mut st, reply_x, reply_y, true, t3),
         (false, TuiAction::None)
@@ -205,7 +205,7 @@ fn ut6_settings_overview_click_double_click_and_wheel() {
     let (prov_x, prov_y) = find_text(&buf_narrow1, "Provider").expect("Provider in 52x16");
     let _ = wheel(&mut narrow, prov_x, prov_y, true, t4); // -> ReplyModel (3)
     let _ = wheel(&mut narrow, prov_x, prov_y, true, t4); // -> TranslateMe (6)
-    let _ = wheel(&mut narrow, prov_x, prov_y, true, t4); // -> NotesModel (9)
+    let _ = wheel(&mut narrow, prov_x, prov_y, true, t4); // -> NotesEnabled (9)
     let buf_narrow2 = render_to_buffer(&mut narrow, 52, 16);
     assert!(narrow.settings_tab().overview_scroll_top > 0);
     let (sv_x, sv_y) = find_text(&buf_narrow2, "Speaker voices").expect("scrolled Speaker voices");

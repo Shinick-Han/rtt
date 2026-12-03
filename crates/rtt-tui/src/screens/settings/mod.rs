@@ -15,7 +15,9 @@ mod tests;
 use std::time::Instant;
 
 use ratatui::layout::Rect;
-use rtt_core::{Destination, ModelInfo, ModelPurpose, NotesExport, Provider, ReviewDatabase};
+use rtt_core::{
+    Destination, ModelInfo, ModelPurpose, NotesExport, Provider, ReviewDatabase, SttBackend,
+};
 use rtt_session_core::{SettingsCommand, SettingsTask, SettingsUpdate};
 
 use crate::hit::ScrollTarget;
@@ -122,6 +124,8 @@ pub enum SettingsRow {
     TranslateMe,
     /// Speaker voice separation toggle saved for the next launch (`Speaker voices`, M3).
     SpeakerVoices,
+    /// Caption engine saved for the next launch.
+    CaptionEngine,
     /// Automatic live keynotes toggle (`Live notes`, N-U5).
     NotesEnabled,
     /// Notes and summary model (`Notes model`, N-U5).
@@ -133,8 +137,8 @@ pub enum SettingsRow {
 }
 
 impl SettingsRow {
-    /// All twelve selectable rows in display order.
-    pub const ALL: [SettingsRow; 12] = [
+    /// All selectable rows in display order.
+    pub const ALL: [SettingsRow; 13] = [
         Self::Provider,
         Self::Key,
         Self::TranslateModel,
@@ -143,6 +147,7 @@ impl SettingsRow {
         Self::TargetLang,
         Self::TranslateMe,
         Self::SpeakerVoices,
+        Self::CaptionEngine,
         Self::NotesEnabled,
         Self::NotesModel,
         Self::NotesExport,
@@ -221,6 +226,9 @@ pub(crate) struct ScrollbarMetrics {
 pub struct SettingsTabState {
     /// Currently selected top-level settings row.
     pub selected_row: SettingsRow,
+    pub(crate) saved_engine: SttBackend,
+    pub(crate) running_engine: SttBackend,
+    engine_before_edit: Option<SttBackend>,
     /// Active sub-view (`Overview`, `KeyInput`, `LoadingModels`, `ModelPicker`, `LangEdit`,
     /// `LoadingDestinations`, `DestinationPicker`, `ReviewMenu`, `LoadingReviewDatabases`,
     /// or `ReviewDbPicker`).
@@ -257,6 +265,9 @@ impl SettingsTabState {
     pub fn new() -> Self {
         Self {
             selected_row: SettingsRow::Provider,
+            saved_engine: SttBackend::default(),
+            running_engine: SttBackend::default(),
+            engine_before_edit: None,
             sub_view: SettingsSubView::Overview,
             pending_key_remove: None,
             translate_probe: None,
@@ -270,6 +281,25 @@ impl SettingsTabState {
             list_scrollbar: ScrollbarMetrics::default(),
             active_scrollbar_drag: None,
         }
+    }
+
+    /// Initializes the saved preference and the engine selected for this process.
+    pub fn set_caption_engines(&mut self, saved: SttBackend, running: SttBackend) {
+        self.saved_engine = saved;
+        self.running_engine = running;
+        self.engine_before_edit = None;
+    }
+
+    fn cycle_caption_engine(&mut self) {
+        self.engine_before_edit.get_or_insert(self.saved_engine);
+        self.saved_engine = self.saved_engine.next();
+    }
+
+    /// Returns the previous and selected preferences once, for saving or rolling back.
+    pub fn take_caption_engine_save(&mut self) -> Option<(SttBackend, SttBackend)> {
+        self.engine_before_edit
+            .take()
+            .map(|previous| (previous, self.saved_engine))
     }
 
     /// Returns `true` when an async operation (listing, probing, applying, destination lookup,

@@ -35,8 +35,8 @@ use crate::wrap::{
     display_width, middle_truncate_path, render_span_line_clipped, truncate_to_width, wrap_text,
 };
 
-/// Number of inner lines in the full Settings overview (15 section/row lines + spacer + version).
-const OVERVIEW_CONTENT_LINES: u16 = 18;
+/// Number of inner lines in the full Settings overview (section headings, rows, spacers and version).
+const OVERVIEW_CONTENT_LINES: u16 = 19;
 
 /// Maximum width of the centered Settings popup (`setpop-plan` 3.2).
 const POPUP_MAX_WIDTH: u16 = 78;
@@ -761,6 +761,9 @@ fn push_language_section_lines(
     let mut caption_spans: StyledSpanLine = vec![("  Caption language    ".to_string(), muted)];
     let caption_style = row_val_style(SettingsRow::CaptionLocale);
     match &languages.caption {
+        _ if settings_tab.running_engine.is_streaming() => {
+            caption_spans.push(("Auto".into(), caption_style))
+        }
         CaptionLocaleState::Set(loc) => {
             caption_spans.push((loc.label().to_string(), caption_style))
         }
@@ -830,6 +833,23 @@ fn push_language_section_lines(
         SettingsRow::SpeakerVoices,
         voices_spans,
     ));
+
+    if selected == SettingsRow::CaptionEngine {
+        out.selected_line_idx = out.lines.len();
+        out.selected_section_idx = out.selected_line_idx;
+    }
+    let mut spans = vec![
+        ("  Caption engine      ".into(), muted),
+        (
+            settings_tab.saved_engine.label().into(),
+            row_val_style(SettingsRow::CaptionEngine),
+        ),
+    ];
+    if settings_tab.saved_engine != settings_tab.running_engine {
+        spans.push((" (next launch)".into(), muted));
+    }
+    out.lines
+        .push(OverviewLine::SettingsRow(SettingsRow::CaptionEngine, spans));
 }
 
 fn push_notes_section_lines(

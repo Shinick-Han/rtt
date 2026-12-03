@@ -593,9 +593,9 @@ fn setpop_live_updates_render_behind_popup_and_tiny_screen_uses_full_area() {
     let (mut st, _) = make_demo_state();
     st.open_settings();
 
-    // On 120x30, popup is centered at x=21..99, y=5..25, leaving rows 1..5 visible above it!
+    // On 120x30, popup is centered at x=21..99, y=4..25, leaving rows 1..4 visible above it!
     let popup_120 = compute_settings_popup_rect(Rect::new(0, 0, 120, 30));
-    assert_eq!(popup_120, Rect::new(21, 5, 78, 20));
+    assert_eq!(popup_120, Rect::new(21, 4, 78, 21));
 
     // Feed live captions while popup stays open -> visible in the background rows above popup.
     let mut entries = Vec::new();

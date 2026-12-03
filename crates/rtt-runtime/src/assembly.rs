@@ -11,9 +11,9 @@ use std::time::Duration;
 use rtt_core::{
     CaptionEvent, CaptionSink, CaptionSource, Clock, Config, DestinationLister, GlossaryEntry,
     LlmAvailability, NoteSink, NoteTaker, NotesExport, Phase, ReplySuggester, ReviewDbLister,
-    ReviewTrigger, SentenceId, SentenceUpdate, SharedNotesSettings, SharedPriceTable,
-    SpeakerEmbedder, SpeakerProfileStore, StopToken, SystemClock, Timestamp, Translator, UiCommand,
-    UiCommandSink, UiSink, VaultContextSource,
+    ReviewTrigger, SecretText, SentenceId, SentenceUpdate, SharedNotesSettings, SharedPriceTable,
+    SpeakerEmbedder, SpeakerProfileStore, StopToken, SttBackend, SystemClock, Timestamp,
+    Translator, UiCommand, UiCommandSink, UiSink, VaultContextSource,
 };
 use rtt_diarize::PolyVoiceEmbedder;
 use rtt_llm::{resolve_key, KeySource, KeyStore, LlmSwitch, OpenAiClient};
@@ -97,6 +97,68 @@ pub fn save_speaker_diarization(data_dir: &Path, enabled: bool) -> Result<(), St
     .map_err(|err| err.to_string())
 }
 
+/// Saves the caption engine to use on the next launch.
+pub fn save_stt_backend(data_dir: &Path, backend: SttBackend) -> Result<(), String> {
+    update_config_keys(data_dir, &[("stt_backend", backend.as_str().into())])
+        .map_err(|err| err.to_string())
+}
+
+/// Resolves the OpenAI credential independently of the translation provider.
+/// Called after onboarding so a newly saved OpenAI key is available immediately.
+pub fn resolve_openai_stt_key(store: &dyn KeyStore, source: &KeySource) -> Option<SecretText> {
+    resolve_key(
+        store,
+        source,
+        &Config {
+            provider: rtt_core::Provider::OpenAi,
+            ..Config::default()
+        },
+    )
+    .key
+    .and_then(|key| SecretText::new(key.expose()))
+}
+
+/// Builds a fresh streaming source for this gate opening. Live Captions uses the caller's factory.
+pub fn build_streaming_caption_source(
+    config: &Config,
+    glossary: &[GlossaryEntry],
+    gate: &SharedEngineGate,
+    openai_key: Option<SecretText>,
+    clock: Arc<dyn Clock>,
+) -> Option<Box<dyn CaptionSource>> {
+    use rtt_stt::{OpenAiSttSource, SonioxSttSource, SttConfig, UnavailableCaptionSource};
+
+    let (key, missing) = match config.stt_backend {
+        SttBackend::LiveCaptions => return None,
+        SttBackend::OpenAi => (openai_key, "OpenAI API key required for OpenAI Realtime captions (set key in Settings or OPENAI_API_KEY)."),
+        SttBackend::Soniox => (
+            std::env::var("SONIOX_API_KEY").ok().and_then(SecretText::new),
+            "Set SONIOX_API_KEY environment variable to use Soniox captions.",
+        ),
+    };
+    let Some(key) = key else {
+        return Some(Box::new(UnavailableCaptionSource::new(missing)));
+    };
+    let Some(rx) = gate.subscribe_stt_audio() else {
+        return Some(Box::new(UnavailableCaptionSource::new(
+            "Audio capture unavailable for streaming captions.",
+        )));
+    };
+    let settings = SttConfig {
+        model: config.stt_model.clone(),
+        terms: glossary
+            .iter()
+            .take(rtt_stt::MAX_STT_TERMS)
+            .map(|entry| entry.term.clone())
+            .collect(),
+    };
+    Some(match config.stt_backend {
+        SttBackend::OpenAi => Box::new(OpenAiSttSource::new(key, settings, rx, clock)),
+        SttBackend::Soniox => Box::new(SonioxSttSource::new(key, settings, rx, clock)),
+        SttBackend::LiveCaptions => unreachable!(),
+    })
+}
+
 /// Output of [`prepare_assembly`]: runtime config plus shared [`LlmSwitch`],
 /// [`SharedPriceTable`], [`SharedNotesSettings`], and initial [`KeyHint`].
 pub struct PreparedAssembly {
@@ -108,6 +170,8 @@ pub struct PreparedAssembly {
     pub shared_prices: SharedPriceTable,
     /// Shared hot-swappable notes settings wired into `NotesService`, pipeline, and [`SettingsController`].
     pub notes_settings: SharedNotesSettings,
+    /// Resolved OpenAI credential shared with transcription when OpenAI handles translation.
+    pub openai_stt_key: Option<SecretText>,
     /// Non-secret summary of the API key resolved at startup, if any.
     pub initial_key: Option<KeyHint>,
 }
@@ -156,6 +220,11 @@ pub fn prepare_assembly(
         _ => None,
     };
 
+    let openai_stt_key = resolved
+        .key
+        .as_ref()
+        .filter(|_| loaded.config.provider == rtt_core::Provider::OpenAi)
+        .and_then(|key| SecretText::new(key.expose()));
     let client = resolved
         .key
         .map(|key| OpenAiClient::new(&loaded.config, KeySource::Static(key)));
@@ -198,6 +267,7 @@ pub fn prepare_assembly(
         shared_prices,
         notes_settings,
         initial_key,
+        openai_stt_key,
     }
 }
 
@@ -337,6 +407,9 @@ impl AssembledRuntime {
         );
         notes_service.set_review_poll_s(review_poll_s);
 
+        if cfg.config.stt_backend.is_streaming() {
+            gate.set_stt_needs_audio(true);
+        }
         let mut deps = PipelineDeps::production(
             cfg.config,
             store,
@@ -637,6 +710,76 @@ mod tests {
     use rtt_llm::{ApiKey, MemoryKeyStore};
 
     use super::*;
+
+    #[test]
+    fn streaming_source_reports_missing_credentials_and_audio() {
+        // Isolate the Soniox environment lookup without changing the parent test process.
+        if std::env::var_os("SONIOX_API_KEY").is_some() {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "assembly::tests::streaming_source_reports_missing_credentials_and_audio"
+                ])
+                .env_remove("SONIOX_API_KEY")
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        let gate = SharedEngineGate::default();
+        let mut config = Config::default();
+        assert!(
+            build_streaming_caption_source(&config, &[], &gate, None, Arc::new(SystemClock))
+                .is_none()
+        );
+        for (backend, key, message) in [
+            (SttBackend::OpenAi, None, "OpenAI API key required"),
+            (SttBackend::Soniox, None, "Set SONIOX_API_KEY"),
+            (
+                SttBackend::OpenAi,
+                SecretText::new("test"),
+                "Audio capture unavailable",
+            ),
+        ] {
+            config.stt_backend = backend;
+            let source =
+                build_streaming_caption_source(&config, &[], &gate, key, Arc::new(SystemClock))
+                    .unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let stop = StopToken::new();
+            stop.stop();
+            source.run(Box::new(move |event| tx.send(event).unwrap()), stop);
+            assert!(
+                matches!(rx.recv().unwrap(), CaptionEvent::Status(rtt_core::SourceStatus::Unavailable { reason }) if reason.starts_with(message))
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_only_openai_credentials_for_transcription() {
+        use rtt_core::Provider;
+        use rtt_llm::StoredKey;
+        let env = KeySource::Static(ApiKey::new("fallback").unwrap());
+        let store = MemoryKeyStore::with_key(StoredKey {
+            provider: Provider::Gemini,
+            key: ApiKey::new("gemini").unwrap(),
+        });
+        assert!(resolve_openai_stt_key(&store, &KeySource::Missing).is_none());
+        assert_eq!(
+            resolve_openai_stt_key(&store, &env),
+            SecretText::new("fallback")
+        );
+        store
+            .save(&StoredKey {
+                provider: Provider::OpenAi,
+                key: ApiKey::new("stored").unwrap(),
+            })
+            .unwrap();
+        assert_eq!(
+            resolve_openai_stt_key(&store, &env),
+            SecretText::new("stored")
+        );
+    }
 
     #[test]
     fn prepare_assembly_loads_config_and_reports_key_presence() {

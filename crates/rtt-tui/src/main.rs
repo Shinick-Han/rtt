@@ -107,6 +107,7 @@ fn main() -> ExitCode {
         play_file: cli.play_file,
         topic_override: cli.topic,
         vault_override: cli.vault,
+        stt_override: cli.stt,
         no_diarize: cli.no_diarize,
     };
 

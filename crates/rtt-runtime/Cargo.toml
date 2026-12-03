@@ -17,6 +17,7 @@ rtt-pipeline.workspace = true
 rtt-session.workspace = true
 rtt-session-core.workspace = true
 rtt-store.workspace = true
+rtt-stt.workspace = true
 serde_json.workspace = true
 time = { workspace = true, features = ["formatting"] }
 windows = { workspace = true, features = [

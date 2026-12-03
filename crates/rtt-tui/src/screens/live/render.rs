@@ -102,6 +102,7 @@ pub(crate) fn render_live_content<R: CurrentSentenceRenderer>(
             &panel,
             &languages.caption,
             &languages.installed,
+            state.settings.running_engine.is_streaming(),
             usize::from(text_area.width),
             theme,
         );

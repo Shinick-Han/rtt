@@ -2,12 +2,12 @@
 //! docs/lang-plan.md U-L5).
 //!
 //! Supported invocation forms:
-//! - `rtt [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [--no-diarize]`
+//! - `rtt [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [--stt <backend>] [--no-diarize]`
 //! - `rtt [--theme ...] [--mode ...] [--mic ...] [--from <tag>] [--to <code>] play <file>`
 
 use std::path::PathBuf;
 
-use rtt_core::{CaptionLocale, Lang};
+use rtt_core::{CaptionLocale, Lang, SttBackend};
 use rtt_runtime::APP_VERSION;
 use rtt_session_core::{MicMode, WorkMode};
 
@@ -36,6 +36,8 @@ pub struct CliArgs {
     /// Optional Obsidian context vault (`--vault <name>`, `"off"` disables, `m2-obsidian-rag-plan`
     /// M2-C6). Overrides `config.json` `context_vault` for this run only.
     pub vault: Option<String>,
+    /// One-shot caption engine override.
+    pub stt: Option<SttBackend>,
     /// Whether `--no-diarize` turns off speaker voices for this run only (M3); never saved.
     pub no_diarize: bool,
     /// Optional audio file path to open immediately in the player (`play <file>`).
@@ -50,7 +52,7 @@ pub struct CliArgs {
     pub help: bool,
 }
 
-const USAGE: &str = "Usage: rtt [--help] [--version] [--keys] [--merge-reviews] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [--no-diarize] [play <file>]";
+const USAGE: &str = "Usage: rtt [--help] [--version] [--keys] [--merge-reviews] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [--stt <backend>] [--no-diarize] [play <file>]";
 
 /// Returns the formatted `--help` text for `rtt` (`en-plan` 11.3 H-3, H-4).
 #[must_use]
@@ -75,6 +77,7 @@ pub fn help_text() -> String {
          \x20\x20--to <code>      Translate to, this run only (see below)\n\
          \x20\x20--topic <text>   Session topic or domain hint, this run only\n\
          \x20\x20--vault <name>   Obsidian vault for context (\"off\" to disable), this run only\n\
+         \x20\x20--stt <backend>  Caption engine: live-captions, openai, soniox (this run only)\n\
          \x20\x20--no-diarize     Turn off speaker voices, this run only\n\
          \x20\x20--theme <name>   Colors: auto, dark, light, plain\n\
          \x20\x20--merge-reviews  Merge approved meeting briefs and exit\n\
@@ -145,6 +148,13 @@ where
             out.version = true;
         } else if s == "--keys" {
             out.keys = true;
+        } else if s == "--stt" {
+            let val = it
+                .next()
+                .ok_or("Missing value for --stt (allowed: live-captions, openai, soniox)")?;
+            out.stt = Some(parse_stt(val.as_ref())?);
+        } else if let Some(val) = s.strip_prefix("--stt=") {
+            out.stt = Some(parse_stt(val)?);
         } else if s == "--no-diarize" {
             out.no_diarize = true;
         } else if s == "--merge-reviews" {
@@ -242,6 +252,12 @@ fn parse_mic_mode(raw: &str) -> Result<MicMode, String> {
         .ok_or_else(|| format!("Unknown --mic value: {raw} (allowed: off, record, transcribe)"))
 }
 
+fn parse_stt(raw: &str) -> Result<SttBackend, String> {
+    SttBackend::parse(raw).ok_or_else(|| {
+        format!("Unknown --stt value: {raw} (allowed: live-captions, openai, soniox)")
+    })
+}
+
 fn parse_topic(raw: &str) -> Result<String, String> {
     let topic = raw.trim();
     if topic.is_empty() {
@@ -319,6 +335,7 @@ mod tests {
                 topic: None,
                 vault: None,
                 no_diarize: false,
+                stt: None,
                 play_file: Some(PathBuf::from("C:\\audio\\회의 녹음.flac")),
                 merge_reviews: false,
                 keys: false,
@@ -339,6 +356,7 @@ mod tests {
                 topic: None,
                 vault: None,
                 no_diarize: false,
+                stt: None,
                 play_file: Some(PathBuf::from("sample.wav")),
                 merge_reviews: false,
                 keys: false,
@@ -479,6 +497,26 @@ mod tests {
         assert!(parse_cli_args(["--bogus"])
             .unwrap_err()
             .contains("[--vault <name>]"));
+    }
+
+    #[test]
+    fn parses_caption_engine_override() {
+        for backend in [
+            SttBackend::LiveCaptions,
+            SttBackend::OpenAi,
+            SttBackend::Soniox,
+        ] {
+            assert_eq!(
+                parse_cli_args(["--stt", backend.as_str()]).unwrap().stt,
+                Some(backend)
+            );
+        }
+        assert_eq!(
+            parse_cli_args(["--stt=soniox"]).unwrap().stt,
+            Some(SttBackend::Soniox)
+        );
+        assert!(parse_cli_args(["--stt", "invalid"]).is_err());
+        assert!(parse_cli_args(["--stt"]).is_err());
     }
 
     #[test]

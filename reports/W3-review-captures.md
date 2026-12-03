@@ -114,23 +114,23 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 ╭ Live · Sessions ────────────────────────────────────────────────── Settings ─╮
 │                                                                              │
 │ ╭ Settings ────────────────────────────────────────────────────────────────╮ │
-│ │ API                                                                      │ │
 │ │   Provider            OpenAI                                             │ │
-│ │   Key                 …f2a9   Credential Manager                         │ │
-│ │   Translation model   gpt-5.4-mini                                       │ │
-│ │   Reply model         gpt-5.4-mini                                       │ │
-│ │                                                                          │ │
-│─│ Language                                                                 │─│
-│ │   Caption language    English (US)                                       │ │
-│ │   Translate to        Korean                                             │ │
-│ │   Translate my speech Off                                                │ │
-│ │   Speaker voices      On                                                 │ │
-│ │                                                                          │ │
-│─│ Notes                                                                    │─│
-│ │   Live notes          On                                                 │ │
-│ │   Notes model         Same as translation                                │ │
-│ │   Export to           Obsidian · Work                                    │ │
-│ │   Review              On · RTT/Review                                    │ │
+│ │   Key                 …f2a9   Credential Manager                        ││ │
+│ │   Translation model   gpt-5.4-mini                                      ││ │
+│ │   Reply model         gpt-5.4-mini                                      ││ │
+│ │                                                                         ││ │
+│ │ Language                                                                ││ │
+│─│   Caption language    English (US)                                      ││─│
+│ │   Translate to        Korean                                            ││ │
+│ │   Translate my speech Off                                               ││ │
+│ │   Speaker voices      On                                                ││ │
+│ │   Caption engine      Live Captions                                     ││ │
+│ │                                                                         ││ │
+│─│ Notes                                                                   ││─│
+│ │   Live notes          On                                                ││ │
+│ │   Notes model         Same as translation                               ││ │
+│ │   Export to           Obsidian · Work                                   ││ │
+│ │   Review              On · RTT/Review                                   ││ │
 │ │ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe                          │ │
 │ ╰──────────────────── ↑↓ Move · Enter Change · Del Delete key · Esc Close ─╯ │
 ╰── Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear ─╯
@@ -143,9 +143,9 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 ╭ Live · Sessions ────────────────────── Settings ─╮
 │                                                  │
 │ ╭ Settings ────────────────────────────────────╮ │
-│ │   Translate to        Korean                 │ │
 │ │   Translate my speech Off                    │ │
 │ │   Speaker voices      On                     │ │
+│ │   Caption engine      Live Captions          │ │
 │ │                                              │ │
 │ │ Notes                                       ││ │
 │ │   Live notes          On                    ││ │
@@ -166,23 +166,23 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 ╭ Live · Sessions ────────────────────────────────────────────────── Settings ─╮
 │                                                                              │
 │ ╭ Settings ────────────────────────────────────────────────────────────────╮ │
-│ │ API                                                                      │ │
 │ │   Provider            OpenAI                                             │ │
-│ │   Key                 …f2a9   Credential Manager                         │ │
-│ │   Translation model   gpt-5.4-mini                                       │ │
-│ │   Reply model         gpt-5.4-mini                                       │ │
-│ │                                                                          │ │
-│─│ Language                                                                 │─│
-│ │   Caption language    English (US)                                       │ │
-│ │   Translate to        Korean                                             │ │
-│ │   Translate my speech Off                                                │ │
-│ │   Speaker voices      On                                                 │ │
-│ │                                                                          │ │
-│─│ Notes                 ╭──────────────╮                                   │─│
-│ │   Live notes          │ Check now    │                                   │ │
-│ │   Notes model         │ Off          │ion                                │ │
-│ │   Export to           ╰──────────────╯                                   │ │
-│ │   Review              On · RTT/Review                                    │ │
+│ │   Key                 …f2a9   Credential Manager                        ││ │
+│ │   Translation model   gpt-5.4-mini                                      ││ │
+│ │   Reply model         gpt-5.4-mini                                      ││ │
+│ │                                                                         ││ │
+│ │ Language                                                                ││ │
+│─│   Caption language    English (US)                                      ││─│
+│ │   Translate to        Korean                                            ││ │
+│ │   Translate my speech Off                                               ││ │
+│ │   Speaker voices      On                                                ││ │
+│ │   Caption engine      Live Captions                                     ││ │
+│ │                                                                         ││ │
+│─│ Notes                 ╭──────────────╮                                  ││─│
+│ │   Live notes          │ Check now    │                                  ││ │
+│ │   Notes model         │ Off          │ion                               ││ │
+│ │   Export to           ╰──────────────╯                                  ││ │
+│ │   Review              On · RTT/Review                                   ││ │
 │ │ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe                          │ │
 │ ╰─────────────────────────────────────── ↑↓ Select   Enter OK   Esc Close ─╯ │
 ╰── Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear ─╯
@@ -195,9 +195,9 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 ╭ Live · Sessions ────────────────────── Settings ─╮
 │                                                  │
 │ ╭ Settings ────────────────────────────────────╮ │
-│ │   Translate to        Korean                 │ │
 │ │   Translate my speech Off                    │ │
 │ │   Speaker voices      On                     │ │
+│ │   Caption engine      Live Captions          │ │
 │ │                                              │ │
 │ │ Notes                 ╭──────────────╮      ││ │
 │ │   Live notes          │ Check now    │      ││ │
@@ -218,23 +218,23 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 ╭ Live · Sessions ────────────────────────────────────────────────── Settings ─╮
 │                                                                              │
 │ ╭ Settings ────────────────────────────────────────────────────────────────╮ │
-│ │ API                                                                      │ │
 │ │   Provider            OpenAI                                             │ │
-│ │   Key                 …f2a9   Credential Manager                         │ │
-│ │   Translation model   gpt-5.4-mini                                       │ │
-│ │   Reply model         gpt-5.4-mini                                       │ │
-│ │                                                                          │ │
-│─│ Language                                                                 │─│
-│ │   Caption language    English (US)                                       │ │
-│ │   Translate to        Korean                                             │ │
-│ │   Tra╭──────────────────────────────────────────────────────────────────╮│ │
-│ │   Spe│ Meeting Archive                                                  ││ │
+│ │   Key                 …f2a9   Credential Manager                        ││ │
+│ │   Translation model   gpt-5.4-mini                                      ││ │
+│ │   Reply model         gpt-5.4-mini                                      ││ │
+│ │                                                                         ││ │
+│ │ Language                                                                ││ │
+│─│   Caption language    English (US)                                      ││─│
+│ │   Translate to        Korean                                            ││ │
+│ │   Translate my speech Off                                               ││ │
+│ │   Spe╭──────────────────────────────────────────────────────────────────╮│ │
+│ │   Cap│ Meeting Archive                                                  ││ │
 │ │      │ Brief Reviews                                                    ││ │
 │─│ Notes│ Scratch Notes                                                    ││─│
 │ │   Liv│ Team Decisions                                                   ││ │
 │ │   Not│ Needs a Status property with Pending, Approved, Rejected, Merged ││ │
 │ │   Exp╰──────────────────────────────────────────────────────────────────╯│ │
-│ │   Review              Off                                                │ │
+│ │   Review              Off                                               ││ │
 │ │ rtt <version> · C:\Users\demo\Tools\rtt\rtt.exe                          │ │
 │ ╰─────────────────────────────────────── ↑↓ Select   Enter OK   Esc Close ─╯ │
 ╰── Enter Reply · F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear ─╯

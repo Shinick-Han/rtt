@@ -423,14 +423,14 @@ fn rt7_settings_review_row_values_menu_and_toggle_keyboard() {
     st.set_settings_status(fb.status());
     st.open_settings();
 
-    // At 80x24, Review row is visible below Export to with "On · RTT/Review".
-    let txt_80 = render_tui_text(&mut st, 80, 24);
+    // With room for the full overview, the Review row is visible below Export to with "On · RTT/Review".
+    let txt_80 = render_tui_text(&mut st, 80, 25);
     assert!(txt_80.contains("Export to"), "{txt_80}");
     assert!(txt_80.contains("Review"), "{txt_80}");
     assert!(txt_80.contains("On · RTT/Review"), "{txt_80}");
 
-    // Navigate down 11 times from Provider (index 0) -> NotesReview (index 11).
-    for _ in 0..11 {
+    // Navigate from Provider to the Review row.
+    for _ in 0..SettingsRow::NotesReview.index() {
         let _ = st.handle_key(press(KeyCode::Down), t0);
     }
     assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesReview);
@@ -680,7 +680,7 @@ fn rt7_mouse_targets_review_row_menu_and_db_picker() {
     st.open_settings();
 
     // 1. Single-click Review row selects it; slow second click opens ReviewMenu.
-    let buf0 = render_to_buffer(&mut st, 80, 24);
+    let buf0 = render_to_buffer(&mut st, 80, 25);
     let (rev_x, rev_y) = find_text(&buf0, "On · Brief Reviews").expect("Review row");
     assert_eq!(click(&mut st, rev_x, rev_y, t0), (true, TuiAction::None));
     assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesReview);
