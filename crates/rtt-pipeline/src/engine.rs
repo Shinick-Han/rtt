@@ -1290,6 +1290,7 @@ impl PipelineEngine {
                 log::info!("caption source status changed");
                 self.ui.send(UiUpdate::Source(status));
             }
+            CaptionEvent::AudioBilled { .. } => {}
             CaptionEvent::Sentence(update) => self.on_sentence_update(update, actions),
         }
     }
@@ -3809,6 +3810,8 @@ mod tests {
     ) -> Vec<PipelineAction> {
         engine.handle(PipelineInput::Caption(CaptionEvent::Sentence(
             SentenceUpdate {
+                speech_window: None,
+                detected_lang: None,
                 id: SentenceId(id),
                 text: text.to_string(),
                 phase,

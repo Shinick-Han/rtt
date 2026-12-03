@@ -43,7 +43,7 @@ fn format_statuses(events: &[(Instant, CaptionEvent)]) -> Vec<String> {
         .iter()
         .filter_map(|(_, ev)| match ev {
             CaptionEvent::Status(s) => Some(format!("{s:?}")),
-            CaptionEvent::Sentence(_) => None,
+            CaptionEvent::Sentence(_) | CaptionEvent::AudioBilled { .. } => None,
         })
         .collect()
 }

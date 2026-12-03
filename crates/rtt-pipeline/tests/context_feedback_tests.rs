@@ -131,6 +131,8 @@ fn translate(
     };
     let actions = engine.handle(PipelineInput::Caption(CaptionEvent::Sentence(
         SentenceUpdate {
+            speech_window: None,
+            detected_lang: None,
             id: SentenceId(id),
             text: text.to_string(),
             phase,

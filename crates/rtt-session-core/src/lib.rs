@@ -21,7 +21,7 @@ pub use rtt_core::{
 };
 
 /// Monotonically incremented contract version for `rtt-session-core`.
-pub const SESSION_CONTRACT_VERSION: u32 = 8;
+pub const SESSION_CONTRACT_VERSION: u32 = 9;
 
 // ---- Mode
 
@@ -187,6 +187,17 @@ pub struct Activity {
     pub covered_ms: u64,
 }
 
+/// One 20 ms frame of 16 kHz mono audio for streaming transcription.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SttAudioFrame {
+    /// UTC timestamp at the start of the frame.
+    pub at: rtt_core::Timestamp,
+    /// Normalized mono samples in capture order.
+    pub samples_16k: [f32; 320],
+    /// Whether any contributing source reported voice activity.
+    pub voiced: bool,
+}
+
 /// Continuous voice-activity metering of system output and microphone, independent of recording.
 pub trait ActivityMeter: Send + Sync {
     /// Starts metering both sources (idempotent). Errors only if neither source opens;
@@ -216,6 +227,12 @@ pub trait ActivityMeter: Send + Sync {
     /// Returns an error when the system output cannot be opened.
     fn start_system_only(&self) -> Result<(), AudioError> {
         self.start()
+    }
+
+    /// Subscribes to live 20 ms 16 kHz mono frames from system output, mixed with
+    /// the microphone while full mode is running.
+    fn subscribe_stt_audio(&self) -> Option<std::sync::mpsc::Receiver<SttAudioFrame>> {
+        None
     }
 
     /// 16 kHz mono PCM of the system output in `[from, to)`, trimmed to voiced audio and
@@ -1385,7 +1402,7 @@ mod tests {
 
     #[test]
     fn defaults_match_contract() {
-        assert_eq!(SESSION_CONTRACT_VERSION, 8);
+        assert_eq!(SESSION_CONTRACT_VERSION, 9);
         assert_eq!(WorkMode::default(), WorkMode::Translate);
         assert_eq!(MicMode::default(), MicMode::Off);
         assert_eq!(MicCaptionsState::default(), MicCaptionsState::Off);
@@ -1432,7 +1449,7 @@ mod tests {
 
     #[test]
     fn nt1_session_notes_settings_contract_roundtrip() {
-        assert_eq!(SESSION_CONTRACT_VERSION, 8);
+        assert_eq!(SESSION_CONTRACT_VERSION, 9);
 
         let status = SettingsStatus {
             provider: Provider::OpenAi,

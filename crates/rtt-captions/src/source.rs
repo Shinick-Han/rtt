@@ -1035,6 +1035,8 @@ mod tests {
         assert_eq!(
             recorded[2],
             CaptionEvent::Sentence(rtt_core::SentenceUpdate {
+                speech_window: None,
+                detected_lang: None,
                 id: SentenceId(1),
                 text: "First spoken sentence.".to_string(),
                 phase: Phase::Closed,
@@ -1051,6 +1053,8 @@ mod tests {
         assert_eq!(
             recorded[5],
             CaptionEvent::Sentence(rtt_core::SentenceUpdate {
+                speech_window: None,
+                detected_lang: None,
                 id: SentenceId(2),
                 text: "Second spoken sentence.".to_string(),
                 phase: Phase::Closed,

@@ -313,6 +313,8 @@ impl Harness {
         *self.meter.voice.lock().expect("voice") = voice.to_vec();
         self.driver
             .send_caption(CaptionEvent::Sentence(SentenceUpdate {
+                speech_window: None,
+                detected_lang: None,
                 id: SentenceId(id),
                 text: text.to_string(),
                 phase: Phase::Closed,

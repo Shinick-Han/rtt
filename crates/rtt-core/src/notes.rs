@@ -581,7 +581,7 @@ mod tests {
     #[test]
     fn nt1_notes_export_serde_and_labels() {
         assert_eq!(NOTES_MAX_TRANSCRIPT_CHARS, 300_000);
-        assert_eq!(CONTRACT_VERSION, 10);
+        assert_eq!(CONTRACT_VERSION, 11);
         assert_eq!(NotesExport::default(), NotesExport::Off);
         assert_eq!(NotesExport::Off.label(), "Off");
         assert_eq!(

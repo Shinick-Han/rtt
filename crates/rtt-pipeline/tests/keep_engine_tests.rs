@@ -235,6 +235,8 @@ fn load_older_history_k1_strictly_applies_at_lt_before_with_current_run_entries_
     let mut driver = PipelineDriver::new(deps, Arc::new(InlineSpawner));
 
     driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
+        speech_window: None,
+        detected_lang: None,
         id: SentenceId(1),
         text: "Current run line 1".to_string(),
         phase: Phase::Closed,

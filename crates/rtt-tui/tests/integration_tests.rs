@@ -73,6 +73,8 @@ fn replay_source_and_fake_translator_through_assembled_runtime_render_expected_t
         ReplayRecord {
             t_ms: 10,
             event: CaptionEvent::Sentence(SentenceUpdate {
+                speech_window: None,
+                detected_lang: None,
                 id: SentenceId(1),
                 text: "Let us grab coffee after the meeting.".to_string(),
                 phase: Phase::Closed,
@@ -82,6 +84,8 @@ fn replay_source_and_fake_translator_through_assembled_runtime_render_expected_t
         ReplayRecord {
             t_ms: 20,
             event: CaptionEvent::Sentence(SentenceUpdate {
+                speech_window: None,
+                detected_lang: None,
                 id: SentenceId(2),
                 text: "Sounds good, I will meet you downstairs.".to_string(),
                 phase: Phase::Closed,
@@ -385,6 +389,8 @@ fn s4_transcribe_mode_play_file_and_shutdown_order_session_before_engine() {
         ReplayRecord {
             t_ms: 10,
             event: CaptionEvent::Sentence(SentenceUpdate {
+                speech_window: None,
+                detected_lang: None,
                 id: SentenceId(1),
                 text: "Testing transcribe mode with zero API calls.".to_string(),
                 phase: Phase::Closed,
@@ -757,6 +763,8 @@ fn mu7_mic_off_default_starts_zero_meter_zero_mic_recorder_and_zero_mic_switch_a
         ReplayRecord {
             t_ms: 10,
             event: CaptionEvent::Sentence(SentenceUpdate {
+                speech_window: None,
+                detected_lang: None,
                 id: SentenceId(1),
                 text: "Hello without microphone.".to_string(),
                 phase: Phase::Closed,
@@ -1048,6 +1056,8 @@ fn mu7_transcribe_mode_starts_meter_attributes_speakers_and_renders_dialogue() {
         ReplayRecord {
             t_ms: 10,
             event: CaptionEvent::Sentence(SentenceUpdate {
+                speech_window: None,
+                detected_lang: None,
                 id: SentenceId(1),
                 text: "Can you share the schedule?".to_string(),
                 phase: Phase::Closed,
@@ -1057,6 +1067,8 @@ fn mu7_transcribe_mode_starts_meter_attributes_speakers_and_renders_dialogue() {
         ReplayRecord {
             t_ms: 20,
             event: CaptionEvent::Sentence(SentenceUpdate {
+                speech_window: None,
+                detected_lang: None,
                 id: SentenceId(2),
                 text: "Sure, sending it right now.".to_string(),
                 phase: Phase::Closed,

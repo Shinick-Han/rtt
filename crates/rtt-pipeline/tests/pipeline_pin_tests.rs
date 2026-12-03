@@ -138,6 +138,8 @@ fn ts_kst(year: i32, month: u8, day: u8, hour: u8, min: u8, sec: u8, ms: u16) ->
 
 fn caption_input(id: u64, text: &str, phase: Phase, at: Timestamp) -> PipelineInput {
     PipelineInput::Caption(CaptionEvent::Sentence(SentenceUpdate {
+        speech_window: None,
+        detected_lang: None,
         id: SentenceId(id),
         text: text.to_string(),
         phase,

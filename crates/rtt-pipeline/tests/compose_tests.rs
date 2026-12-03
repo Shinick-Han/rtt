@@ -154,6 +154,8 @@ fn say_compose_roundtrip_translating_to_done_with_last_4_context_lines() {
 
     for i in 1..=6u64 {
         driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
+            speech_window: None,
+            detected_lang: None,
             id: SentenceId(i),
             text: format!("Caption line {i}."),
             phase: Phase::Closed,
@@ -546,6 +548,8 @@ fn say_compose_is_dispatched_ahead_of_caption_translations() {
 
     // Closed caption arrives while compose #3 is waiting in the compose queue.
     driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
+        speech_window: None,
+        detected_lang: None,
         id: SentenceId(1),
         text: "Incoming closed caption.".to_string(),
         phase: Phase::Closed,
@@ -588,6 +592,8 @@ fn say_compose_is_dispatched_ahead_of_caption_translations() {
 
     let closed_actions = engine.handle(PipelineInput::Caption(CaptionEvent::Sentence(
         SentenceUpdate {
+            speech_window: None,
+            detected_lang: None,
             id: SentenceId(1),
             text: "Caption retry me.".to_string(),
             phase: Phase::Closed,
@@ -859,6 +865,8 @@ fn say_compose_clear_live_preserves_inflight_compose_and_resets_future_context()
     let mut driver = PipelineDriver::new(deps, Arc::clone(&spawner));
 
     driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
+        speech_window: None,
+        detected_lang: None,
         id: SentenceId(1),
         text: "Old topic.".to_string(),
         phase: Phase::Closed,

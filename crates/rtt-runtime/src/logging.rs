@@ -147,6 +147,7 @@ impl RttLogger {
 impl Log for RttLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         metadata.level() <= self.level
+            && !(metadata.target().starts_with("tungstenite") && metadata.level() > Level::Info)
     }
 
     fn log(&self, record: &Record<'_>) {
@@ -233,6 +234,33 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tungstenite_log_cap_applies_even_to_direct_log_calls() {
+        let dir = temp_log_dir("ws");
+        let path = dir.join("rtt.log");
+        let logger = RttLogger::new(&path, DEFAULT_MAX_LOG_BYTES, LevelFilter::Trace).unwrap();
+        for (target, level, allowed) in [
+            ("tungstenite", Level::Debug, false),
+            ("tungstenite::handshake", Level::Trace, false),
+            ("tungstenite", Level::Info, true),
+            ("rtt_stt", Level::Trace, true),
+        ] {
+            let record = Record::builder()
+                .target(target)
+                .level(level)
+                .args(format_args!("marker"))
+                .build();
+            assert_eq!(logger.enabled(record.metadata()), allowed);
+            logger.log(&record);
+        }
+        drop(logger);
+        let log = fs::read_to_string(path).unwrap();
+        assert_eq!(log.lines().count(), 2);
+        assert!(log.contains("[INFO] [tungstenite] marker"));
+        assert!(log.contains("[TRACE] [rtt_stt] marker"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

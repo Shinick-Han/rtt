@@ -20,12 +20,74 @@ pub const MIN_REVIEW_POLL_S: u64 = 60;
 /// Maximum allowed polling interval in seconds for brief review checks (`review-plan` 4.1).
 pub const MAX_REVIEW_POLL_S: u64 = 3_600;
 
+/// Speech-to-text engine used for captions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SttBackend {
+    /// Local Windows Live Captions.
+    #[default]
+    LiveCaptions,
+    /// OpenAI Realtime Transcription.
+    #[serde(rename = "openai")]
+    OpenAi,
+    /// Soniox Real-Time.
+    Soniox,
+}
+
+impl SttBackend {
+    /// Canonical configuration and CLI spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LiveCaptions => "live-captions",
+            Self::OpenAi => "openai",
+            Self::Soniox => "soniox",
+        }
+    }
+
+    /// Parses a backend code, ignoring surrounding whitespace and ASCII case.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let code = raw.trim();
+        [Self::LiveCaptions, Self::OpenAi, Self::Soniox]
+            .into_iter()
+            .find(|backend| code.eq_ignore_ascii_case(backend.as_str()))
+    }
+
+    /// Display name for the caption engine.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LiveCaptions => "Live Captions",
+            Self::OpenAi => "OpenAI Realtime",
+            Self::Soniox => "Soniox",
+        }
+    }
+
+    /// Next engine in settings order, wrapping after Soniox.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::LiveCaptions => Self::OpenAi,
+            Self::OpenAi => Self::Soniox,
+            Self::Soniox => Self::LiveCaptions,
+        }
+    }
+
+    /// Whether this engine consumes streaming audio.
+    pub const fn is_streaming(self) -> bool {
+        !matches!(self, Self::LiveCaptions)
+    }
+}
+
 /// Application configuration loaded from `%LOCALAPPDATA%\RTT\config.json`.
 ///
 /// All fields are optional in JSON and fall back to their documented defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Speech-to-text caption engine.
+    #[serde(default)]
+    pub stt_backend: SttBackend,
+    /// Streaming model override. Empty selects the backend default.
+    #[serde(default)]
+    pub stt_model: String,
     /// Active LLM API provider. Default [`Provider::OpenAi`].
     pub provider: Provider,
     /// Base URL for the OpenAI-compatible API endpoint (used when `provider == Provider::Custom`).
@@ -100,6 +162,8 @@ impl Default for Config {
         );
 
         Self {
+            stt_backend: SttBackend::default(),
+            stt_model: String::new(),
             provider: Provider::OpenAi,
             api_base: "https://api.openai.com/v1".to_string(),
             translate_model: "gpt-5.4-mini".to_string(),

@@ -792,6 +792,8 @@ fn w1_range_summary_is_isolated_from_notes_files_export_review_and_note_summary_
 
     // Feed a live closed sentence so an active note exists in NotesManager.
     driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
+        speech_window: None,
+        detected_lang: None,
         id: SentenceId(10),
         text: "Live sentence in active note.".to_string(),
         phase: Phase::Closed,

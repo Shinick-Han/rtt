@@ -188,6 +188,8 @@ mod tests {
             ReplayRecord {
                 t_ms: 25,
                 event: CaptionEvent::Sentence(SentenceUpdate {
+                    speech_window: None,
+                    detected_lang: None,
                     id: SentenceId(1),
                     text: "Hello there".to_string(),
                     phase: Phase::Open,
@@ -197,6 +199,8 @@ mod tests {
             ReplayRecord {
                 t_ms: 50,
                 event: CaptionEvent::Sentence(SentenceUpdate {
+                    speech_window: None,
+                    detected_lang: None,
                     id: SentenceId(1),
                     text: "Hello there.".to_string(),
                     phase: Phase::Closed,

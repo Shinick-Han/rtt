@@ -36,7 +36,15 @@ rtrb = "0.3.6"
 polyvoice = { version = "1", default-features = false, features = ["embedder-native"] }
 sha2 = "0.10"
 
+# Streaming STT (M4, docs/m4-stt-plan.md)
+tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+base64 = "0.22"
+url = "2"
+
 # Internal workspace crates
+rtt-stt = { path = "crates/rtt-stt" }
 rtt-audio = { path = "crates/rtt-audio" }
 rtt-core = { path = "crates/rtt-core" }
 rtt-diarize = { path = "crates/rtt-diarize" }

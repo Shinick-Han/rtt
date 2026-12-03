@@ -635,6 +635,8 @@ impl Segmenter {
             norm_key,
         });
         SentenceUpdate {
+            speech_window: None,
+            detected_lang: None,
             id,
             text,
             phase,
@@ -745,6 +747,8 @@ fn update_slot(
         slot.emitted_text = inc_text.to_string();
         slot.emitted_phase = inc_phase;
         Some(SentenceUpdate {
+            speech_window: None,
+            detected_lang: None,
             id: sid,
             text: inc_text.to_string(),
             phase: inc_phase,
@@ -1072,7 +1076,7 @@ mod tests {
                 CaptionEvent::Status(SourceStatus::Ready) => {
                     ready_seen = true;
                 }
-                CaptionEvent::Status(_) => {}
+                CaptionEvent::Status(_) | CaptionEvent::AudioBilled { .. } => {}
                 CaptionEvent::Sentence(u) => {
                     assert!(
                         ready_seen,

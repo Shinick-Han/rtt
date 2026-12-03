@@ -112,6 +112,8 @@ fn prepare_assembly_feeds_glossary_and_in_memory_topic_into_translation_requests
         ReplayRecord {
             t_ms: 10,
             event: CaptionEvent::Sentence(SentenceUpdate {
+                speech_window: None,
+                detected_lang: None,
                 id: SentenceId(1),
                 text: "Stack byte ships on Friday.".to_string(),
                 phase: Phase::Closed,
@@ -257,6 +259,8 @@ impl CaptionSource for AfterVaultSearchSource {
         // The search result reaches the pipeline right after `search_background` returns.
         std::thread::sleep(Duration::from_millis(100));
         sink(CaptionEvent::Sentence(SentenceUpdate {
+            speech_window: None,
+            detected_lang: None,
             id: SentenceId(1),
             text: "Stack byte ships on Friday.".to_string(),
             phase: Phase::Closed,

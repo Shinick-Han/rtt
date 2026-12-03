@@ -13,6 +13,50 @@ use rtt_store::{
 };
 use time::UtcOffset;
 
+#[test]
+fn stt_config_accepts_legacy_files_and_round_trips_all_backend_codes() {
+    use rtt_core::SttBackend;
+    let legacy = parse_config_str(r#"{"context_pairs":4}"#);
+    assert!(legacy.notices.is_empty());
+    assert_eq!(legacy.config.stt_backend, SttBackend::LiveCaptions);
+    assert_eq!(legacy.config.stt_model, "");
+    for backend in [
+        SttBackend::LiveCaptions,
+        SttBackend::OpenAi,
+        SttBackend::Soniox,
+    ] {
+        let raw = serde_json::json!({
+            "stt_backend": format!(" {} ", backend.as_str().to_ascii_uppercase()),
+            "stt_model": "  custom-model  "
+        });
+        let loaded = parse_config_str(&raw.to_string());
+        assert!(loaded.notices.is_empty());
+        assert_eq!(loaded.config.stt_backend, backend);
+        assert_eq!(loaded.config.stt_model, "custom-model");
+        let encoded = serde_json::to_value(&loaded.config).unwrap();
+        assert_eq!(encoded["stt_backend"], backend.as_str());
+        assert_eq!(parse_config_str(&encoded.to_string()), loaded);
+    }
+}
+
+#[test]
+fn invalid_stt_settings_emit_field_notices() {
+    for value in [serde_json::json!("other"), serde_json::json!(true)] {
+        let loaded = parse_config_str(
+            &serde_json::json!({"stt_backend": value, "stt_model": 12}).to_string(),
+        );
+        assert_eq!(
+            loaded.config.stt_backend,
+            rtt_core::SttBackend::LiveCaptions
+        );
+        assert!(loaded.config.stt_model.is_empty());
+        assert_eq!(loaded.notices.len(), 2);
+        for key in ["stt_backend", "stt_model"] {
+            assert!(loaded.notices.iter().any(|notice| notice.contains(key)));
+        }
+    }
+}
+
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir {

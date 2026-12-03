@@ -76,6 +76,8 @@ impl CaptionSource for FakeGatedSource {
 
         if let Some((id, text)) = self.emit_sentence {
             sink(CaptionEvent::Sentence(SentenceUpdate {
+                speech_window: None,
+                detected_lang: None,
                 id: SentenceId(id),
                 text,
                 phase: Phase::Closed,

@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rtt_core::config::{MAX_REVIEW_POLL_S, MIN_NOTES_INTERVAL_S, MIN_REVIEW_POLL_S};
-use rtt_core::{Config, NotesExport, Price, PriceTable, Provider};
+use rtt_core::{Config, NotesExport, Price, PriceTable, Provider, SttBackend};
 use serde_json::{Map, Value};
 
 use crate::StoreError;
@@ -78,6 +78,19 @@ pub fn parse_config_str(raw: &str) -> ConfigLoadResult {
     };
 
     let mut cfg = Config::default();
+
+    if let Some(value) = obj.get("stt_backend") {
+        if let Some(backend) = value.as_str().and_then(SttBackend::parse) {
+            cfg.stt_backend = backend;
+        } else {
+            push_field_notice(
+                &mut notices,
+                "stt_backend",
+                "live-captions, openai or soniox",
+            );
+        }
+    }
+    parse_trimmed_string_allow_empty(obj, "stt_model", &mut cfg.stt_model, &mut notices);
 
     parse_non_empty_string(obj, "api_base", &mut cfg.api_base, &mut notices);
     if let Some(val) = obj.get("provider") {

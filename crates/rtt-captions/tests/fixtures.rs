@@ -29,7 +29,7 @@ fn verify_invariants(events: &[CaptionEvent], baseline_texts: &[&str]) -> Result
             CaptionEvent::Status(SourceStatus::Ready) => {
                 ready_seen = true;
             }
-            CaptionEvent::Status(_) => {}
+            CaptionEvent::Status(_) | CaptionEvent::AudioBilled { .. } => {}
             CaptionEvent::Sentence(u) => {
                 // S6: no Sentence before Ready.
                 if !ready_seen {

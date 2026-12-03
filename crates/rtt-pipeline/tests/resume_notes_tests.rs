@@ -350,6 +350,8 @@ fn resume_previous_note_emits_resumed_loads_exact_range_and_summarizes_chronolog
     // One current-run closed line before F8 (contentless new note -> moved after historical lines).
     clock.set(run_start.add_ms(5_000));
     driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
+        speech_window: None,
+        detected_lang: None,
         id: SentenceId(1),
         text: "Live line 1".to_string(),
         phase: Phase::Closed,
@@ -462,6 +464,8 @@ fn resume_never_resends_historical_lines_for_keynotes_but_sends_moved_and_subseq
     for i in 1..=2u64 {
         clock.set(run_start.add_ms((i as i64) * 1_000));
         driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
+            speech_window: None,
+            detected_lang: None,
             id: SentenceId(i),
             text: format!("Moved live {i}"),
             phase: Phase::Closed,
@@ -486,6 +490,8 @@ fn resume_never_resends_historical_lines_for_keynotes_but_sends_moved_and_subseq
     for i in 3..=5u64 {
         clock.advance_ms(1_000);
         driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
+            speech_window: None,
+            detected_lang: None,
             id: SentenceId(i),
             text: format!("After resume {i}"),
             phase: Phase::Closed,
@@ -570,6 +576,8 @@ fn resume_during_load_ignores_repeat_f8_keeps_incoming_lines_after_history_and_d
         // Caption arrives while LoadNoteLines is pending.
         clock.set(run_start.add_ms(2_000));
         driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
+            speech_window: None,
+            detected_lang: None,
             id: SentenceId(1),
             text: "Arrived during load".to_string(),
             phase: Phase::Closed,
@@ -690,6 +698,8 @@ fn resume_zero_lines_fails_with_no_saved_captions_message_and_keeps_note_continu
         // Note remains continued: new live captions attach to prev.id and F8 summarizes them.
         clock.set(run_start.add_ms(5_000));
         driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
+            speech_window: None,
+            detected_lang: None,
             id: SentenceId(1),
             text: "Subsequent live line".to_string(),
             phase: Phase::Closed,
@@ -831,6 +841,8 @@ fn resume_candidate_cleared_after_current_note_content_and_respects_notes_off_an
         for i in 1..=5u64 {
             clock.advance_ms(1_000);
             driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
+                speech_window: None,
+                detected_lang: None,
                 id: SentenceId(i),
                 text: format!("Current note line {i}"),
                 phase: Phase::Closed,
@@ -1090,6 +1102,8 @@ fn resume_prepending_historical_lines_enforces_transcript_char_cap() {
 
     clock.set(run_start.add_ms(1_000));
     driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
+        speech_window: None,
+        detected_lang: None,
         id: SentenceId(1),
         text: "Recent live tail".to_string(),
         phase: Phase::Closed,

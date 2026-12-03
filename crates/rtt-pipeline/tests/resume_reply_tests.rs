@@ -254,12 +254,16 @@ fn reply_with_recent_current_run_captions_excludes_stale_history_and_keeps_trans
     let mut driver = PipelineDriver::new(deps, Arc::new(InlineSpawner));
 
     driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
+        speech_window: None,
+        detected_lang: None,
         id: SentenceId(1),
         text: "Current one.".to_string(),
         phase: Phase::Closed,
         at: now.add_ms(1_000),
     }));
     driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
+        speech_window: None,
+        detected_lang: None,
         id: SentenceId(2),
         text: "Current two.".to_string(),
         phase: Phase::Closed,
@@ -318,12 +322,16 @@ fn reply_with_only_stale_current_run_captions_combines_history_and_current_last_
     let mut driver = PipelineDriver::new(deps, Arc::new(InlineSpawner));
 
     driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
+        speech_window: None,
+        detected_lang: None,
         id: SentenceId(1),
         text: "Run stale A.".to_string(),
         phase: Phase::Closed,
         at: start.add_ms(1_000),
     }));
     driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
+        speech_window: None,
+        detected_lang: None,
         id: SentenceId(2),
         text: "Run stale B.".to_string(),
         phase: Phase::Closed,

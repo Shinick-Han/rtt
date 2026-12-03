@@ -60,6 +60,8 @@ fn sentence_rec(t_ms: u64, base: Timestamp, id: u64, text: &str, phase: Phase) -
     ReplayRecord {
         t_ms,
         event: CaptionEvent::Sentence(SentenceUpdate {
+            speech_window: None,
+            detected_lang: None,
             id: SentenceId(id),
             text: text.to_string(),
             phase,

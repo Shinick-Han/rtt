@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 pub use captions::{CaptionEvent, CaptionSink, CaptionSource, Phase, SentenceUpdate, SourceStatus};
 pub use clock::{Clock, SystemClock};
-pub use config::Config;
+pub use config::{Config, SttBackend};
 pub use cost::{Price, PriceTable, SharedPriceTable};
 pub use lang::{CaptionLocale, FixedLanguages, Lang, LanguageSettings, LanguageView};
 pub use llm::{
@@ -45,7 +45,7 @@ pub use ui::{
 };
 
 /// Monotonically incremented contract version for `rtt-core`.
-pub const CONTRACT_VERSION: u32 = 10;
+pub const CONTRACT_VERSION: u32 = 11;
 
 /// Identifier of a caption sentence, incrementing from 1 within a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -207,8 +207,8 @@ mod tests {
     }
 
     #[test]
-    fn contract_version_is_ten_and_speaker_and_clear_live_roundtrip() {
-        assert_eq!(CONTRACT_VERSION, 10);
+    fn contract_version_is_eleven_and_speaker_and_clear_live_roundtrip() {
+        assert_eq!(CONTRACT_VERSION, 11);
 
         let clear_cmd = UiCommand::ClearLive {
             keep_from: SentenceId(7),

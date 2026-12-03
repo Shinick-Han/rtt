@@ -154,6 +154,8 @@ mod tests {
             ReplayRecord {
                 t_ms: 10,
                 event: CaptionEvent::Sentence(SentenceUpdate {
+                    speech_window: None,
+                    detected_lang: None,
                     id: SentenceId(1),
                     text: "Well, that was fast.".to_string(),
                     phase: Phase::Closed,
@@ -178,6 +180,7 @@ mod tests {
                     break;
                 }
                 match event {
+                    CaptionEvent::AudioBilled { .. } => {}
                     CaptionEvent::Status(status) => ui_sink.send(UiUpdate::Source(status)),
                     CaptionEvent::Sentence(update) => {
                         let req = TranslateRequest {
@@ -249,7 +252,7 @@ mod tests {
             while !stop.is_stopped() {
                 match inputs.captions.recv_timeout(Duration::from_millis(20)) {
                     Ok(CaptionEvent::Status(st)) => ui_sink.send(UiUpdate::Source(st)),
-                    Ok(CaptionEvent::Sentence(_)) => {}
+                    Ok(CaptionEvent::Sentence(_) | CaptionEvent::AudioBilled { .. }) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }

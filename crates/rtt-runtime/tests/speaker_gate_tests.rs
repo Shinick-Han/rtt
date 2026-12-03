@@ -122,6 +122,8 @@ impl CaptionSource for EmittingSource {
         sink(CaptionEvent::Status(SourceStatus::Starting));
         sink(CaptionEvent::Status(SourceStatus::Ready));
         sink(CaptionEvent::Sentence(SentenceUpdate {
+            speech_window: None,
+            detected_lang: None,
             id: SentenceId(self.sentence.0),
             text: self.sentence.1,
             phase: Phase::Closed,
@@ -397,6 +399,8 @@ fn lf_t6_shared_engine_gate_and_runtime_wire_live_translate_me() {
                     .recv_timeout(Duration::from_millis(10));
                 if let Ok((id, text)) = next {
                     sink(CaptionEvent::Sentence(SentenceUpdate {
+                        speech_window: None,
+                        detected_lang: None,
                         id: SentenceId(id),
                         text,
                         phase: Phase::Closed,
@@ -579,6 +583,8 @@ impl CaptionSource for AfterWarmUpSource {
             .load(Ordering::SeqCst)));
         thread::sleep(Duration::from_millis(200));
         sink(CaptionEvent::Sentence(SentenceUpdate {
+            speech_window: None,
+            detected_lang: None,
             id: SentenceId(1),
             text: "Remote voice sentence.".to_string(),
             phase: Phase::Closed,

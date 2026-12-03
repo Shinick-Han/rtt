@@ -82,6 +82,8 @@ impl CaptionSource for ScriptedGatedSource {
 
         for (idx, (raw_id, text, phase)) in self.events.into_iter().enumerate() {
             sink(CaptionEvent::Sentence(SentenceUpdate {
+                speech_window: None,
+                detected_lang: None,
                 id: SentenceId(raw_id),
                 text,
                 phase,

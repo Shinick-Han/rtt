@@ -170,6 +170,8 @@ fn in_memory_deps(
 
 fn closed_sentence(id: u64, text: &str, at: Timestamp) -> CaptionEvent {
     CaptionEvent::Sentence(SentenceUpdate {
+        speech_window: None,
+        detected_lang: None,
         id: SentenceId(id),
         text: text.to_string(),
         phase: Phase::Closed,

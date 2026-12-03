@@ -88,6 +88,8 @@ fn full_assembly_persists_history_and_usage_and_reloads_with_synthetic_ids() {
         ReplayRecord {
             t_ms: 10,
             event: CaptionEvent::Sentence(SentenceUpdate {
+                speech_window: None,
+                detected_lang: None,
                 id: SentenceId(1),
                 text: "Well, that was fast.".to_string(),
                 phase: Phase::Closed,
@@ -97,6 +99,8 @@ fn full_assembly_persists_history_and_usage_and_reloads_with_synthetic_ids() {
         ReplayRecord {
             t_ms: 20,
             event: CaptionEvent::Sentence(SentenceUpdate {
+                speech_window: None,
+                detected_lang: None,
                 id: SentenceId(2),
                 text: "Want to queue another match?".to_string(),
                 phase: Phase::Closed,
@@ -256,6 +260,8 @@ fn full_assembly_missing_key_emits_notice_and_keeps_recording_captions() {
         ReplayRecord {
             t_ms: 10,
             event: CaptionEvent::Sentence(SentenceUpdate {
+                speech_window: None,
+                detected_lang: None,
                 id: SentenceId(1),
                 text: "Caption recorded without API key.".to_string(),
                 phase: Phase::Closed,

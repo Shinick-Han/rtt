@@ -1,8 +1,9 @@
 //! WASAPI dual-source voice-activity meter implementing `rtt_session_core::ActivityMeter`
 //! (`docs/mic-plan.md` 4.2 AU-2).
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ use cpal::{Sample, SampleFormat, Stream, StreamConfig};
 use rtt_core::{Clock, Timestamp};
 use rtt_session_core::{
     Activity, ActivityMeter, AudioError, AudioErrorKind, CaptureSource, SpeakerParams,
+    SttAudioFrame,
 };
 
 use crate::activity::{ActivityConfig, ActivityFrame, ActivityTimeline, SourceMeterCore};
@@ -46,6 +48,7 @@ struct SharedMeter {
     sys: SourceSlot,
     mic: SourceSlot,
     sys_pcm: Mutex<SystemPcmRing>,
+    stt_tx: Mutex<Option<mpsc::SyncSender<SttAudioFrame>>>,
     stop_requested: AtomicBool,
     pending_failure: Mutex<Option<AudioError>>,
     observer: Mutex<Option<FrameObserver>>,
@@ -57,6 +60,7 @@ impl SharedMeter {
             sys: SourceSlot::new(),
             mic: SourceSlot::new(),
             sys_pcm: Mutex::new(SystemPcmRing::new()),
+            stt_tx: Mutex::new(None),
             stop_requested: AtomicBool::new(false),
             pending_failure: Mutex::new(None),
             observer: Mutex::new(None),
@@ -139,7 +143,11 @@ impl WasapiActivityMeter {
 
     /// Opens the system output, plus the microphone when `with_mic`. A call in the other mode
     /// stops and reopens, so the microphone is open only while asked for.
-    fn start_sources(&self, with_mic: bool) -> Result<(), AudioError> {
+    fn start_sources(
+        &self,
+        with_mic: bool,
+        open: impl FnOnce(&Self, bool) -> Result<MeterRuntime, AudioError>,
+    ) -> Result<(), AudioError> {
         let mut rt_guard = self
             .runtime
             .lock()
@@ -161,6 +169,11 @@ impl WasapiActivityMeter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 
+        *rt_guard = Some(open(self, with_mic)?);
+        Ok(())
+    }
+
+    fn open_sources(&self, with_mic: bool) -> Result<MeterRuntime, AudioError> {
         let sys_res = open_meter_source(CaptureSource::SystemOutput, Arc::clone(&self.shared));
         let mic_res = with_mic
             .then(|| open_meter_source(CaptureSource::Microphone, Arc::clone(&self.shared)));
@@ -261,13 +274,12 @@ impl WasapiActivityMeter {
                 )
             })?;
 
-        *rt_guard = Some(MeterRuntime {
+        Ok(MeterRuntime {
             _sys_stream: sys_stream,
             _mic_stream: mic_stream,
             worker: Some(worker),
             with_mic,
-        });
-        Ok(())
+        })
     }
 
     fn shutdown(&self, mut rt: MeterRuntime) {
@@ -284,11 +296,21 @@ impl WasapiActivityMeter {
 
 impl ActivityMeter for WasapiActivityMeter {
     fn start(&self) -> Result<(), AudioError> {
-        self.start_sources(true)
+        self.start_sources(true, Self::open_sources)
     }
 
     fn start_system_only(&self) -> Result<(), AudioError> {
-        self.start_sources(false)
+        self.start_sources(false, Self::open_sources)
+    }
+
+    fn subscribe_stt_audio(&self) -> Option<mpsc::Receiver<SttAudioFrame>> {
+        let (tx, rx) = mpsc::sync_channel(STT_CHANNEL_FRAMES);
+        *self
+            .shared
+            .stt_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+        Some(rx)
     }
 
     fn system_pcm_16k(&self, from: Timestamp, to: Timestamp, max_ms: u64) -> Vec<f32> {
@@ -343,6 +365,63 @@ impl Drop for WasapiActivityMeter {
     }
 }
 
+// Two seconds of live audio. Bound staging as well as delivery during capture backlogs.
+const STT_CHANNEL_FRAMES: usize = 100;
+const MAX_UNPAIRED_FRAMES: usize = 5;
+
+#[derive(Default)]
+struct SourceBatch {
+    activity: Vec<ActivityFrame>,
+    stt: VecDeque<PcmChunk>,
+}
+
+fn send_stt_frames(
+    sys: &mut VecDeque<PcmChunk>,
+    mic: &mut VecDeque<PcmChunk>,
+    both_active: bool,
+    last_at: &mut Option<Timestamp>,
+    shared: &SharedMeter,
+) {
+    if sys.is_empty() && mic.is_empty() {
+        return;
+    }
+    let mut sender = shared
+        .stt_tx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while let Some(tx) = sender.as_ref() {
+        let next = match (sys.front(), mic.front()) {
+            (Some(s), Some(m)) if m.start < s.start => mic.pop_front(),
+            (Some(_), Some(_)) => sys.pop_front(),
+            (Some(_), None) if !both_active || sys.len() >= MAX_UNPAIRED_FRAMES => sys.pop_front(),
+            (None, Some(_)) if !both_active || mic.len() >= MAX_UNPAIRED_FRAMES => mic.pop_front(),
+            _ => return,
+        };
+        let Some(mut chunk) = next else { return };
+        // A late counterpart to an interval already sent alone must not be billed twice.
+        if last_at.is_some_and(|at| at >= chunk.start) {
+            continue;
+        }
+        if let Some(other) = mic.pop_front_if(|m| m.start == chunk.start) {
+            for (sample, other) in chunk.samples.iter_mut().zip(other.samples) {
+                *sample = (*sample + other).clamp(-1.0, 1.0);
+            }
+            chunk.voiced |= other.voiced;
+        }
+        *last_at = Some(chunk.start);
+        let frame = SttAudioFrame {
+            at: chunk.start,
+            samples_16k: chunk.samples,
+            voiced: chunk.voiced,
+        };
+        if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(frame) {
+            *sender = None;
+        }
+    }
+    sys.clear();
+    mic.clear();
+}
+
 fn run_meter_loop(
     config: ActivityConfig,
     clock: Arc<dyn Clock>,
@@ -362,7 +441,9 @@ fn run_meter_loop(
     }
 
     let mut scratch = vec![0i16; 4096];
-    let mut batch: Vec<ActivityFrame> = Vec::with_capacity(64);
+    let mut sys_batch = SourceBatch::default();
+    let mut mic_batch = SourceBatch::default();
+    let mut last_stt_at = None;
 
     while !shared.stop_requested.load(Ordering::Acquire) {
         let now = clock.now();
@@ -380,7 +461,7 @@ fn run_meter_loop(
                     &mut sys_core,
                     now,
                     &mut scratch,
-                    &mut batch,
+                    &mut sys_batch,
                     &shared,
                 );
             }
@@ -398,11 +479,19 @@ fn run_meter_loop(
                     &mut mic_core,
                     now,
                     &mut scratch,
-                    &mut batch,
+                    &mut mic_batch,
                     &shared,
                 );
             }
         }
+
+        send_stt_frames(
+            &mut sys_batch.stt,
+            &mut mic_batch.stt,
+            sys_core.is_active() && mic_core.is_active(),
+            &mut last_stt_at,
+            &shared,
+        );
 
         if !any_active {
             break;
@@ -422,22 +511,35 @@ fn process_source_tick(
     core: &mut SourceMeterCore,
     now: Timestamp,
     scratch: &mut [i16],
-    batch: &mut Vec<ActivityFrame>,
+    batch: &mut SourceBatch,
     shared: &SharedMeter,
 ) {
-    batch.clear();
+    batch.activity.clear();
+    let stream_stt = shared
+        .stt_tx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some();
     let keep_pcm = matches!(source, CaptureSource::SystemOutput);
     // 1-frame scratch timeline: frames are collected here and pushed under the lock below.
     let mut sink = ActivityTimeline::with_capacity(1);
     let mut on_frame = |frame: ActivityFrame, pcm: Option<&[i16]>| {
-        batch.push(frame);
-        if keep_pcm {
+        batch.activity.push(frame);
+        if keep_pcm || stream_stt {
             let chunk = PcmChunk::from_frame(frame, pcm);
-            shared
-                .sys_pcm
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(chunk);
+            if keep_pcm {
+                shared
+                    .sys_pcm
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(chunk);
+            }
+            if stream_stt {
+                if batch.stt.len() == STT_CHANNEL_FRAMES {
+                    batch.stt.pop_front();
+                }
+                batch.stt.push_back(chunk);
+            }
         }
     };
 
@@ -458,18 +560,18 @@ fn process_source_tick(
         core.tick_idle(now, &mut sink, |frame| on_frame(frame, None));
     }
 
-    if !batch.is_empty() {
+    if !batch.activity.is_empty() {
         {
             let mut tl = shared
                 .slot(source)
                 .timeline
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for &frame in batch.iter() {
+            for &frame in &batch.activity {
                 tl.push(frame);
             }
         }
-        for &frame in batch.iter() {
+        for &frame in &batch.activity {
             shared.emit_observer(source, frame);
         }
     }
@@ -804,6 +906,106 @@ mod tests {
                 .is_none(),
             "second take_failure must be None"
         );
+    }
+
+    #[test]
+    fn stt_flushes_skew_drops_late_and_full_frames_and_releases_closed_channel() {
+        let shared = SharedMeter::new();
+        let (tx, rx) = mpsc::sync_channel(1);
+        *shared.stt_tx.lock().unwrap() = Some(tx);
+        let chunk = |i: i64| PcmChunk {
+            start: Timestamp::from_millis(20 * i),
+            samples: [0.25; 320],
+            voiced: true,
+        };
+        let mut sys = (0..5).map(chunk).collect();
+        let mut mic = VecDeque::new();
+        let mut last = None;
+        send_stt_frames(&mut sys, &mut mic, true, &mut last, &shared);
+        assert_eq!(sys.len(), 4);
+        assert_eq!(rx.try_recv().unwrap().samples_16k, [0.25; 320]);
+
+        // Late mic frame 0 is skipped, frame 1 is mixed, and frames 2..4 hit a full channel.
+        mic.extend((0..5).map(chunk));
+        send_stt_frames(&mut sys, &mut mic, true, &mut last, &shared);
+        let mixed = rx.try_recv().unwrap();
+        assert_eq!(mixed.at, chunk(1).start);
+        assert_eq!(mixed.samples_16k, [0.5; 320]);
+        assert_eq!(last, Some(chunk(4).start));
+        assert!(mic.is_empty() && sys.is_empty());
+
+        drop(rx);
+        mic.extend((5..10).map(chunk));
+        send_stt_frames(&mut sys, &mut mic, true, &mut last, &shared);
+        assert!(shared.stt_tx.lock().unwrap().is_none());
+        assert!(mic.is_empty());
+    }
+
+    // Feed the real meter worker through synthetic device rings, using the normal mode switch.
+    fn open_stt_test_sources(
+        meter: &WasapiActivityMeter,
+        with_mic: bool,
+    ) -> Result<MeterRuntime, AudioError> {
+        let source = |mic| {
+            let (mut producer, consumer) = audio_ring(48_000, 1);
+            for i in 0..50 {
+                let sample = match (mic, i) {
+                    (true, 3) => 8192,
+                    (_, 0..10) => 0,
+                    (false, _) => 16_384,
+                    (true, 10) => 24_576,
+                    (true, _) => 8192,
+                };
+                producer.push_interleaved(&[sample; 960]);
+            }
+            (consumer, 48_000)
+        };
+        let sys = Some(source(false));
+        let mic = with_mic.then(|| source(true));
+        let shared = meter.shared.clone();
+        let clock = meter.clock.clone();
+        let start = clock.now();
+        let config = meter.config;
+        let worker = thread::spawn(move || run_meter_loop(config, clock, start, sys, mic, shared));
+        Ok(MeterRuntime {
+            _sys_stream: None,
+            _mic_stream: None,
+            worker: Some(worker),
+            with_mic,
+        })
+    }
+
+    #[test]
+    fn stt_receiver_survives_mode_switches_and_only_stt_hears_the_microphone() {
+        let clock = Arc::new(FakeUtcClock::new(0));
+        let meter = WasapiActivityMeter::new(SpeakerParams::default(), clock.clone());
+        let rx = meter.subscribe_stt_audio().unwrap();
+        for (run, full) in [false, true, false].into_iter().enumerate() {
+            let start = Timestamp::from_millis(run as i64 * 1000);
+            meter
+                .start_sources(full, |meter, with_mic| {
+                    if run != 0 {
+                        clock.advance(1000);
+                    }
+                    open_stt_test_sources(meter, with_mic)
+                })
+                .unwrap();
+            for i in 0..50 {
+                let frame = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_eq!(frame.at, start.add_ms(20 * i));
+                let sample = match (full, i) {
+                    (true, 3) => 0.25,
+                    (_, 0..10) => 0.0,
+                    (false, _) => 0.5,
+                    (true, 10) => 1.0,
+                    (true, _) => 0.75,
+                };
+                assert_eq!(frame.samples_16k, [sample; 320]);
+                assert_eq!(frame.voiced, sample != 0.0);
+            }
+            let pcm = meter.system_pcm_16k(start.add_ms(200), start.add_ms(1000), 800);
+            assert_eq!(pcm, vec![0.5; 40 * 320]);
+        }
     }
 
     #[test]

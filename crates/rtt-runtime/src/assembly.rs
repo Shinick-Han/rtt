@@ -571,6 +571,7 @@ fn start_gated_caption_source(
             return;
         }
         let event = match event {
+            CaptionEvent::AudioBilled { .. } => event,
             CaptionEvent::Status(ref status) => {
                 log::info!(target: "rtt_app::captions", "SourceStatus::{status:?}");
                 event

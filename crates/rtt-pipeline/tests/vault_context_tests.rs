@@ -44,6 +44,8 @@ fn t0() -> Timestamp {
 
 fn sentence(id: u64, text: &str, phase: Phase, at: Timestamp) -> CaptionEvent {
     CaptionEvent::Sentence(SentenceUpdate {
+        speech_window: None,
+        detected_lang: None,
         id: SentenceId(id),
         text: text.to_string(),
         phase,

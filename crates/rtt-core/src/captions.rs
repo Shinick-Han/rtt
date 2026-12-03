@@ -24,6 +24,12 @@ pub struct SentenceUpdate {
     pub phase: Phase,
     /// UTC timestamp when this update was observed.
     pub at: Timestamp,
+    /// Speech start and end times reported by the transcription source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_window: Option<(Timestamp, Timestamp)>,
+    /// Language code reported by the transcription source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_lang: Option<String>,
 }
 
 /// Health status of the caption source.
@@ -52,6 +58,13 @@ pub enum CaptionEvent {
     Sentence(SentenceUpdate),
     /// A source lifecycle status transition.
     Status(SourceStatus),
+    /// Incremental usage reported by a streaming caption engine.
+    AudioBilled {
+        /// Duration of billed audio in milliseconds.
+        audio_ms: u64,
+        /// Charge in millionths of a US dollar.
+        usd_micros: u64,
+    },
 }
 
 /// Non-blocking callback receiving caption events from a [`CaptionSource`].
@@ -61,4 +74,24 @@ pub type CaptionSink = Box<dyn Fn(CaptionEvent) + Send>;
 pub trait CaptionSource: Send {
     /// Blocks until stop is requested. Emits events through `sink`.
     fn run(self: Box<Self>, sink: CaptionSink, stop: StopToken);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caption_metadata_is_optional_in_legacy_records_and_round_trips_when_present() {
+        let legacy = serde_json::json!({"id": 1, "text": "Hi", "phase": "Closed", "at": 50});
+        let mut update: SentenceUpdate = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&update).unwrap(), legacy);
+        update.speech_window = Some((Timestamp(0), Timestamp(40)));
+        update.detected_lang = Some("en".into());
+        let event = CaptionEvent::Sentence(update);
+        let encoded = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CaptionEvent>(&encoded).unwrap(),
+            event
+        );
+    }
 }
