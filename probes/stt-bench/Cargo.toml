@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["harness", "probe-openai", "probe-soniox"]
+
+[profile.release]
+lto = true
+strip = true
