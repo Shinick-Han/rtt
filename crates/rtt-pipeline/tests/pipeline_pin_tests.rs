@@ -1406,7 +1406,7 @@ fn pin_pipeline_p2_skipped_me_drops_from_closed_queue() {
         .is_empty());
     assert_eq!(engine.queued_closed_count(), 2);
 
-    // Switch meter to Me and re-deliver #2 -> handle_skipped_me_sentence drops #2 from queue.
+    // Switch the meter to Me and re-deliver #2 to remove it from the closed queue.
     let (sys_me, mic_me) = me_activity();
     meter.set_activities(sys_me, mic_me);
     ui.clear();

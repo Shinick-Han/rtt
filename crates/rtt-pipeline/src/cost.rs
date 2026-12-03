@@ -116,12 +116,8 @@ impl CostMeter {
 
         match self.prices.cost_usd(usage) {
             Some(cost) if cost.is_finite() && cost >= 0.0 => {
-                self.session_usd += cost;
-                self.today_usd += cost;
-                self.recent.push_back((now, cost));
-                self.prune_recent(now);
+                self.add_cost(cost, now);
                 self.unpriced_model_seen = false;
-                self.dirty = true;
             }
             Some(_) => {}
             None => {
@@ -130,6 +126,23 @@ impl CostMeter {
         }
 
         rollover
+    }
+
+    /// Records a direct provider charge and returns any previous day's total to persist.
+    pub fn record_direct_usd(&mut self, usd: f64, now: Timestamp) -> Option<(String, f64)> {
+        let rollover = self.check_rollover(now);
+        if usd.is_finite() && usd > 0.0 {
+            self.add_cost(usd, now);
+        }
+        rollover
+    }
+
+    fn add_cost(&mut self, usd: f64, now: Timestamp) {
+        self.session_usd += usd;
+        self.today_usd += usd;
+        self.recent.push_back((now, usd));
+        self.prune_recent(now);
+        self.dirty = true;
     }
 
     /// Increments the error counter by 1.
