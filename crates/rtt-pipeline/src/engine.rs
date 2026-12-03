@@ -15,7 +15,7 @@ use rtt_core::{
     SpeakerProfileStore, SummaryOutput, SummaryRequest, Timestamp, TranslateOutput,
     TranslateRequest, UiCommand, UiSink, UiUpdate,
 };
-use rtt_session_core::{CaptureSource, MicCaptionsState};
+use rtt_session_core::{CaptureSource, MicCaptionsState, SpeakerParams};
 use rtt_store::{local_date_string, local_day_bounds, DataStore, RangeSummaryFile, UtcOffset};
 
 use crate::diarize::{DiarizeState, SpeakerTracker, MAX_EMBED_AUDIO_MS};
@@ -504,6 +504,8 @@ struct SentenceState {
     at: Timestamp,
     first_at: Timestamp,
     last_growth_at: Timestamp,
+    speech_window: Option<(Timestamp, Timestamp)>,
+    detected_lang: Option<String>,
     latest_text: String,
     phase: Phase,
     latest_seq: u64,
@@ -526,6 +528,22 @@ struct SentenceState {
 }
 
 impl SentenceState {
+    fn clear_skipped_translation(&mut self, streaming: bool) {
+        self.translation = None;
+        if streaming {
+            // Revised language detection can make the same text eligible for translation again.
+            self.translated_source = None;
+            self.last_partial_req_text = None;
+        }
+    }
+
+    fn audio_window(&self, params: &SpeakerParams) -> Option<(Timestamp, Timestamp, u64)> {
+        if let Some((from, to)) = self.speech_window.filter(|(from, to)| to > from) {
+            return Some((from, to, to.saturating_elapsed_ms(from)));
+        }
+        attribution_window(self.first_at, self.last_growth_at, params)
+    }
+
     fn to_log_entry(&self) -> LogEntry {
         LogEntry {
             id: self.id,
@@ -632,7 +650,7 @@ struct SentenceUpsertInfo {
 }
 
 impl SentenceUpsertInfo {
-    fn should_emit_for_skipped_me(&self, phase: Phase, state: &SentenceState) -> bool {
+    fn should_emit_for_skipped(&self, phase: Phase, state: &SentenceState) -> bool {
         self.is_new
             || self.prev.is_none_or(|prev| {
                 !prev.same_text
@@ -1290,7 +1308,15 @@ impl PipelineEngine {
                 log::info!("caption source status changed");
                 self.ui.send(UiUpdate::Source(status));
             }
-            CaptionEvent::AudioBilled { .. } => {}
+            CaptionEvent::AudioBilled { usd_micros, .. } => {
+                let now = self.clock.now();
+                let usd = usd_micros as f64 / 1_000_000.0;
+                if let Some((day, total)) = self.cost_meter.record_direct_usd(usd, now) {
+                    self.persist_day_cost(&day, total);
+                }
+                self.evaluate_budget_guard(now);
+                self.emit_stats(now);
+            }
             CaptionEvent::Sentence(update) => self.on_sentence_update(update, actions),
         }
     }
@@ -1316,9 +1342,11 @@ impl PipelineEngine {
 
         self.record_sentence_phase(id, phase, actions);
 
-        let current_speaker = self.sentences.get(&id).and_then(|s| s.speaker);
-        if self.should_skip_translation_for_speaker(current_speaker) {
-            self.handle_skipped_me_sentence(id, seq, phase, &upsert, actions);
+        if self.sentences.get(&id).is_some_and(|s| {
+            self.should_skip_translation_for_speaker(s.speaker)
+                || self.should_skip_same_language_sentence(s, langs.target)
+        }) {
+            self.handle_skipped_sentence(id, seq, phase, &upsert, actions);
             return;
         }
 
@@ -1370,6 +1398,8 @@ impl PipelineEngine {
                     at: update.at,
                     first_at: update.at,
                     last_growth_at: update.at,
+                    speech_window: update.speech_window,
+                    detected_lang: update.detected_lang,
                     latest_text: update.text,
                     phase,
                     latest_seq: seq,
@@ -1397,6 +1427,12 @@ impl PipelineEngine {
                 state.last_growth_at = update.at;
             }
             state.at = update.at;
+            if update.speech_window.is_some() {
+                state.speech_window = update.speech_window;
+            }
+            if update.detected_lang.is_some() {
+                state.detected_lang = update.detected_lang;
+            }
             state.latest_text = update.text;
             state.phase = phase;
             state.latest_seq = seq;
@@ -1467,7 +1503,7 @@ impl PipelineEngine {
         }
     }
 
-    fn handle_skipped_me_sentence(
+    fn handle_skipped_sentence(
         &mut self,
         id: SentenceId,
         seq: u64,
@@ -1475,7 +1511,7 @@ impl PipelineEngine {
         upsert: &SentenceUpsertInfo,
         actions: &mut Vec<PipelineAction>,
     ) {
-        // SP-6: Me with translate_me=false cancels/drops translations and marks Closed as Done(None).
+        // SP-6 / A3: cancel superseded jobs before saving a source-only caption.
         let next_valid = self.next_job_id.saturating_add(1);
         if self
             .in_flight_closed
@@ -1502,14 +1538,14 @@ impl PipelineEngine {
             if state.min_valid_translate_job_id < next_valid {
                 state.min_valid_translate_job_id = next_valid;
             }
-            state.translation = None;
+            state.clear_skipped_translation(self.config.stt_backend.is_streaming());
             state.entry_state = if phase == Phase::Closed {
                 EntryState::Done
             } else {
                 EntryState::Open
             };
             state.completed_without_translation = phase == Phase::Closed;
-            if upsert.should_emit_for_skipped_me(phase, state) {
+            if upsert.should_emit_for_skipped(phase, state) {
                 self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
             }
             source_for_history = Some(state.latest_text.clone());
@@ -1997,9 +2033,7 @@ impl PipelineEngine {
         if !d.ready || state.diarize_requested || state.speaker == Some(Speaker::Me) {
             return;
         }
-        let Some((from, to, _)) =
-            attribution_window(state.first_at, state.last_growth_at, &attr.params)
-        else {
+        let Some((from, to, _)) = state.audio_window(&attr.params) else {
             return;
         };
         let pcm = attr.meter.system_pcm_16k(from, to, MAX_EMBED_AUDIO_MS);
@@ -3082,10 +3116,7 @@ impl PipelineEngine {
             Some(prev) => now.saturating_elapsed_ms(prev) >= STATS_INTERVAL_MS,
         };
         if should_send_stats {
-            let partial_on = self.is_partial_translation_active();
-            let snapshot = self.cost_meter.snapshot(now, partial_on);
-            self.ui.send(UiUpdate::Stats(snapshot));
-            self.last_stats_sent_at = Some(now);
+            self.emit_stats(now);
         }
 
         // Save usage.json every 15 seconds when dirty (T4.5).
@@ -3099,6 +3130,13 @@ impl PipelineEngine {
                 self.cost_meter.mark_saved();
             }
         }
+    }
+
+    fn emit_stats(&mut self, now: Timestamp) {
+        let partial_on = self.is_partial_translation_active();
+        let snapshot = self.cost_meter.snapshot(now, partial_on);
+        self.ui.send(UiUpdate::Stats(snapshot));
+        self.last_stats_sent_at = Some(now);
     }
 
     fn maybe_dispatch_closed(&mut self, actions: &mut Vec<PipelineAction>) {
@@ -3130,7 +3168,7 @@ impl PipelineEngine {
                     .get(&retry.sentence_id)
                     .is_some_and(|s| s.phase == Phase::Closed && s.latest_seq == retry.seq);
                 if valid {
-                    if langs.same_language() {
+                    if self.skip_closed_for_language(retry.sentence_id, langs) {
                         self.complete_closed_without_translation(retry.sentence_id);
                     } else {
                         self.dispatch_closed_sentence(
@@ -3152,7 +3190,7 @@ impl PipelineEngine {
                 s.phase == Phase::Closed && !Self::is_closed_translation_up_to_date(s)
             });
             if needs_translate {
-                if langs.same_language() {
+                if self.skip_closed_for_language(id, langs) {
                     self.complete_closed_without_translation(id);
                 } else {
                     self.dispatch_closed_sentence(id, 0, langs, actions);
@@ -3162,13 +3200,25 @@ impl PipelineEngine {
         }
     }
 
+    fn skip_closed_for_language(&self, id: SentenceId, langs: LanguageSettings) -> bool {
+        langs.same_language()
+            || self
+                .sentences
+                .get(&id)
+                .is_some_and(|s| self.should_skip_same_language_sentence(s, langs.target))
+    }
+
     fn complete_closed_without_translation(&mut self, id: SentenceId) {
         if let Some((seq, source, entry)) = self.sentences.get_mut(&id).and_then(|s| {
             if s.phase == Phase::Closed
                 && !Self::is_closed_translation_up_to_date(s)
                 && !s.completed_without_translation
             {
-                s.translation = None;
+                let streaming = self.config.stt_backend.is_streaming();
+                s.clear_skipped_translation(streaming);
+                if streaming {
+                    s.min_valid_translate_job_id = self.next_job_id.saturating_add(1);
+                }
                 s.entry_state = EntryState::Done;
                 s.completed_without_translation = true;
                 Some((s.latest_seq, s.latest_text.clone(), s.to_log_entry()))
@@ -3265,6 +3315,7 @@ impl PipelineEngine {
             self.sentences.get(id).is_some_and(|s| {
                 if s.phase != Phase::Open
                     || self.should_skip_translation_for_speaker(s.speaker)
+                    || self.should_skip_same_language_sentence(s, langs.target)
                     || s.latest_text.chars().count() < min_chars
                     || s.last_partial_req_text.as_deref() == Some(s.latest_text.as_str())
                     || !s.last_partial_req_at.is_none_or(|prev| {
@@ -3445,6 +3496,15 @@ impl PipelineEngine {
         }
     }
 
+    fn should_skip_same_language_sentence(&self, state: &SentenceState, target: Lang) -> bool {
+        self.config.stt_backend.is_streaming()
+            && crate::lang_skip::should_skip_same_language(
+                &state.latest_text,
+                state.detected_lang.as_deref(),
+                target,
+            )
+    }
+
     fn should_skip_translation_for_speaker(&self, speaker: Option<Speaker>) -> bool {
         if speaker != Some(Speaker::Me) {
             return false;
@@ -3464,16 +3524,12 @@ impl PipelineEngine {
         let Some(ref attr) = self.speaker_attribution else {
             return;
         };
-        let Some((first_at, last_growth_at)) = self
-            .sentences
-            .get(&id)
-            .map(|s| (s.first_at, s.last_growth_at))
-        else {
+        let Some(state) = self.sentences.get(&id) else {
             return;
         };
 
         let (window_ms, sys_voiced_ms, mic_voiced_ms, judged) =
-            match attribution_window(first_at, last_growth_at, &attr.params) {
+            match state.audio_window(&attr.params) {
                 None => (0, 0, 0, Speaker::Unknown),
                 Some((from, to, window_ms)) => {
                     let s = attr.meter.activity(CaptureSource::SystemOutput, from, to);

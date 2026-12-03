@@ -9,6 +9,7 @@
 pub mod cost;
 pub mod diarize;
 pub mod engine;
+pub mod lang_skip;
 pub mod notes;
 pub mod range_summary;
 pub mod runtime;
