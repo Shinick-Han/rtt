@@ -146,7 +146,7 @@ fn run(api_key: &str) -> Result<(), String> {
                     next_chunk += Duration::from_millis(100);
                 }
                 if chunks.len() == 0 {
-                    send_json(&mut ws, json!({"type": "input_audio_buffer.commit"}))?;
+                    // VAD auto-commits during the trailing 2s silence; manual commit fails on an empty buffer.
                     committed = true;
                     last_activity = Instant::now();
                 }
