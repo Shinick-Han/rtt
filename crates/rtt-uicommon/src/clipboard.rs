@@ -3,12 +3,16 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -25,22 +29,61 @@ fn decode_wide_null(wide: &[u16]) -> String {
     String::from_utf16_lossy(&wide[..len])
 }
 
+/// Creates an invisible message-only window on the current thread to own the clipboard.
+fn create_clipboard_owner() -> Option<HWND> {
+    // SAFETY: `STATIC` is a system window class, the class name is a NUL-terminated literal, and
+    // every other pointer or handle argument is null or the documented `HWND_MESSAGE` parent.
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            PCWSTR::null(),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+    }
+    .ok()
+}
+
 /// Copies UTF-8 text to the Windows clipboard as `CF_UNICODETEXT`.
 ///
 /// Returns `true` if the clipboard was updated successfully.
 pub fn copy_text_to_clipboard(text: &str) -> bool {
-    let wide = to_wide_null(text);
-    let byte_len = wide.len().saturating_mul(std::mem::size_of::<u16>());
+    // `SetClipboardData` fails after `EmptyClipboard` if the clipboard was opened without a window.
+    let Some(owner) = create_clipboard_owner() else {
+        return false;
+    };
+    let copied = set_clipboard_text(owner, &to_wide_null(text));
+    // SAFETY: `owner` was created above on this same thread and is destroyed exactly once. The
+    // clipboard data is already rendered, so it outlives its owner window.
+    let _ = unsafe { DestroyWindow(owner) };
+    copied
+}
+
+/// Replaces the clipboard contents with NUL-terminated UTF-16 `wide`, on behalf of `owner`.
+fn set_clipboard_text(owner: HWND, wide: &[u16]) -> bool {
+    let byte_len = std::mem::size_of_val(wide);
 
     // SAFETY: Standard Win32 clipboard sequence (`OpenClipboard` -> `EmptyClipboard` ->
     // `GlobalAlloc`/`GlobalLock`/`GlobalUnlock` -> `SetClipboardData` -> `CloseClipboard`).
+    // The copy writes exactly the `byte_len` bytes allocated for `wide`.
     // Ownership of `hmem` transfers to Windows only when `SetClipboardData` succeeds; on failure
     // we free `hmem` ourselves before closing the clipboard.
     unsafe {
-        if OpenClipboard(None).is_err() {
+        if OpenClipboard(Some(owner)).is_err() {
             return false;
         }
-        let _ = EmptyClipboard();
+        if EmptyClipboard().is_err() {
+            let _ = CloseClipboard();
+            return false;
+        }
         let copied = match GlobalAlloc(GMEM_MOVEABLE, byte_len) {
             Ok(hmem) => {
                 let ptr = GlobalLock(hmem);
@@ -120,5 +163,13 @@ mod tests {
         assert_eq!(decode_wide_null(&with_trailing_garbage), sample);
         assert_eq!(decode_wide_null(&[]), "");
         assert_eq!(decode_wide_null(&[0]), "");
+    }
+
+    #[test]
+    fn clipboard_owner_window_can_be_created_and_destroyed() {
+        // Does not open or change the clipboard.
+        let owner = create_clipboard_owner().expect("message-only window");
+        // SAFETY: `owner` was just created on this thread and is destroyed once.
+        assert!(unsafe { DestroyWindow(owner) }.is_ok());
     }
 }
