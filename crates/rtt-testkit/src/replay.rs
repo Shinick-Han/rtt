@@ -190,6 +190,11 @@ mod tests {
                 event: CaptionEvent::Sentence(SentenceUpdate {
                     speech_window: None,
                     detected_lang: None,
+                    translation: None,
+                    native_translation: false,
+                    speaker: None,
+                    source_speaker: None,
+                    audio_origin: None,
                     id: SentenceId(1),
                     text: "Hello there".to_string(),
                     phase: Phase::Open,
@@ -201,6 +206,11 @@ mod tests {
                 event: CaptionEvent::Sentence(SentenceUpdate {
                     speech_window: None,
                     detected_lang: None,
+                    translation: None,
+                    native_translation: false,
+                    speaker: None,
+                    source_speaker: None,
+                    audio_origin: None,
                     id: SentenceId(1),
                     text: "Hello there.".to_string(),
                     phase: Phase::Closed,

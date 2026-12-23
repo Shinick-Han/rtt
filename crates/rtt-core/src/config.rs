@@ -76,6 +76,10 @@ impl SttBackend {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Application configuration loaded from `%LOCALAPPDATA%\RTT\config.json`.
 ///
 /// All fields are optional in JSON and fall back to their documented defaults.
@@ -151,6 +155,9 @@ pub struct Config {
     pub context_vault: String,
     /// Whether other-side speakers are separated by voice (M3). Default `true`.
     pub speaker_diarization: bool,
+    /// Whether Soniox translates captions itself instead of the LLM provider. Default `true`.
+    #[serde(default = "default_true")]
+    pub soniox_native_translate: bool,
 }
 
 impl Default for Config {
@@ -195,6 +202,7 @@ impl Default for Config {
             context_hint: String::new(),
             context_vault: String::new(),
             speaker_diarization: true,
+            soniox_native_translate: true,
         }
     }
 }
@@ -304,6 +312,7 @@ mod tests {
         assert_eq!(cfg.context_hint, "");
         assert_eq!(cfg.context_vault, "");
         assert!(cfg.speaker_diarization);
+        assert!(cfg.soniox_native_translate);
     }
 
     #[test]

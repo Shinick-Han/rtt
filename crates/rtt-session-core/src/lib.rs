@@ -7,7 +7,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +21,7 @@ pub use rtt_core::{
 };
 
 /// Monotonically incremented contract version for `rtt-session-core`.
-pub const SESSION_CONTRACT_VERSION: u32 = 9;
+pub const SESSION_CONTRACT_VERSION: u32 = 10;
 
 // ---- Mode
 
@@ -94,38 +94,48 @@ pub enum MicMode {
     Record,
     /// Microphone is recorded and captioned; caption lines get a speaker.
     Transcribe,
+    /// Microphone is recorded and captioned with several local speakers told apart.
+    Room,
 }
 
 impl MicMode {
-    /// Returns `true` for `Record | Transcribe`.
+    /// Returns `true` for `Record | Transcribe | Room`.
     #[must_use]
     pub const fn records(self) -> bool {
-        matches!(self, Self::Record | Self::Transcribe)
+        matches!(self, Self::Record | Self::Transcribe | Self::Room)
     }
 
-    /// Returns `true` for `Transcribe`.
+    /// Returns `true` for `Transcribe | Room`.
     #[must_use]
     pub const fn captions(self) -> bool {
-        matches!(self, Self::Transcribe)
+        matches!(self, Self::Transcribe | Self::Room)
     }
 
-    /// Cycles through microphone modes: `Off -> Record -> Transcribe -> Off`.
+    /// Returns `true` for `Room`.
+    #[must_use]
+    pub const fn is_room(self) -> bool {
+        matches!(self, Self::Room)
+    }
+
+    /// Cycles through microphone modes: `Off -> Record -> Transcribe -> Room -> Off`.
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
             Self::Off => Self::Record,
             Self::Record => Self::Transcribe,
-            Self::Transcribe => Self::Off,
+            Self::Transcribe => Self::Room,
+            Self::Room => Self::Off,
         }
     }
 
-    /// Returns `"off" | "record" | "transcribe"`.
+    /// Returns `"off" | "record" | "transcribe" | "room"`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Record => "record",
             Self::Transcribe => "transcribe",
+            Self::Room => "room",
         }
     }
 
@@ -136,7 +146,46 @@ impl MicMode {
             "off" => Some(Self::Off),
             "record" => Some(Self::Record),
             "transcribe" => Some(Self::Transcribe),
+            "room" => Some(Self::Room),
             _ => None,
+        }
+    }
+}
+
+/// Microphone captioning requested from the caption engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum MicCaptionMode {
+    /// Microphone is not captioned.
+    #[default]
+    Off = 0,
+    /// Microphone carries one speaker, the user.
+    Solo = 1,
+    /// Microphone carries several local speakers.
+    Room = 2,
+}
+
+impl MicCaptionMode {
+    /// Decodes the `repr(u8)` value; unknown values map to `Off`.
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Solo,
+            2 => Self::Room,
+            _ => Self::Off,
+        }
+    }
+
+    /// Caption mode for `mode`, or `Off` when mic captions are not `allowed` right now.
+    #[must_use]
+    pub const fn from_mic(mode: MicMode, allowed: bool) -> Self {
+        if !allowed {
+            return Self::Off;
+        }
+        match mode {
+            MicMode::Transcribe => Self::Solo,
+            MicMode::Room => Self::Room,
+            MicMode::Off | MicMode::Record => Self::Off,
         }
     }
 }
@@ -235,6 +284,17 @@ pub trait ActivityMeter: Send + Sync {
         None
     }
 
+    /// Subscribes to live 20 ms 16 kHz mono frames of one `source`, unmixed where supported.
+    fn subscribe_stt_audio_for(
+        &self,
+        source: CaptureSource,
+    ) -> Option<std::sync::mpsc::Receiver<SttAudioFrame>> {
+        match source {
+            CaptureSource::SystemOutput => self.subscribe_stt_audio(),
+            CaptureSource::Microphone => None,
+        }
+    }
+
     /// 16 kHz mono PCM of the system output in `[from, to)`, trimmed to voiced audio and
     /// capped at `max_ms`; empty when too little voiced audio is buffered.
     fn system_pcm_16k(
@@ -244,6 +304,20 @@ pub trait ActivityMeter: Send + Sync {
         _max_ms: u64,
     ) -> Vec<f32> {
         Vec::new()
+    }
+
+    /// Like [`ActivityMeter::system_pcm_16k`], for the given `source`.
+    fn pcm_16k(
+        &self,
+        source: CaptureSource,
+        from: rtt_core::Timestamp,
+        to: rtt_core::Timestamp,
+        max_ms: u64,
+    ) -> Vec<f32> {
+        match source {
+            CaptureSource::SystemOutput => self.system_pcm_16k(from, to, max_ms),
+            CaptureSource::Microphone => Vec::new(),
+        }
     }
 }
 
@@ -639,6 +713,20 @@ pub trait EngineGate: Send + Sync {
     /// Whether microphone captioning is requested.
     fn mic_captions(&self) -> bool;
 
+    /// Requests a microphone caption mode.
+    fn set_mic_caption_mode(&self, mode: MicCaptionMode) {
+        self.set_mic_captions(mode != MicCaptionMode::Off);
+    }
+
+    /// Returns the requested microphone caption mode.
+    fn mic_caption_mode(&self) -> MicCaptionMode {
+        if self.mic_captions() {
+            MicCaptionMode::Solo
+        } else {
+            MicCaptionMode::Off
+        }
+    }
+
     /// Applied state of the Live Captions microphone option.
     fn mic_captions_state(&self) -> MicCaptionsState;
 
@@ -944,6 +1032,12 @@ pub enum SettingsCommand {
     ListReviewDatabases,
     /// Trigger an immediate background check of pending brief reviews (`review-plan` 4.3, R-10).
     CheckReviews,
+    /// Save the Soniox API key and reconnect with it.
+    SetSonioxKey(SecretText),
+    /// Delete the stored Soniox key and fall back to `SONIOX_API_KEY` if present.
+    RemoveSonioxKey,
+    /// Translate captions with Soniox (`true`) or the LLM provider (`soniox_native_translate`).
+    SetSonioxNativeTranslate(bool),
 }
 
 impl fmt::Debug for SettingsCommand {
@@ -979,6 +1073,11 @@ impl fmt::Debug for SettingsCommand {
                 .finish(),
             Self::ListReviewDatabases => f.write_str("ListReviewDatabases"),
             Self::CheckReviews => f.write_str("CheckReviews"),
+            Self::SetSonioxKey(_) => f.write_str("SetSonioxKey([REDACTED])"),
+            Self::RemoveSonioxKey => f.write_str("RemoveSonioxKey"),
+            Self::SetSonioxNativeTranslate(on) => {
+                f.debug_tuple("SetSonioxNativeTranslate").field(on).finish()
+            }
         }
     }
 }
@@ -1000,9 +1099,11 @@ pub enum SettingsTask {
     ListingReviewDatabases,
     /// Saving notes configuration (`notes_enabled`, `notes_export`, or `notes_review`).
     SavingNotes,
+    /// Saving the Soniox key or translation preference.
+    SavingSoniox,
 }
 
-const fn default_notes_review() -> bool {
+const fn default_true() -> bool {
     true
 }
 
@@ -1015,6 +1116,84 @@ pub struct KeyHint {
     pub last4: String,
     /// Where the active key was loaded from.
     pub origin: KeyOrigin,
+}
+
+/// Non-secret summary of the active Soniox key shown in the Settings tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SonioxKeyHint {
+    /// Last 4 characters of the key (or `"****"` for short keys).
+    pub last4: String,
+    /// Where the active key was loaded from.
+    pub origin: KeyOrigin,
+}
+
+/// Persistent storage for the Soniox API key. Errors are user-facing and never contain the key.
+pub trait SonioxKeyStore: Send + Sync {
+    /// Loads the stored key, or `None` when nothing is stored.
+    ///
+    /// # Errors
+    /// Returns a message when the store cannot be read.
+    fn load(&self) -> Result<Option<SecretText>, String>;
+
+    /// Stores `key`, replacing any previous one.
+    ///
+    /// # Errors
+    /// Returns a message when the store cannot be written.
+    fn save(&self, key: &SecretText) -> Result<(), String>;
+
+    /// Deletes the stored key.
+    ///
+    /// # Errors
+    /// Returns a message when the store cannot be changed.
+    fn delete(&self) -> Result<(), String>;
+}
+
+/// Soniox key shared with running caption streams. Every [`SharedSonioxKey::set`] raises the
+/// generation so a waiting stream can tell that the key changed.
+#[derive(Clone, Default)]
+pub struct SharedSonioxKey(Arc<Mutex<(u64, Option<SecretText>)>>);
+
+impl SharedSonioxKey {
+    /// Creates a shared key at generation 0.
+    #[must_use]
+    pub fn new(key: Option<SecretText>) -> Self {
+        Self(Arc::new(Mutex::new((0, key))))
+    }
+
+    /// Returns the current generation and key.
+    #[must_use]
+    pub fn get(&self) -> (u64, Option<SecretText>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces the key and returns the new generation.
+    pub fn set(&self, key: Option<SecretText>) -> u64 {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.0 += 1;
+        inner.1 = key;
+        inner.0
+    }
+
+    /// Whether a key is available.
+    #[must_use]
+    pub fn has_key(&self) -> bool {
+        self.get().1.is_some()
+    }
+
+    /// Returns the current generation.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.get().0
+    }
+}
+
+impl fmt::Debug for SharedSonioxKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SharedSonioxKey([REDACTED])")
+    }
 }
 
 /// Snapshot of active API provider, key hint, selected models, and notes preferences.
@@ -1037,8 +1216,14 @@ pub struct SettingsStatus {
     /// Active notes export destination.
     pub notes_export: NotesExport,
     /// Whether automatic meeting brief review is enabled (`review-plan` 4.1, R-19).
-    #[serde(default = "default_notes_review")]
+    #[serde(default = "default_true")]
     pub notes_review: bool,
+    /// Active Soniox key summary, if any key is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soniox_key: Option<SonioxKeyHint>,
+    /// Whether Soniox translates captions itself instead of the LLM provider.
+    #[serde(default = "default_true")]
+    pub soniox_native_translate: bool,
 }
 
 /// Asynchronous updates produced by [`SettingsBackend`].
@@ -1107,7 +1292,6 @@ pub trait SettingsBackend: Send {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::thread;
 
     use super::*;
@@ -1153,24 +1337,60 @@ mod tests {
         assert_eq!(MicMode::default(), MicMode::Off);
         assert_eq!(MicMode::Off.next(), MicMode::Record);
         assert_eq!(MicMode::Record.next(), MicMode::Transcribe);
-        assert_eq!(MicMode::Transcribe.next(), MicMode::Off);
+        assert_eq!(MicMode::Transcribe.next(), MicMode::Room);
+        assert_eq!(MicMode::Room.next(), MicMode::Off);
 
         let rows = [
             (MicMode::Off, "off", false, false),
             (MicMode::Record, "record", true, false),
             (MicMode::Transcribe, "transcribe", true, true),
+            (MicMode::Room, "room", true, true),
         ];
         for (mode, text, records, captions) in rows {
             assert_eq!(mode.as_str(), text);
             assert_eq!(MicMode::parse(text), Some(mode));
             assert_eq!(mode.records(), records);
             assert_eq!(mode.captions(), captions);
+            assert_eq!(mode.is_room(), mode == MicMode::Room);
             let serialized = serde_json::to_string(&mode).unwrap();
             assert_eq!(serialized, format!("\"{text}\""));
             assert_eq!(serde_json::from_str::<MicMode>(&serialized).unwrap(), mode);
         }
         assert_eq!(MicMode::parse(""), None);
         assert_eq!(MicMode::parse("Off"), None);
+    }
+
+    #[test]
+    fn mic_caption_mode_from_u8_and_from_mic() {
+        for (mic, expected) in [
+            (MicMode::Off, MicCaptionMode::Off),
+            (MicMode::Record, MicCaptionMode::Off),
+            (MicMode::Transcribe, MicCaptionMode::Solo),
+            (MicMode::Room, MicCaptionMode::Room),
+        ] {
+            assert_eq!(MicCaptionMode::from_mic(mic, true), expected);
+            assert_eq!(MicCaptionMode::from_mic(mic, false), MicCaptionMode::Off);
+            assert_eq!(MicCaptionMode::from_u8(expected as u8), expected);
+        }
+        assert_eq!(MicCaptionMode::from_u8(9), MicCaptionMode::Off);
+    }
+
+    #[test]
+    fn shared_soniox_key_clones_see_changes_and_debug_is_redacted() {
+        let shared = SharedSonioxKey::new(None);
+        let reader = shared.clone();
+        assert_eq!(reader.get(), (0, None));
+        assert!(!reader.has_key());
+
+        let key = SecretText::new("soniox-topsecret-9876");
+        assert_eq!(shared.set(key.clone()), 1);
+        assert_eq!(reader.get(), (1, key));
+        assert!(reader.has_key());
+        assert_eq!(format!("{reader:?}"), "SharedSonioxKey([REDACTED])");
+
+        assert_eq!(shared.set(None), 2);
+        assert_eq!(reader.generation(), 2);
+        assert!(!reader.has_key());
     }
 
     #[test]
@@ -1402,7 +1622,7 @@ mod tests {
 
     #[test]
     fn defaults_match_contract() {
-        assert_eq!(SESSION_CONTRACT_VERSION, 9);
+        assert_eq!(SESSION_CONTRACT_VERSION, 10);
         assert_eq!(WorkMode::default(), WorkMode::Translate);
         assert_eq!(MicMode::default(), MicMode::Off);
         assert_eq!(MicCaptionsState::default(), MicCaptionsState::Off);
@@ -1430,6 +1650,12 @@ mod tests {
         assert!(!dbg.contains("sk-ant-topsecret-9876"));
         assert!(!dbg.contains("9876"));
         assert!(dbg.contains("[REDACTED]"));
+
+        let soniox = SecretText::new("soniox-topsecret-9876").expect("secret");
+        assert_eq!(
+            format!("{:?}", SettingsCommand::SetSonioxKey(soniox)),
+            "SetSonioxKey([REDACTED])"
+        );
     }
 
     #[test]
@@ -1439,6 +1665,7 @@ mod tests {
         fn _assert_gate(_: Arc<dyn EngineGate>) {}
         fn _assert_backend(_: &mut dyn SessionBackend) {}
         fn _assert_activity_meter(_: Arc<dyn ActivityMeter>) {}
+        fn _assert_soniox_key_store(_: Arc<dyn SonioxKeyStore>) {}
         fn _assert_settings_backend(_: Box<dyn SettingsBackend>) {}
         fn _assert_note_taker(_: Arc<dyn NoteTaker>) {}
         fn _assert_note_sink(_: Arc<dyn NoteSink>) {}
@@ -1449,7 +1676,7 @@ mod tests {
 
     #[test]
     fn nt1_session_notes_settings_contract_roundtrip() {
-        assert_eq!(SESSION_CONTRACT_VERSION, 9);
+        assert_eq!(SESSION_CONTRACT_VERSION, 10);
 
         let status = SettingsStatus {
             provider: Provider::OpenAi,
@@ -1465,8 +1692,20 @@ mod tests {
                 folder: "RTT".to_string(),
             },
             notes_review: true,
+            soniox_key: None,
+            soniox_native_translate: true,
         };
         let status_json = serde_json::to_string(&status).unwrap();
+        assert!(!status_json.contains("soniox_key"));
+        let mut legacy = serde_json::to_value(&status).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("soniox_native_translate");
+        assert_eq!(
+            serde_json::from_value::<SettingsStatus>(legacy).unwrap(),
+            status
+        );
         assert_eq!(
             serde_json::from_str::<SettingsStatus>(&status_json).unwrap(),
             status
@@ -1503,6 +1742,7 @@ mod tests {
             SettingsTask::ListingDestinations,
             SettingsTask::ListingReviewDatabases,
             SettingsTask::SavingNotes,
+            SettingsTask::SavingSoniox,
         ] {
             let task_json = serde_json::to_string(&task).unwrap();
             assert_eq!(

@@ -93,6 +93,11 @@ impl Turn {
                 at: out.now,
                 speech_window: window,
                 detected_lang: lang.map(str::to_owned),
+                translation: None,
+                native_translation: false,
+                speaker: None,
+                source_speaker: None,
+                audio_origin: None,
             };
             if let Some(old) = self.0.get_mut(index) {
                 if old.text == update.text && old.phase == phase {

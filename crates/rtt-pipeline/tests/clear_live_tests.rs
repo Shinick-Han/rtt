@@ -54,6 +54,11 @@ fn sentence_ev(t_ms: i64, base: Timestamp, id: u64, text: &str, phase: Phase) ->
     CaptionEvent::Sentence(SentenceUpdate {
         speech_window: None,
         detected_lang: None,
+        translation: None,
+        native_translation: false,
+        speaker: None,
+        source_speaker: None,
+        audio_origin: None,
         id: SentenceId(id),
         text: text.to_string(),
         phase,

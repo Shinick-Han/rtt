@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{SentenceId, StopToken, Timestamp};
+use crate::{SentenceId, Speaker, StopToken, Timestamp};
 
 /// Lifecycle phase of a caption sentence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -11,6 +11,16 @@ pub enum Phase {
     Open,
     /// The sentence reached a terminal boundary (may still be revised within S3/S4).
     Closed,
+}
+
+/// Audio stream a caption sentence was transcribed from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AudioOrigin {
+    /// System output.
+    System,
+    /// Local microphone.
+    Mic,
 }
 
 /// A single update for a caption sentence.
@@ -30,6 +40,21 @@ pub struct SentenceUpdate {
     /// Language code reported by the transcription source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_lang: Option<String>,
+    /// Translation produced by the transcription source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<String>,
+    /// Whether the transcription source handles translation for this sentence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_translation: bool,
+    /// Speaker side already known from the audio stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<Speaker>,
+    /// Speaker identifier assigned by the transcription source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_speaker: Option<String>,
+    /// Audio stream this sentence came from, when the source separates streams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_origin: Option<AudioOrigin>,
 }
 
 /// Health status of the caption source.
@@ -87,8 +112,14 @@ mod tests {
         assert_eq!(serde_json::to_value(&update).unwrap(), legacy);
         update.speech_window = Some((Timestamp(0), Timestamp(40)));
         update.detected_lang = Some("en".into());
+        update.translation = Some("Salut".into());
+        update.native_translation = true;
+        update.speaker = Some(Speaker::Them);
+        update.source_speaker = Some("sys:1:2".into());
+        update.audio_origin = Some(AudioOrigin::System);
         let event = CaptionEvent::Sentence(update);
         let encoded = serde_json::to_string(&event).unwrap();
+        assert!(encoded.contains("\"audio_origin\":\"system\""));
         assert_eq!(
             serde_json::from_str::<CaptionEvent>(&encoded).unwrap(),
             event

@@ -117,6 +117,11 @@ impl Session {
             text: text.into(),
             phase,
             detected_lang: None,
+            translation: None,
+            native_translation: false,
+            speaker: None,
+            source_speaker: None,
+            audio_origin: None,
             speech_window: None,
         }
     }

@@ -794,6 +794,11 @@ fn w1_range_summary_is_isolated_from_notes_files_export_review_and_note_summary_
     driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
         speech_window: None,
         detected_lang: None,
+        translation: None,
+        native_translation: false,
+        speaker: None,
+        source_speaker: None,
+        audio_origin: None,
         id: SentenceId(10),
         text: "Live sentence in active note.".to_string(),
         phase: Phase::Closed,

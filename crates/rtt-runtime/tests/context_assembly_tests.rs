@@ -114,6 +114,11 @@ fn prepare_assembly_feeds_glossary_and_in_memory_topic_into_translation_requests
             event: CaptionEvent::Sentence(SentenceUpdate {
                 speech_window: None,
                 detected_lang: None,
+                translation: None,
+                native_translation: false,
+                speaker: None,
+                source_speaker: None,
+                audio_origin: None,
                 id: SentenceId(1),
                 text: "Stack byte ships on Friday.".to_string(),
                 phase: Phase::Closed,
@@ -261,6 +266,11 @@ impl CaptionSource for AfterVaultSearchSource {
         sink(CaptionEvent::Sentence(SentenceUpdate {
             speech_window: None,
             detected_lang: None,
+            translation: None,
+            native_translation: false,
+            speaker: None,
+            source_speaker: None,
+            audio_origin: None,
             id: SentenceId(1),
             text: "Stack byte ships on Friday.".to_string(),
             phase: Phase::Closed,

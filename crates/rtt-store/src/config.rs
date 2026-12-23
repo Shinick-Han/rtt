@@ -211,6 +211,12 @@ pub fn parse_config_str(raw: &str) -> ConfigLoadResult {
         &mut cfg.speaker_diarization,
         &mut notices,
     );
+    parse_bool(
+        obj,
+        "soniox_native_translate",
+        &mut cfg.soniox_native_translate,
+        &mut notices,
+    );
 
     ConfigLoadResult {
         config: cfg,

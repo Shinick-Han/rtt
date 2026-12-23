@@ -84,6 +84,11 @@ impl CaptionSource for ScriptedGatedSource {
             sink(CaptionEvent::Sentence(SentenceUpdate {
                 speech_window: None,
                 detected_lang: None,
+                translation: None,
+                native_translation: false,
+                speaker: None,
+                source_speaker: None,
+                audio_origin: None,
                 id: SentenceId(raw_id),
                 text,
                 phase,

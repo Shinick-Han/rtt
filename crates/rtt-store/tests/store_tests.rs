@@ -866,6 +866,22 @@ fn m3_update_config_keys_accepts_utf8_bom_and_speaker_diarization_parses() {
 }
 
 #[test]
+fn m5_soniox_native_translate_parses_and_defaults_to_true() {
+    let off = parse_config_str(r#"{"soniox_native_translate": false}"#);
+    assert!(!off.config.soniox_native_translate);
+    assert!(off.notices.is_empty());
+
+    let missing = parse_config_str("{}");
+    assert!(missing.config.soniox_native_translate);
+    assert!(missing.notices.is_empty());
+
+    let wrong = parse_config_str(r#"{"soniox_native_translate": "no"}"#);
+    assert!(wrong.config.soniox_native_translate);
+    assert_eq!(wrong.notices.len(), 1);
+    assert!(wrong.notices[0].contains("'soniox_native_translate'"));
+}
+
+#[test]
 fn m2_t2_config_context_vault_trimmed_missing_default_and_wrong_type_notice() {
     let loaded = parse_config_str(r#"{"context_vault": "  Agent-Knowledge  "}"#);
     assert_eq!(loaded.config.context_vault, "Agent-Knowledge");

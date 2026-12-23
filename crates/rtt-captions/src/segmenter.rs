@@ -637,6 +637,11 @@ impl Segmenter {
         SentenceUpdate {
             speech_window: None,
             detected_lang: None,
+            translation: None,
+            native_translation: false,
+            speaker: None,
+            source_speaker: None,
+            audio_origin: None,
             id,
             text,
             phase,
@@ -749,6 +754,11 @@ fn update_slot(
         Some(SentenceUpdate {
             speech_window: None,
             detected_lang: None,
+            translation: None,
+            native_translation: false,
+            speaker: None,
+            source_speaker: None,
+            audio_origin: None,
             id: sid,
             text: inc_text.to_string(),
             phase: inc_phase,

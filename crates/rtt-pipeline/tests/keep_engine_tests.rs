@@ -237,6 +237,11 @@ fn load_older_history_k1_strictly_applies_at_lt_before_with_current_run_entries_
     driver.send_caption(CaptionEvent::Sentence(SentenceUpdate {
         speech_window: None,
         detected_lang: None,
+        translation: None,
+        native_translation: false,
+        speaker: None,
+        source_speaker: None,
+        audio_origin: None,
         id: SentenceId(1),
         text: "Current run line 1".to_string(),
         phase: Phase::Closed,
