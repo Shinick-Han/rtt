@@ -404,6 +404,27 @@ impl SourceMeterCore {
         }
     }
 
+    /// Zero-pads and emits any remaining `< 20ms` trailing samples on clean utterance stop so
+    /// the final syllable is never discarded (`docs/dictate-plan.md` 2.3 P10).
+    pub fn flush_tail(
+        &mut self,
+        timeline: &mut ActivityTimeline,
+        mut on_frame: impl FnMut(ActivityFrame, Option<&[i16]>),
+    ) {
+        if !self.active || self.pending_mono.is_empty() {
+            return;
+        }
+        let frame_len = self.consume_next_frame_sample_count();
+        if self.pending_mono.len() < frame_len {
+            self.pending_mono.resize(frame_len, 0);
+        }
+        let rms_db = mono_rms_dbfs(&self.pending_mono[..frame_len]);
+        let frame = self.emit_frame(rms_db);
+        timeline.push(frame);
+        on_frame(frame, Some(&self.pending_mono[..frame_len]));
+        self.pending_mono.clear();
+    }
+
     /// Emits silent 20ms frames during idle periods (e.g., quiet WASAPI loopback)
     /// so `|cursor_ms - now_ms| <= 100ms` (AU-2).
     pub fn tick_idle(

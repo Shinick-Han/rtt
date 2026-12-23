@@ -6,6 +6,7 @@
 pub mod app;
 pub mod assembly;
 pub mod credential;
+pub mod dictate;
 pub mod gate;
 pub mod logging;
 pub mod panic_guard;

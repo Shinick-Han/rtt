@@ -393,7 +393,7 @@ impl Source {
     }
 }
 
-fn writable(result: tungstenite::Result<()>) -> Result<bool, WsConnectError> {
+pub(super) fn writable(result: tungstenite::Result<()>) -> Result<bool, WsConnectError> {
     match result {
         Ok(()) => Ok(true),
         Err(e) if ws::is_would_block(&e) => Ok(false),

@@ -11,8 +11,8 @@ use rtt_runtime::logging::init_file_logger;
 use rtt_runtime::single_instance::{InstanceAcquire, SingleInstanceGuard};
 use rtt_runtime::{resolve_data_dir, CredentialKeyStore, APP_VERSION};
 use rtt_tui::{
-    format_keys_for_data_dir, is_stdout_terminal, parse_cli_args, resolve_theme, run_tui_app,
-    TuiLaunchConfig,
+    dictate_help_text, format_keys_for_data_dir, is_stdout_terminal, parse_cli_args, resolve_theme,
+    run_dictate_cli, run_tui_app, TuiLaunchConfig,
 };
 
 /// Error line written to stderr when another RTT instance holds the single-instance lock.
@@ -33,6 +33,21 @@ fn main() -> ExitCode {
     if cli.help {
         print!("{}", rtt_tui::cli::help_text());
         return ExitCode::SUCCESS;
+    }
+
+    if let Some(dictate) = cli.dictate {
+        if dictate.help {
+            print!("{}", dictate_help_text());
+            return ExitCode::SUCCESS;
+        }
+        let data_dir = resolve_data_dir();
+        return match run_dictate_cli(&data_dir, &dictate) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     if cli.version {

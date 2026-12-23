@@ -11,6 +11,7 @@ rtt-core.workspace = true
 time = { workspace = true, features = ["local-offset"] }
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Threading",
