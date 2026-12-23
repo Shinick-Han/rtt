@@ -1,22 +1,39 @@
 //! Windows global hotkey listener running on a dedicated Win32 message thread (T3.6).
+//!
+//! Supports both standard `RegisterHotKey` chords and standalone physical Right Ctrl (`rctrl`)
+//! tracked via `WH_KEYBOARD_LL` (`docs/rctrl-ptt-plan.md` v3, Path 1).
 
-use std::sync::mpsc;
+use std::cell::RefCell;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rtt_core::StopToken;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
     MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetMessageW, PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, WM_HOTKEY, WM_QUIT,
+    CallNextHookEx, GetMessageW, KillTimer, PeekMessageW, PostThreadMessageW, SetTimer,
+    SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+    LLKHF_INJECTED, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_APP, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
 
 const HOTKEY_ID: i32 = 1;
 const HOLD_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const RCTRL_SCAN_CODE: u32 = 0x1D;
+const WM_APP_HOOK_EVENT: u32 = WM_APP + 1;
+const HOOK_EVENT_DOWN: usize = 1;
+const HOOK_EVENT_UP: usize = 2;
+const DESKTOP_WATCH_MS: u32 = 200;
 
 /// Parsed Windows global hotkey chord (`RegisterHotKey` modifiers and virtual-key code).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,21 +122,230 @@ pub fn parse_hotkey(spec: &str) -> Option<ParsedHotkey> {
     })
 }
 
+/// Global dictation hotkey trigger: either a standard `RegisterHotKey` chord or standalone
+/// physical Right Ctrl (`rctrl`) tracked via `WH_KEYBOARD_LL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyTrigger {
+    /// Standard Win32 `RegisterHotKey` chord.
+    Chord(ParsedHotkey),
+    /// Standalone physical Right Ctrl (`scanCode == 0x1D` with `LLKHF_EXTENDED`).
+    RightCtrl,
+}
+
+/// Push-to-talk (hold) event emitted by [`HotkeyHandle::start_hold_checked`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldEvent {
+    /// Trigger key pressed; start capturing audio.
+    Press,
+    /// Trigger key released cleanly; finalize and deliver utterance.
+    Release,
+    /// Input tracking was interrupted (e.g. UAC / lock desktop); cancel without delivering.
+    Cancel,
+}
+
+/// Parses a dictation hotkey string: standalone `"rctrl"` or any valid [`parse_hotkey`] chord.
+#[must_use]
+pub fn parse_hotkey_trigger(spec: &str) -> Option<HotkeyTrigger> {
+    if spec.trim().eq_ignore_ascii_case("rctrl") {
+        return Some(HotkeyTrigger::RightCtrl);
+    }
+    parse_hotkey(spec).map(HotkeyTrigger::Chord)
+}
+
 /// Handle owning the dedicated global hotkey thread.
 ///
 /// Stopping posts `WM_QUIT` to the thread's Win32 message queue so it exits well within 500ms.
 pub struct HotkeyHandle {
     thread_id: Option<u32>,
     stop: StopToken,
+    trigger_held: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
 enum HotkeyAction {
     Trigger(Box<dyn Fn() + Send + 'static>),
-    Hold {
-        on_press: Box<dyn Fn() + Send + 'static>,
-        on_release: Box<dyn Fn() + Send + 'static>,
-    },
+    Hold(Box<dyn Fn(HoldEvent) + Send + 'static>),
+}
+
+/// Matches physical Right Ctrl (`scanCode == 0x1D` + `LLKHF_EXTENDED`), excluding injected input.
+fn is_rctrl_hook_event(scan_code: u32, flags: u32) -> bool {
+    (flags & LLKHF_INJECTED.0) == 0
+        && scan_code == RCTRL_SCAN_CODE
+        && (flags & LLKHF_EXTENDED.0) != 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookDecision {
+    Pass,
+    Swallow,
+    Post(u32, usize),
+}
+
+struct LlHookState {
+    thread_id: u32,
+    pressed: bool,
+    trigger_held: Arc<AtomicBool>,
+}
+
+impl LlHookState {
+    fn on_key_message(&mut self, msg: u32, scan_code: u32, flags: u32) -> HookDecision {
+        if !is_rctrl_hook_event(scan_code, flags) {
+            return HookDecision::Pass;
+        }
+        match msg {
+            WM_KEYDOWN | WM_SYSKEYDOWN if !self.pressed => {
+                self.set_pressed(true);
+                HookDecision::Post(self.thread_id, HOOK_EVENT_DOWN)
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => HookDecision::Swallow,
+            WM_KEYUP | WM_SYSKEYUP if self.pressed => {
+                self.set_pressed(false);
+                HookDecision::Post(self.thread_id, HOOK_EVENT_UP)
+            }
+            // Never swallow orphan Up events so pre-existing Ctrl state releases cleanly.
+            _ => HookDecision::Pass,
+        }
+    }
+
+    fn set_pressed(&mut self, pressed: bool) {
+        self.pressed = pressed;
+        self.trigger_held.store(pressed, Ordering::Release);
+    }
+}
+
+thread_local! {
+    static LL_HOOK_STATE: RefCell<Option<LlHookState>> = const { RefCell::new(None) };
+}
+
+fn with_ll_state<R>(f: impl FnOnce(&mut LlHookState) -> R) -> Option<R> {
+    LL_HOOK_STATE
+        .try_with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
+        .ok()
+        .flatten()
+}
+
+unsafe extern "system" fn ll_keyboard_proc(
+    n_code: i32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    if n_code != HC_ACTION as i32 {
+        // SAFETY: Win32 requires forwarding non-HC_ACTION events without dereferencing `l_param`.
+        return unsafe { CallNextHookEx(None, n_code, w_param, l_param) };
+    }
+    // SAFETY: For `WH_KEYBOARD_LL` + `HC_ACTION`, `l_param` points to a valid `KBDLLHOOKSTRUCT`.
+    let kb = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
+    let decision = with_ll_state(|s| s.on_key_message(w_param.0 as u32, kb.scanCode, kb.flags.0))
+        .unwrap_or(HookDecision::Pass);
+
+    let pass = match decision {
+        HookDecision::Pass => true,
+        HookDecision::Swallow => false,
+        HookDecision::Post(tid, ev) => {
+            // SAFETY: `tid` is this thread's Win32 message queue created prior to hook install.
+            let ok = unsafe { PostThreadMessageW(tid, WM_APP_HOOK_EVENT, WPARAM(ev), LPARAM(0)) }
+                .is_ok();
+            if !ok && ev == HOOK_EVENT_DOWN {
+                let _ = with_ll_state(|s| s.set_pressed(false));
+                true
+            } else {
+                // On failed Up post, TLS `pressed` is already false; WM_TIMER recovers Release.
+                false
+            }
+        }
+    };
+    if pass {
+        // SAFETY: Forwards unswallowed or rolled-back events along the low-level hook chain.
+        unsafe { CallNextHookEx(None, n_code, w_param, l_param) }
+    } else {
+        LRESULT(1)
+    }
+}
+
+fn is_input_desktop_accessible() -> bool {
+    // SAFETY: `OpenInputDesktop` handle is closed immediately on `Ok`.
+    match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {
+        Ok(hdesk) => {
+            // SAFETY: `hdesk` was returned by `OpenInputDesktop` above.
+            let _ = unsafe { CloseDesktop(hdesk) };
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+trait LlLoopOps {
+    fn start_timer(&mut self) -> Option<NonZeroUsize>;
+    fn kill_timer(&mut self, id: NonZeroUsize);
+    fn clear_trigger_held(&mut self);
+    fn reset_tls(&mut self);
+    fn emit(&mut self, ev: HoldEvent);
+}
+
+#[derive(Default)]
+struct LlLoopState {
+    down_active: bool,
+    active_timer_id: Option<NonZeroUsize>,
+}
+
+impl LlLoopState {
+    fn clear_timer(&mut self, ops: &mut impl LlLoopOps) {
+        if let Some(id) = self.active_timer_id.take() {
+            ops.kill_timer(id);
+        }
+    }
+
+    fn on_down(&mut self, stopped: bool, ops: &mut impl LlLoopOps) {
+        if self.down_active {
+            self.on_up(stopped, ops);
+        }
+        if stopped {
+            return;
+        }
+        if let Some(id) = ops.start_timer() {
+            self.down_active = true;
+            self.active_timer_id = Some(id);
+            ops.emit(HoldEvent::Press);
+        } else {
+            // B1: Never start an unmonitored capture if SetTimer fails (returns 0).
+            ops.reset_tls();
+            log::warn!("SetTimer failed for rctrl watch timer; ignoring key press");
+        }
+    }
+
+    fn on_up(&mut self, stopped: bool, ops: &mut impl LlLoopOps) {
+        self.clear_timer(ops);
+        if std::mem::replace(&mut self.down_active, false) && !stopped {
+            ops.emit(HoldEvent::Release);
+        }
+    }
+
+    fn on_timer(
+        &mut self,
+        wparam: usize,
+        stopped: bool,
+        tls_pressed: bool,
+        desktop_ok: bool,
+        ops: &mut impl LlLoopOps,
+    ) {
+        if self.active_timer_id.map(NonZeroUsize::get) != Some(wparam) {
+            return;
+        }
+        if !tls_pressed {
+            self.on_up(stopped, ops);
+        } else if !desktop_ok {
+            // Cancel once, stop timer, and clear `trigger_held`, while intentionally keeping TLS
+            // `pressed = true` until an observed physical `WM_KEYUP` clears it. This prevents any
+            // slow or delayed OS repeat Down from re-triggering Hold or Toggle after recovery (B3).
+            self.clear_timer(ops);
+            if std::mem::replace(&mut self.down_active, false) {
+                ops.clear_trigger_held();
+                if !stopped {
+                    ops.emit(HoldEvent::Cancel);
+                }
+            }
+        }
+    }
 }
 
 fn is_vk_down(vk: i32) -> bool {
@@ -151,6 +377,15 @@ fn is_chord_held(parsed: ParsedHotkey) -> bool {
 }
 
 impl HotkeyHandle {
+    fn unregistered(stop: StopToken) -> Self {
+        Self {
+            thread_id: None,
+            stop,
+            trigger_held: Arc::new(AtomicBool::new(false)),
+            join: None,
+        }
+    }
+
     /// Spawns the global hotkey thread for `hotkey_spec`.
     ///
     /// Calls `on_trigger` whenever the hotkey fires (without stealing window focus) and
@@ -161,16 +396,27 @@ impl HotkeyHandle {
         on_trigger: Box<dyn Fn() + Send + 'static>,
         on_failed: Box<dyn FnOnce() + Send + 'static>,
     ) -> Self {
-        Self::start_with_action(
-            hotkey_spec,
-            stop,
-            HotkeyAction::Trigger(on_trigger),
-            on_failed,
-        )
+        let Some(parsed) = parse_hotkey(&hotkey_spec) else {
+            log::warn!("invalid hotkey specification: {hotkey_spec:?}");
+            on_failed();
+            return Self::unregistered(stop);
+        };
+        Self::spawn_hotkey_thread(stop.clone(), move |tid, ready_tx, stop, _| {
+            run_chord_loop(
+                hotkey_spec,
+                parsed,
+                tid,
+                ready_tx,
+                stop,
+                HotkeyAction::Trigger(on_trigger),
+                Some(on_failed),
+            );
+        })
+        .unwrap_or_else(|_| Self::unregistered(stop))
     }
 
-    /// Spawns the global hotkey thread for `hotkey_spec`, returning an error if parsing or
-    /// `RegisterHotKey` fails.
+    /// Spawns the global hotkey thread for `hotkey_spec` (`rctrl` or a `RegisterHotKey` chord),
+    /// returning an error if parsing or OS registration fails.
     pub fn start_checked(
         hotkey_spec: String,
         stop: StopToken,
@@ -179,22 +425,14 @@ impl HotkeyHandle {
         Self::start_checked_with_action(hotkey_spec, stop, HotkeyAction::Trigger(on_trigger))
     }
 
-    /// Spawns the global hotkey thread in push-to-talk (hold) mode, returning an error if
-    /// parsing or `RegisterHotKey` fails.
+    /// Spawns the global hotkey thread in push-to-talk (hold) mode (`rctrl` or a `RegisterHotKey`
+    /// chord), returning an error if parsing or OS registration fails.
     pub fn start_hold_checked(
         hotkey_spec: String,
         stop: StopToken,
-        on_press: Box<dyn Fn() + Send + 'static>,
-        on_release: Box<dyn Fn() + Send + 'static>,
+        on_event: Box<dyn Fn(HoldEvent) + Send + 'static>,
     ) -> Result<Self, String> {
-        Self::start_checked_with_action(
-            hotkey_spec,
-            stop,
-            HotkeyAction::Hold {
-                on_press,
-                on_release,
-            },
-        )
+        Self::start_checked_with_action(hotkey_spec, stop, HotkeyAction::Hold(on_event))
     }
 
     fn start_checked_with_action(
@@ -202,122 +440,74 @@ impl HotkeyHandle {
         stop: StopToken,
         action: HotkeyAction,
     ) -> Result<Self, String> {
-        let handle = Self::start_with_action(hotkey_spec.clone(), stop, action, Box::new(|| {}));
-        if handle.is_registered() {
-            Ok(handle)
-        } else {
-            handle.stop_and_join();
-            Err(format!(
-                "Could not register global hotkey {hotkey_spec:?} (another app may own it; try --hotkey)."
-            ))
+        match parse_hotkey_trigger(&hotkey_spec) {
+            None => Err(format!("Invalid hotkey specification: {hotkey_spec:?}")),
+            Some(HotkeyTrigger::Chord(parsed)) => {
+                Self::spawn_hotkey_thread(stop, move |tid, ready_tx, stop, _| {
+                    run_chord_loop(hotkey_spec, parsed, tid, ready_tx, stop, action, None);
+                })
+            }
+            Some(HotkeyTrigger::RightCtrl) => {
+                Self::spawn_hotkey_thread(stop, move |tid, ready_tx, stop, held| {
+                    run_rctrl_hook_loop(tid, ready_tx, stop, action, held);
+                })
+            }
         }
     }
 
-    fn start_with_action(
-        hotkey_spec: String,
+    fn spawn_hotkey_thread(
         stop: StopToken,
-        action: HotkeyAction,
-        on_failed: Box<dyn FnOnce() + Send + 'static>,
-    ) -> Self {
-        let Some(parsed) = parse_hotkey(&hotkey_spec) else {
-            log::warn!("invalid hotkey specification: {hotkey_spec:?}");
-            on_failed();
-            return Self {
-                thread_id: None,
-                stop,
-                join: None,
-            };
-        };
-
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Option<u32>>(1);
+        run: impl FnOnce(u32, mpsc::SyncSender<Result<u32, String>>, StopToken, Arc<AtomicBool>)
+            + Send
+            + 'static,
+    ) -> Result<Self, String> {
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
         let thread_stop = stop.clone();
+        let trigger_held = Arc::new(AtomicBool::new(false));
+        let worker_held = Arc::clone(&trigger_held);
 
-        let builder = thread::Builder::new().name("rtt-hotkey".to_string());
-        let spawn_result = builder.spawn(move || {
-            let mut msg = MSG::default();
-            // SAFETY: `PeekMessageW` with `HWND(None)` forces creation of this thread's Win32
-            // message queue before we publish `thread_id` for `PostThreadMessageW(WM_QUIT)`.
-            let thread_id = unsafe {
-                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-                GetCurrentThreadId()
-            };
+        let join = thread::Builder::new()
+            .name("rtt-hotkey".to_string())
+            .spawn(move || {
+                let mut msg = MSG::default();
+                // SAFETY: Forces creation of this thread's Win32 message queue before setup.
+                let tid = unsafe {
+                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                    GetCurrentThreadId()
+                };
+                run(tid, ready_tx, thread_stop, worker_held);
+            })
+            .map_err(|err| format!("Could not spawn hotkey thread: {err}"))?;
 
-            // SAFETY: `RegisterHotKey` registers a thread-owned hotkey (`HWND::default()`) with
-            // valid modifier flags and virtual key code parsed above.
-            let registered = unsafe {
-                RegisterHotKey(
-                    Some(HWND::default()),
-                    HOTKEY_ID,
-                    HOT_KEY_MODIFIERS(parsed.modifiers),
-                    parsed.vk,
-                )
-            };
-
-            if let Err(err) = registered {
-                log::warn!("RegisterHotKey failed for {hotkey_spec:?}: {err}");
-                let _ = ready_tx.send(None);
-                on_failed();
-                return;
+        match ready_rx.recv() {
+            Ok(Ok(thread_id)) => Ok(Self {
+                thread_id: Some(thread_id),
+                stop,
+                trigger_held,
+                join: Some(join),
+            }),
+            Ok(Err(err)) => {
+                let _ = join.join();
+                Err(err)
             }
-
-            let _ = ready_tx.send(Some(thread_id));
-
-            while !thread_stop.is_stopped() {
-                // SAFETY: `GetMessageW` blocks on this thread's own message queue and writes into
-                // our stack-allocated `MSG`. Returns 0 on `WM_QUIT` and -1 on error.
-                let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-                if ret.0 <= 0 {
-                    break;
-                }
-                if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == HOTKEY_ID {
-                    match &action {
-                        HotkeyAction::Trigger(on_trigger) => on_trigger(),
-                        HotkeyAction::Hold {
-                            on_press,
-                            on_release,
-                        } => {
-                            on_press();
-                            while !thread_stop.is_stopped() && is_chord_held(parsed) {
-                                thread::sleep(HOLD_POLL_INTERVAL);
-                            }
-                            if !thread_stop.is_stopped() {
-                                on_release();
-                            }
-                        }
-                    }
-                }
-            }
-
-            // SAFETY: Unregisters the same thread-owned hotkey ID registered above.
-            unsafe {
-                let _ = UnregisterHotKey(Some(HWND::default()), HOTKEY_ID);
-            }
-        });
-
-        match spawn_result {
-            Ok(join) => {
-                let thread_id = ready_rx.recv().ok().flatten();
-                Self {
-                    thread_id,
-                    stop,
-                    join: Some(join),
-                }
-            }
-            Err(err) => {
-                log::warn!("failed to spawn hotkey thread: {err}");
-                Self {
-                    thread_id: None,
-                    stop,
-                    join: None,
-                }
+            Err(_) => {
+                let _ = join.join();
+                Err("Hotkey thread exited before reporting registration status.".to_string())
             }
         }
     }
 
-    /// Returns `true` if the hotkey was successfully registered on Windows.
+    /// Returns `true` if the hotkey or keyboard hook was successfully registered on Windows.
     #[must_use]
     pub fn is_registered(&self) -> bool {
         self.thread_id.is_some()
+    }
+
+    /// Returns the shared flag indicating whether a swallowed trigger key (e.g. `rctrl`) is
+    /// currently held down, used by text injection to preserve consecutive-PTT waiting.
+    #[must_use]
+    pub fn trigger_held(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.trigger_held)
     }
 
     #[cfg(test)]
@@ -332,6 +522,7 @@ impl HotkeyHandle {
 
     fn shutdown_inner(&mut self) {
         self.stop.stop();
+        self.trigger_held.store(false, Ordering::Release);
         if let Some(tid) = self.thread_id.take() {
             // SAFETY: `tid` is the Win32 thread ID whose message queue was created prior to
             // publishing; posting `WM_QUIT` wakes `GetMessageW` immediately.
@@ -349,6 +540,162 @@ impl Drop for HotkeyHandle {
     fn drop(&mut self) {
         self.shutdown_inner();
     }
+}
+
+fn run_chord_loop(
+    hotkey_spec: String,
+    parsed: ParsedHotkey,
+    thread_id: u32,
+    ready_tx: mpsc::SyncSender<Result<u32, String>>,
+    thread_stop: StopToken,
+    action: HotkeyAction,
+    on_failed: Option<Box<dyn FnOnce() + Send + 'static>>,
+) {
+    // SAFETY: Registers a thread-owned hotkey (`HWND::default()`) with validated modifiers/VK.
+    if let Err(err) = unsafe {
+        RegisterHotKey(
+            Some(HWND::default()),
+            HOTKEY_ID,
+            HOT_KEY_MODIFIERS(parsed.modifiers),
+            parsed.vk,
+        )
+    } {
+        log::warn!("RegisterHotKey failed for {hotkey_spec:?}: {err}");
+        let _ = ready_tx.send(Err(format!(
+            "Could not register global hotkey {hotkey_spec:?} (another app may own it; try --hotkey)."
+        )));
+        if let Some(cb) = on_failed {
+            cb();
+        }
+        return;
+    }
+
+    let _ = ready_tx.send(Ok(thread_id));
+    let mut msg = MSG::default();
+    while !thread_stop.is_stopped() {
+        // SAFETY: Blocks on this thread's own message queue; `WM_QUIT` returns 0.
+        if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
+            break;
+        }
+        if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == HOTKEY_ID {
+            match &action {
+                HotkeyAction::Trigger(on_trigger) => on_trigger(),
+                HotkeyAction::Hold(on_event) => {
+                    on_event(HoldEvent::Press);
+                    while !thread_stop.is_stopped() && is_chord_held(parsed) {
+                        thread::sleep(HOLD_POLL_INTERVAL);
+                    }
+                    if !thread_stop.is_stopped() {
+                        on_event(HoldEvent::Release);
+                    }
+                }
+            }
+        }
+    }
+
+    // SAFETY: Unregisters the thread-owned hotkey ID registered above.
+    unsafe {
+        let _ = UnregisterHotKey(Some(HWND::default()), HOTKEY_ID);
+    }
+}
+
+struct Win32LlOps<'a> {
+    action: &'a HotkeyAction,
+    trigger_held: &'a AtomicBool,
+}
+
+impl LlLoopOps for Win32LlOps<'_> {
+    fn start_timer(&mut self) -> Option<NonZeroUsize> {
+        // SAFETY: Thread timer (`HWND::default()`) returns 0 on failure.
+        NonZeroUsize::new(unsafe { SetTimer(None, 0, DESKTOP_WATCH_MS, None) })
+    }
+    fn kill_timer(&mut self, id: NonZeroUsize) {
+        // SAFETY: `id` was returned by `SetTimer(None, ...)` on this thread.
+        let _ = unsafe { KillTimer(None, id.get()) };
+    }
+    fn clear_trigger_held(&mut self) {
+        self.trigger_held.store(false, Ordering::Release);
+    }
+    fn reset_tls(&mut self) {
+        let _ = with_ll_state(|s| s.set_pressed(false));
+    }
+    fn emit(&mut self, ev: HoldEvent) {
+        match (self.action, ev) {
+            (HotkeyAction::Trigger(f), HoldEvent::Press) => f(),
+            (HotkeyAction::Hold(f), ev) => f(ev),
+            _ => {}
+        }
+    }
+}
+
+fn run_rctrl_hook_loop(
+    thread_id: u32,
+    ready_tx: mpsc::SyncSender<Result<u32, String>>,
+    thread_stop: StopToken,
+    action: HotkeyAction,
+    worker_held: Arc<AtomicBool>,
+) {
+    LL_HOOK_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(LlHookState {
+            thread_id,
+            pressed: false,
+            trigger_held: Arc::clone(&worker_held),
+        });
+    });
+
+    // SAFETY: Global `WH_KEYBOARD_LL` hook serviced by this thread's `GetMessageW` loop.
+    let hook = match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) } {
+        Ok(h) => h,
+        Err(err) => {
+            LL_HOOK_STATE.with(|cell| *cell.borrow_mut() = None);
+            worker_held.store(false, Ordering::Release);
+            let _ = ready_tx.send(Err(format!(
+                "Could not install keyboard hook for \"rctrl\": {err} (try --hotkey with a key chord)."
+            )));
+            return;
+        }
+    };
+
+    let _ = ready_tx.send(Ok(thread_id));
+    let mut loop_state = LlLoopState::default();
+    let mut ops = Win32LlOps {
+        action: &action,
+        trigger_held: &worker_held,
+    };
+    let mut msg = MSG::default();
+
+    while !thread_stop.is_stopped() {
+        // SAFETY: Blocks on this thread's own message queue; `WM_QUIT` returns 0.
+        if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
+            break;
+        }
+        let stopped = thread_stop.is_stopped();
+        match msg.message {
+            WM_APP_HOOK_EVENT if msg.wParam.0 == HOOK_EVENT_DOWN => {
+                loop_state.on_down(stopped, &mut ops);
+            }
+            WM_APP_HOOK_EVENT if msg.wParam.0 == HOOK_EVENT_UP => {
+                loop_state.on_up(stopped, &mut ops);
+            }
+            WM_TIMER => {
+                let tls_pressed = with_ll_state(|s| s.pressed).unwrap_or(false);
+                loop_state.on_timer(
+                    msg.wParam.0,
+                    stopped,
+                    tls_pressed,
+                    is_input_desktop_accessible(),
+                    &mut ops,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    loop_state.clear_timer(&mut ops);
+    // SAFETY: Unregisters the hook installed above before clearing TLS state.
+    let _ = unsafe { UnhookWindowsHookEx(hook) };
+    worker_held.store(false, Ordering::Release);
+    LL_HOOK_STATE.with(|cell| *cell.borrow_mut() = None);
 }
 
 #[cfg(test)]
@@ -383,18 +730,14 @@ mod tests {
 
     #[test]
     fn hotkey_hold_mode_fires_press_then_release_on_wm_hotkey() {
-        let (tx, rx) = mpsc::channel::<&'static str>();
-        let tx_press = tx.clone();
+        let (tx, rx) = mpsc::channel::<HoldEvent>();
         let stop = StopToken::new();
 
         if let Ok(handle) = HotkeyHandle::start_hold_checked(
             "ctrl+alt+shift+f11".to_string(),
             stop,
-            Box::new(move || {
-                let _ = tx_press.send("press");
-            }),
-            Box::new(move || {
-                let _ = tx.send("release");
+            Box::new(move |ev| {
+                let _ = tx.send(ev);
             }),
         ) {
             let tid = handle.thread_id().expect("registered hotkey thread id");
@@ -405,8 +748,14 @@ mod tests {
                 let _ = PostThreadMessageW(tid, WM_HOTKEY, WPARAM(HOTKEY_ID as usize), LPARAM(0));
             }
             for _ in 0..2 {
-                assert_eq!(rx.recv_timeout(Duration::from_millis(500)), Ok("press"));
-                assert_eq!(rx.recv_timeout(Duration::from_millis(500)), Ok("release"));
+                assert_eq!(
+                    rx.recv_timeout(Duration::from_millis(500)),
+                    Ok(HoldEvent::Press)
+                );
+                assert_eq!(
+                    rx.recv_timeout(Duration::from_millis(500)),
+                    Ok(HoldEvent::Release)
+                );
             }
             handle.stop_and_join();
         }
@@ -414,20 +763,18 @@ mod tests {
 
     #[test]
     fn hotkey_hold_mode_skips_release_when_stopped_during_press() {
-        let (tx, rx) = mpsc::channel::<&'static str>();
+        let (tx, rx) = mpsc::channel::<HoldEvent>();
         let stop = StopToken::new();
         let stop_on_press = stop.clone();
-        let tx_press = tx.clone();
 
         if let Ok(handle) = HotkeyHandle::start_hold_checked(
             "ctrl+alt+shift+f10".to_string(),
             stop,
-            Box::new(move || {
-                let _ = tx_press.send("press");
-                stop_on_press.stop();
-            }),
-            Box::new(move || {
-                let _ = tx.send("release");
+            Box::new(move |ev| {
+                if ev == HoldEvent::Press {
+                    stop_on_press.stop();
+                }
+                let _ = tx.send(ev);
             }),
         ) {
             let tid = handle.thread_id().expect("registered hotkey thread id");
@@ -435,13 +782,325 @@ mod tests {
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_HOTKEY, WPARAM(HOTKEY_ID as usize), LPARAM(0));
             }
-            assert_eq!(rx.recv_timeout(Duration::from_millis(500)), Ok("press"));
+            assert_eq!(
+                rx.recv_timeout(Duration::from_millis(500)),
+                Ok(HoldEvent::Press)
+            );
             handle.stop_and_join();
         }
 
         assert!(
             rx.try_recv().is_err(),
-            "on_release must not fire after stop"
+            "HoldEvent::Release must not fire after stop"
+        );
+    }
+
+    #[test]
+    fn parse_hotkey_trigger_accepts_standalone_rctrl_and_rejects_combos_or_aliases() {
+        assert_eq!(
+            parse_hotkey_trigger("rctrl"),
+            Some(HotkeyTrigger::RightCtrl)
+        );
+        assert_eq!(
+            parse_hotkey_trigger(" RCTRL "),
+            Some(HotkeyTrigger::RightCtrl)
+        );
+        assert!(matches!(
+            parse_hotkey_trigger("ctrl+shift+f9"),
+            Some(HotkeyTrigger::Chord(_))
+        ));
+        for bad in [
+            "rightctrl",
+            "rcontrol",
+            "alt+rctrl",
+            "ctrl+rctrl",
+            "rctrl+a",
+        ] {
+            assert_eq!(parse_hotkey_trigger(bad), None, "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn is_rctrl_hook_event_matches_extended_0x1d_and_excludes_lctrl_hanja106_and_injected() {
+        let ext = LLKHF_EXTENDED.0;
+        let inj = LLKHF_INJECTED.0;
+        // US/103 VK_RCONTROL, kbd101a VK_HANJA, kbd101b VK_HANGUL all send scanCode=0x1D + E0.
+        assert!(is_rctrl_hook_event(0x1D, ext));
+        assert!(is_rctrl_hook_event(0x1D, ext | 0x80)); // LLKHF_UP still identifies the key
+                                                        // Left Ctrl (0x1D without E0), 106-key dedicated Hanja (0xF1), injected, and other keys.
+        assert!(!is_rctrl_hook_event(0x1D, 0));
+        assert!(!is_rctrl_hook_event(0xF1, 0));
+        assert!(!is_rctrl_hook_event(0xF1, ext));
+        assert!(!is_rctrl_hook_event(0x1D, ext | inj));
+        assert!(!is_rctrl_hook_event(0x38, ext)); // Right Alt
+    }
+
+    #[test]
+    fn ll_hook_state_deduplicates_repeats_passes_orphan_up_and_resets_on_rollback() {
+        let held = Arc::new(AtomicBool::new(false));
+        let mut state = LlHookState {
+            thread_id: 42,
+            pressed: false,
+            trigger_held: Arc::clone(&held),
+        };
+        let ext = LLKHF_EXTENDED.0;
+
+        // Orphan Up before Down must pass through untouched so existing Ctrl state releases.
+        assert_eq!(
+            state.on_key_message(WM_KEYUP, 0x1D, ext),
+            HookDecision::Pass
+        );
+        assert!(!held.load(Ordering::Acquire));
+
+        // Initial Down swallows and posts once; OS key repeats swallow silently.
+        assert_eq!(
+            state.on_key_message(WM_KEYDOWN, 0x1D, ext),
+            HookDecision::Post(42, HOOK_EVENT_DOWN)
+        );
+        assert!(held.load(Ordering::Acquire));
+        assert_eq!(
+            state.on_key_message(WM_KEYDOWN, 0x1D, ext),
+            HookDecision::Swallow
+        );
+        assert_eq!(
+            state.on_key_message(WM_SYSKEYDOWN, 0x1D, ext),
+            HookDecision::Swallow
+        );
+
+        // Matching Up swallows and posts once; subsequent orphan Up passes.
+        assert_eq!(
+            state.on_key_message(WM_SYSKEYUP, 0x1D, ext),
+            HookDecision::Post(42, HOOK_EVENT_UP)
+        );
+        assert!(!held.load(Ordering::Acquire));
+        assert_eq!(
+            state.on_key_message(WM_KEYUP, 0x1D, ext),
+            HookDecision::Pass
+        );
+
+        // Rollback on Down PostThreadMessageW failure clears both pressed and trigger_held.
+        let _ = state.on_key_message(WM_KEYDOWN, 0x1D, ext);
+        state.set_pressed(false);
+        assert!(!state.pressed);
+        assert!(!held.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn ll_loop_state_recovers_desktop_loss_repeats_toggle_and_set_timer_fail() {
+        struct FakeOps {
+            next_timer: usize,
+            fail_timer: bool,
+            killed: Vec<usize>,
+            hook: LlHookState,
+            events: Vec<HoldEvent>,
+            toggles: usize,
+            toggle_mode: bool,
+        }
+        impl LlLoopOps for FakeOps {
+            fn start_timer(&mut self) -> Option<NonZeroUsize> {
+                if self.fail_timer {
+                    return None;
+                }
+                let id = NonZeroUsize::new(self.next_timer);
+                self.next_timer += 1;
+                id
+            }
+            fn kill_timer(&mut self, id: NonZeroUsize) {
+                self.killed.push(id.get());
+            }
+            fn clear_trigger_held(&mut self) {
+                self.hook.trigger_held.store(false, Ordering::Release);
+            }
+            fn reset_tls(&mut self) {
+                self.hook.set_pressed(false);
+            }
+            fn emit(&mut self, ev: HoldEvent) {
+                if self.toggle_mode {
+                    if ev == HoldEvent::Press {
+                        self.toggles += 1;
+                    }
+                } else {
+                    self.events.push(ev);
+                }
+            }
+        }
+
+        let ext = LLKHF_EXTENDED.0;
+        let held = Arc::new(AtomicBool::new(false));
+        let mut ops = FakeOps {
+            next_timer: 1,
+            fail_timer: true,
+            killed: Vec::new(),
+            hook: LlHookState {
+                thread_id: 1,
+                pressed: false,
+                trigger_held: Arc::clone(&held),
+            },
+            events: Vec::new(),
+            toggles: 0,
+            toggle_mode: false,
+        };
+        let mut ls = LlLoopState::default();
+
+        // B1: SetTimer failure (None) refuses to start recording and resets TLS state.
+        assert_eq!(
+            ops.hook.on_key_message(WM_KEYDOWN, 0x1D, ext),
+            HookDecision::Post(1, HOOK_EVENT_DOWN)
+        );
+        ls.on_down(false, &mut ops);
+        assert!(!ops.hook.pressed);
+        assert!(!held.load(Ordering::Acquire));
+        assert!(!ls.down_active);
+        assert!(ops.events.is_empty());
+
+        // B3 (Hold): Desktop loss -> Cancel once -> timer killed, TLS pressed stays true.
+        // Even if a normal tick fires before a delayed/slow repeat Down (>200ms repeat interval),
+        // repeat Downs stay swallowed and NEVER emit a second Press or Release; physical Up resets.
+        ops.fail_timer = false;
+        assert_eq!(
+            ops.hook.on_key_message(WM_KEYDOWN, 0x1D, ext),
+            HookDecision::Post(1, HOOK_EVENT_DOWN)
+        );
+        ls.on_down(false, &mut ops);
+        let t1 = ls.active_timer_id.unwrap().get();
+        // Stale timer ID is ignored.
+        ls.on_timer(t1 + 99, false, true, false, &mut ops);
+        assert!(ls.down_active);
+        // Secure desktop -> Cancel once, timer killed, trigger_held cleared, pressed stays true.
+        ls.on_timer(t1, false, ops.hook.pressed, false, &mut ops);
+        assert_eq!(ops.events, vec![HoldEvent::Press, HoldEvent::Cancel]);
+        assert!(!ls.down_active);
+        assert!(ops.hook.pressed);
+        assert!(!held.load(Ordering::Acquire));
+        assert!(ops.killed.contains(&t1));
+        // Sequence: disconnect -> normal tick arrives FIRST -> delayed repeat Down -> physical Up.
+        ls.on_timer(t1, false, ops.hook.pressed, true, &mut ops);
+        assert!(ops.hook.pressed);
+        assert_eq!(
+            ops.hook.on_key_message(WM_KEYDOWN, 0x1D, ext),
+            HookDecision::Swallow
+        );
+        assert_eq!(
+            ops.hook.on_key_message(WM_KEYUP, 0x1D, ext),
+            HookDecision::Post(1, HOOK_EVENT_UP)
+        );
+        ls.on_up(false, &mut ops);
+        assert!(!ops.hook.pressed);
+        assert_eq!(ops.events, vec![HoldEvent::Press, HoldEvent::Cancel]);
+        ops.events.clear();
+
+        // Next fresh press after physical Up works normally.
+        assert_eq!(
+            ops.hook.on_key_message(WM_KEYDOWN, 0x1D, ext),
+            HookDecision::Post(1, HOOK_EVENT_DOWN)
+        );
+        ls.on_down(false, &mut ops);
+        // Missed Up post followed by immediate re-press emits Release before new Press.
+        ls.on_down(false, &mut ops);
+        assert_eq!(
+            ops.events,
+            vec![HoldEvent::Press, HoldEvent::Release, HoldEvent::Press]
+        );
+        ops.events.clear();
+
+        // Missed Up recovered on timer tick when TLS pressed is already false.
+        let t_cur = ls.active_timer_id.unwrap().get();
+        ops.hook.set_pressed(false);
+        ls.on_timer(t_cur, false, false, true, &mut ops);
+        assert_eq!(ops.events, vec![HoldEvent::Release]);
+        ops.events.clear();
+
+        // Stop flag suppresses Down callbacks.
+        ls.on_down(true, &mut ops);
+        assert!(ops.events.is_empty());
+
+        // B3 (Toggle): disconnect -> normal tick FIRST -> delayed repeat Down -> physical Up
+        // must NOT fire Toggle #2; subsequent fresh press fires Toggle #2 cleanly.
+        ops.toggle_mode = true;
+        ops.hook.set_pressed(false);
+        let mut toggle_ls = LlLoopState::default();
+        assert_eq!(
+            ops.hook.on_key_message(WM_KEYDOWN, 0x1D, ext),
+            HookDecision::Post(1, HOOK_EVENT_DOWN)
+        );
+        toggle_ls.on_down(false, &mut ops);
+        assert_eq!(ops.toggles, 1);
+        let tt = toggle_ls.active_timer_id.unwrap().get();
+        toggle_ls.on_timer(tt, false, ops.hook.pressed, false, &mut ops);
+        // Normal tick arrives before delayed repeat Down -> pressed stays true, repeat swallowed.
+        toggle_ls.on_timer(tt, false, ops.hook.pressed, true, &mut ops);
+        assert_eq!(
+            ops.hook.on_key_message(WM_KEYDOWN, 0x1D, ext),
+            HookDecision::Swallow
+        );
+        assert_eq!(ops.toggles, 1);
+        // Physical Up clears recovery without toggling; next fresh press toggles #2.
+        assert_eq!(
+            ops.hook.on_key_message(WM_KEYUP, 0x1D, ext),
+            HookDecision::Post(1, HOOK_EVENT_UP)
+        );
+        toggle_ls.on_up(false, &mut ops);
+        assert!(!ops.hook.pressed);
+        assert_eq!(ops.toggles, 1);
+        assert_eq!(
+            ops.hook.on_key_message(WM_KEYDOWN, 0x1D, ext),
+            HookDecision::Post(1, HOOK_EVENT_DOWN)
+        );
+        toggle_ls.on_down(false, &mut ops);
+        assert_eq!(ops.toggles, 2);
+    }
+
+    #[test]
+    fn rctrl_hook_thread_installs_dispatches_internal_queue_and_shuts_down_under_500ms() {
+        let (tx, rx) = mpsc::channel::<HoldEvent>();
+        let stop = StopToken::new();
+        let handle = HotkeyHandle::start_hold_checked(
+            "rctrl".to_string(),
+            stop,
+            Box::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        )
+        .expect("WH_KEYBOARD_LL hook installs cleanly");
+        let trigger_held = handle.trigger_held();
+
+        let tid = handle.thread_id().expect("hook thread id");
+        // SAFETY: Posts synthetic internal queue events to our own hook thread (tests message-loop
+        // dispatch & <500ms teardown without injecting OS keyboard input).
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_APP_HOOK_EVENT, WPARAM(HOOK_EVENT_DOWN), LPARAM(0));
+            let _ = PostThreadMessageW(tid, WM_APP_HOOK_EVENT, WPARAM(HOOK_EVENT_UP), LPARAM(0));
+        }
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(500)),
+            Ok(HoldEvent::Press)
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(500)),
+            Ok(HoldEvent::Release)
+        );
+
+        // Verify shutdown clears `trigger_held` and skips Release while `down_active` is true.
+        trigger_held.store(true, Ordering::Release);
+        // SAFETY: Posts a single internal Down message to our active hook thread prior to shutdown.
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_APP_HOOK_EVENT, WPARAM(HOOK_EVENT_DOWN), LPARAM(0));
+        }
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(500)),
+            Ok(HoldEvent::Press)
+        );
+
+        let started = Instant::now();
+        handle.stop_and_join();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "rctrl hook thread exceeded 500ms shutdown budget"
+        );
+        assert!(!trigger_held.load(Ordering::Acquire));
+        assert!(
+            rx.try_recv().is_err(),
+            "Release must not fire during shutdown while key is held"
         );
     }
 

@@ -7,7 +7,8 @@
 
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,9 +19,9 @@ use rtt_runtime::dictate::{
 };
 use rtt_runtime::single_instance::{InstanceAcquire, SingleInstanceGuard};
 use rtt_runtime::APP_VERSION;
-use rtt_uicommon::hotkey::HotkeyHandle;
+use rtt_uicommon::hotkey::{HoldEvent, HotkeyHandle};
 use rtt_uicommon::inject::{
-    ctrl_c_requested, inject_text, is_shutdown_requested, ConsoleCtrlGuard, InjectError,
+    ctrl_c_requested, inject_text_guarded, is_shutdown_requested, ConsoleCtrlGuard, InjectError,
     InjectOptions, TargetIdentity,
 };
 
@@ -34,6 +35,7 @@ enum DictateSignal {
     Toggle,
     Start,
     Stop,
+    Cancel,
 }
 
 struct DeliveryJob {
@@ -64,16 +66,16 @@ pub fn run_dictate_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<(), Str
 
     let (sig_tx, sig_rx) = mpsc::channel::<DictateSignal>();
     let hotkey_handle = if args.hold {
-        let tx_press = sig_tx.clone();
-        let tx_release = sig_tx;
         HotkeyHandle::start_hold_checked(
             args.hotkey.clone(),
             app_stop.clone(),
-            Box::new(move || {
-                let _ = tx_press.send(DictateSignal::Start);
-            }),
-            Box::new(move || {
-                let _ = tx_release.send(DictateSignal::Stop);
+            Box::new(move |ev| {
+                let sig = match ev {
+                    HoldEvent::Press => DictateSignal::Start,
+                    HoldEvent::Release => DictateSignal::Stop,
+                    HoldEvent::Cancel => DictateSignal::Cancel,
+                };
+                let _ = sig_tx.send(sig);
             }),
         )?
     } else {
@@ -85,12 +87,13 @@ pub fn run_dictate_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<(), Str
             }),
         )?
     };
+    let trigger_held = hotkey_handle.trigger_held();
 
     let (delivery_tx, delivery_rx) = mpsc::channel::<DeliveryJob>();
     let delivery_stop = app_stop.clone();
     let delivery_worker = thread::Builder::new()
         .name("rtt-dictate-deliver".to_string())
-        .spawn(move || run_delivery_loop(delivery_rx, inject_opts, delivery_stop))
+        .spawn(move || run_delivery_loop(delivery_rx, inject_opts, delivery_stop, trigger_held))
         .map_err(|err| format!("Could not spawn delivery worker: {err}"))?;
 
     let trigger_label = if args.hold { "hold" } else { "toggle" };
@@ -154,6 +157,14 @@ pub fn run_dictate_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<(), Str
             break;
         }
 
+        if signal == DictateSignal::Cancel {
+            if let Some(utterance) = active.take() {
+                let _ = utterance.abort();
+                eprintln!("[cancelled]");
+            }
+            continue;
+        }
+
         let should_start = match (signal, active.is_some()) {
             (DictateSignal::Toggle, false) | (DictateSignal::Start, false) => true,
             (DictateSignal::Toggle, true) | (DictateSignal::Stop, true) => false,
@@ -204,12 +215,17 @@ pub fn run_dictate_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<(), Str
     Ok(())
 }
 
-fn run_delivery_loop(rx: mpsc::Receiver<DeliveryJob>, opts: InjectOptions, stop: StopToken) {
+fn run_delivery_loop(
+    rx: mpsc::Receiver<DeliveryJob>,
+    opts: InjectOptions,
+    stop: StopToken,
+    trigger_held: Arc<AtomicBool>,
+) {
     run_delivery_loop_with(
         rx,
         stop,
         |job| (job.target, job.pending.wait()),
-        |text, target, stop| inject_text(text, target, opts, stop),
+        |text, target, stop| inject_text_guarded(text, target, opts, stop, &trigger_held),
     );
 }
 

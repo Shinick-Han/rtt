@@ -88,17 +88,18 @@ override its model, or leave it empty to use the engine default.
 `rtt dictate` runs a lightweight standalone voice-typing CLI (separate from the `rtt` meeting TUI, so both can run side by side). It captures your microphone on a global Windows hotkey, streams audio to Soniox real-time STT (`stt-rt-v6`, reusing your saved Soniox key from `F1 Settings` or `SONIOX_API_KEY`, plus `glossary.json` terms), and injects the finalized text into the focused window via chunked `SendInput(KEYEVENTF_UNICODE)` without touching the Windows clipboard.
 
 ```powershell
-# Default: toggle with Ctrl+Alt+Space, mixed ko+en raw transcription, manual Enter
+# Default: toggle with Right Ctrl (rctrl), mixed ko+en raw transcription, manual Enter
 rtt dictate
 
-# Push-to-talk (hold to speak, release to type) with a custom hotkey
-rtt dictate --hold --hotkey ctrl+shift+f9
+# Push-to-talk: hold Right Ctrl to speak, release to type
+rtt dictate --hold
 
-# Real-time one-way translation to English + auto-press Enter after delivery
-rtt dictate --to en --submit
+# Custom hotkey chord + one-way English translation + auto-press Enter
+rtt dictate --hold --hotkey ctrl+shift+f9 --to en --submit
 ```
 
-- **Target safety**: locks the foreground window (`HWND`, PID, and focused control) when recording stops, waits for held modifier keys to release, verifies focus before each chunk, rejects raw line breaks (`CR`/`LF`), and stops immediately on partial delivery without pressing `Enter`.
+- **Right Ctrl (`rctrl`)**: works natively across US/103 (`VK_RCONTROL`) and Korean 101-key (`kbd101a`, `VK_HANJA`) layouts via a low-level keyboard hook that suppresses stray `Ctrl`/Hanja side effects; while active, Right `Ctrl` chords are unavailable (use Left `Ctrl+C` to quit). If Windows restricts low-level hooks on elevated or secure-desktop windows, use `--hotkey ctrl+shift+f9` instead.
+- **Target safety**: locks the foreground window (`HWND`, PID, and focused control) when recording stops, waits for held modifiers and `rctrl` to release, verifies focus before each chunk, rejects raw line breaks (`CR`/`LF`), and stops immediately on partial delivery without pressing `Enter`.
 - **Consecutive utterances**: delivers overlapping utterances in strict FIFO order and exits cleanly on `Ctrl+C`.
 
 ## Say
