@@ -22,10 +22,9 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use rtt_core::{SecretText, StopToken};
 use rtt_runtime::dictate::{
-    load_dictate_options, resolve_dictate_key, ActiveUtterance, DictationError, DictationOptions,
-    DictationResult, DictationUpdate, PendingUtterance, DICTATE_MUTEX_NAME,
+    ActiveUtterance, DictationError, DictationOptions, DictationResult, DictationUpdate,
+    PendingUtterance,
 };
-use rtt_runtime::single_instance::{InstanceAcquire, SingleInstanceGuard};
 use rtt_uicommon::clipboard::{copy_text_to_clipboard, read_text_from_clipboard};
 use rtt_uicommon::hotkey::{HoldEvent, HotkeyHandle};
 use rtt_uicommon::inject::{
@@ -35,6 +34,7 @@ use rtt_uicommon::inject::{
 use unicode_width::UnicodeWidthChar;
 
 use crate::cli::DictateCliArgs;
+use crate::dictate::{init_dictate_session, DictateSessionInit};
 use crate::key_config::korean_jamo_for_ascii_letter;
 use crate::terminal::{is_stdout_terminal, LiveTerminal};
 
@@ -253,8 +253,16 @@ impl TargetTracker {
         }
     }
 
+    fn clear_external(&mut self) {
+        self.target_candidates.clear();
+    }
+
     fn observe_key_press(&mut self, foreground: Option<NonZeroIsize>, tick: u64) {
-        let (None, Some(fg)) = (self.self_top_hwnd, foreground) else {
+        if self.self_top_hwnd.is_some() {
+            return;
+        }
+        let Some(fg) = foreground else {
+            self.pending_self_hwnd = None;
             return;
         };
         if self.pending_self_hwnd == Some(fg) && self.pending_self_tick != tick {
@@ -504,7 +512,12 @@ impl<A, P> Editor<A, P> {
                         self.targets.record(target, title);
                         "Listening".to_string()
                     }
-                    Err(err) => format!("Listening (target unchanged: {err})"),
+                    Err(err) => {
+                        // Do not keep an earlier window as the target when capture fails in a new
+                        // context, or the new speech would be sent to the wrong window.
+                        self.targets.clear_external();
+                        format!("Listening (target cleared: {err}; use Ctrl+Y to copy)")
+                    }
                 };
             }
             Err(err) => self.status = format!("[error] {err}"),
@@ -579,7 +592,6 @@ impl<A, P> Editor<A, P> {
         match event {
             Event::Key(key) => return self.on_key(key, tick),
             Event::Paste(text) if self.sending.is_none() => self.draft.insert_pasted(&text),
-            Event::FocusLost | Event::FocusGained => self.send_key_latch = None,
             _ => {}
         }
         ControlFlow::Continue(())
@@ -594,7 +606,7 @@ impl<A, P> Editor<A, P> {
         }
         // A key that helps confirm the editor window must not also send on that same evidence.
         let own_window_known = self.targets.self_top_hwnd.is_some();
-        if key.kind == KeyEventKind::Press && !own_window_known {
+        if key.kind == KeyEventKind::Press && !own_window_known && self.send_key_latch.is_none() {
             self.targets
                 .observe_key_press((self.host.foreground)(), tick);
         }
@@ -611,18 +623,6 @@ impl<A, P> Editor<A, P> {
 
     fn apply_key(&mut self, key: KeyEvent, own_window_known: bool) {
         let press = key.kind == KeyEventKind::Press;
-        if press {
-            let pressed_send = match key.code {
-                KeyCode::F(2) => Some(SendKeyKind::F2),
-                KeyCode::Char(ch) if is_ctrl(&key) && is_letter(ch, 's') => {
-                    Some(SendKeyKind::CtrlS)
-                }
-                _ => None,
-            };
-            if self.send_key_latch.is_some() && pressed_send != self.send_key_latch {
-                self.send_key_latch = None;
-            }
-        }
         if self.paste.in_paste {
             match key.code {
                 KeyCode::Enter | KeyCode::Tab => self.draft.insert_char(' '),
@@ -690,12 +690,13 @@ impl<A, P> Editor<A, P> {
     }
 
     fn on_send_key(&mut self, kind: SendKeyKind, own_window_known: bool) {
-        // Windows reports auto-repeat as Press, so a key held since recording must be lifted first.
+        // Windows reports auto-repeat as Press, so any send key must be released before firing
+        // again (stopping recording, confirming the editor window, or retrying a failed send).
         if self.send_key_latch.is_some() {
             return;
         }
+        self.send_key_latch = Some(kind);
         if self.stop_recording() {
-            self.send_key_latch = Some(kind);
             return;
         }
         let text = self.draft.text.trim();
@@ -848,15 +849,11 @@ pub fn run_dictate_edit_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<()
     if !is_stdout_terminal() {
         return Err("rtt dictate --edit requires an interactive terminal".to_string());
     }
-    let _instance_guard = match SingleInstanceGuard::acquire(DICTATE_MUTEX_NAME) {
-        Ok(InstanceAcquire::Acquired(guard)) => guard,
-        Ok(InstanceAcquire::AlreadyRunning) => {
-            return Err("rtt dictate is already running.".to_string());
-        }
-        Err(err) => return Err(format!("Could not initialize single-instance lock: {err}")),
-    };
-    let api_key = resolve_dictate_key()?;
-    let options = load_dictate_options(data_dir, args.to);
+    let DictateSessionInit {
+        _instance_guard,
+        api_key,
+        stt_options: options,
+    } = init_dictate_session(data_dir, args.to)?;
     let app_stop = StopToken::new();
 
     let mut terminal =
@@ -1261,6 +1258,7 @@ mod tests {
 
         r.world.foreground.set(Some(A));
         r.press(KeyCode::F(2), NONE);
+        r.release(KeyCode::F(2), NONE);
         assert_eq!(r.own_window(), None);
         assert_eq!(r.candidates(), [EDITOR, A]);
         assert_eq!(r.ed.draft.text, "hello");
@@ -1268,13 +1266,16 @@ mod tests {
 
         r.world.foreground.set(Some(EDITOR));
         r.press(KeyCode::F(2), NONE);
+        r.release(KeyCode::F(2), NONE);
         assert_eq!(r.own_window(), None);
         r.press(KeyCode::F(2), NONE);
+        r.release(KeyCode::F(2), NONE);
         assert_eq!(r.own_window(), Some(EDITOR));
         assert_eq!(r.candidates(), [A]);
         assert!(r.sent().is_empty(), "the confirming key must not send");
 
         r.press(KeyCode::F(2), NONE);
+        r.release(KeyCode::F(2), NONE);
         r.wait_for_send();
         assert_eq!(r.sent(), [("hello".to_string(), A)]);
         assert_eq!(r.ed.draft.text, "");
@@ -1282,18 +1283,59 @@ mod tests {
     }
 
     #[test]
-    fn own_window_needs_two_ticks_and_is_never_overwritten() {
+    fn own_window_needs_two_consecutive_non_null_ticks_and_is_never_overwritten() {
         let mut t = TargetTracker::default();
         let (editor, a) = (NonZeroIsize::new(EDITOR), NonZeroIsize::new(A));
         t.observe_key_press(editor, 7);
         t.observe_key_press(editor, 7);
         assert_eq!(t.self_top_hwnd, None, "same tick is one observation");
+        // A NULL foreground between observations breaks consecutive confirmation.
         t.observe_key_press(None, 8);
         t.observe_key_press(editor, 9);
+        assert_eq!(t.self_top_hwnd, None, "None must reset pending observation");
+        t.observe_key_press(editor, 10);
         assert_eq!(t.self_top_hwnd, editor);
-        t.observe_key_press(a, 10);
         t.observe_key_press(a, 11);
+        t.observe_key_press(a, 12);
         assert_eq!(t.self_top_hwnd, editor);
+    }
+
+    #[test]
+    fn capture_failure_clears_previous_external_target_while_self_capture_preserves_it() {
+        let mut r = rig();
+        r.type_text("first ");
+        r.record_from(A);
+        r.world.say(0, "in-a");
+        r.ed.on_hotkey(HoldEvent::Release);
+        r.world.finish(0);
+        r.ed.drain_utterances();
+        assert_eq!(r.candidates(), [A]);
+
+        // Capturing the editor itself preserves external target A.
+        r.record_from(EDITOR);
+        r.world.say(1, "more");
+        r.ed.on_hotkey(HoldEvent::Release);
+        r.world.finish(1);
+        r.ed.drain_utterances();
+        assert_eq!(r.candidates(), [A]);
+
+        // Capture failure in another context keeps recording & draft but clears target A.
+        r.world.foreground.set(None);
+        r.ed.on_hotkey(HoldEvent::Press);
+        assert!(r.ed.active.is_some());
+        assert!(r.candidates().is_empty());
+        r.world.say(2, "in-b");
+        r.ed.on_hotkey(HoldEvent::Release);
+        r.world.finish(2);
+        r.ed.drain_utterances();
+        assert_eq!(r.ed.draft.text, "first in-a more in-b");
+
+        r.world.foreground.set(Some(EDITOR));
+        r.press(KeyCode::F(2), NONE);
+        r.release(KeyCode::F(2), NONE);
+        assert!(r.ed.status.starts_with("No target window"));
+        assert!(r.sent().is_empty());
+        assert_eq!(r.ed.draft.text, "first in-a more in-b");
     }
 
     #[test]
@@ -1318,17 +1360,20 @@ mod tests {
         r.target(EDITOR);
         r.type_text("hi");
         r.press(KeyCode::F(2), NONE);
+        r.release(KeyCode::F(2), NONE);
         assert!(r.ed.status.starts_with("No target window"));
 
         r.target(A);
         r.world.foreground.set(Some(B));
         r.press(KeyCode::Char('s'), CTRL);
+        r.release(KeyCode::Char('s'), NONE);
         assert!(r.ed.status.starts_with("Editor window is not focused"));
         assert_eq!(r.own_window(), Some(EDITOR));
 
         r.ed.targets.target_candidates = vec![(identity(EDITOR), "self".to_string())];
         r.world.foreground.set(Some(EDITOR));
         r.press(KeyCode::F(2), NONE);
+        r.release(KeyCode::F(2), NONE);
         assert!(r.ed.status.starts_with("No target window"));
         assert!(r.sent().is_empty());
         assert_eq!(r.ed.draft.text, "hi");
@@ -1445,30 +1490,49 @@ mod tests {
             assert!(r.ed.sending.is_none() && r.sent().is_empty());
 
             r.release(KeyCode::Char('q'), NONE);
+            let _ = r.ed.on_event(Event::FocusLost, 0);
+            let _ = r.ed.on_event(Event::FocusGained, 0);
+            r.press(KeyCode::Char('!'), NONE);
             r.press(code, mods);
             assert!(
                 r.ed.sending.is_none(),
-                "another key's release is not enough"
+                "focus change, other key press, or another key release must not clear latch"
             );
 
             // Ctrl was lifted first, so the letter is released without it.
             r.release(released, NONE);
             r.press(code, mods);
+            r.release(released, NONE);
             r.wait_for_send();
-            assert_eq!(r.sent(), [("x speech".to_string(), A)]);
+            assert_eq!(r.sent(), [("x speech!".to_string(), A)]);
         }
 
-        // Focus loss or typing another key also clears a stale latch so it never wedges.
+        // Partial send failure while key is still held must not auto-retry until Release.
         let mut r = rig();
-        r.type_text("ok");
-        r.record_from(A);
-        r.press(KeyCode::F(2), NONE);
-        r.world.finish(0);
-        r.ed.drain_utterances();
-        let _ = r.ed.on_event(Event::FocusLost, 0);
+        *r.send_result.lock().unwrap() = Err(InjectDeliveryError::Failed {
+            reason: "partial".to_string(),
+            partial: true,
+        });
+        r.target(A);
+        r.type_text("keep");
         r.press(KeyCode::F(2), NONE);
         r.wait_for_send();
-        assert_eq!(r.sent(), [("ok".to_string(), A)]);
+        assert_eq!(r.sent().len(), 1);
+        assert_eq!(r.ed.draft.text, "keep");
+        // Repeated Press while still held must be ignored even after worker finished.
+        for _ in 0..3 {
+            r.press(KeyCode::F(2), NONE);
+        }
+        assert!(r.ed.sending.is_none());
+        assert_eq!(r.sent().len(), 1);
+        // After Release, a fresh Press can retry.
+        *r.send_result.lock().unwrap() = Ok(());
+        r.release(KeyCode::F(2), NONE);
+        r.press(KeyCode::F(2), NONE);
+        r.release(KeyCode::F(2), NONE);
+        r.wait_for_send();
+        assert_eq!(r.sent().len(), 2);
+        assert_eq!(r.ed.draft.text, "");
     }
 
     #[test]

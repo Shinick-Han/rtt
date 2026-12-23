@@ -241,9 +241,9 @@ fn send_inputs(inputs: &[INPUT]) -> u32 {
 
 /// Stop signals for one delivery: the whole app, plus optionally just this utterance.
 #[derive(Clone, Copy)]
-struct StopSignals<'a> {
-    app: &'a StopToken,
-    utterance: Option<&'a StopToken>,
+pub(crate) struct StopSignals<'a> {
+    pub(crate) app: &'a StopToken,
+    pub(crate) utterance: Option<&'a StopToken>,
 }
 
 impl StopSignals<'_> {
@@ -377,7 +377,7 @@ fn inject_text_with(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn inject_enter_guarded_with(
+pub(crate) fn inject_enter_guarded_with(
     target: TargetIdentity,
     stops: StopSignals<'_>,
     pacing: Duration,
@@ -625,16 +625,21 @@ pub fn focus_target_window(
         || window_pid(hwnd),
         TargetIdentity::capture,
         || {
-            // SAFETY: `IsIconic` only queries window state and tolerates stale handles.
+            // SAFETY: `IsIconic` only queries window state. `window_pid(hwnd)` verified the
+            // handle and owning PID immediately before, and `is_focused` re-verifies exact target
+            // identity after switching (narrow Win32 HWND-reuse race cannot bypass post-check).
             unsafe { IsIconic(hwnd) }.as_bool()
         },
         || {
-            // SAFETY: Only posts a show request to the owning thread, so a hung target cannot
-            // block us; a stale handle makes the call fail harmlessly.
+            // SAFETY: `ShowWindowAsync` posts a show request without blocking on a hung target.
+            // `window_pid(hwnd)` verified handle and PID beforehand, and post-switch polling
+            // requires exact `TargetIdentity` (`top_hwnd`, `pid`, `focus_hwnd`) before returning.
             let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
         },
         || {
-            // SAFETY: Takes a plain handle; a stale handle or a foreground lock returns `false`.
+            // SAFETY: `SetForegroundWindow` takes a plain HWND checked by `window_pid(hwnd)`
+            // beforehand; foreground lock returns `false`, and post-switch polling verifies exact
+            // `TargetIdentity` (`top_hwnd`, `pid`, `focus_hwnd`) before injection proceeds.
             unsafe { SetForegroundWindow(hwnd) }.as_bool()
         },
     )

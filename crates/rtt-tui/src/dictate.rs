@@ -16,7 +16,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rtt_core::{SecretText, StopToken};
+use rtt_core::{Lang, SecretText, StopToken};
 use rtt_runtime::dictate::{
     load_dictate_options, resolve_dictate_key, ActiveUtterance, DictationError, DictationOptions,
     DictationResult, DictationUpdate, PendingUtterance, DICTATE_MUTEX_NAME,
@@ -49,13 +49,18 @@ struct DeliveryJob {
     target: TargetIdentity,
 }
 
-/// Runs the standalone `rtt dictate` global voice-typing loop until `Ctrl+C`.
-pub fn run_dictate_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<(), String> {
-    if args.mode == DictateMode::Edit {
-        return crate::dictate_edit::run_dictate_edit_cli(data_dir, args);
-    }
+/// Shared single-instance lock, API key, and STT options initialized for all `rtt dictate` modes.
+pub(crate) struct DictateSessionInit {
+    pub(crate) _instance_guard: SingleInstanceGuard,
+    pub(crate) api_key: SecretText,
+    pub(crate) stt_options: DictationOptions,
+}
 
-    let _instance_guard = match SingleInstanceGuard::acquire(DICTATE_MUTEX_NAME) {
+pub(crate) fn init_dictate_session(
+    data_dir: &Path,
+    to: Option<Lang>,
+) -> Result<DictateSessionInit, String> {
+    let instance_guard = match SingleInstanceGuard::acquire(DICTATE_MUTEX_NAME) {
         Ok(InstanceAcquire::Acquired(guard)) => guard,
         Ok(InstanceAcquire::AlreadyRunning) => {
             return Err("rtt dictate is already running.".to_string());
@@ -64,9 +69,26 @@ pub fn run_dictate_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<(), Str
             return Err(format!("Could not initialize single-instance lock: {err}"));
         }
     };
-
     let api_key = resolve_dictate_key()?;
-    let stt_options = load_dictate_options(data_dir, args.to);
+    let stt_options = load_dictate_options(data_dir, to);
+    Ok(DictateSessionInit {
+        _instance_guard: instance_guard,
+        api_key,
+        stt_options,
+    })
+}
+
+/// Runs the standalone `rtt dictate` global voice-typing loop until `Ctrl+C`.
+pub fn run_dictate_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<(), String> {
+    if args.mode == DictateMode::Edit {
+        return crate::dictate_edit::run_dictate_edit_cli(data_dir, args);
+    }
+
+    let DictateSessionInit {
+        _instance_guard,
+        api_key,
+        stt_options,
+    } = init_dictate_session(data_dir, args.to)?;
     let inject_opts = InjectOptions {
         submit: args.submit,
     };
@@ -345,15 +367,11 @@ fn run_live_control_loop(
     app_stop: &StopToken,
 ) {
     let mut active: Option<(ActiveUtterance, mpsc::Sender<LiveUtteranceEnd>)> = None;
-    let mut last_health_check = Instant::now();
 
     while !is_shutdown_requested(app_stop) {
-        if last_health_check.elapsed() >= HEALTH_POLL {
-            last_health_check = Instant::now();
-            if let Some((utterance, end_tx)) = active.take_if(|(u, _)| u.has_early_failure()) {
-                // A failed send means the worker already reported this utterance.
-                let _ = end_tx.send(LiveUtteranceEnd::EarlyFailed(utterance.abort()));
-            }
+        if let Some((utterance, end_tx)) = active.take_if(|(u, _)| u.has_early_failure()) {
+            // A failed send means the worker already reported this utterance.
+            let _ = end_tx.send(LiveUtteranceEnd::EarlyFailed(utterance.abort()));
         }
 
         let signal = match sig_rx.recv_timeout(EVENT_POLL) {
@@ -391,7 +409,6 @@ fn run_live_control_loop(
                             end_rx,
                         };
                         active = Some((utterance, end_tx));
-                        last_health_check = Instant::now();
                         if live_tx.send(job).is_err() {
                             break;
                         }

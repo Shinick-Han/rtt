@@ -135,11 +135,15 @@ impl DictationAccumulator {
                 let is_final = token["is_final"].as_bool().ok_or("invalid Soniox token")?;
                 let status = token["translation_status"].as_str().unwrap_or("none");
                 if !is_final {
-                    match (self.translating, status) {
-                        (true, "original") => original_interim.push_str(text),
-                        (true, "translation" | "none") => msg_interim.push_str(text),
-                        (false, status) if status != "translation" => msg_interim.push_str(text),
-                        _ => {}
+                    if updates.is_some() {
+                        match (self.translating, status) {
+                            (true, "original") => original_interim.push_str(text),
+                            (true, "translation" | "none") => msg_interim.push_str(text),
+                            (false, status) if status != "translation" => {
+                                msg_interim.push_str(text)
+                            }
+                            _ => {}
+                        }
                     }
                     continue;
                 }
