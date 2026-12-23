@@ -4,13 +4,13 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rtt_core::{CaptionLocale, Lang};
 use rtt_session_core::{
     AudioCodec, AudioError, AudioErrorKind, CaptionLocaleState, EngineGate, Level, MediaInfo,
-    MicCaptionsState, PartInfo, Player, Recorder, RecorderConfig, TrackSpec,
+    MicCaptionMode, MicCaptionsState, PartInfo, Player, Recorder, RecorderConfig, TrackSpec,
 };
 
 use crate::media_probe::probe_audio_file;
@@ -515,6 +515,7 @@ pub struct FakeEngineGate {
     captions: Arc<AtomicBool>,
     translation: Arc<AtomicBool>,
     mic_captions: Arc<AtomicBool>,
+    mic_caption_mode: Arc<AtomicU8>,
     mic_state: Arc<Mutex<MicCaptionsState>>,
     caption_locale_state: Arc<Mutex<CaptionLocaleState>>,
     requested_locales: Arc<Mutex<Vec<CaptionLocale>>>,
@@ -537,6 +538,7 @@ impl FakeEngineGate {
             captions: Arc::new(AtomicBool::new(true)),
             translation: Arc::new(AtomicBool::new(true)),
             mic_captions: Arc::new(AtomicBool::new(false)),
+            mic_caption_mode: Arc::new(AtomicU8::new(0)),
             mic_state: Arc::new(Mutex::new(MicCaptionsState::Off)),
             caption_locale_state: Arc::new(Mutex::new(CaptionLocaleState::Set(
                 CaptionLocale::EnUs,
@@ -623,6 +625,15 @@ impl EngineGate for FakeEngineGate {
 
     fn mic_captions(&self) -> bool {
         self.mic_captions.load(Ordering::SeqCst)
+    }
+
+    fn set_mic_caption_mode(&self, mode: MicCaptionMode) {
+        self.mic_caption_mode.store(mode as u8, Ordering::SeqCst);
+        self.set_mic_captions(mode != MicCaptionMode::Off);
+    }
+
+    fn mic_caption_mode(&self) -> MicCaptionMode {
+        MicCaptionMode::from_u8(self.mic_caption_mode.load(Ordering::SeqCst))
     }
 
     fn mic_captions_state(&self) -> MicCaptionsState {

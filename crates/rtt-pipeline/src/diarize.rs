@@ -1,6 +1,7 @@
 //! Online speaker clustering and saved voice-profile re-identification (M3 `SpeakerTracker`),
 //! plus the engine-owned diarization state.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rtt_core::{
@@ -35,9 +36,39 @@ struct SessionCluster {
     sentences: Vec<SentenceId>,
     last_text: String,
     last_at: Timestamp,
+    /// Speaker ids the transcription source used for this speaker.
+    hints: BTreeSet<String>,
 }
 
-/// Result of [`SpeakerTracker::assign`].
+impl SessionCluster {
+    /// Folds another session speaker into this one.
+    fn absorb(&mut self, other: SessionCluster) {
+        merge_centroid(
+            &mut self.centroid,
+            &mut self.count,
+            &other.centroid,
+            other.count,
+        );
+        for v in other.prototypes {
+            push_prototype(&mut self.prototypes, v);
+        }
+        for id in other.sentences {
+            push_unique(&mut self.sentences, id);
+        }
+        self.hints.extend(other.hints);
+        self.heard(other.last_text, other.last_at);
+    }
+
+    /// Keeps `text` as the sample line unless a later sentence is already shown.
+    fn heard(&mut self, text: String, at: Timestamp) {
+        if at >= self.last_at {
+            self.last_text = text;
+            self.last_at = at;
+        }
+    }
+}
+
+/// Result of [`SpeakerTracker::assign`] and [`SpeakerTracker::assign_hint`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssignOutcome {
     /// Session speaker the sentence joined.
@@ -47,6 +78,8 @@ pub struct AssignOutcome {
     /// Sentences now labelled `label`: earlier sentences of a speaker that was just recognized,
     /// then the assigned sentence.
     pub updated_sentences: Vec<SentenceId>,
+    /// All saved profiles to persist, when this sentence gave a named speaker its first voice.
+    pub profiles_to_save: Option<Vec<SpeakerProfile>>,
 }
 
 /// Result of [`SpeakerTracker::rename_cluster`].
@@ -89,18 +122,55 @@ impl SpeakerTracker {
         at: Timestamp,
     ) -> Option<AssignOutcome> {
         let emb = normalized(embedding)?;
+        let own = self.cluster_of(sentence_id);
+        let hint_only = own.filter(|&i| self.clusters[i].count == 0);
+
+        // Named before its first voiceprint: the name wins, and the profile learns the voice.
+        if let Some(i) = hint_only {
+            let cluster = &mut self.clusters[i];
+            if let Some(profile) = cluster
+                .profile_id
+                .as_ref()
+                .and_then(|id| self.profiles.iter_mut().find(|p| &p.id == id))
+            {
+                push_prototype(&mut profile.prototypes, emb.clone());
+                profile.updated_at = at;
+                cluster.centroid.clone_from(&emb);
+                cluster.count = 1;
+                cluster.prototypes = vec![emb];
+                cluster.heard(text, at);
+                return Some(AssignOutcome {
+                    cluster_id: cluster.id,
+                    label: cluster.label.clone(),
+                    updated_sentences: vec![sentence_id],
+                    profiles_to_save: Some(self.profiles.clone()),
+                });
+            }
+        }
+
         let best = self
             .clusters
             .iter()
             .enumerate()
+            .filter(|(_, c)| c.count > 0)
             .map(|(i, c)| (i, cosine(&emb, &c.centroid)))
-            .max_by(|a, b| a.1.total_cmp(&b.1));
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|(_, score)| *score >= CLUSTER_MERGE_THRESHOLD);
         let mut updated = Vec::new();
-        let idx = match best {
-            Some((i, score)) if score >= CLUSTER_MERGE_THRESHOLD => {
+        let idx = match (best, own) {
+            (Some((mut i, _)), _) => {
+                if let Some(src) = hint_only {
+                    let src_cluster = self.clusters.remove(src);
+                    if src < i {
+                        i -= 1;
+                    }
+                    updated.extend_from_slice(&src_cluster.sentences);
+                    self.clusters[i].absorb(src_cluster);
+                } else if let Some(src) = own.filter(|&src| src != i) {
+                    self.clusters[src].sentences.retain(|&s| s != sentence_id);
+                }
                 let cluster = &mut self.clusters[i];
-                add_into(&mut cluster.centroid, &emb);
-                cluster.count += 1;
+                merge_centroid(&mut cluster.centroid, &mut cluster.count, &emb, 1);
                 push_prototype(&mut cluster.prototypes, emb);
                 // A steadier centroid gets one more profile check (rescues a noisy first take).
                 let unconfirmed = cluster.profile_id.is_none() || cluster.tentative;
@@ -110,53 +180,113 @@ impl SpeakerTracker {
                             cluster.profile_id = Some(self.profiles[p].id.clone());
                             cluster.label.clone_from(&self.profiles[p].name);
                             cluster.tentative = false;
-                            updated.extend_from_slice(&cluster.sentences);
+                            updated.clone_from(&cluster.sentences);
                         }
                     }
                 }
                 i
             }
-            _ => {
-                let (profile_id, label, tentative) = match best_profile(&self.profiles, &emb) {
+            // No voice matches: trust the source, which already put it with this speaker.
+            (None, Some(i)) if self.clusters[i].count > 0 => i,
+            (None, own) => {
+                let matched = match best_profile(&self.profiles, &emb) {
                     Some((p, score)) if score >= PROFILE_CONFIRM_THRESHOLD => {
                         let p = &self.profiles[p];
-                        (Some(p.id.clone()), p.name.clone(), false)
+                        Some((p.id.clone(), p.name.clone(), false))
                     }
                     Some((p, score)) if score >= PROFILE_TENTATIVE_THRESHOLD => {
                         let p = &self.profiles[p];
-                        (Some(p.id.clone()), format!("{}?", p.name), true)
+                        Some((p.id.clone(), format!("{}?", p.name), true))
                     }
-                    _ => {
-                        self.next_anon += 1;
-                        (None, format!("Speaker {}", self.next_anon), false)
-                    }
+                    _ => None,
                 };
-                self.next_cluster_id += 1;
-                self.clusters.push(SessionCluster {
-                    id: self.next_cluster_id,
-                    centroid: emb.clone(),
-                    count: 1,
-                    prototypes: vec![emb],
-                    profile_id,
-                    label,
-                    tentative,
-                    sentences: Vec::new(),
-                    last_text: String::new(),
-                    last_at: at,
+                let i = own.unwrap_or_else(|| {
+                    let label = match &matched {
+                        Some((_, label, _)) => label.clone(),
+                        None => self.next_anon_label(),
+                    };
+                    self.push_cluster(label, at)
                 });
-                self.clusters.len() - 1
+                let cluster = &mut self.clusters[i];
+                if let Some((profile_id, label, tentative)) = matched {
+                    cluster.profile_id = Some(profile_id);
+                    cluster.label = label;
+                    cluster.tentative = tentative;
+                }
+                cluster.centroid.clone_from(&emb);
+                cluster.count = 1;
+                cluster.prototypes = vec![emb];
+                updated.clone_from(&cluster.sentences);
+                i
             }
         };
         let cluster = &mut self.clusters[idx];
-        cluster.sentences.push(sentence_id);
-        cluster.last_text = text;
-        cluster.last_at = at;
-        updated.push(sentence_id);
+        push_unique(&mut cluster.sentences, sentence_id);
+        cluster.heard(text, at);
+        push_unique(&mut updated, sentence_id);
         Some(AssignOutcome {
             cluster_id: cluster.id,
             label: cluster.label.clone(),
             updated_sentences: updated,
+            profiles_to_save: None,
         })
+    }
+
+    /// Assigns a sentence to the session speaker the transcription source calls `hint`, before or
+    /// without a voice embedding.
+    pub fn assign_hint(
+        &mut self,
+        sentence_id: SentenceId,
+        hint: &str,
+        text: String,
+        at: Timestamp,
+    ) -> AssignOutcome {
+        let hinted = self.clusters.iter().position(|c| c.hints.contains(hint));
+        let idx = self.cluster_of(sentence_id).or(hinted).unwrap_or_else(|| {
+            let label = self.next_anon_label();
+            self.push_cluster(label, at)
+        });
+        let cluster = &mut self.clusters[idx];
+        // One speaker per hint: a sentence its voice moved elsewhere must not take the hint along.
+        if hinted.is_none() {
+            cluster.hints.insert(hint.to_string());
+        }
+        push_unique(&mut cluster.sentences, sentence_id);
+        cluster.heard(text, at);
+        AssignOutcome {
+            cluster_id: cluster.id,
+            label: cluster.label.clone(),
+            updated_sentences: vec![sentence_id],
+            profiles_to_save: None,
+        }
+    }
+
+    fn cluster_of(&self, id: SentenceId) -> Option<usize> {
+        self.clusters.iter().position(|c| c.sentences.contains(&id))
+    }
+
+    fn next_anon_label(&mut self) -> String {
+        self.next_anon += 1;
+        format!("Speaker {}", self.next_anon)
+    }
+
+    /// Adds a session speaker without a voiceprint and returns its index.
+    fn push_cluster(&mut self, label: String, at: Timestamp) -> usize {
+        self.next_cluster_id += 1;
+        self.clusters.push(SessionCluster {
+            id: self.next_cluster_id,
+            centroid: Vec::new(),
+            count: 0,
+            prototypes: Vec::new(),
+            profile_id: None,
+            label,
+            tentative: false,
+            sentences: Vec::new(),
+            last_text: String::new(),
+            last_at: at,
+            hints: BTreeSet::new(),
+        });
+        self.clusters.len() - 1
     }
 
     /// Names a session speaker: binds it to the saved profile with that name (case-insensitive)
@@ -197,16 +327,7 @@ impl SpeakerTracker {
         self.clusters = kept;
         let cluster = self.clusters.iter_mut().find(|c| c.id == cluster_id)?;
         for other in absorbed {
-            add_into(&mut cluster.centroid, &other.centroid);
-            cluster.count += other.count;
-            for v in other.prototypes {
-                push_prototype(&mut cluster.prototypes, v);
-            }
-            cluster.sentences.extend(other.sentences);
-            if other.last_at > cluster.last_at {
-                cluster.last_text = other.last_text;
-                cluster.last_at = other.last_at;
-            }
+            cluster.absorb(other);
         }
         cluster.sentences.sort();
 
@@ -289,6 +410,25 @@ fn normalized(mut v: Vec<f32>) -> Option<Vec<f32>> {
 fn add_into(sum: &mut [f32], v: &[f32]) {
     for (s, x) in sum.iter_mut().zip(v) {
         *s += x;
+    }
+}
+
+/// Adds the centroid sum of `src_count` voices; either side may still have no voice.
+fn merge_centroid(dst: &mut Vec<f32>, dst_count: &mut usize, src: &[f32], src_count: usize) {
+    if src_count == 0 {
+        return;
+    }
+    if *dst_count == 0 {
+        *dst = src.to_vec();
+    } else {
+        add_into(dst, src);
+    }
+    *dst_count += src_count;
+}
+
+fn push_unique(vec: &mut Vec<SentenceId>, id: SentenceId) {
+    if !vec.contains(&id) {
+        vec.push(id);
     }
 }
 

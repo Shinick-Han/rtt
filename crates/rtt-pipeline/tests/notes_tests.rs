@@ -242,6 +242,9 @@ fn make_deps(
         vault_context: None,
         speaker_embedder: None,
         speaker_profiles: None,
+        mic_caption_mode: Default::default(),
+        soniox_native_translate: Default::default(),
+        soniox_key: Default::default(),
     }
 }
 
@@ -946,6 +949,9 @@ fn nt3_notes_lane_does_not_block_translation_on_thread_spawner() {
         vault_context: None,
         speaker_embedder: None,
         speaker_profiles: None,
+        mic_caption_mode: Default::default(),
+        soniox_native_translate: Default::default(),
+        soniox_key: Default::default(),
     };
 
     let handle = spawn_pipeline(deps).expect("spawn pipeline");

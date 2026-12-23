@@ -854,7 +854,7 @@ fn c6_transcript_tap_latency_offset_failed_pending_flush_and_ignores_other_updat
     assert!(h
         .ctrl
         .on_ui_update(&entry_upsert(
-            1,
+            0, // spoken before sentence 1
             BASE_TS_MS,
             "Ignored",
             None,

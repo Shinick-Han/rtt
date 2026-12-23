@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -18,7 +18,7 @@ use std::thread::{self, JoinHandle};
 use rtt_core::{
     Config, Destination, DestinationLister, KeyOrigin, Lang, ModelInfo, ModelPurpose, NotesExport,
     NullReviewTrigger, Price, PriceTable, Provider, ReviewDatabase, ReviewDbLister, ReviewTrigger,
-    SharedNotesSettings, SharedPriceTable,
+    SecretText, SharedNotesSettings, SharedPriceTable,
 };
 use rtt_llm::catalog::{
     fetch_public_prices, list_models, lookup_public_price, probe_model, supports_public_prices,
@@ -27,6 +27,7 @@ use rtt_llm::catalog::{
 use rtt_llm::{resolve_key, ApiKey, KeySource, KeyStore, LlmSwitch, OpenAiClient, StoredKey};
 use rtt_session_core::{
     KeyHint, SettingsBackend, SettingsCommand, SettingsStatus, SettingsTask, SettingsUpdate,
+    SharedSonioxKey, SonioxKeyHint, SonioxKeyStore,
 };
 use serde_json::Value;
 
@@ -212,6 +213,10 @@ pub struct SettingsController {
     key_hint: Option<KeyHint>,
     active_key: Option<ApiKey>,
     target_lang: Lang,
+    soniox_store: Option<Arc<dyn SonioxKeyStore>>,
+    shared_soniox_key: SharedSonioxKey,
+    soniox_key_hint: Option<SonioxKeyHint>,
+    soniox_native_flag: Arc<AtomicBool>,
 
     generation: Arc<AtomicU64>,
     pending: Option<PendingDraft>,
@@ -266,6 +271,7 @@ impl SettingsController {
         let destination_lister: Arc<dyn DestinationLister> = Arc::new(EmptyDestinationLister);
         let review_db_lister: Arc<dyn ReviewDbLister> = Arc::new(EmptyReviewDbLister);
         let review_trigger: Arc<dyn ReviewTrigger> = Arc::new(NullReviewTrigger);
+        let soniox_native_flag = Arc::new(AtomicBool::new(config.soniox_native_translate));
         let (job_tx, job_rx) = mpsc::channel::<WorkerJob>();
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
 
@@ -294,6 +300,10 @@ impl SettingsController {
             key_hint: initial_key,
             active_key: None,
             target_lang: Lang::Ko,
+            soniox_store: None,
+            shared_soniox_key: SharedSonioxKey::default(),
+            soniox_key_hint: None,
+            soniox_native_flag,
             generation,
             pending: None,
             models: ModelDraft::default(),
@@ -341,6 +351,28 @@ impl SettingsController {
     #[must_use]
     pub fn with_review_trigger(mut self, trigger: Arc<dyn ReviewTrigger>) -> Self {
         self.review_trigger = trigger;
+        self
+    }
+
+    /// Attaches the Soniox key store, the key shared with running caption streams, and the hint
+    /// for the key resolved at startup.
+    #[must_use]
+    pub fn with_soniox_key_store(
+        mut self,
+        store: Arc<dyn SonioxKeyStore>,
+        shared: SharedSonioxKey,
+        initial_hint: Option<SonioxKeyHint>,
+    ) -> Self {
+        self.soniox_store = Some(store);
+        self.shared_soniox_key = shared;
+        self.soniox_key_hint = initial_hint;
+        self
+    }
+
+    /// Attaches the live flag updated by `SetSonioxNativeTranslate`.
+    #[must_use]
+    pub fn with_soniox_native_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.soniox_native_flag = flag;
         self
     }
 
@@ -903,6 +935,64 @@ impl SettingsController {
         }
     }
 
+    fn handle_set_soniox_key(&mut self, key: &SecretText) {
+        let Some(key) = SecretText::new(key.expose()) else {
+            self.fail_soniox("Enter a Soniox API key.".to_string());
+            return;
+        };
+        if let Some(ref store) = self.soniox_store {
+            if let Err(reason) = store.save(&key) {
+                self.fail_soniox(reason);
+                return;
+            }
+        }
+        self.use_soniox_key(Some(key), KeyOrigin::Stored);
+    }
+
+    fn handle_remove_soniox_key(&mut self) {
+        if let Some(ref store) = self.soniox_store {
+            if let Err(reason) = store.delete() {
+                self.fail_soniox(reason);
+                return;
+            }
+        }
+        let env_key = std::env::var("SONIOX_API_KEY")
+            .ok()
+            .and_then(SecretText::new);
+        self.use_soniox_key(env_key, KeyOrigin::EnvVar);
+    }
+
+    fn use_soniox_key(&mut self, key: Option<SecretText>, origin: KeyOrigin) {
+        self.soniox_key_hint = key.as_ref().map(|k| SonioxKeyHint {
+            last4: k.last4(),
+            origin,
+        });
+        self.shared_soniox_key.set(key);
+        self.pending_updates
+            .push(SettingsUpdate::Status(self.status()));
+    }
+
+    fn handle_set_soniox_native_translate(&mut self, on: bool) {
+        if let Err(err) = rtt_store::update_config_keys(
+            &self.data_dir,
+            &[("soniox_native_translate", Value::Bool(on))],
+        ) {
+            self.fail_soniox(format!("Could not save Soniox settings: {err}"));
+            return;
+        }
+        self.config.soniox_native_translate = on;
+        self.soniox_native_flag.store(on, Ordering::Release);
+        self.pending_updates
+            .push(SettingsUpdate::Status(self.status()));
+    }
+
+    fn fail_soniox(&mut self, reason: String) {
+        self.pending_updates.push(SettingsUpdate::Failed {
+            task: SettingsTask::SavingSoniox,
+            reason,
+        });
+    }
+
     fn handle_set_notes_enabled(&mut self, on: bool) {
         if let Err(err) =
             rtt_store::update_config_keys(&self.data_dir, &[("notes_enabled", Value::Bool(on))])
@@ -1167,10 +1257,11 @@ impl SettingsBackend for SettingsController {
             }
             SettingsCommand::ListReviewDatabases => self.handle_list_review_databases(),
             SettingsCommand::CheckReviews => self.handle_check_reviews(),
-            // M5 Wave 2 implements these.
-            SettingsCommand::SetSonioxKey(_)
-            | SettingsCommand::RemoveSonioxKey
-            | SettingsCommand::SetSonioxNativeTranslate(_) => {}
+            SettingsCommand::SetSonioxKey(key) => self.handle_set_soniox_key(&key),
+            SettingsCommand::RemoveSonioxKey => self.handle_remove_soniox_key(),
+            SettingsCommand::SetSonioxNativeTranslate(on) => {
+                self.handle_set_soniox_native_translate(on);
+            }
         }
     }
 
@@ -1318,7 +1409,7 @@ impl SettingsBackend for SettingsController {
             notes_model: self.config.notes_model.clone(),
             notes_export: notes.export,
             notes_review: notes.review,
-            soniox_key: None,
+            soniox_key: self.soniox_key_hint.clone(),
             soniox_native_translate: self.config.soniox_native_translate,
         }
     }

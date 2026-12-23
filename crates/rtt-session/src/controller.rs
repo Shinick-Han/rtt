@@ -9,9 +9,9 @@ use std::sync::Arc;
 use rtt_core::{CaptionLocale, Clock, EntryState, Lang, LogEntry, Timestamp, UiUpdate};
 use rtt_session_core::{
     AudioCodec, AudioError, AudioErrorKind, AudioPos, CaptionLocaleState, CaptureSource,
-    EngineGate, LanguageStatus, Level, MediaInfo, MicCaptionsState, MicMode, PartOrigin, Player,
-    PlayerStatus, Recorder, RecorderConfig, RecordingStatus, SessionBackend, SessionCommand,
-    SessionId, SessionSummary, SessionUpdate, TrackSpec, TranscriptLine, WorkMode,
+    EngineGate, LanguageStatus, Level, MediaInfo, MicCaptionMode, MicCaptionsState, MicMode,
+    PartOrigin, Player, PlayerStatus, Recorder, RecorderConfig, RecordingStatus, SessionBackend,
+    SessionCommand, SessionId, SessionSummary, SessionUpdate, TrackSpec, TranscriptLine, WorkMode,
 };
 use time::UtcOffset;
 
@@ -109,14 +109,19 @@ struct TranscriptTap {
     next_line_no: u64,
     engine_to_line: HashMap<u64, u64>,
     seen_starts: HashMap<u64, AudioPos>,
+    seen_ends: HashMap<u64, u64>,
     pending: BTreeMap<u64, LogEntry>,
+    /// Highest engine sentence ID observed, recording or not.
+    highest_seen_id: u64,
+    /// `highest_seen_id` when recording began (0 for player timelines): sentences up to it were
+    /// spoken earlier, so their late labels and translations stay out of the recording.
+    min_new_id: u64,
 }
 
 impl TranscriptTap {
     fn begin_timeline(&mut self, store: &SessionStore, session_id: &SessionId) {
-        self.engine_to_line.clear();
-        self.seen_starts.clear();
-        self.pending.clear();
+        self.clear_engine_map();
+        self.min_new_id = 0;
 
         let disk_max = store
             .load_transcript(session_id)
@@ -135,6 +140,7 @@ impl TranscriptTap {
     fn clear_engine_map(&mut self) {
         self.engine_to_line.clear();
         self.seen_starts.clear();
+        self.seen_ends.clear();
         self.pending.clear();
     }
 
@@ -431,8 +437,10 @@ impl SessionController {
         self.gate.set_captions(self.mode.captions() && !following);
         self.gate.set_translation(self.mode.translation());
         // MS-2: mic captions active only when mic.captions() && mode.captions() && player closed.
-        self.gate
-            .set_mic_captions(self.mic_mode.captions() && self.mode.captions() && player_closed);
+        self.gate.set_mic_caption_mode(MicCaptionMode::from_mic(
+            self.mic_mode,
+            self.mode.captions() && player_closed,
+        ));
     }
 
     fn poll_mic_captions_state(&mut self, force_emit: bool, updates: &mut Vec<SessionUpdate>) {
@@ -733,6 +741,7 @@ impl SessionController {
         let status = active.status(elapsed_ms, level, mic_level);
         self.recording = Some(active);
         self.tap.begin_timeline(&self.store, &manifest.id);
+        self.tap.min_new_id = self.tap.highest_seen_id;
 
         let _ = self.refresh_summaries();
         updates.push(SessionUpdate::Recording(status));
@@ -2297,9 +2306,13 @@ impl SessionBackend for SessionController {
         let UiUpdate::EntryUpsert(entry) = update else {
             return Vec::new();
         };
+        self.tap.highest_seen_id = self.tap.highest_seen_id.max(entry.id.0);
         let Some((session_id, timeline_pos)) = self.timeline_target() else {
             return Vec::new();
         };
+        if entry.id.0 <= self.tap.min_new_id && !self.tap.engine_to_line.contains_key(&entry.id.0) {
+            return Vec::new();
+        }
 
         // R1-1: map engine sentence ID to session-unique line number.
         let line_no = self.tap.line_no_for_engine_id(entry.id.0);
@@ -2317,6 +2330,10 @@ impl SessionBackend for SessionController {
         let mut updates = Vec::new();
         match entry.state {
             EntryState::Open | EntryState::Translating => {
+                if entry.state == EntryState::Open {
+                    // Speech resumed in this sentence, so it ends later than recorded.
+                    self.tap.seen_ends.remove(&line_no);
+                }
                 self.tap.pending.insert(line_no, entry.clone());
             }
             EntryState::Done | EntryState::Failed => {
@@ -2330,11 +2347,16 @@ impl SessionBackend for SessionController {
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned)
                 };
+                let end_ms = *self
+                    .tap
+                    .seen_ends
+                    .entry(line_no)
+                    .or_insert(timeline_pos.offset_ms);
                 // MS-7: copy LogEntry.speaker and re-append even if only speaker changed.
                 let line = TranscriptLine {
                     sentence: line_no,
                     pos: start_pos,
-                    end_ms: Some(timeline_pos.offset_ms),
+                    end_ms: Some(end_ms),
                     at: entry.at,
                     source: entry.source.clone(),
                     translation,

@@ -18,9 +18,9 @@ use rtt_session::{
 };
 use rtt_session_core::{
     AudioCodec, AudioError, AudioErrorKind, AudioPos, CaptureSource, EngineGate, Level,
-    MicCaptionsState, MicMode, PartInfo, PartOrigin, PlayerStatus, Recorder, RecorderConfig,
-    RecordingStatus, SessionBackend, SessionCommand, SessionId, SessionUpdate, SpeakerParams,
-    TranscriptLine, WorkMode,
+    MicCaptionMode, MicCaptionsState, MicMode, PartInfo, PartOrigin, PlayerStatus, Recorder,
+    RecorderConfig, RecordingStatus, SessionBackend, SessionCommand, SessionId, SessionUpdate,
+    SpeakerParams, TranscriptLine, WorkMode,
 };
 use rtt_testkit::ManualClock;
 
@@ -1174,4 +1174,100 @@ fn ms14_scen13_mic_off_omits_mic_and_speaker_keys_and_external_has_no_mic() {
     assert!(h.player.loaded_tracks_calls().is_empty());
     h.ctrl.handle(SessionCommand::ClosePlayer);
     assert!(h.gate.mic_captions());
+}
+
+// ============================================================================
+// M5: Room mic mode and recording transcript boundary
+// ============================================================================
+
+#[test]
+fn m5_room_mode_reaches_the_gate_only_while_no_player_is_open() {
+    let mut h = MicHarness::new("m5-room");
+    for (mic, expected) in [
+        (MicMode::Transcribe, MicCaptionMode::Solo),
+        (MicMode::Room, MicCaptionMode::Room),
+        (MicMode::Record, MicCaptionMode::Off),
+        (MicMode::Room, MicCaptionMode::Room),
+    ] {
+        h.ctrl.handle(SessionCommand::SetMic(mic));
+        assert_eq!(h.gate.mic_caption_mode(), expected, "{mic:?}");
+    }
+    h.ctrl.handle(SessionCommand::SetMode(WorkMode::RecordOnly));
+    assert_eq!(h.gate.mic_caption_mode(), MicCaptionMode::Off);
+    h.ctrl.handle(SessionCommand::SetMode(WorkMode::Translate));
+    assert_eq!(h.gate.mic_caption_mode(), MicCaptionMode::Room);
+
+    let ext = h.dir.path().join("clip.wav");
+    write_stub_audio_file(&ext, AudioCodec::Wav, 16_000, 1, 2_000).unwrap();
+    h.ctrl.handle(SessionCommand::OpenFile(ext));
+    assert_eq!(h.gate.mic_caption_mode(), MicCaptionMode::Off);
+    // Playing, then paused.
+    for _ in 0..2 {
+        h.ctrl.handle(SessionCommand::PlayPause);
+        h.ctrl.handle(SessionCommand::SetMic(MicMode::Room));
+        assert_eq!(h.gate.mic_caption_mode(), MicCaptionMode::Off);
+    }
+    h.ctrl.handle(SessionCommand::ClosePlayer);
+    assert_eq!(h.gate.mic_caption_mode(), MicCaptionMode::Room);
+}
+
+#[test]
+fn m5_recording_ignores_earlier_sentences_and_keeps_line_times_on_late_updates() {
+    let mut h = MicHarness::new("m5-tap");
+    let upsert = |id, text: &str, translation, state, label: Option<&str>| {
+        UiUpdate::EntryUpsert(LogEntry {
+            id: SentenceId(id),
+            at: Timestamp::from_millis(BASE_TS_MS),
+            source: text.to_string(),
+            translation: Option::map(translation, str::to_string),
+            state,
+            speaker: None,
+            lang: None,
+            speaker_label: label.map(str::to_string),
+        })
+    };
+    h.ctrl
+        .on_ui_update(&upsert(5, "Before", None, EntryState::Done, None));
+
+    h.ctrl.handle(SessionCommand::ToggleRecording);
+    let sid = h.ctrl.active_session().unwrap().clone();
+    h.sys_rec.set_elapsed_ms(3_000);
+    // Late translation and a rename of a sentence spoken before the recording.
+    for label in [None, Some("Alice")] {
+        assert!(h
+            .ctrl
+            .on_ui_update(&upsert(5, "Before", Some("tr"), EntryState::Done, label))
+            .is_empty());
+    }
+
+    h.ctrl
+        .on_ui_update(&upsert(6, "Inside", None, EntryState::Done, None));
+    let first = h.ctrl.store().load_transcript(&sid).unwrap().lines;
+    h.sys_rec.set_elapsed_ms(9_000);
+    h.ctrl.on_ui_update(&upsert(
+        6,
+        "Inside",
+        Some("tr"),
+        EntryState::Done,
+        Some("Bob"),
+    ));
+    let late = h.ctrl.store().load_transcript(&sid).unwrap().lines;
+    assert_eq!((first.len(), late.len()), (1, 1));
+    assert_eq!(
+        (late[0].pos, late[0].end_ms),
+        (first[0].pos, first[0].end_ms)
+    );
+    assert_eq!(late[0].end_ms, Some(3_000));
+    assert_eq!(late[0].translation.as_deref(), Some("tr"));
+    assert_eq!(late[0].speaker_label.as_deref(), Some("Bob"));
+
+    // Speech resumes in the same sentence: it really ends later.
+    h.ctrl
+        .on_ui_update(&upsert(6, "Inside and", None, EntryState::Open, None));
+    h.sys_rec.set_elapsed_ms(11_000);
+    h.ctrl
+        .on_ui_update(&upsert(6, "Inside and out", None, EntryState::Done, None));
+    let grown = h.ctrl.store().load_transcript(&sid).unwrap().lines;
+    assert_eq!(grown[0].pos, first[0].pos);
+    assert_eq!(grown[0].end_ms, Some(11_000));
 }

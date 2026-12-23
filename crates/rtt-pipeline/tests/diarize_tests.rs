@@ -14,7 +14,7 @@ use rtt_core::{
     VaultGlossaryLoad,
 };
 use rtt_pipeline::{
-    ManualSpawner, PipelineDeps, PipelineDriver, SpeakerAttribution, SpeakerTracker,
+    AssignOutcome, ManualSpawner, PipelineDeps, PipelineDriver, SpeakerAttribution, SpeakerTracker,
     TranslationSwitch, WorkerKind, MAX_EMBED_AUDIO_MS, MAX_PROTOTYPES_PER_PROFILE,
 };
 use rtt_session_core::{
@@ -264,6 +264,9 @@ impl Harness {
             vault_context: setup.vault.map(|v| v as Arc<dyn VaultContextSource>),
             speaker_embedder: None,
             speaker_profiles: None,
+            mic_caption_mode: Default::default(),
+            soniox_native_translate: Default::default(),
+            soniox_key: Default::default(),
         };
         if setup.diarize {
             deps = deps.with_diarizer(Arc::new(setup.embedder), store.clone());
@@ -785,4 +788,100 @@ fn without_diarizer_nothing_changes() {
         h.reply_lines(),
         ["Can we push the release?", "Only if QA signs off."]
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// M5: provider speaker hints
+// ---------------------------------------------------------------------------------------------
+
+fn at(ms: i64) -> Timestamp {
+    t0().add_ms(ms)
+}
+
+fn embed(t: &mut SpeakerTracker, id: u64, voice: &[f32]) -> AssignOutcome {
+    let text = format!("Line {id}");
+    t.assign(SentenceId(id), voice.to_vec(), text, at(id as i64))
+        .expect("voice")
+}
+
+fn hint(t: &mut SpeakerTracker, id: u64, hint: &str) -> AssignOutcome {
+    t.assign_hint(SentenceId(id), hint, format!("Line {id}"), at(id as i64))
+}
+
+fn ids(raw: &[u64]) -> Vec<SentenceId> {
+    raw.iter().copied().map(SentenceId).collect()
+}
+
+#[test]
+fn hinted_speaker_merges_into_the_matching_voice_without_duplicate_sentences() {
+    let mut t = SpeakerTracker::default();
+    let known = embed(&mut t, 1, &VOICE_A);
+
+    // The source reconnected and calls the same person by a new id.
+    let fresh = hint(&mut t, 2, "sys:2:1");
+    assert_eq!(fresh.label, "Speaker 2");
+    assert_eq!(hint(&mut t, 3, "sys:2:1").cluster_id, fresh.cluster_id);
+    assert_eq!(hint(&mut t, 3, "sys:2:1").updated_sentences, ids(&[3]));
+
+    let merged = embed(&mut t, 3, &VOICE_A);
+    assert_eq!(merged.cluster_id, known.cluster_id);
+    assert_eq!(merged.label, "Speaker 1");
+    assert_eq!(merged.updated_sentences, ids(&[2, 3]));
+    assert_eq!(merged.profiles_to_save, None);
+    assert_eq!(t.summaries().len(), 1);
+
+    // The hint moved along, and embedding an already hinted sentence adds nothing twice.
+    assert_eq!(hint(&mut t, 4, "sys:2:1").cluster_id, known.cluster_id);
+    embed(&mut t, 4, &VOICE_A);
+    let renamed = t.rename_cluster(known.cluster_id, "Alice", at(9)).unwrap();
+    assert_eq!(renamed.updated_sentences, ids(&[1, 2, 3, 4]));
+}
+
+#[test]
+fn first_voice_of_a_hinted_speaker_checks_saved_profiles_for_all_its_sentences() {
+    let mut t = SpeakerTracker::new(vec![profile("Alice", None)]);
+    hint(&mut t, 1, "sys:1:1");
+    hint(&mut t, 2, "sys:1:1");
+    let known = embed(&mut t, 2, &ALICE);
+    assert_eq!(known.label, "Alice");
+    assert_eq!(known.updated_sentences, ids(&[1, 2]));
+    assert_eq!(known.profiles_to_save, None);
+
+    // A stranger keeps the label the hint gave.
+    hint(&mut t, 3, "sys:1:2");
+    let stranger = embed(&mut t, 3, &VOICE_C);
+    assert_eq!(stranger.label, "Speaker 2");
+    assert_eq!(t.summaries().len(), 2);
+}
+
+#[test]
+fn voice_corrects_a_wrong_hint_but_an_unclear_voice_keeps_it() {
+    let mut t = SpeakerTracker::default();
+    for (id, name, voice) in [(1, "sys:1:1", &VOICE_A), (2, "sys:1:2", &VOICE_B)] {
+        hint(&mut t, id, name);
+        embed(&mut t, id, voice);
+    }
+    assert_eq!(hint(&mut t, 3, "sys:1:2").label, "Speaker 2");
+    assert_eq!(embed(&mut t, 3, &VOICE_A).label, "Speaker 1");
+    // A late update of the moved sentence repeats the hint, which still means Speaker 2.
+    assert_eq!(hint(&mut t, 3, "sys:1:2").label, "Speaker 1");
+    assert_eq!(hint(&mut t, 4, "sys:1:2").label, "Speaker 2");
+
+    assert_eq!(embed(&mut t, 4, &VOICE_C).label, "Speaker 2");
+    assert_eq!(t.summaries().len(), 2);
+}
+
+#[test]
+fn naming_a_hinted_speaker_after_a_known_one_keeps_the_known_voice() {
+    let mut t = SpeakerTracker::default();
+    let known = embed(&mut t, 1, &VOICE_A);
+    t.rename_cluster(known.cluster_id, "Alice", at(1)).unwrap();
+    let fresh = hint(&mut t, 2, "sys:2:1");
+    let renamed = t.rename_cluster(fresh.cluster_id, "alice", at(2)).unwrap();
+    assert_eq!(renamed.updated_sentences, ids(&[1, 2]));
+
+    let next = embed(&mut t, 3, &VOICE_A);
+    assert_eq!(next.cluster_id, fresh.cluster_id);
+    assert_eq!(next.label, "Alice");
+    assert_eq!(t.summaries().len(), 1);
 }

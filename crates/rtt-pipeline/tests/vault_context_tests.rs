@@ -241,6 +241,9 @@ fn start(topic: &str, manual: Vec<GlossaryEntry>, vault: Option<Arc<FakeVault>>)
         vault_context: vault.map(|v| v as Arc<dyn VaultContextSource>),
         speaker_embedder: None,
         speaker_profiles: None,
+        mic_caption_mode: Default::default(),
+        soniox_native_translate: Default::default(),
+        soniox_key: Default::default(),
     };
     Harness {
         driver: PipelineDriver::new(deps, spawner.clone()),
