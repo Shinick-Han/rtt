@@ -11,7 +11,10 @@ mod soniox;
 mod stream;
 mod ws;
 
-pub use dictate::{transcribe_soniox_utterance, DictationError, DictationOptions, DictationResult};
+pub use dictate::{
+    transcribe_soniox_utterance, transcribe_soniox_utterance_with_updates, DictationError,
+    DictationOptions, DictationResult, DictationUpdate,
+};
 pub use dual::{DualCaptionSource, MicSourceFactory};
 pub use openai::OpenAiSttSource;
 use rtt_core::{
