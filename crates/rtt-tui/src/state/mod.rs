@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{
 };
 use rtt_core::{
     CaptionLocale, Config, Lang, Provider, RangeSummaryState, RangeSummaryView, ReviewState,
-    StatsSnapshot, Timestamp, UiCommand,
+    StatsSnapshot, SttBackend, Timestamp, UiCommand,
 };
 use rtt_session_core::{
     CaptionLocaleState, LanguageStatus, Level, MicCaptionsState, MicMode, RecordingStatus,
@@ -339,6 +339,11 @@ pub enum TuiAction {
     Settings(SettingsCommand),
 }
 
+/// Whether captions are translated by Soniox itself, so no LLM key is needed for them.
+pub(crate) fn soniox_translates(engine: SttBackend, status: &SettingsStatus) -> bool {
+    engine == SttBackend::Soniox && status.soniox_native_translate && status.soniox_key.is_some()
+}
+
 /// `Speaker voices` setting (M3): the `config.json` value and whether this run uses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SpeakerVoices {
@@ -555,6 +560,7 @@ impl TuiState {
             | SettingsSubView::LoadingDestinations
             | SettingsSubView::LoadingReviewDatabases { .. } => true,
             SettingsSubView::Overview
+            | SettingsSubView::SonioxKeyInput(_)
             | SettingsSubView::Dropdown(_)
             | SettingsSubView::DestinationPicker(_)
             | SettingsSubView::ReviewMenu(_)
@@ -684,7 +690,11 @@ impl TuiState {
         if !self.mouse_enabled {
             return false;
         }
-        !(self.settings_open && matches!(self.settings.sub_view, SettingsSubView::KeyInput(_)))
+        !(self.settings_open
+            && matches!(
+                self.settings.sub_view,
+                SettingsSubView::KeyInput(_) | SettingsSubView::SonioxKeyInput(_)
+            ))
     }
 
     /// Evaluates whether the active modal (if any) permits a mouse interaction on `target` (M-8).
@@ -1015,7 +1025,10 @@ impl TuiState {
     /// Returns the formatted cost / key-missing label for the status bar (U-5).
     #[must_use]
     pub fn status_bar_cost_text(&self) -> String {
-        if !self.has_api_key() {
+        let spends_without_key = self.last_stats.today_usd > 0.0
+            || self.last_stats.session_usd > 0.0
+            || soniox_translates(self.settings.running_engine, &self.settings_status);
+        if !self.has_api_key() && !spends_without_key {
             if self.last_stats.unpriced_model_seen {
                 format!("{NO_API_KEY_STATUS_TEXT} · {}", self.cost_text())
             } else {
@@ -1365,7 +1378,9 @@ impl TuiState {
         if self.settings_open {
             return match &self.settings.sub_view {
                 SettingsSubView::Overview => KeyContext::SettingsOverview,
-                SettingsSubView::KeyInput(_) => KeyContext::SettingsKeyInput,
+                SettingsSubView::KeyInput(_) | SettingsSubView::SonioxKeyInput(_) => {
+                    KeyContext::SettingsKeyInput
+                }
                 SettingsSubView::Dropdown(_) => KeyContext::SettingsDropdown,
                 SettingsSubView::LoadingModels { .. } | SettingsSubView::ModelPicker(_) => {
                     KeyContext::SettingsModelPicker

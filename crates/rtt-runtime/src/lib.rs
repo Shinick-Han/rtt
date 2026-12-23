@@ -13,7 +13,9 @@ pub mod runtime;
 pub mod single_instance;
 pub mod startup;
 
-pub use credential::CredentialKeyStore;
+pub use credential::{
+    resolve_soniox_key, CredentialKeyStore, SonioxCredentialStore, SONIOX_CREDENTIAL_TARGET,
+};
 pub use gate::{SharedEngineGate, CAPTION_GATE_DEBOUNCE};
 
 /// Workspace package version displayed in the Settings tab and `--version` output (`onboard-plan` 3.4).

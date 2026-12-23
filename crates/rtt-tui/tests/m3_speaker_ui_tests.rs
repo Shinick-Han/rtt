@@ -103,7 +103,7 @@ fn m3_p_without_speakers_shows_notice_instead_of_popup() {
     let mut st = TuiState::new(UtcOffset::UTC);
     let _ = st.handle_key(press(KeyCode::Char('p')), Instant::now());
     let text = render_text(&mut st, 100, 30);
-    assert!(text.contains("No remote speakers detected yet."), "{text}");
+    assert!(text.contains("No speakers detected yet."), "{text}");
     assert!(!text.contains("Name speaker"), "{text}");
 }
 

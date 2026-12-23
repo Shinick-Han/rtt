@@ -441,6 +441,53 @@ impl KeyInputState {
     }
 }
 
+/// Masked single-field input for the Soniox API key: the key line of [`KeyInputState`] without
+/// its LLM provider selection.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SonioxKeyInputState(KeyInputState);
+
+impl fmt::Debug for SonioxKeyInputState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SonioxKeyInputState([REDACTED])")
+    }
+}
+
+impl SonioxKeyInputState {
+    pub(crate) fn key_line(&self) -> &KeyInputState {
+        &self.0
+    }
+
+    /// Handles a bracketed paste, dropping non-ASCII and control characters.
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        self.edit(|input| input.handle_paste(text))
+    }
+
+    pub(crate) fn handle_char_key(&mut self, key: KeyEvent) -> bool {
+        self.edit(|input| input.handle_char_key(key).0)
+    }
+
+    /// Performs `Backspace` or `ClearInput`.
+    pub(crate) fn perform_edit(&mut self, action: SettingsAction) -> bool {
+        self.edit(|input| input.perform_action(action).0)
+    }
+
+    /// Returns the entered key, or shows an error when there is none.
+    pub(crate) fn submit(&mut self) -> Option<SecretText> {
+        let key = SecretText::new(self.0.raw_key.clone());
+        if key.is_none() {
+            self.0.set_error("Paste an API key.".to_string());
+        }
+        key
+    }
+
+    fn edit(&mut self, change: impl FnOnce(&mut KeyInputState) -> bool) -> bool {
+        let changed = change(&mut self.0);
+        // An LLM provider guessed from the key prefix means nothing here.
+        self.0.detected_provider = None;
+        changed
+    }
+}
+
 /// Renders the interactive rows of [`KeyInputState`] (masked key, detected provider / selector,
 /// custom URL row, non-ASCII hint, busy spinner, error) starting at `area.y` and returns the
 /// number of rows consumed.

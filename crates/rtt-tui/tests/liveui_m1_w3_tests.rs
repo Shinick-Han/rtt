@@ -83,7 +83,7 @@ fn ut6_settings_overview_click_double_click_and_wheel() {
     let mut st = make_settings_state();
     assert_eq!(st.settings_tab().selected_row, SettingsRow::Provider);
 
-    let buf = render_to_buffer(&mut st, 80, 24);
+    let buf = render_to_buffer(&mut st, 80, 28);
 
     // 1. Clicking section header or version line does nothing (M-4).
     let (hdr_x, hdr_y) = find_text(&buf, "Language").expect("Language header");
@@ -112,7 +112,7 @@ fn ut6_settings_overview_click_double_click_and_wheel() {
         st.settings_tab().sub_view,
         SettingsSubView::Dropdown(_)
     ));
-    let buf_notes_dd = render_to_buffer(&mut st, 80, 24);
+    let buf_notes_dd = render_to_buffer(&mut st, 80, 28);
     let (off_x, off_y) = (0..buf_notes_dd.area.height)
         .find_map(|y| {
             (0..buf_notes_dd.area.width).find_map(|x| {
@@ -128,7 +128,7 @@ fn ut6_settings_overview_click_double_click_and_wheel() {
         )
     );
     assert_eq!(st.settings_tab().sub_view, SettingsSubView::Overview);
-    let buf = render_to_buffer(&mut st, 80, 24);
+    let buf = render_to_buffer(&mut st, 80, 28);
 
     // 4. Arm pending_key_remove on Key row, then clicking another row clears it (M-1).
     let t3 = t2 + Duration::from_secs(1);
@@ -172,12 +172,17 @@ fn ut6_settings_overview_click_double_click_and_wheel() {
         wheel(&mut st, reply_x, reply_y, true, t3),
         (true, TuiAction::None)
     );
-    assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesEnabled); // 6 + 3 = 9
+    assert_eq!(st.settings_tab().selected_row, SettingsRow::MicMode); // 6 + 3 = 9
     assert_eq!(
         wheel(&mut st, reply_x, reply_y, true, t3),
         (true, TuiAction::None)
     );
-    assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesReview); // last row (12)
+    assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesEnabled); // 9 + 3 = 12
+    assert_eq!(
+        wheel(&mut st, reply_x, reply_y, true, t3),
+        (true, TuiAction::None)
+    );
+    assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesReview); // last row (15)
     assert_eq!(
         wheel(&mut st, reply_x, reply_y, true, t3),
         (false, TuiAction::None)
@@ -185,7 +190,7 @@ fn ut6_settings_overview_click_double_click_and_wheel() {
 
     // 6. Double-clicking an unselected row selects and activates Enter.
     let t4 = t3 + Duration::from_secs(1);
-    let buf2 = render_to_buffer(&mut st, 80, 24);
+    let buf2 = render_to_buffer(&mut st, 80, 28);
     let (tr_x, tr_y) = find_text(&buf2, "Translation model").expect("Translation model row");
     assert_eq!(
         double_click(&mut st, tr_x, tr_y, t4),
@@ -205,7 +210,7 @@ fn ut6_settings_overview_click_double_click_and_wheel() {
     let (prov_x, prov_y) = find_text(&buf_narrow1, "Provider").expect("Provider in 52x16");
     let _ = wheel(&mut narrow, prov_x, prov_y, true, t4); // -> ReplyModel (3)
     let _ = wheel(&mut narrow, prov_x, prov_y, true, t4); // -> TranslateMe (6)
-    let _ = wheel(&mut narrow, prov_x, prov_y, true, t4); // -> NotesEnabled (9)
+    let _ = wheel(&mut narrow, prov_x, prov_y, true, t4); // -> MicMode (9)
     let buf_narrow2 = render_to_buffer(&mut narrow, 52, 16);
     assert!(narrow.settings_tab().overview_scroll_top > 0);
     let (sv_x, sv_y) = find_text(&buf_narrow2, "Speaker voices").expect("scrolled Speaker voices");
@@ -306,7 +311,7 @@ fn ut6_settings_model_picker_click_double_click_wheel_hints_and_m8() {
     let mut st = make_settings_state();
 
     // Open Translate model picker dropdown.
-    let buf0 = render_to_buffer(&mut st, 80, 24);
+    let buf0 = render_to_buffer(&mut st, 80, 28);
     let (tr_x, tr_y) = find_text(&buf0, "Translation model").expect("Translation model row");
     let _ = double_click(&mut st, tr_x, tr_y, t0);
     let _ = st.apply_settings_update(models_update(fake_models(8)));
@@ -315,7 +320,7 @@ fn ut6_settings_model_picker_click_double_click_wheel_hints_and_m8() {
         SettingsSubView::ModelPicker(_)
     ));
 
-    let buf1 = render_to_buffer(&mut st, 80, 24);
+    let buf1 = render_to_buffer(&mut st, 80, 28);
 
     // Wheel down moves by WHEEL_STEP (3): 0 -> 3.
     let t1 = t0 + Duration::from_secs(1);
@@ -343,7 +348,7 @@ fn ut6_settings_model_picker_click_double_click_wheel_hints_and_m8() {
 
     // Single click on model-04 selects it and sends Choose command (`setpop-plan` 3.3).
     let t2 = t1 + Duration::from_secs(1);
-    let buf2 = render_to_buffer(&mut st, 80, 24);
+    let buf2 = render_to_buffer(&mut st, 80, 28);
     let (m4_x, m4_y) = find_text(&buf2, "model-04").expect("model-04 row");
     assert_eq!(
         click(&mut st, m4_x, m4_y, t2),
@@ -358,7 +363,7 @@ fn ut6_settings_model_picker_click_double_click_wheel_hints_and_m8() {
 
     // While probing (busy), clicking or wheeling model rows is ignored.
     let t3 = t2 + Duration::from_secs(1);
-    let buf3 = render_to_buffer(&mut st, 80, 24);
+    let buf3 = render_to_buffer(&mut st, 80, 28);
     let (m2_x, m2_y) = find_text(&buf3, "model-02").expect("model-02 while busy");
     assert_eq!(click(&mut st, m2_x, m2_y, t3), (false, TuiAction::None));
     assert_eq!(
@@ -377,11 +382,11 @@ fn ut6_settings_model_picker_click_double_click_wheel_hints_and_m8() {
 
     // Notes model dropdown includes "Same as translation" at index 0; clicking outside closes dropdown only.
     let t4 = t3 + Duration::from_secs(1);
-    let buf4 = render_to_buffer(&mut st, 80, 24);
+    let buf4 = render_to_buffer(&mut st, 80, 28);
     let (nm_x, nm_y) = find_text(&buf4, "Notes model").expect("Notes model row");
     let _ = double_click(&mut st, nm_x, nm_y, t4);
     let _ = st.apply_settings_update(models_update(fake_models(4)));
-    let buf5 = render_to_buffer(&mut st, 80, 24);
+    let buf5 = render_to_buffer(&mut st, 80, 28);
 
     let (same_x, same_y) =
         find_text(&buf5, SAME_AS_TRANSLATION_LABEL).expect("Same as translation row");
@@ -406,7 +411,7 @@ fn ut6_settings_destination_picker_click_double_click_wheel_problems_and_m8() {
     let t0 = Instant::now();
     let mut st = make_settings_state();
 
-    let buf0 = render_to_buffer(&mut st, 80, 24);
+    let buf0 = render_to_buffer(&mut st, 80, 28);
     let (exp_x, exp_y) = find_text(&buf0, "Export to").expect("Export to row");
     assert_eq!(
         double_click(&mut st, exp_x, exp_y, t0),
@@ -460,7 +465,7 @@ fn ut6_settings_destination_picker_click_double_click_wheel_problems_and_m8() {
         SettingsSubView::DestinationPicker(_)
     ));
 
-    let buf1 = render_to_buffer(&mut st, 80, 24);
+    let buf1 = render_to_buffer(&mut st, 80, 28);
 
     // Clicking muted problem line inside dropdown frame does nothing (never selectable).
     let (prob_x, prob_y) = find_text(&buf1, "SampleVault").expect("problem line");

@@ -17,7 +17,7 @@ use rtt_session_core::{
     AudioPos, CaptionLocaleState, KeyHint, LanguageStatus, Level, MicCaptionsState, MicMode,
     PlayerStatus, RecordingStatus, SessionBackend, SessionCommand, SessionId, SessionSummary,
     SessionUpdate, SettingsBackend, SettingsCommand, SettingsStatus, SettingsTask, SettingsUpdate,
-    TranscriptLine, WorkMode,
+    SonioxKeyHint, TranscriptLine, WorkMode,
 };
 
 use crate::onboarding::{ConsentSession, FirstRunCaptions};
@@ -1422,10 +1422,22 @@ impl SettingsBackend for FakeSettingsBackend {
                     problems: self.review_db_problems.clone(),
                 });
             }
-            SettingsCommand::CheckReviews
-            | SettingsCommand::SetSonioxKey(_)
-            | SettingsCommand::RemoveSonioxKey
-            | SettingsCommand::SetSonioxNativeTranslate(_) => {}
+            SettingsCommand::CheckReviews => {}
+            SettingsCommand::SetSonioxKey(key) => {
+                self.status.soniox_key = Some(SonioxKeyHint {
+                    last4: key.last4(),
+                    origin: KeyOrigin::Stored,
+                });
+                self.queue.push(SettingsUpdate::Status(self.status.clone()));
+            }
+            SettingsCommand::RemoveSonioxKey => {
+                self.status.soniox_key = None;
+                self.queue.push(SettingsUpdate::Status(self.status.clone()));
+            }
+            SettingsCommand::SetSonioxNativeTranslate(on) => {
+                self.status.soniox_native_translate = on;
+                self.queue.push(SettingsUpdate::Status(self.status.clone()));
+            }
         }
     }
 

@@ -4,6 +4,7 @@
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,7 +21,9 @@ use rtt_runtime::app::{
 use rtt_runtime::assembly::{
     build_obsidian_context_source, build_streaming_caption_source, prepare_assembly,
     resolve_openai_stt_key, save_speaker_diarization, save_stt_backend, AssembledRuntime,
+    StreamingCaptionDeps,
 };
+use rtt_runtime::SonioxCredentialStore;
 use rtt_session_core::{
     CaptionLocaleState, CaptionLocaleSwitch, LanguageStatus, MicCaptionsSwitch, MicMode,
     PlayerStatus, RecordingStatus, SessionBackend, SessionCommand, SessionUpdate, SettingsBackend,
@@ -46,7 +49,7 @@ use crate::onboarding::{
     render_onboarding, ConsentSession, FirstRunCaptions, FirstRunOutcome, OnboardingAction,
     OnboardingState, SystemFirstRunCaptions,
 };
-use crate::state::{TuiAction, TuiState};
+use crate::state::{soniox_translates, TuiAction, TuiState};
 use crate::terminal::LiveTerminal;
 use crate::theme::Theme;
 
@@ -1086,7 +1089,8 @@ fn run_first_run_phase(
     } else {
         first_run.availability()
     };
-    let has_key = settings_controller.status().key.is_some();
+    let status = settings_controller.status();
+    let has_key = status.key.is_some() || soniox_translates(backend, &status);
     let initial_mouse = load_tui_config(data_dir).config.mouse;
     let mut onboarding = OnboardingState::new(availability, has_key, theme, Instant::now());
     onboarding.set_mouse_enabled(initial_mouse);
@@ -1125,11 +1129,8 @@ fn run_first_run_phase(
 }
 
 fn build_caption_source_factory(
-    caption_cfg: Config,
-    caption_clock: Arc<dyn Clock>,
+    deps: StreamingCaptionDeps,
     gate: Arc<rtt_runtime::SharedEngineGate>,
-    glossary: Vec<rtt_core::GlossaryEntry>,
-    openai_key: Option<rtt_core::SecretText>,
     make_caption_source: impl Fn(
             &Config,
             Arc<dyn Clock>,
@@ -1140,17 +1141,10 @@ fn build_caption_source_factory(
         + 'static,
 ) -> Box<dyn Fn() -> Box<dyn CaptionSource> + Send> {
     Box::new(move || {
-        build_streaming_caption_source(
-            &caption_cfg,
-            &glossary,
-            &gate,
-            openai_key.clone(),
-            Arc::clone(&caption_clock),
-        )
-        .unwrap_or_else(|| {
+        build_streaming_caption_source(&deps, &gate).unwrap_or_else(|| {
             make_caption_source(
-                &caption_cfg,
-                Arc::clone(&caption_clock),
+                &deps.config,
+                Arc::clone(&deps.clock),
                 gate.mic_switch(),
                 gate.locale_switch(),
             )
@@ -1213,6 +1207,11 @@ pub fn run_tui_app(
         &prepared_asm,
         Arc::clone(&key_store),
         key_source.clone(),
+    )
+    .with_soniox_key_store(
+        Arc::new(SonioxCredentialStore),
+        prepared_asm.soniox_key.clone(),
+        prepared_asm.soniox_key_hint,
     );
     let mut assembly_cfg = prepared_asm.assembly;
     let shared_prices = prepared_asm.shared_prices;
@@ -1266,6 +1265,11 @@ pub fn run_tui_app(
         system_session_deps(Arc::clone(&clock)),
     );
     assembly_cfg.startup_notices.extend(prepared.config_notices);
+    // The gate holds the one live flag that captions, the pipeline and Settings share.
+    prepared
+        .gate
+        .set_soniox_native_translate(prepared_asm.soniox_native_translate.load(Ordering::Acquire));
+    assembly_cfg.soniox_native_translate = prepared.gate.soniox_native_translate_arc();
     let loaded_tui = load_tui_config(data_dir);
     let keymap_loaded = RuntimeKeymap::from_overrides(&loaded_tui.config.keys);
     assembly_cfg.startup_notices.extend(keymap_loaded.notices);
@@ -1285,11 +1289,16 @@ pub fn run_tui_app(
         None
     };
     let source_factory = build_caption_source_factory(
-        assembly_cfg.config.clone(),
-        clock,
+        StreamingCaptionDeps {
+            config: assembly_cfg.config.clone(),
+            glossary: assembly_cfg.glossary.clone(),
+            openai_key,
+            soniox_key: prepared_asm.soniox_key,
+            diarize: assembly_cfg.speaker_embedder.is_some(),
+            conn_ids: Arc::default(),
+            clock,
+        },
         Arc::clone(&prepared.gate),
-        assembly_cfg.glossary.clone(),
-        openai_key,
         make_caption_source,
     );
 
@@ -1325,6 +1334,7 @@ pub fn run_tui_app(
         }
     };
     let settings_controller = settings_controller
+        .with_soniox_native_flag(prepared.gate.soniox_native_translate_arc())
         .with_destination_lister(runtime.destination_lister())
         .with_review_db_lister(runtime.review_db_lister())
         .with_review_trigger(runtime.review_trigger());
@@ -1370,19 +1380,38 @@ mod tests {
     fn streaming_gate_reopens_without_invoking_live_captions() {
         for stt_backend in [SttBackend::OpenAi, SttBackend::Soniox] {
             let factory = build_caption_source_factory(
-                Config {
-                    stt_backend,
-                    ..Config::default()
+                StreamingCaptionDeps {
+                    config: Config {
+                        stt_backend,
+                        ..Config::default()
+                    },
+                    glossary: Vec::new(),
+                    openai_key: None,
+                    soniox_key: rtt_session_core::SharedSonioxKey::default(),
+                    diarize: true,
+                    conn_ids: Arc::default(),
+                    clock: Arc::new(SystemClock),
                 },
-                Arc::new(SystemClock),
                 Arc::new(rtt_runtime::SharedEngineGate::default()),
-                Vec::new(),
-                None,
                 |_, _, _, _| panic!("streaming invoked the Live Captions factory"),
             );
             drop(factory());
             drop(factory());
         }
+    }
+
+    #[test]
+    fn soniox_key_replaces_the_llm_key_only_for_native_soniox_translation() {
+        let mut status = NoopSettingsBackend.status();
+        assert!(!soniox_translates(SttBackend::Soniox, &status));
+        status.soniox_key = Some(rtt_session_core::SonioxKeyHint {
+            last4: "9876".to_string(),
+            origin: rtt_core::KeyOrigin::Stored,
+        });
+        assert!(soniox_translates(SttBackend::Soniox, &status));
+        assert!(!soniox_translates(SttBackend::OpenAi, &status));
+        status.soniox_native_translate = false;
+        assert!(!soniox_translates(SttBackend::Soniox, &status));
     }
 
     #[test]

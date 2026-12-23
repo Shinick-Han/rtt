@@ -4,7 +4,7 @@
 //! docs/lang-plan.md U-L7).
 //!
 //! Runs without Live Captions, microphone, speaker, network access, or data directory writes.
-//! Supports `--theme auto|dark|light|plain`, `--mic off|record|transcribe` (default `transcribe`
+//! Supports `--theme auto|dark|light|plain`, `--mic off|record|transcribe|room` (default `transcribe`
 //! so dialogue left/right layout is immediately visible), `--from <tag>`, `--to <code>`,
 //! `--recording` (starts with dual-track recording status bar active), and `--exit-after-ms <ms>`.
 
@@ -248,7 +248,7 @@ fn parse_demo_flags(args: &[String]) -> Result<DemoFlags, String> {
         } else if arg == "--mic" {
             let Some(v) = args.get(i + 1) else {
                 return Err(
-                    "Missing value for --mic (allowed: off, record, transcribe)".to_string()
+                    "Missing value for --mic (allowed: off, record, transcribe, room)".to_string(),
                 );
             };
             flags.mic_mode =

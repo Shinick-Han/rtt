@@ -152,6 +152,8 @@ fn assembled_runtime_emits_previous_note_loads_older_history_and_saves_to_inject
             vault_context: None,
             speaker_embedder: None,
             speaker_profiles: None,
+            soniox_key: Default::default(),
+            soniox_native_translate: Default::default(),
         },
         Box::new(|| {
             Box::new(ReplaySource::new(Vec::new(), ReplayMode::Immediate)) as Box<dyn CaptionSource>

@@ -7,7 +7,7 @@ use ratatui::style::Style;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
 use rtt_core::Provider;
 use rtt_runtime::APP_VERSION;
-use rtt_session_core::{CaptionLocaleState, KeyOrigin, LanguageStatus, SettingsStatus};
+use rtt_session_core::{CaptionLocaleState, KeyOrigin, LanguageStatus, MicMode, SettingsStatus};
 use throbber_widgets_tui::{Throbber, ThrobberState, WhichUse, BRAILLE_SIX};
 
 use crate::chrome::ctx::RenderCtx;
@@ -18,12 +18,13 @@ use crate::chrome::hints::{
 use crate::chrome::{MIN_FRAMED_HEIGHT, MIN_FRAMED_WIDTH, SCROLLBAR_THUMB_SYMBOL};
 use crate::hit::{HitMap, HitTarget, ScrollTarget};
 use crate::key_config::DEFAULT_KEYMAP;
-use crate::keymap::{self, KeyContext};
+use crate::keymap::{self, HintItem, KeyContext};
 use crate::screens::settings::dropdown::{
     clear_box_area, draw_rounded_box, render_dropdown, render_loading_dropdown, DropdownHeader,
     DropdownView,
 };
 use crate::screens::settings::key_input::render_key_input_rows;
+use crate::screens::settings::keys::SONIOX_KEY_INPUT_HINTS;
 use crate::screens::settings::model_picker::{format_probe_seconds, render_model_picker_with_ctx};
 use crate::screens::settings::{
     format_review_setting_value, ScrollbarMetrics, SettingsRow, SettingsSubView, SettingsTabState,
@@ -36,7 +37,7 @@ use crate::wrap::{
 };
 
 /// Number of inner lines in the full Settings overview (section headings, rows, spacers and version).
-const OVERVIEW_CONTENT_LINES: u16 = 19;
+const OVERVIEW_CONTENT_LINES: u16 = 22;
 
 /// Maximum width of the centered Settings popup (`setpop-plan` 3.2).
 const POPUP_MAX_WIDTH: u16 = 78;
@@ -54,6 +55,7 @@ pub(crate) struct SettingsTabView<'a> {
     pub(crate) status: &'a SettingsStatus,
     pub(crate) languages: &'a LanguageStatus,
     pub(crate) translate_me: bool,
+    pub(crate) mic_mode: MicMode,
     pub(crate) speaker_voices: SpeakerVoices,
     pub(crate) app_version: &'a str,
     pub(crate) exe_path_display: &'a str,
@@ -132,19 +134,16 @@ pub(crate) fn render_span_line_clipped_with_hits(
     }
 }
 
-/// Renders the in-pane key hint row for a Settings sub-view directly from its keymap table.
+/// Renders the in-pane key hint row for a Settings sub-view from `items` bound in `ctx`.
 pub(crate) fn render_settings_subview_hints(
     x: u16,
     y: u16,
     max_width: usize,
-    ctx: KeyContext,
+    (ctx, items): (KeyContext, &'static [HintItem]),
     theme: Theme,
     hit_map: &mut HitMap,
     buf: &mut Buffer,
 ) {
-    let Some(&items) = keymap::hint_candidates(ctx, max_width).first() else {
-        return;
-    };
     let spans: HitSpanLine = expand_hint_items(ctx, items)
         .into_iter()
         .map(|(text, is_key, target)| {
@@ -193,6 +192,7 @@ pub(crate) fn render_settings_popup(area: Rect, state: &mut TuiState, buf: &mut 
     let status = state.settings_status().clone();
     let languages = state.language_status().clone();
     let translate_me = state.translate_me();
+    let mic_mode = state.mic_mode();
     let speaker_voices = state.speaker_voices();
     let exe_path = state.exe_path_display().to_string();
     let mut settings_tab = state.settings_tab().clone();
@@ -257,6 +257,7 @@ pub(crate) fn render_settings_popup(area: Rect, state: &mut TuiState, buf: &mut 
         status: &status,
         languages: &languages,
         translate_me,
+        mic_mode,
         speaker_voices,
         app_version: APP_VERSION,
         exe_path_display: &exe_path,
@@ -359,7 +360,27 @@ fn render_full_popup_subview(
 ) -> bool {
     match &mut settings_tab.sub_view {
         SettingsSubView::KeyInput(input) => {
-            render_key_input_subview(text_area, input, ctx, buf);
+            render_key_input_subview(
+                text_area,
+                "Change API key",
+                "OpenAI · Google Gemini · Anthropic · OpenRouter · Groq · NVIDIA",
+                input,
+                keymap::hint_candidates(KeyContext::SettingsKeyInput, 0)[0],
+                ctx,
+                buf,
+            );
+            true
+        }
+        SettingsSubView::SonioxKeyInput(input) => {
+            render_key_input_subview(
+                text_area,
+                "Soniox API key",
+                "Used for Soniox captions and translation",
+                input.key_line(),
+                SONIOX_KEY_INPUT_HINTS,
+                ctx,
+                buf,
+            );
             true
         }
         SettingsSubView::ModelPicker(picker) if picker.probe_both_then_apply() => {
@@ -518,7 +539,9 @@ fn render_active_dropdown(
                 buf,
             );
         }
-        SettingsSubView::Overview | SettingsSubView::KeyInput(_) => {}
+        SettingsSubView::Overview
+        | SettingsSubView::KeyInput(_)
+        | SettingsSubView::SonioxKeyInput(_) => {}
     }
 }
 
@@ -534,14 +557,7 @@ fn render_overview_body(
         render_bottom_notice(text_area, settings_tab, ctx.theme, buf);
 
     let width = usize::from(text_area.width);
-    let overview = build_overview_lines(
-        settings_tab,
-        view.status,
-        view.languages,
-        view.translate_me,
-        view.speaker_voices,
-        ctx.theme,
-    );
+    let overview = build_overview_lines(settings_tab, view, ctx.theme);
     let version_line = format_version_line(view.app_version, view.exe_path_display, width);
     let viewport = OverviewViewport {
         text_area,
@@ -555,7 +571,10 @@ fn render_overview_body(
 
 fn render_key_input_subview(
     text_area: Rect,
+    title: &str,
+    intro: &str,
     input: &crate::screens::settings::KeyInputState,
+    hints: &'static [HintItem],
     ctx: &mut RenderCtx<'_>,
     buf: &mut Buffer,
 ) {
@@ -565,14 +584,11 @@ fn render_key_input_subview(
     let mut y = text_area.y;
     let end_y = text_area.y.saturating_add(text_area.height);
     if y < end_y {
-        let clipped = truncate_to_width("Change API key", width);
+        let clipped = truncate_to_width(title, width);
         buf.set_stringn(text_area.x, y, &clipped, width, primary_bold);
         y = y.saturating_add(2);
     }
-    for wrapped in wrap_text(
-        "OpenAI · Google Gemini · Anthropic · OpenRouter · Groq · NVIDIA",
-        width,
-    ) {
+    for wrapped in wrap_text(intro, width) {
         if y < end_y {
             buf.set_stringn(text_area.x, y, &wrapped, width, muted);
             y = y.saturating_add(1);
@@ -596,7 +612,7 @@ fn render_key_input_subview(
             text_area.x,
             hint_y,
             width,
-            KeyContext::SettingsKeyInput,
+            (KeyContext::SettingsKeyInput, hints),
             ctx.theme,
             ctx.hit_map,
             buf,
@@ -648,30 +664,20 @@ fn row_value_style(selected: SettingsRow, row: SettingsRow, theme: Theme) -> Sty
 
 fn build_overview_lines(
     settings_tab: &SettingsTabState,
-    status: &SettingsStatus,
-    languages: &LanguageStatus,
-    translate_me: bool,
-    speaker_voices: SpeakerVoices,
+    view: &SettingsTabView<'_>,
     theme: Theme,
 ) -> OverviewLines {
     let mut out = OverviewLines {
-        lines: Vec::with_capacity(19),
+        lines: Vec::with_capacity(usize::from(OVERVIEW_CONTENT_LINES)),
         selected_line_idx: 0,
         selected_section_idx: 0,
     };
 
-    push_api_section_lines(&mut out, settings_tab, status, theme);
+    push_api_section_lines(&mut out, settings_tab, view.status, theme);
     out.lines.push(OverviewLine::Plain(Vec::new()));
-    push_language_section_lines(
-        &mut out,
-        settings_tab,
-        languages,
-        translate_me,
-        speaker_voices,
-        theme,
-    );
+    push_language_section_lines(&mut out, settings_tab, view, theme);
     out.lines.push(OverviewLine::Plain(Vec::new()));
-    push_notes_section_lines(&mut out, settings_tab, status, theme);
+    push_notes_section_lines(&mut out, settings_tab, view.status, theme);
 
     out
 }
@@ -741,11 +747,17 @@ fn push_api_section_lines(
 fn push_language_section_lines(
     out: &mut OverviewLines,
     settings_tab: &SettingsTabState,
-    languages: &LanguageStatus,
-    translate_me: bool,
-    speaker_voices: SpeakerVoices,
+    view: &SettingsTabView<'_>,
     theme: Theme,
 ) {
+    let SettingsTabView {
+        status,
+        languages,
+        translate_me,
+        mic_mode,
+        speaker_voices,
+        ..
+    } = *view;
     let selected = settings_tab.selected_row;
     let muted = theme.muted();
     let row_val_style = |row: SettingsRow| row_value_style(selected, row, theme);
@@ -850,6 +862,49 @@ fn push_language_section_lines(
     }
     out.lines
         .push(OverviewLine::SettingsRow(SettingsRow::CaptionEngine, spans));
+
+    let mic_label = match mic_mode {
+        MicMode::Off => "Off",
+        MicMode::Record => "Record",
+        MicMode::Transcribe => "Me (1 speaker)",
+        MicMode::Room => "Room (multi)",
+    };
+    let soniox_key = match &status.soniox_key {
+        Some(hint) => {
+            let origin = match hint.origin {
+                KeyOrigin::Stored => "Saved",
+                KeyOrigin::EnvVar => "Env",
+            };
+            format!("{origin} (…{})", hint.last4)
+        }
+        None => "Not set".to_string(),
+    };
+    let translator = if status.soniox_native_translate {
+        "Native"
+    } else {
+        "LLM"
+    };
+    for (row, label, value) in [
+        (SettingsRow::MicMode, "Mic mode", mic_label.to_string()),
+        (SettingsRow::SonioxKey, "Soniox key", soniox_key),
+        (
+            SettingsRow::SonioxTranslate,
+            "Soniox translate",
+            translator.to_string(),
+        ),
+    ] {
+        if selected == row {
+            out.selected_line_idx = out.lines.len();
+            out.selected_section_idx = out.lines.len();
+        }
+        out.lines.push(OverviewLine::SettingsRow(
+            row,
+            vec![
+                (format!("  {label:<20}"), muted),
+                (value, row_val_style(row)),
+            ],
+        ));
+    }
 }
 
 fn push_notes_section_lines(

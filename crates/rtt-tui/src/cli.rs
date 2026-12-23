@@ -2,7 +2,7 @@
 //! docs/lang-plan.md U-L5).
 //!
 //! Supported invocation forms:
-//! - `rtt [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [--stt <backend>] [--no-diarize]`
+//! - `rtt [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe|room] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [--stt <backend>] [--no-diarize]`
 //! - `rtt [--theme ...] [--mode ...] [--mic ...] [--from <tag>] [--to <code>] play <file>`
 
 use std::path::PathBuf;
@@ -21,7 +21,7 @@ pub struct CliArgs {
     /// Optional operating mode override (`--mode record-only|transcribe|translate`).
     /// When `None`, falls back to `default_mode` in `tui.json`.
     pub mode: Option<WorkMode>,
-    /// Optional microphone mode override (`--mic off|record|transcribe`, MU-6).
+    /// Optional microphone mode override (`--mic off|record|transcribe|room`, MU-6).
     /// When `None`, falls back to `default_mic` in `tui.json`.
     pub mic: Option<MicMode>,
     /// Optional one-shot translation target language override (`--to <code>`, U-L5).
@@ -52,7 +52,7 @@ pub struct CliArgs {
     pub help: bool,
 }
 
-const USAGE: &str = "Usage: rtt [--help] [--version] [--keys] [--merge-reviews] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [--stt <backend>] [--no-diarize] [play <file>]";
+const USAGE: &str = "Usage: rtt [--help] [--version] [--keys] [--merge-reviews] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe|room] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [--stt <backend>] [--no-diarize] [play <file>]";
 
 /// Returns the formatted `--help` text for `rtt` (`en-plan` 11.3 H-3, H-4).
 #[must_use]
@@ -72,7 +72,7 @@ pub fn help_text() -> String {
          \n\
          Options:\n\
          \x20\x20--mode <mode>    Start mode: translate, transcribe, record-only\n\
-         \x20\x20--mic <mode>     Microphone: off, record, transcribe\n\
+         \x20\x20--mic <mode>     Microphone: off, record, transcribe, room\n\
          \x20\x20--from <tag>     Caption language (see below)\n\
          \x20\x20--to <code>      Translate to, this run only (see below)\n\
          \x20\x20--topic <text>   Session topic or domain hint, this run only\n\
@@ -181,7 +181,7 @@ where
         } else if s == "--mic" {
             let Some(val) = it.next() else {
                 return Err(
-                    "Missing value for --mic (allowed: off, record, transcribe)".to_string()
+                    "Missing value for --mic (allowed: off, record, transcribe, room)".to_string(),
                 );
             };
             out.mic = Some(parse_mic_mode(val.as_ref())?);
@@ -248,8 +248,9 @@ fn parse_work_mode(raw: &str) -> Result<WorkMode, String> {
 }
 
 fn parse_mic_mode(raw: &str) -> Result<MicMode, String> {
-    MicMode::parse(raw.trim())
-        .ok_or_else(|| format!("Unknown --mic value: {raw} (allowed: off, record, transcribe)"))
+    MicMode::parse(raw.trim()).ok_or_else(|| {
+        format!("Unknown --mic value: {raw} (allowed: off, record, transcribe, room)")
+    })
 }
 
 fn parse_stt(raw: &str) -> Result<SttBackend, String> {
@@ -391,6 +392,14 @@ mod tests {
         assert_eq!(
             parse_cli_args(["--mic=transcribe", "--mode=translate"]).map(|c| (c.mic, c.mode)),
             Ok((Some(MicMode::Transcribe), Some(WorkMode::Translate)))
+        );
+        for args in [&["--mic", "room"][..], &["--mic=room"]] {
+            assert_eq!(parse_cli_args(args).map(|c| c.mic), Ok(Some(MicMode::Room)));
+        }
+        let unknown = parse_cli_args(["--mic", "both"]).unwrap_err();
+        assert!(
+            unknown.contains("off, record, transcribe, room"),
+            "{unknown}"
         );
         assert!(parse_cli_args(["--mic"]).is_err());
         assert!(parse_cli_args(["--mic", "both"]).is_err());
