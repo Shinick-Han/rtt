@@ -2306,7 +2306,9 @@ impl SessionBackend for SessionController {
         let UiUpdate::EntryUpsert(entry) = update else {
             return Vec::new();
         };
-        self.tap.highest_seen_id = self.tap.highest_seen_id.max(entry.id.0);
+        if matches!(entry.state, EntryState::Done | EntryState::Failed) {
+            self.tap.highest_seen_id = self.tap.highest_seen_id.max(entry.id.0);
+        }
         let Some((session_id, timeline_pos)) = self.timeline_target() else {
             return Vec::new();
         };

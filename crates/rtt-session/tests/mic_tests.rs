@@ -1228,11 +1228,14 @@ fn m5_recording_ignores_earlier_sentences_and_keeps_line_times_on_late_updates()
     };
     h.ctrl
         .on_ui_update(&upsert(5, "Before", None, EntryState::Done, None));
+    // An in-progress sentence started before recording must still be recorded when it finishes.
+    h.ctrl
+        .on_ui_update(&upsert(6, "Mid", None, EntryState::Open, None));
 
     h.ctrl.handle(SessionCommand::ToggleRecording);
     let sid = h.ctrl.active_session().unwrap().clone();
     h.sys_rec.set_elapsed_ms(3_000);
-    // Late translation and a rename of a sentence spoken before the recording.
+    // Late translation and a rename of a sentence finished before the recording.
     for label in [None, Some("Alice")] {
         assert!(h
             .ctrl
