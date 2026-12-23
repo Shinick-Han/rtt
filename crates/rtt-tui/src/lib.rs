@@ -10,6 +10,7 @@ pub(crate) mod chrome;
 pub mod cli;
 pub mod current_renderer;
 pub mod dictate;
+pub mod dictate_edit;
 pub mod explorer;
 #[cfg(any(test, feature = "testing"))]
 pub mod fake_backend;
@@ -40,7 +41,7 @@ pub use chrome::{
     render_tui, MIN_FRAMED_HEIGHT, MIN_FRAMED_WIDTH, MIN_HEIGHT_FOR_FOOTER_SPACER,
     SCROLLBAR_THUMB_SYMBOL,
 };
-pub use cli::{dictate_help_text, parse_cli_args, CliArgs, DictateCliArgs};
+pub use cli::{dictate_help_text, parse_cli_args, CliArgs, DictateCliArgs, DictateMode};
 pub use current_renderer::{BoldCurrentRenderer, CurrentSentenceInput, CurrentSentenceRenderer};
 pub use dictate::run_dictate_cli;
 pub use explorer::{
