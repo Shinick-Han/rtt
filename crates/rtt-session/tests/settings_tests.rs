@@ -19,7 +19,10 @@ use rtt_llm::{
 };
 use rtt_session::settings::CatalogOps;
 use rtt_session::SettingsController;
-use rtt_session_core::{KeyHint, SettingsBackend, SettingsCommand, SettingsTask, SettingsUpdate};
+use rtt_session_core::{
+    KeyHint, SettingsBackend, SettingsCommand, SettingsStatus, SettingsTask, SettingsUpdate,
+    SharedSonioxKey, SonioxKeyHint, SonioxKeyStore,
+};
 use rtt_store::load_config;
 use serde_json::Value;
 
@@ -1590,4 +1593,145 @@ fn nt8_ns4_notes_model_follows_price_persistence_and_backfill_rules() {
         load_config(&dir_bf.path()).config.prices.get("gpt-6-luna"),
         Some(&pub_notes_price)
     );
+}
+
+// ---- M5: Soniox key and native translation
+
+#[derive(Default)]
+struct MemorySonioxStore {
+    key: Mutex<Option<SecretText>>,
+    failing: AtomicBool,
+}
+
+impl MemorySonioxStore {
+    fn write(&self, key: Option<SecretText>) -> Result<(), String> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err("store locked".to_string());
+        }
+        *self.key.lock().unwrap() = key;
+        Ok(())
+    }
+}
+
+impl SonioxKeyStore for MemorySonioxStore {
+    fn load(&self) -> Result<Option<SecretText>, String> {
+        Ok(self.key.lock().unwrap().clone())
+    }
+
+    fn save(&self, key: &SecretText) -> Result<(), String> {
+        self.write(Some(key.clone()))
+    }
+
+    fn delete(&self) -> Result<(), String> {
+        self.write(None)
+    }
+}
+
+fn soniox_ctrl(dir: &TempDir) -> SettingsController {
+    SettingsController::with_catalog_ops(
+        dir.path(),
+        Config::default(),
+        Arc::new(MemoryKeyStore::new()) as Arc<dyn KeyStore>,
+        KeySource::Missing,
+        LlmSwitch::new(None),
+        None,
+        Arc::new(FakeCatalogOps::new(Vec::new())) as Arc<dyn CatalogOps>,
+    )
+}
+
+fn only_status(ctrl: &mut SettingsController) -> SettingsStatus {
+    match ctrl.poll().as_slice() {
+        [SettingsUpdate::Status(status)] => status.clone(),
+        other => panic!("expected one Status, got {other:?}"),
+    }
+}
+
+fn assert_soniox_failure(ctrl: &mut SettingsController) {
+    assert!(matches!(
+        ctrl.poll().as_slice(),
+        [SettingsUpdate::Failed {
+            task: SettingsTask::SavingSoniox,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn m5_soniox_key_is_saved_shared_and_falls_back_to_the_environment_on_removal() {
+    let dir = TempDir::new("m5-key");
+    let store = Arc::new(MemorySonioxStore::default());
+    let shared = SharedSonioxKey::default();
+    let initial = SonioxKeyHint {
+        last4: "0000".to_string(),
+        origin: KeyOrigin::EnvVar,
+    };
+    let mut ctrl = soniox_ctrl(&dir).with_soniox_key_store(
+        store.clone(),
+        shared.clone(),
+        Some(initial.clone()),
+    );
+    assert_eq!(ctrl.status().soniox_key, Some(initial));
+
+    let key = SecretText::new("  soniox-stored-1234 ").unwrap();
+    ctrl.send(SettingsCommand::SetSonioxKey(key.clone()));
+    let saved = SonioxKeyHint {
+        last4: "1234".to_string(),
+        origin: KeyOrigin::Stored,
+    };
+    assert_eq!(only_status(&mut ctrl).soniox_key, Some(saved.clone()));
+    assert_eq!(store.load().unwrap(), Some(key.clone()));
+    assert_eq!(shared.get(), (1, Some(key.clone())));
+
+    // A store that refuses changes nothing.
+    store.failing.store(true, Ordering::SeqCst);
+    let other = SecretText::new("soniox-other-5678").unwrap();
+    ctrl.send(SettingsCommand::SetSonioxKey(other));
+    assert_soniox_failure(&mut ctrl);
+    ctrl.send(SettingsCommand::RemoveSonioxKey);
+    assert_soniox_failure(&mut ctrl);
+    assert_eq!(shared.get(), (1, Some(key)));
+    assert_eq!(ctrl.status().soniox_key, Some(saved));
+    store.failing.store(false, Ordering::SeqCst);
+
+    // The only test in this binary that touches the variable.
+    std::env::set_var("SONIOX_API_KEY", "soniox-env-9876");
+    ctrl.send(SettingsCommand::RemoveSonioxKey);
+    let hint = only_status(&mut ctrl).soniox_key.unwrap();
+    assert_eq!(
+        (hint.last4.as_str(), hint.origin),
+        ("9876", KeyOrigin::EnvVar)
+    );
+    assert_eq!(store.load().unwrap(), None);
+    assert_eq!(shared.get(), (2, SecretText::new("soniox-env-9876")));
+
+    std::env::remove_var("SONIOX_API_KEY");
+    ctrl.send(SettingsCommand::RemoveSonioxKey);
+    assert_eq!(only_status(&mut ctrl).soniox_key, None);
+    assert_eq!(shared.get(), (3, None));
+}
+
+#[test]
+fn m5_native_translate_switch_updates_config_flag_and_status() {
+    let dir = TempDir::new("m5-native");
+    let config_path = dir.path().join("config.json");
+    fs::write(&config_path, "{\"custom_keep\": 42}").unwrap();
+    let flag = Arc::new(AtomicBool::new(true));
+    let mut ctrl = soniox_ctrl(&dir).with_soniox_native_flag(flag.clone());
+    assert!(ctrl.status().soniox_native_translate);
+
+    for on in [false, true, false] {
+        ctrl.send(SettingsCommand::SetSonioxNativeTranslate(on));
+        assert_eq!(only_status(&mut ctrl).soniox_native_translate, on);
+        assert_eq!(flag.load(Ordering::SeqCst), on);
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(saved["soniox_native_translate"], Value::Bool(on));
+        assert_eq!(saved["custom_keep"], 42);
+    }
+
+    fs::write(&config_path, "{ broken").unwrap();
+    ctrl.send(SettingsCommand::SetSonioxNativeTranslate(true));
+    assert_soniox_failure(&mut ctrl);
+    assert!(!ctrl.status().soniox_native_translate);
+    assert!(!flag.load(Ordering::SeqCst));
 }

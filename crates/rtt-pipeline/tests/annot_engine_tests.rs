@@ -165,6 +165,9 @@ fn in_memory_deps(
         vault_context: None,
         speaker_embedder: None,
         speaker_profiles: None,
+        mic_caption_mode: Default::default(),
+        soniox_native_translate: Default::default(),
+        soniox_key: Default::default(),
     }
 }
 

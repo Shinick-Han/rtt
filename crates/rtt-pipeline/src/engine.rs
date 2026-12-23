@@ -2,20 +2,22 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use rtt_core::{
-    Annotation, BriefOutput, BriefRequest, CancelToken, CaptionEvent, Clock, ComposeId,
-    ComposeRequest, ComposeState, Config, ContextPair, EntryState, FixedAvailability,
+    Annotation, AudioOrigin, BriefOutput, BriefRequest, CancelToken, CaptionEvent, Clock,
+    ComposeId, ComposeRequest, ComposeState, Config, ContextPair, EntryState, FixedAvailability,
     FixedLanguages, GlossaryEntry, KeynoteOutput, KeynoteRequest, Lang, LanguageSettings,
     LanguageView, LlmAvailability, LlmError, LogEntry, NoteId, NoteSink, Phase, PromptContext,
     ReplyOutput, ReplyRequest, ReplyState, SaveOutcome, SaveRange, SentenceId, SentenceUpdate,
     SharedNotesSettings, SharedPriceTable, Speaker, SpeakerEmbedder, SpeakerProfile,
-    SpeakerProfileStore, SummaryOutput, SummaryRequest, Timestamp, TranslateOutput,
+    SpeakerProfileStore, SttBackend, SummaryOutput, SummaryRequest, Timestamp, TranslateOutput,
     TranslateRequest, UiCommand, UiSink, UiUpdate,
 };
-use rtt_session_core::{CaptureSource, MicCaptionsState, SpeakerParams};
+use rtt_session_core::{
+    CaptureSource, MicCaptionMode, MicCaptionsState, SharedSonioxKey, SpeakerParams,
+};
 use rtt_store::{local_date_string, local_day_bounds, DataStore, RangeSummaryFile, UtcOffset};
 
 use crate::diarize::{DiarizeState, SpeakerTracker, MAX_EMBED_AUDIO_MS};
@@ -525,6 +527,9 @@ struct SentenceState {
     speaker_label: Option<String>,
     diarize_requested: bool,
     persisted_model: String,
+    audio_origin: Option<AudioOrigin>,
+    source_speaker: Option<String>,
+    native_translation: bool,
 }
 
 impl SentenceState {
@@ -634,16 +639,17 @@ struct ReplyCandidate<'a> {
     label: Option<&'a str>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct SentencePrevSnapshot {
     same_text: bool,
     phase: Phase,
     speaker: Option<Speaker>,
     entry_state: EntryState,
-    has_translation: bool,
+    translation: Option<String>,
+    speaker_label: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct SentenceUpsertInfo {
     is_new: bool,
     prev: Option<SentencePrevSnapshot>,
@@ -652,12 +658,13 @@ struct SentenceUpsertInfo {
 impl SentenceUpsertInfo {
     fn should_emit_for_skipped(&self, phase: Phase, state: &SentenceState) -> bool {
         self.is_new
-            || self.prev.is_none_or(|prev| {
+            || self.prev.as_ref().is_none_or(|prev| {
                 !prev.same_text
                     || prev.phase != phase
                     || prev.speaker != state.speaker
                     || prev.entry_state != state.entry_state
-                    || prev.has_translation
+                    || prev.translation != state.translation
+                    || prev.speaker_label != state.speaker_label
             })
     }
 
@@ -665,12 +672,13 @@ impl SentenceUpsertInfo {
         if !has_speaker_attribution || self.is_new {
             return true;
         }
-        self.prev.is_none_or(|prev| {
+        self.prev.as_ref().is_none_or(|prev| {
             !prev.same_text
                 || prev.phase != state.phase
                 || prev.speaker != state.speaker
                 || prev.entry_state != state.entry_state
-                || prev.has_translation != state.translation.is_some()
+                || prev.translation != state.translation
+                || prev.speaker_label != state.speaker_label
         })
     }
 }
@@ -764,6 +772,10 @@ pub struct PipelineEngine {
     glossary: Vec<GlossaryEntry>,
     vault: VaultState,
     diarize: Option<DiarizeState>,
+
+    mic_caption_mode: Arc<AtomicU8>,
+    soniox_native_translate: Arc<AtomicBool>,
+    soniox_key: SharedSonioxKey,
 }
 
 impl PipelineEngine {
@@ -837,7 +849,26 @@ impl PipelineEngine {
             glossary: Vec::new(),
             vault: VaultState::new(false),
             diarize: None,
+            mic_caption_mode: Arc::new(AtomicU8::new(MicCaptionMode::Off as u8)),
+            soniox_native_translate: Arc::new(AtomicBool::new(false)),
+            soniox_key: SharedSonioxKey::default(),
         }
+    }
+
+    /// Attaches the live [`MicCaptionMode`]; `Room` separates local speakers by voice.
+    #[must_use]
+    pub fn with_mic_caption_mode(mut self, mode: Arc<AtomicU8>) -> Self {
+        self.mic_caption_mode = mode;
+        self
+    }
+
+    /// Attaches the live native-translation flag and Soniox key; while both are set, captions
+    /// need no LLM key.
+    #[must_use]
+    pub fn with_soniox_native(mut self, flag: Arc<AtomicBool>, key: SharedSonioxKey) -> Self {
+        self.soniox_native_translate = flag;
+        self.soniox_key = key;
+        self
     }
 
     /// Overrides the startup history load limit (defaults to [`DEFAULT_HISTORY_LOAD_LIMIT`] = 300).
@@ -1046,7 +1077,7 @@ impl PipelineEngine {
             }
         }
 
-        if !self.sync_llm_availability() {
+        if !self.sync_llm_availability() && !self.native_translation_configured() {
             self.notify_missing_key_once();
         }
 
@@ -1198,7 +1229,7 @@ impl PipelineEngine {
                 id,
                 generation,
                 embedding,
-            } => self.on_sentence_embedded(id, generation, embedding),
+            } => self.on_sentence_embedded(id, generation, embedding, &mut actions),
             PipelineInput::Tick => self.on_tick(&mut actions),
             PipelineInput::Notice(msg) => self.ui.send(UiUpdate::Notice(msg)),
         }
@@ -1332,7 +1363,7 @@ impl PipelineEngine {
         let same_language = langs.same_language();
         let translation_enabled = self.is_translation_enabled();
         let llm_available = self.sync_llm_availability();
-        if !llm_available {
+        if !llm_available && !self.native_translation_configured() {
             self.notify_missing_key_once();
         }
         let translation_off = !llm_available || !translation_enabled || same_language;
@@ -1341,6 +1372,16 @@ impl PipelineEngine {
             self.upsert_sentence_state(update, seq, langs, llm_available, translation_enabled);
 
         self.record_sentence_phase(id, phase, actions);
+        self.apply_source_speaker(id);
+
+        if self
+            .sentences
+            .get(&id)
+            .is_some_and(|s| s.native_translation)
+        {
+            self.handle_native_translation(id, seq, phase, &upsert);
+            return;
+        }
 
         if self.sentences.get(&id).is_some_and(|s| {
             self.should_skip_translation_for_speaker(s.speaker)
@@ -1382,8 +1423,11 @@ impl PipelineEngine {
             phase: s.phase,
             speaker: s.speaker,
             entry_state: s.entry_state,
-            has_translation: s.translation.is_some(),
+            translation: s.translation.clone(),
+            speaker_label: s.speaker_label.clone(),
         });
+        let native_translation = update.native_translation;
+        let translation = update.translation;
         if is_new {
             self.sentence_order.push_back(id);
             let initial_state = if translation_off && phase == Phase::Closed {
@@ -1409,7 +1453,7 @@ impl PipelineEngine {
                     last_closed_translated_source: None,
                     last_closed_translated_seq: 0,
                     entry_state: initial_state,
-                    speaker: None,
+                    speaker: update.speaker,
                     // E-L4: Capture `heard` once when the sentence first appears; never mutate later.
                     lang: langs.heard,
                     last_partial_req_at: None,
@@ -1420,6 +1464,9 @@ impl PipelineEngine {
                     speaker_label: None,
                     diarize_requested: false,
                     persisted_model: String::new(),
+                    audio_origin: update.audio_origin,
+                    source_speaker: update.source_speaker,
+                    native_translation,
                 },
             );
         } else if let Some(state) = self.sentences.get_mut(&id) {
@@ -1433,6 +1480,15 @@ impl PipelineEngine {
             if update.detected_lang.is_some() {
                 state.detected_lang = update.detected_lang;
             }
+            if update.speaker.is_some() {
+                state.speaker = update.speaker;
+            }
+            if update.source_speaker.is_some() {
+                state.source_speaker = update.source_speaker;
+            }
+            // Always replaced: clears the origin Room mode judged for the previous revision.
+            state.audio_origin = update.audio_origin;
+            state.native_translation = native_translation;
             state.latest_text = update.text;
             state.phase = phase;
             state.latest_seq = seq;
@@ -1458,6 +1514,11 @@ impl PipelineEngine {
                 if phase == Phase::Open && state.translation.is_none() {
                     state.entry_state = EntryState::Open;
                 }
+            }
+        }
+        if native_translation {
+            if let Some(state) = self.sentences.get_mut(&id) {
+                state.translation = translation;
             }
         }
 
@@ -1500,6 +1561,53 @@ impl PipelineEngine {
                     self.maybe_dispatch_embedding(id, actions);
                 }
             }
+        }
+    }
+
+    /// Completes a sentence the transcription source translates itself, without any LLM call.
+    /// A late translation closes the same sentence again.
+    fn handle_native_translation(
+        &mut self,
+        id: SentenceId,
+        seq: u64,
+        phase: Phase,
+        upsert: &SentenceUpsertInfo,
+    ) {
+        let Some(state) = self.sentences.get_mut(&id) else {
+            return;
+        };
+        let source = state.latest_text.clone();
+        let translation = state.translation.clone();
+        if phase == Phase::Closed {
+            state.entry_state = EntryState::Done;
+            state.translated_seq = seq;
+            state.translated_source = Some(source.clone());
+            state.last_closed_translated_seq = seq;
+            state.last_closed_translated_source = Some(source.clone());
+            state.completed_without_translation = translation.is_none();
+        } else {
+            state.entry_state = EntryState::Open;
+        }
+        if upsert.should_emit_upsert(true, state) {
+            self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
+        }
+        if phase == Phase::Closed {
+            if let Some(ref tr) = translation {
+                self.notes.record_closed_translation(id, tr);
+            }
+            let model = if translation.is_some() {
+                "soniox-rt"
+            } else {
+                ""
+            };
+            self.persist_closed_sentence(
+                id,
+                seq,
+                &source,
+                translation.as_deref().unwrap_or_default(),
+                model,
+            );
+            self.evict_old_sentences();
         }
     }
 
@@ -2020,7 +2128,7 @@ impl PipelineEngine {
             .and_then(|d| d.tracker.active_confirmed_speaker())
     }
 
-    /// Dispatches one speaker embedding for a closed remote sentence once the speaker model is
+    /// Dispatches one speaker embedding for a closed sentence not spoken by the user once the speaker model is
     /// ready (M3). Uses the attached meter even while Me/Them attribution is off.
     fn maybe_dispatch_embedding(&mut self, id: SentenceId, actions: &mut Vec<PipelineAction>) {
         let (Some(d), Some(attr)) = (self.diarize.as_ref(), self.speaker_attribution.as_ref())
@@ -2036,7 +2144,12 @@ impl PipelineEngine {
         let Some((from, to, _)) = state.audio_window(&attr.params) else {
             return;
         };
-        let pcm = attr.meter.system_pcm_16k(from, to, MAX_EMBED_AUDIO_MS);
+        let source = if state.audio_origin == Some(AudioOrigin::Mic) {
+            CaptureSource::Microphone
+        } else {
+            CaptureSource::SystemOutput
+        };
+        let pcm = attr.meter.pcm_16k(source, from, to, MAX_EMBED_AUDIO_MS);
         if pcm.is_empty() {
             return;
         }
@@ -2066,7 +2179,13 @@ impl PipelineEngine {
         }
     }
 
-    fn on_sentence_embedded(&mut self, id: SentenceId, generation: u64, embedding: Vec<f32>) {
+    fn on_sentence_embedded(
+        &mut self,
+        id: SentenceId,
+        generation: u64,
+        embedding: Vec<f32>,
+        actions: &mut Vec<PipelineAction>,
+    ) {
         let (Some(d), Some(state)) = (self.diarize.as_mut(), self.sentences.get(&id)) else {
             return;
         };
@@ -2075,6 +2194,30 @@ impl PipelineEngine {
         }
         let text = state.latest_text.trim().to_string();
         if let Some(outcome) = d.tracker.assign(id, embedding, text, state.at) {
+            if let Some(profiles) = outcome.profiles_to_save {
+                actions.push(PipelineAction::SaveSpeakerProfiles(profiles));
+            }
+            self.apply_speaker_label(&outcome.updated_sentences, &outcome.label);
+        }
+    }
+
+    /// Labels a sentence from the speaker id its transcription source reported.
+    fn apply_source_speaker(&mut self, id: SentenceId) {
+        let (Some(d), Some(state)) = (self.diarize.as_mut(), self.sentences.get(&id)) else {
+            return;
+        };
+        let Some(ref hint) = state.source_speaker else {
+            return;
+        };
+        if id < self.reply_floor || state.speaker == Some(Speaker::Me) {
+            return;
+        }
+        let text = state.latest_text.trim().to_string();
+        let outcome = d.tracker.assign_hint(id, hint, text, state.at);
+        // The note line and the final sample text exist only once the sentence is closed.
+        if state.phase == Phase::Closed
+            || state.speaker_label.as_deref() != Some(outcome.label.as_str())
+        {
             self.apply_speaker_label(&outcome.updated_sentences, &outcome.label);
         }
     }
@@ -2104,9 +2247,13 @@ impl PipelineEngine {
             let Some(state) = self.sentences.get_mut(&id) else {
                 continue;
             };
+            let changed = state.speaker_label.as_deref() != Some(label);
+            self.notes.set_speaker_label(id, label);
+            if !changed {
+                continue;
+            }
             state.speaker_label = Some(label.to_string());
             self.ui.send(UiUpdate::EntryUpsert(state.to_log_entry()));
-            self.notes.set_speaker_label(id, label);
             if state.persisted_seq == 0 || !self.config.history_enabled {
                 continue;
             }
@@ -3314,6 +3461,7 @@ impl PipelineEngine {
         let candidate_id = self.open_sentences.iter().rev().copied().find(|id| {
             self.sentences.get(id).is_some_and(|s| {
                 if s.phase != Phase::Open
+                    || s.native_translation
                     || self.should_skip_translation_for_speaker(s.speaker)
                     || self.should_skip_same_language_sentence(s, langs.target)
                     || s.latest_text.chars().count() < min_chars
@@ -3536,6 +3684,10 @@ impl PipelineEngine {
         let Some(state) = self.sentences.get(&id) else {
             return;
         };
+        // The source already knows which stream this is; loudness must not overrule it.
+        if state.audio_origin.is_some() {
+            return;
+        }
 
         let (window_ms, sys_voiced_ms, mic_voiced_ms, judged) =
             match state.audio_window(&attr.params) {
@@ -3554,8 +3706,21 @@ impl PipelineEngine {
         );
 
         if let Some(state) = self.sentences.get_mut(&id) {
-            state.speaker = Some(judged);
+            let mic_mode = MicCaptionMode::from_u8(self.mic_caption_mode.load(Ordering::Acquire));
+            if judged == Speaker::Me && mic_mode == MicCaptionMode::Room {
+                state.audio_origin = Some(AudioOrigin::Mic);
+                state.speaker = None;
+            } else {
+                state.speaker = Some(judged);
+            }
         }
+    }
+
+    /// Whether Soniox is set up to translate captions, so a missing LLM key is not a problem.
+    fn native_translation_configured(&self) -> bool {
+        self.config.stt_backend == SttBackend::Soniox
+            && self.soniox_native_translate.load(Ordering::Acquire)
+            && self.soniox_key.has_key()
     }
 
     fn enforce_translation_disabled(&mut self) {

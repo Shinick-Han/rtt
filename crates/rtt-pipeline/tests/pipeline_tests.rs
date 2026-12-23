@@ -118,6 +118,9 @@ fn make_deps(
         vault_context: None,
         speaker_embedder: None,
         speaker_profiles: None,
+        mic_caption_mode: Default::default(),
+        soniox_native_translate: Default::default(),
+        soniox_key: Default::default(),
     }
 }
 
@@ -1137,6 +1140,9 @@ fn r4_reply_deltas_throttled_to_at_most_once_per_100ms() {
         vault_context: None,
         speaker_embedder: None,
         speaker_profiles: None,
+        mic_caption_mode: Default::default(),
+        soniox_native_translate: Default::default(),
+        soniox_key: Default::default(),
     };
 
     // Use ManualSpawner so deltas are emitted into inbox as clock advances, then processed individually!
@@ -1250,6 +1256,9 @@ fn r5_reply_runs_on_separate_thread_without_blocking_translation() {
         vault_context: None,
         speaker_embedder: None,
         speaker_profiles: None,
+        mic_caption_mode: Default::default(),
+        soniox_native_translate: Default::default(),
+        soniox_key: Default::default(),
     };
 
     let handle = spawn_pipeline(deps).expect("spawn pipeline");

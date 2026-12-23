@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -15,6 +15,7 @@ use rtt_core::{
     SharedPriceTable, SpeakerEmbedder, SpeakerProfileStore, StopToken, SystemClock, Translator,
     UiCommand, UiCommandSink, UiSink, VaultContextSource,
 };
+use rtt_session_core::{MicCaptionMode, SharedSonioxKey};
 use rtt_store::{local_utc_offset, DataStore, UtcOffset};
 
 use crate::engine::{
@@ -447,6 +448,12 @@ pub struct PipelineDeps {
     pub speaker_embedder: Option<Arc<dyn SpeakerEmbedder>>,
     /// Optional saved speaker profile store (M3).
     pub speaker_profiles: Option<Arc<dyn SpeakerProfileStore>>,
+    /// Live [`MicCaptionMode`] as `u8`; `Room` separates local speakers by voice.
+    pub mic_caption_mode: Arc<AtomicU8>,
+    /// Live `soniox_native_translate` flag.
+    pub soniox_native_translate: Arc<AtomicBool>,
+    /// Soniox key shared with the caption source.
+    pub soniox_key: SharedSonioxKey,
 }
 
 impl PipelineDeps {
@@ -489,7 +496,25 @@ impl PipelineDeps {
             vault_context: None,
             speaker_embedder: None,
             speaker_profiles: None,
+            mic_caption_mode: Arc::new(AtomicU8::new(MicCaptionMode::Off as u8)),
+            soniox_native_translate: Arc::new(AtomicBool::new(false)),
+            soniox_key: SharedSonioxKey::default(),
         }
+    }
+
+    /// Attaches the live [`MicCaptionMode`] shared with the engine gate.
+    #[must_use]
+    pub fn with_mic_caption_mode(mut self, mode: Arc<AtomicU8>) -> Self {
+        self.mic_caption_mode = mode;
+        self
+    }
+
+    /// Attaches the live native-translation flag and Soniox key.
+    #[must_use]
+    pub fn with_soniox_native(mut self, flag: Arc<AtomicBool>, key: SharedSonioxKey) -> Self {
+        self.soniox_native_translate = flag;
+        self.soniox_key = key;
+        self
     }
 
     /// Attaches the speaker embedder and saved profile store that enable diarization (M3).
@@ -699,7 +724,9 @@ fn build_engine(
     .with_note_sink(deps.note_sink)
     .with_notes_settings(deps.notes)
     .with_glossary(deps.glossary)
-    .with_vault_context_enabled(deps.vault_context.is_some());
+    .with_vault_context_enabled(deps.vault_context.is_some())
+    .with_mic_caption_mode(deps.mic_caption_mode)
+    .with_soniox_native(deps.soniox_native_translate, deps.soniox_key);
     if let Some((embedder, store)) = deps.speaker_embedder.zip(deps.speaker_profiles) {
         engine = engine.with_diarizer(embedder, store);
     }

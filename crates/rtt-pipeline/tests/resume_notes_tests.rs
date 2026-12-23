@@ -221,6 +221,9 @@ fn make_deps(opts: TestDepsConfig) -> PipelineDeps {
         vault_context: None,
         speaker_embedder: None,
         speaker_profiles: None,
+        mic_caption_mode: Default::default(),
+        soniox_native_translate: Default::default(),
+        soniox_key: Default::default(),
     }
 }
 
@@ -1046,6 +1049,9 @@ fn resume_end_to_end_with_notes_service_appends_summary_to_existing_note_file() 
         vault_context: None,
         speaker_embedder: None,
         speaker_profiles: None,
+        mic_caption_mode: Default::default(),
+        soniox_native_translate: Default::default(),
+        soniox_key: Default::default(),
     };
     let mut driver = PipelineDriver::new(deps, Arc::new(InlineSpawner));
 

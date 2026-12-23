@@ -216,11 +216,12 @@ fn r1_1_session_unique_line_numbers_across_restart_and_continue() {
     assert_eq!(loaded[3].source, "Four after restart");
     assert_eq!(loaded[4].source, "Five after restart");
 
-    // Stopping cleared the engine ID map: starting part 3 with engine ID 1 again assigns line 6.
+    // Stopping cleared the engine ID map: part 3 continues with line 6 (engine IDs keep
+    // rising within one app run).
     ctrl2.handle(SessionCommand::ContinueSession(sid.clone()));
     rec2.set_elapsed_ms(2_000);
     let u6 = ctrl2.on_ui_update(&entry_upsert(
-        1,
+        3,
         BASE_TS_MS + 30_000,
         "Six in part 3",
         None,
