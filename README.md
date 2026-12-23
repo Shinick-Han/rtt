@@ -96,11 +96,41 @@ rtt dictate --hold
 
 # Custom hotkey chord + one-way English translation + auto-press Enter
 rtt dictate --hold --hotkey ctrl+shift+f9 --to en --submit
+
+# Live: type finalized words into the target while you speak
+rtt dictate --live
+
+# Edit: review and fix a draft, then send or copy it
+rtt dictate --edit
 ```
 
 - **Right Ctrl (`rctrl`)**: works natively across US/103 (`VK_RCONTROL`) and Korean 101-key (`kbd101a`, `VK_HANJA`) layouts via a low-level keyboard hook that suppresses stray `Ctrl`/Hanja side effects; while active, Right `Ctrl` chords are unavailable (use Left `Ctrl+C` to quit). If Windows restricts low-level hooks on elevated or secure-desktop windows, use `--hotkey ctrl+shift+f9` instead.
 - **Target safety**: locks the foreground window (`HWND`, PID, and focused control) when recording stops, waits for held modifiers and `rctrl` to release, verifies focus before each chunk, rejects raw line breaks (`CR`/`LF`), and stops immediately on partial delivery without pressing `Enter`.
 - **Consecutive utterances**: delivers overlapping utterances in strict FIFO order and exits cleanly on `Ctrl+C`.
+
+### Live typing (`--live`)
+
+`rtt dictate --live` locks the focused window when recording starts and types each finalized word there as you speak. The `rtt dictate` console previews words that are not final yet. Changing focus stops the utterance.
+
+- **`--live --hold`**: use `rctrl` or a key without modifiers (such as `pause` or `f13`). Chords like `ctrl+shift+f9` are rejected because their held modifiers would turn typed text into shortcuts.
+- **`--live --submit`**: presses `Enter` once the whole utterance is final. If an utterance leaves partial text in a window, automatic `Enter` stays off for that window until you restart `rtt dictate`.
+- **Back-to-back utterances**: with `--hold --submit`, the first `Enter` waits until you release the hotkey, and the second utterance is typed after it.
+
+### Draft editor (`--edit`)
+
+`rtt dictate --edit` opens a draft in the terminal. Focus the window you want to write to, dictate with the hotkey, then return to the editor to fix the text and send it. Speech is always added at the end of the draft, so you can correct earlier words while speaking. `--edit` cannot be combined with `--live`; with `--submit`, sending also presses `Enter` in the target.
+
+| Key | Action |
+|---|---|
+| `F2` / `Ctrl+S` | Send the draft to the last window you dictated from. While recording, stop and finalize the speech first |
+| `Ctrl+Y` | Copy the draft to the clipboard |
+| `Ctrl+V` | Paste, joining lines with spaces |
+| `Ctrl+W` / `Ctrl+U` | Delete the previous word / clear the draft |
+| `Ctrl+C` | Quit |
+
+`Enter` never sends. With the default `rctrl` hotkey, use Left `Ctrl` for these shortcuts. If you have not typed in the editor yet, it may ask you to press the send key again while it identifies its own window. A failed send keeps the draft.
+
+The draft is a single line, and tabs or panes in the editor's own terminal window cannot be targets: run `--edit` in a separate window, or copy with `Ctrl+Y`.
 
 ## Say
 
