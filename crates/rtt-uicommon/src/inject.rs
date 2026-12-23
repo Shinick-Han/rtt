@@ -4,10 +4,11 @@
 use std::num::{NonZeroIsize, NonZeroU32};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rtt_core::StopToken;
 use windows::core::BOOL;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -15,7 +16,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, SetForegroundWindow, ShowWindowAsync, GUITHREADINFO, SW_RESTORE,
 };
 
 /// UTF-16 code units sent per `SendInput` batch (empirically verified in Phase 0 against
@@ -24,6 +26,7 @@ pub const DEFAULT_UNICODE_CHUNK_CHARS: usize = 32;
 
 const CHUNK_PACING_DELAY: Duration = Duration::from_millis(10);
 const MODIFIER_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Error returned when text injection is cancelled or fails safely without partial submission.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,11 +46,50 @@ impl std::fmt::Display for InjectError {
     }
 }
 
+/// Like [`InjectError`], but also reports whether the target may already hold part of the input.
+///
+/// `Display` prints only the cause; callers word the `partial` consequence themselves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InjectDeliveryError {
+    /// Cancelled by app stop, per-utterance stop, or console Ctrl+C.
+    /// `partial` is `true` if one or more SendInput events were already queued before cancel.
+    Cancelled {
+        /// Whether any input event was already queued.
+        partial: bool,
+    },
+    /// Delivery failed. `partial` is `true` if one or more SendInput events were already
+    /// queued to the target before failure (including batch > 0 or partial SendInput 1..n-1).
+    Failed {
+        /// Human-readable cause.
+        reason: String,
+        /// Whether any input event was already queued.
+        partial: bool,
+    },
+}
+
+impl std::fmt::Display for InjectDeliveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled { .. } => f.write_str("cancelled"),
+            Self::Failed { reason, .. } => f.write_str(reason),
+        }
+    }
+}
+
+impl From<InjectDeliveryError> for InjectError {
+    fn from(err: InjectDeliveryError) -> Self {
+        match err {
+            InjectDeliveryError::Cancelled { .. } => Self::Cancelled,
+            InjectDeliveryError::Failed { reason, .. } => Self::Failed(reason),
+        }
+    }
+}
+
 /// Non-zero Win32 target window identity captured when recording stops.
 ///
 /// Captures top-level foreground HWND, owning PID, and thread focus HWND (`GetGUIThreadInfo`).
 /// Query failures return `Err` rather than normalizing to `0` so two failed queries never match.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TargetIdentity {
     /// Foreground top-level window handle.
     pub top_hwnd: NonZeroIsize,
@@ -190,31 +232,41 @@ fn any_modifier_held() -> bool {
     })
 }
 
-fn send_inputs(inputs: &[INPUT]) -> Result<(), InjectError> {
-    let expected = inputs.len() as u32;
+/// Queues `inputs` and returns how many events Windows accepted.
+fn send_inputs(inputs: &[INPUT]) -> u32 {
     let size = std::mem::size_of::<INPUT>() as i32;
     // SAFETY: `inputs` is a valid contiguous slice of initialized Win32 `INPUT` structs.
-    let sent = unsafe { SendInput(inputs, size) };
-    if sent == expected {
-        Ok(())
-    } else {
-        Err(InjectError::Failed(format!(
-            "SendInput delivered {sent}/{expected} events (target window may be elevated)"
-        )))
+    unsafe { SendInput(inputs, size) }
+}
+
+/// Stop signals for one delivery: the whole app, plus optionally just this utterance.
+#[derive(Clone, Copy)]
+struct StopSignals<'a> {
+    app: &'a StopToken,
+    utterance: Option<&'a StopToken>,
+}
+
+impl StopSignals<'_> {
+    fn requested(&self) -> bool {
+        is_shutdown_requested(self.app) || self.utterance.is_some_and(StopToken::is_stopped)
     }
 }
 
 fn ensure_ready_with(
     target: TargetIdentity,
-    stop: &StopToken,
+    stops: StopSignals<'_>,
+    any_sent: bool,
     capture_target: &mut impl FnMut() -> Result<TargetIdentity, String>,
-) -> Result<(), InjectError> {
-    if is_shutdown_requested(stop) {
-        return Err(InjectError::Cancelled);
+) -> Result<(), InjectDeliveryError> {
+    if stops.requested() {
+        return Err(InjectDeliveryError::Cancelled { partial: any_sent });
     }
-    let current = capture_target().map_err(InjectError::Failed)?;
-    if current != target {
-        return Err(InjectError::Failed(
+    let failed = |reason| InjectDeliveryError::Failed {
+        reason,
+        partial: any_sent,
+    };
+    if capture_target().map_err(failed)? != target {
+        return Err(failed(
             "Focused window changed before text delivery".to_string(),
         ));
     }
@@ -225,18 +277,47 @@ fn ensure_ready_with(
 /// not drop a completed utterance, aborting immediately on shutdown or target focus change.
 fn wait_for_modifiers_released_with(
     target: TargetIdentity,
-    stop: &StopToken,
+    stops: StopSignals<'_>,
+    any_sent: bool,
     poll_interval: Duration,
     is_modifier_held: &mut impl FnMut() -> bool,
     capture_target: &mut impl FnMut() -> Result<TargetIdentity, String>,
-) -> Result<(), InjectError> {
+) -> Result<(), InjectDeliveryError> {
     while is_modifier_held() {
-        ensure_ready_with(target, stop, capture_target)?;
+        ensure_ready_with(target, stops, any_sent, capture_target)?;
         if !poll_interval.is_zero() {
             thread::sleep(poll_interval);
         }
     }
-    ensure_ready_with(target, stop, capture_target)
+    ensure_ready_with(target, stops, any_sent, capture_target)
+}
+
+/// Waits until `target` is ready, then sends one batch exactly once. `any_sent` becomes `true`
+/// as soon as Windows accepts any event, including on a short `SendInput` count.
+#[allow(clippy::too_many_arguments)]
+fn deliver_batch_with(
+    inputs: &[INPUT],
+    target: TargetIdentity,
+    stops: StopSignals<'_>,
+    any_sent: &mut bool,
+    mod_poll: Duration,
+    is_held: &mut impl FnMut() -> bool,
+    capture_target: &mut impl FnMut() -> Result<TargetIdentity, String>,
+    send_fn: &mut impl FnMut(&[INPUT]) -> u32,
+) -> Result<(), InjectDeliveryError> {
+    wait_for_modifiers_released_with(target, stops, *any_sent, mod_poll, is_held, capture_target)?;
+    let expected = inputs.len() as u32;
+    let sent = send_fn(inputs);
+    *any_sent |= sent > 0;
+    if sent == expected {
+        return Ok(());
+    }
+    Err(InjectDeliveryError::Failed {
+        reason: format!(
+            "SendInput delivered {sent}/{expected} events (target window may be elevated)"
+        ),
+        partial: *any_sent,
+    })
 }
 
 fn is_input_held(
@@ -251,70 +332,88 @@ fn inject_text_with(
     text: &str,
     target: TargetIdentity,
     opts: InjectOptions,
-    stop: &StopToken,
+    stops: StopSignals<'_>,
     pacing: Duration,
     mod_poll: Duration,
     trigger_held: Option<&AtomicBool>,
     mut is_modifier_held: impl FnMut() -> bool,
     mut capture_target: impl FnMut() -> Result<TargetIdentity, String>,
-    mut send_fn: impl FnMut(&[INPUT]) -> Result<(), InjectError>,
-) -> Result<(), InjectError> {
+    mut send_fn: impl FnMut(&[INPUT]) -> u32,
+) -> Result<(), InjectDeliveryError> {
     if text.is_empty() {
         return Ok(());
     }
     if text.contains('\r') || text.contains('\n') {
-        return Err(InjectError::Failed(
-            "Transcribed text contains line breaks; skipped injection".to_string(),
-        ));
+        return Err(InjectDeliveryError::Failed {
+            reason: "Transcribed text contains line breaks; skipped injection".to_string(),
+            partial: false,
+        });
     }
 
-    let batches = build_unicode_batches(text, DEFAULT_UNICODE_CHUNK_CHARS);
+    let mut batches = build_unicode_batches(text, DEFAULT_UNICODE_CHUNK_CHARS);
+    if opts.submit {
+        batches.push(build_enter_inputs().to_vec());
+    }
     let mut is_held = || is_input_held(&mut is_modifier_held, trigger_held);
+    let mut any_sent = false;
 
     for (idx, batch) in batches.iter().enumerate() {
         if idx > 0 && !pacing.is_zero() {
             thread::sleep(pacing);
         }
-        wait_for_modifiers_released_with(
+        deliver_batch_with(
+            batch,
             target,
-            stop,
+            stops,
+            &mut any_sent,
             mod_poll,
             &mut is_held,
             &mut capture_target,
+            &mut send_fn,
         )?;
-        send_fn(batch)?;
-    }
-
-    if opts.submit {
-        if !pacing.is_zero() {
-            thread::sleep(pacing);
-        }
-        wait_for_modifiers_released_with(
-            target,
-            stop,
-            mod_poll,
-            &mut is_held,
-            &mut capture_target,
-        )?;
-        let enter = build_enter_inputs();
-        send_fn(&enter)?;
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inject_enter_guarded_with(
+    target: TargetIdentity,
+    stops: StopSignals<'_>,
+    pacing: Duration,
+    mod_poll: Duration,
+    trigger_held: &AtomicBool,
+    mut is_modifier_held: impl FnMut() -> bool,
+    mut capture_target: impl FnMut() -> Result<TargetIdentity, String>,
+    mut send_fn: impl FnMut(&[INPUT]) -> u32,
+) -> Result<(), InjectDeliveryError> {
+    if !pacing.is_zero() {
+        thread::sleep(pacing);
+    }
+    deliver_batch_with(
+        &build_enter_inputs(),
+        target,
+        stops,
+        &mut false,
+        mod_poll,
+        &mut || is_input_held(&mut is_modifier_held, Some(trigger_held)),
+        &mut capture_target,
+        &mut send_fn,
+    )
 }
 
 fn inject_text_live(
     text: &str,
     target: TargetIdentity,
     opts: InjectOptions,
-    stop: &StopToken,
+    stops: StopSignals<'_>,
     trigger_held: Option<&AtomicBool>,
-) -> Result<(), InjectError> {
+) -> Result<(), InjectDeliveryError> {
     inject_text_with(
         text,
         target,
         opts,
-        stop,
+        stops,
         CHUNK_PACING_DELAY,
         MODIFIER_POLL_INTERVAL,
         trigger_held,
@@ -335,7 +434,11 @@ pub fn inject_text(
     opts: InjectOptions,
     stop: &StopToken,
 ) -> Result<(), InjectError> {
-    inject_text_live(text, target, opts, stop, None)
+    let stops = StopSignals {
+        app: stop,
+        utterance: None,
+    };
+    inject_text_live(text, target, opts, stops, None).map_err(InjectError::from)
 }
 
 /// Same as [`inject_text`], plus waits while a swallowed push-to-talk trigger key (`trigger_held`,
@@ -347,7 +450,194 @@ pub fn inject_text_guarded(
     stop: &StopToken,
     trigger_held: &AtomicBool,
 ) -> Result<(), InjectError> {
-    inject_text_live(text, target, opts, stop, Some(trigger_held))
+    inject_text_guarded_detailed(text, target, opts, stop, trigger_held).map_err(InjectError::from)
+}
+
+/// Same as [`inject_text_guarded`], but the error reports whether `target` may already hold part
+/// of the text.
+pub fn inject_text_guarded_detailed(
+    text: &str,
+    target: TargetIdentity,
+    opts: InjectOptions,
+    stop: &StopToken,
+    trigger_held: &AtomicBool,
+) -> Result<(), InjectDeliveryError> {
+    let stops = StopSignals {
+        app: stop,
+        utterance: None,
+    };
+    inject_text_live(text, target, opts, stops, Some(trigger_held))
+}
+
+/// Injects one confirmed piece of a still-running utterance, never sending `Enter`.
+///
+/// Waits only for OS modifier keys, not the push-to-talk trigger, because the trigger is normally
+/// still held while the user speaks. Either stop token cancels before the next batch.
+pub fn inject_text_stream_chunk(
+    text: &str,
+    target: TargetIdentity,
+    app_stop: &StopToken,
+    utterance_stop: &StopToken,
+) -> Result<(), InjectDeliveryError> {
+    let stops = StopSignals {
+        app: app_stop,
+        utterance: Some(utterance_stop),
+    };
+    inject_text_live(text, target, InjectOptions { submit: false }, stops, None)
+}
+
+/// Sends the closing `Enter` for text already streamed into `target`.
+///
+/// Waits until OS modifiers and `trigger_held` are all released, so a second utterance being
+/// recorded does not submit the first one early. Never retries: `partial: true` means the
+/// `Enter` press was queued and may have submitted.
+pub fn inject_enter_guarded(
+    target: TargetIdentity,
+    app_stop: &StopToken,
+    utterance_stop: &StopToken,
+    trigger_held: &AtomicBool,
+) -> Result<(), InjectDeliveryError> {
+    inject_enter_guarded_with(
+        target,
+        StopSignals {
+            app: app_stop,
+            utterance: Some(utterance_stop),
+        },
+        CHUNK_PACING_DELAY,
+        MODIFIER_POLL_INTERVAL,
+        trigger_held,
+        any_modifier_held,
+        TargetIdentity::capture,
+        send_inputs,
+    )
+}
+
+fn hwnd_from(raw: NonZeroIsize) -> HWND {
+    HWND(raw.get() as *mut std::ffi::c_void)
+}
+
+/// Returns the current foreground top-level window handle, if any.
+#[must_use]
+pub fn foreground_top_hwnd() -> Option<NonZeroIsize> {
+    // SAFETY: `GetForegroundWindow` has no preconditions and returns a handle or null.
+    let top = unsafe { GetForegroundWindow() };
+    NonZeroIsize::new(top.0 as isize)
+}
+
+/// Returns the window title for display, cut to a 128-unit UTF-16 buffer (including the NUL), or
+/// `"(untitled)"` if it is empty or unavailable.
+#[must_use]
+pub fn target_window_title(top_hwnd: NonZeroIsize) -> String {
+    let mut buf = [0u16; 128];
+    // SAFETY: `buf` is a valid writable slice whose length the binding passes to Windows; a stale
+    // handle only makes the call return 0.
+    let len = unsafe { GetWindowTextW(hwnd_from(top_hwnd), &mut buf) };
+    if len <= 0 {
+        return "(untitled)".to_string();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+/// Returns the PID owning `hwnd`, or `None` if the window no longer exists.
+fn window_pid(hwnd: HWND) -> Option<NonZeroU32> {
+    // SAFETY: `IsWindow` accepts any handle value, including stale ones.
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return None;
+    }
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a valid out pointer; a handle that went stale makes the call return 0.
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if tid == 0 {
+        return None;
+    }
+    NonZeroU32::new(pid)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn focus_target_window_with(
+    target: TargetIdentity,
+    stop: &StopToken,
+    timeout: Duration,
+    poll_interval: Duration,
+    mut window_pid: impl FnMut() -> Option<NonZeroU32>,
+    mut capture_target: impl FnMut() -> Result<TargetIdentity, String>,
+    is_iconic: impl FnOnce() -> bool,
+    restore: impl FnOnce(),
+    set_foreground: impl FnOnce() -> bool,
+) -> Result<(), InjectError> {
+    // One readiness probe, used before the switch and on every poll after it.
+    let mut is_focused = || {
+        if is_shutdown_requested(stop) {
+            return Err(InjectError::Cancelled);
+        }
+        if window_pid() != Some(target.pid) {
+            return Err(InjectError::Failed(
+                "Target window is no longer open".to_string(),
+            ));
+        }
+        Ok(capture_target() == Ok(target))
+    };
+
+    if is_focused()? {
+        return Ok(());
+    }
+    if is_iconic() {
+        restore();
+    }
+    if !set_foreground() {
+        return if is_focused()? {
+            Ok(())
+        } else {
+            Err(InjectError::Failed(
+                "Windows denied focus switch to target window".to_string(),
+            ))
+        };
+    }
+
+    let started = Instant::now();
+    while !is_focused()? {
+        if started.elapsed() >= timeout {
+            return Err(InjectError::Failed(
+                "Could not restore focus to the original target input".to_string(),
+            ));
+        }
+        thread::sleep(poll_interval);
+    }
+    Ok(())
+}
+
+/// Brings `target` back to the foreground, restoring it if minimized, and waits up to `timeout`
+/// until its original input control has focus again.
+///
+/// Fails if the window closed, Windows refuses the switch, or a different control in the window
+/// has focus, so text is never sent to an input the user did not dictate into.
+pub fn focus_target_window(
+    target: TargetIdentity,
+    stop: &StopToken,
+    timeout: Duration,
+) -> Result<(), InjectError> {
+    let hwnd = hwnd_from(target.top_hwnd);
+    focus_target_window_with(
+        target,
+        stop,
+        timeout,
+        FOCUS_POLL_INTERVAL,
+        || window_pid(hwnd),
+        TargetIdentity::capture,
+        || {
+            // SAFETY: `IsIconic` only queries window state and tolerates stale handles.
+            unsafe { IsIconic(hwnd) }.as_bool()
+        },
+        || {
+            // SAFETY: Only posts a show request to the owning thread, so a hung target cannot
+            // block us; a stale handle makes the call fail harmlessly.
+            let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
+        },
+        || {
+            // SAFETY: Takes a plain handle; a stale handle or a foreground lock returns `false`.
+            unsafe { SetForegroundWindow(hwnd) }.as_bool()
+        },
+    )
 }
 
 /// Single process-wide atomic flag required because Win32 `PHANDLER_ROUTINE` carries no user
@@ -409,6 +699,21 @@ mod tests {
             top_hwnd: NonZeroIsize::new(1).unwrap(),
             pid: NonZeroU32::new(1).unwrap(),
             focus_hwnd: NonZeroIsize::new(2).unwrap(),
+        }
+    }
+
+    /// Same window and process as `target`, but a different focused input control.
+    fn other_input_in(target: TargetIdentity) -> TargetIdentity {
+        TargetIdentity {
+            focus_hwnd: NonZeroIsize::new(77).unwrap(),
+            ..target
+        }
+    }
+
+    fn app_only(stop: &StopToken) -> StopSignals<'_> {
+        StopSignals {
+            app: stop,
+            utterance: None,
         }
     }
 
@@ -510,15 +815,15 @@ mod tests {
             "hello",
             target,
             InjectOptions { submit: true },
-            &stop,
+            app_only(&stop),
             Duration::ZERO,
             Duration::from_millis(10),
             None,
             || started.elapsed() < Duration::from_millis(520),
             || Ok(target),
-            |_| {
+            |batch| {
                 batches_sent += 1;
-                Ok(())
+                batch.len() as u32
             },
         );
         assert_eq!(res, Ok(()));
@@ -542,7 +847,7 @@ mod tests {
             "hello",
             target,
             InjectOptions { submit: true },
-            &stop,
+            app_only(&stop),
             Duration::ZERO,
             Duration::ZERO,
             None,
@@ -563,44 +868,318 @@ mod tests {
                     Ok(target)
                 }
             },
-            |_| {
+            |batch| {
                 send_calls += 1;
-                Ok(())
+                batch.len() as u32
             },
         )
         .unwrap_err();
-        assert!(matches!(err, InjectError::Failed(_)));
+        assert!(matches!(
+            err,
+            InjectDeliveryError::Failed { partial: false, .. }
+        ));
         assert_eq!(send_calls, 0);
     }
 
-    #[test]
-    fn s2_partial_send_failure_aborts_without_retry_or_enter() {
-        let stop = StopToken::new();
+    /// Sends two text batches plus Enter, with `send_fn(call_number, batch)` as fake `SendInput`.
+    /// Returns the result and how many times `SendInput` would have been called.
+    fn send_two_batches(
+        stops: StopSignals<'_>,
+        mut send_fn: impl FnMut(usize, &[INPUT]) -> u32,
+    ) -> (Result<(), InjectDeliveryError>, usize) {
         let target = dummy_target();
-        let two_chunks = "a".repeat(40);
-        let mut send_calls = 0usize;
-        let err = inject_text_with(
-            &two_chunks,
+        let mut calls = 0;
+        let res = inject_text_with(
+            &"a".repeat(40),
             target,
             InjectOptions { submit: true },
-            &stop,
+            stops,
             Duration::ZERO,
             Duration::ZERO,
             None,
             || false,
             || Ok(target),
-            |_| {
-                send_calls += 1;
-                if send_calls == 2 {
-                    Err(InjectError::Failed("partial SendInput".to_string()))
-                } else {
-                    Ok(())
-                }
+            |batch| {
+                calls += 1;
+                send_fn(calls, batch)
             },
-        )
-        .unwrap_err();
-        assert!(matches!(err, InjectError::Failed(_)));
-        assert_eq!(send_calls, 2); // chunk 1 ok, chunk 2 failed, Enter never sent
+        );
+        (res, calls)
+    }
+
+    #[test]
+    fn s2_partial_send_failure_aborts_without_retry_or_enter() {
+        let stop = StopToken::new();
+        // (failing call, events accepted by it, expected partial)
+        for (fail_at, sent, expect_partial) in
+            [(1, 0, false), (1, 1, true), (2, 0, true), (2, 1, true)]
+        {
+            let (res, calls) = send_two_batches(app_only(&stop), |call, batch| {
+                if call == fail_at {
+                    sent
+                } else {
+                    batch.len() as u32
+                }
+            });
+            assert!(
+                matches!(res, Err(InjectDeliveryError::Failed { partial, .. }) if partial == expect_partial),
+                "call {fail_at} sent {sent}: {res:?}"
+            );
+            assert_eq!(calls, fail_at); // no retry, Enter never sent
+        }
+    }
+
+    #[test]
+    fn utterance_stop_reports_whether_text_was_already_sent() {
+        let app = StopToken::new();
+        let utterance = StopToken::new();
+        let stops = StopSignals {
+            app: &app,
+            utterance: Some(&utterance),
+        };
+        let (res, calls) = send_two_batches(stops, |_, batch| {
+            utterance.stop();
+            batch.len() as u32
+        });
+        assert_eq!(res, Err(InjectDeliveryError::Cancelled { partial: true }));
+        assert_eq!(calls, 1);
+
+        // Already stopped: nothing is sent.
+        let (res, calls) = send_two_batches(stops, |_, batch| batch.len() as u32);
+        assert_eq!(res, Err(InjectDeliveryError::Cancelled { partial: false }));
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn public_delivery_functions_honor_their_stop_tokens() {
+        // The stop check runs before any send, and `dummy_target` never matches a real window.
+        let running = StopToken::new();
+        let stopped = StopToken::new();
+        stopped.stop();
+        let target = dummy_target();
+        let held = AtomicBool::new(false);
+        let cancelled = Err(InjectDeliveryError::Cancelled { partial: false });
+        for (app, utterance) in [(&running, &stopped), (&stopped, &running)] {
+            assert_eq!(
+                inject_text_stream_chunk("hi", target, app, utterance),
+                cancelled
+            );
+            assert_eq!(
+                inject_enter_guarded(target, app, utterance, &held),
+                cancelled
+            );
+        }
+        let opts = InjectOptions { submit: true };
+        assert_eq!(
+            inject_text_guarded_detailed("hi", target, opts, &stopped, &held),
+            cancelled
+        );
+    }
+
+    #[test]
+    fn enter_waits_for_modifiers_and_trigger_and_never_retries() {
+        let app = StopToken::new();
+        let target = dummy_target();
+        for (sent, expect_partial) in [(2, None), (1, Some(true)), (0, Some(false))] {
+            let trigger_held = AtomicBool::new(true);
+            let modifier_polls = std::cell::Cell::new(3usize);
+            let mut captures = 0usize;
+            let mut send_calls = 0usize;
+            let res = inject_enter_guarded_with(
+                target,
+                app_only(&app),
+                Duration::ZERO,
+                Duration::ZERO,
+                &trigger_held,
+                || {
+                    let left = modifier_polls.get();
+                    modifier_polls.set(left.saturating_sub(1));
+                    left > 0
+                },
+                || {
+                    // The trigger outlasts the modifiers, so both have to be waited for.
+                    captures += 1;
+                    if captures == 6 {
+                        trigger_held.store(false, Ordering::Release);
+                    }
+                    Ok(target)
+                },
+                |batch| {
+                    assert_eq!(modifier_polls.get(), 0);
+                    assert!(!trigger_held.load(Ordering::Acquire));
+                    assert_eq!(batch.len(), 2);
+                    send_calls += 1;
+                    sent
+                },
+            );
+            let partial = match res {
+                Ok(()) => None,
+                Err(InjectDeliveryError::Failed { partial, .. }) => Some(partial),
+                Err(err) => panic!("unexpected {err:?}"),
+            };
+            assert_eq!(partial, expect_partial, "sent {sent}/2");
+            assert_eq!(send_calls, 1);
+        }
+    }
+
+    #[test]
+    fn enter_aborts_while_waiting_on_target_change_or_utterance_stop() {
+        let app = StopToken::new();
+        let target = dummy_target();
+        for change_target in [true, false] {
+            let utterance = StopToken::new();
+            let trigger_held = AtomicBool::new(true);
+            let mut captures = 0usize;
+            let err = inject_enter_guarded_with(
+                target,
+                StopSignals {
+                    app: &app,
+                    utterance: Some(&utterance),
+                },
+                Duration::ZERO,
+                Duration::ZERO,
+                &trigger_held,
+                || false,
+                || {
+                    captures += 1;
+                    if captures < 3 {
+                        return Ok(target);
+                    }
+                    if change_target {
+                        return Ok(other_input_in(target));
+                    }
+                    utterance.stop();
+                    Ok(target)
+                },
+                |_| panic!("Enter must not be sent"),
+            )
+            .unwrap_err();
+            if change_target {
+                assert!(matches!(
+                    err,
+                    InjectDeliveryError::Failed { partial: false, .. }
+                ));
+            } else {
+                assert_eq!(err, InjectDeliveryError::Cancelled { partial: false });
+            }
+        }
+    }
+
+    /// Runs `focus_target_window_with` on a fake window. `pid` and `focused` receive the number of
+    /// earlier calls to themselves. Returns the result and the window actions taken, in order.
+    fn focus_fake_window(
+        stop: &StopToken,
+        iconic: bool,
+        switch_allowed: bool,
+        pid: impl Fn(usize) -> Option<NonZeroU32>,
+        focused: impl Fn(usize) -> TargetIdentity,
+    ) -> (Result<(), InjectError>, Vec<&'static str>) {
+        let actions = std::cell::RefCell::new(Vec::new());
+        let (mut pid_calls, mut capture_calls) = (0, 0);
+        let res = focus_target_window_with(
+            dummy_target(),
+            stop,
+            Duration::from_millis(10),
+            Duration::from_millis(1),
+            || {
+                pid_calls += 1;
+                pid(pid_calls - 1)
+            },
+            || {
+                capture_calls += 1;
+                Ok(focused(capture_calls - 1))
+            },
+            || iconic,
+            || actions.borrow_mut().push("restore"),
+            || {
+                actions.borrow_mut().push("switch");
+                switch_allowed
+            },
+        );
+        (res, actions.into_inner())
+    }
+
+    fn failed(reason: &str) -> Result<(), InjectError> {
+        Err(InjectError::Failed(reason.to_string()))
+    }
+
+    #[test]
+    fn focus_rejects_closed_or_reused_window() {
+        let stop = StopToken::new();
+        let target = dummy_target();
+        let closed = failed("Target window is no longer open");
+        for pid in [None, NonZeroU32::new(99)] {
+            let (res, actions) = focus_fake_window(&stop, true, true, |_| pid, |_| target);
+            assert_eq!(res, closed);
+            assert!(actions.is_empty());
+        }
+        // Closed while waiting for focus after the switch.
+        let (res, _) = focus_fake_window(
+            &stop,
+            false,
+            true,
+            |call| (call < 2).then_some(target.pid),
+            |_| other_input_in(target),
+        );
+        assert_eq!(res, closed);
+    }
+
+    #[test]
+    fn focus_requires_allowed_switch_and_exact_input() {
+        let stop = StopToken::new();
+        let target = dummy_target();
+        let other = other_input_in(target);
+        let alive = |_: usize| Some(target.pid);
+
+        // Already focused: no window action.
+        let (res, actions) = focus_fake_window(&stop, true, true, alive, |_| target);
+        assert_eq!((res, actions), (Ok(()), vec![]));
+
+        let (res, actions) = focus_fake_window(&stop, false, false, alive, |_| other);
+        assert_eq!(res, failed("Windows denied focus switch to target window"));
+        assert_eq!(actions, ["switch"]);
+
+        // Reported as denied, but the target has focus anyway.
+        let after_first = |call: usize| if call == 0 { other } else { target };
+        let (res, _) = focus_fake_window(&stop, false, false, alive, after_first);
+        assert_eq!(res, Ok(()));
+
+        // Right window, wrong input control.
+        let (res, _) = focus_fake_window(&stop, false, true, alive, |_| other);
+        assert_eq!(
+            res,
+            failed("Could not restore focus to the original target input")
+        );
+
+        // Minimized window is restored first, then focus arrives after a few polls.
+        let after_polls = |call: usize| if call < 3 { other } else { target };
+        let (res, actions) = focus_fake_window(&stop, true, true, alive, after_polls);
+        assert_eq!(res, Ok(()));
+        assert_eq!(actions, ["restore", "switch"]);
+    }
+
+    #[test]
+    fn focus_cancels_before_and_during_polling() {
+        let target = dummy_target();
+        let stop = StopToken::new();
+        let (res, actions) = focus_fake_window(
+            &stop,
+            false,
+            true,
+            |_| Some(target.pid),
+            |call| {
+                if call == 1 {
+                    stop.stop();
+                }
+                other_input_in(target)
+            },
+        );
+        assert_eq!(res, Err(InjectError::Cancelled));
+        assert_eq!(actions, ["switch"]);
+
+        let (res, actions) = focus_fake_window(&stop, true, true, |_| Some(target.pid), |_| target);
+        assert_eq!(res, Err(InjectError::Cancelled));
+        assert!(actions.is_empty());
     }
 
     #[test]
@@ -621,19 +1200,19 @@ mod tests {
             "first utterance",
             target,
             InjectOptions { submit: true },
-            &stop,
+            app_only(&stop),
             Duration::ZERO,
             Duration::from_millis(10),
             Some(&trigger_held),
             || false,
             || Ok(target),
-            |_| {
+            |batch| {
                 assert!(
                     !trigger_held.load(Ordering::Acquire),
                     "must not inject text or Enter while rctrl trigger is held for utterance 2"
                 );
                 batches_sent += 1;
-                Ok(())
+                batch.len() as u32
             },
         );
         releaser.join().unwrap();
