@@ -1037,6 +1037,11 @@ mod tests {
             CaptionEvent::Sentence(rtt_core::SentenceUpdate {
                 speech_window: None,
                 detected_lang: None,
+                translation: None,
+                native_translation: false,
+                speaker: None,
+                source_speaker: None,
+                audio_origin: None,
                 id: SentenceId(1),
                 text: "First spoken sentence.".to_string(),
                 phase: Phase::Closed,
@@ -1055,6 +1060,11 @@ mod tests {
             CaptionEvent::Sentence(rtt_core::SentenceUpdate {
                 speech_window: None,
                 detected_lang: None,
+                translation: None,
+                native_translation: false,
+                speaker: None,
+                source_speaker: None,
+                audio_origin: None,
                 id: SentenceId(2),
                 text: "Second spoken sentence.".to_string(),
                 phase: Phase::Closed,

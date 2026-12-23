@@ -775,6 +775,8 @@ fn t5_unknown_price_and_no_key_status_bar_preserve_narrow_shrink_priority() {
         notes_model: cfg.notes_model.clone(),
         notes_export: cfg.notes_export.clone(),
         notes_review: cfg.notes_review,
+        soniox_key: None,
+        soniox_native_translate: cfg.soniox_native_translate,
     });
     st.apply_update(UiUpdate::Stats(StatsSnapshot {
         today_usd: 0.0,
@@ -816,6 +818,8 @@ fn t5_unknown_price_and_no_key_status_bar_preserve_narrow_shrink_priority() {
         notes_model: cfg.notes_model.clone(),
         notes_export: cfg.notes_export.clone(),
         notes_review: cfg.notes_review,
+        soniox_key: None,
+        soniox_native_translate: cfg.soniox_native_translate,
     });
 
     let buf_nokey = render_tui_buffer(&mut st, 80, 12);

@@ -1167,6 +1167,10 @@ impl SettingsBackend for SettingsController {
             }
             SettingsCommand::ListReviewDatabases => self.handle_list_review_databases(),
             SettingsCommand::CheckReviews => self.handle_check_reviews(),
+            // M5 Wave 2 implements these.
+            SettingsCommand::SetSonioxKey(_)
+            | SettingsCommand::RemoveSonioxKey
+            | SettingsCommand::SetSonioxNativeTranslate(_) => {}
         }
     }
 
@@ -1314,6 +1318,8 @@ impl SettingsBackend for SettingsController {
             notes_model: self.config.notes_model.clone(),
             notes_export: notes.export,
             notes_review: notes.review,
+            soniox_key: None,
+            soniox_native_translate: self.config.soniox_native_translate,
         }
     }
 }

@@ -526,7 +526,12 @@ fn ms1_ms2_scen06_gate_truth_table_work_mode_x_mic_mode_x_player_open() {
         WorkMode::Transcribe,
         WorkMode::RecordOnly,
     ];
-    let mic_modes = [MicMode::Off, MicMode::Record, MicMode::Transcribe];
+    let mic_modes = [
+        MicMode::Off,
+        MicMode::Record,
+        MicMode::Transcribe,
+        MicMode::Room,
+    ];
 
     // 1. Player closed.
     for wm in work_modes {
@@ -655,9 +660,17 @@ fn ms10_scen07_mic_update_state_transitions_failed_error_once_and_pending_wants_
     // Next tick does NOT repeat Error or Mic.
     assert!(h.ctrl.tick().is_empty());
 
-    // CycleMic: Transcribe -> Off.
+    // CycleMic: Transcribe -> Room -> Off.
     let c3 = h.ctrl.handle(SessionCommand::CycleMic);
     assert!(c3.iter().any(|u| matches!(
+        u,
+        SessionUpdate::Mic {
+            mode: MicMode::Room,
+            ..
+        }
+    )));
+    let c4 = h.ctrl.handle(SessionCommand::CycleMic);
+    assert!(c4.iter().any(|u| matches!(
         u,
         SessionUpdate::Mic {
             mode: MicMode::Off,

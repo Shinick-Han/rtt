@@ -1085,6 +1085,8 @@ impl FakeSettingsBackend {
             notes_model: cfg.notes_model,
             notes_export: cfg.notes_export,
             notes_review: cfg.notes_review,
+            soniox_key: None,
+            soniox_native_translate: cfg.soniox_native_translate,
         })
     }
 
@@ -1106,6 +1108,8 @@ impl FakeSettingsBackend {
             notes_model: cfg.notes_model,
             notes_export: cfg.notes_export,
             notes_review: cfg.notes_review,
+            soniox_key: None,
+            soniox_native_translate: cfg.soniox_native_translate,
         })
     }
 
@@ -1418,7 +1422,10 @@ impl SettingsBackend for FakeSettingsBackend {
                     problems: self.review_db_problems.clone(),
                 });
             }
-            SettingsCommand::CheckReviews => {}
+            SettingsCommand::CheckReviews
+            | SettingsCommand::SetSonioxKey(_)
+            | SettingsCommand::RemoveSonioxKey
+            | SettingsCommand::SetSonioxNativeTranslate(_) => {}
         }
     }
 
@@ -1620,6 +1627,11 @@ mod tests {
         }));
         let u3 = backend.handle(SessionCommand::CycleMic);
         assert!(u3.contains(&SessionUpdate::Mic {
+            mode: MicMode::Room,
+            captions: MicCaptionsState::On,
+        }));
+        let u4 = backend.handle(SessionCommand::CycleMic);
+        assert!(u4.contains(&SessionUpdate::Mic {
             mode: MicMode::Off,
             captions: MicCaptionsState::Off,
         }));

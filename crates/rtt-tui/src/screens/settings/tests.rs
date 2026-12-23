@@ -47,6 +47,8 @@ fn make_settings_state() -> TuiState {
             folder: "Meetings".to_string(),
         },
         notes_review: true,
+        soniox_key: None,
+        soniox_native_translate: true,
     });
     st.set_language_status(LanguageStatus {
         caption: CaptionLocaleState::Set(CaptionLocale::EnUs),

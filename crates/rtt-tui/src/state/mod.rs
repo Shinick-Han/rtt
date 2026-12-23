@@ -453,6 +453,8 @@ impl TuiState {
                     notes_model: cfg.notes_model,
                     notes_export: cfg.notes_export,
                     notes_review: cfg.notes_review,
+                    soniox_key: None,
+                    soniox_native_translate: cfg.soniox_native_translate,
                 }
             },
             key_state_known: false,

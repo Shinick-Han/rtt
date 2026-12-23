@@ -89,6 +89,15 @@ impl Lang {
         }
     }
 
+    /// Language code sent to Soniox, which uses one `"zh"` code for both Chinese scripts.
+    #[must_use]
+    pub const fn soniox_code(self) -> &'static str {
+        match self {
+            Self::ZhHans | Self::ZhHant => "zh",
+            _ => self.code(),
+        }
+    }
+
     /// Parses a language code case-insensitively, treating `'_'` as `'-'`.
     #[must_use]
     pub fn from_code(s: &str) -> Option<Lang> {
@@ -398,6 +407,12 @@ mod tests {
             let json = serde_json::to_string(&lang).unwrap();
             assert_eq!(json, format!("\"{code}\""));
             assert_eq!(serde_json::from_str::<Lang>(&json).unwrap(), lang);
+
+            let soniox = match lang {
+                Lang::ZhHans | Lang::ZhHant => "zh",
+                _ => code,
+            };
+            assert_eq!(lang.soniox_code(), soniox);
 
             assert!(!lang.english_name().is_empty());
             assert!(!lang.label().is_empty());

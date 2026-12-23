@@ -3877,6 +3877,11 @@ mod tests {
             SentenceUpdate {
                 speech_window: None,
                 detected_lang: None,
+                translation: None,
+                native_translation: false,
+                speaker: None,
+                source_speaker: None,
+                audio_origin: None,
                 id: SentenceId(id),
                 text: text.to_string(),
                 phase,
