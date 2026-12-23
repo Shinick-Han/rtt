@@ -48,7 +48,11 @@ struct SharedMeter {
     sys: SourceSlot,
     mic: SourceSlot,
     sys_pcm: Mutex<SystemPcmRing>,
+    mic_pcm: Mutex<SystemPcmRing>,
+    // Mixed system and microphone audio.
     stt_tx: Mutex<Option<mpsc::SyncSender<SttAudioFrame>>>,
+    sys_stt_tx: Mutex<Option<mpsc::SyncSender<SttAudioFrame>>>,
+    mic_stt_tx: Mutex<Option<mpsc::SyncSender<SttAudioFrame>>>,
     stop_requested: AtomicBool,
     pending_failure: Mutex<Option<AudioError>>,
     observer: Mutex<Option<FrameObserver>>,
@@ -60,7 +64,10 @@ impl SharedMeter {
             sys: SourceSlot::new(),
             mic: SourceSlot::new(),
             sys_pcm: Mutex::new(SystemPcmRing::new()),
+            mic_pcm: Mutex::new(SystemPcmRing::new()),
             stt_tx: Mutex::new(None),
+            sys_stt_tx: Mutex::new(None),
+            mic_stt_tx: Mutex::new(None),
             stop_requested: AtomicBool::new(false),
             pending_failure: Mutex::new(None),
             observer: Mutex::new(None),
@@ -71,6 +78,23 @@ impl SharedMeter {
         match source {
             CaptureSource::SystemOutput => &self.sys,
             CaptureSource::Microphone => &self.mic,
+        }
+    }
+
+    fn pcm(&self, source: CaptureSource) -> &Mutex<SystemPcmRing> {
+        match source {
+            CaptureSource::SystemOutput => &self.sys_pcm,
+            CaptureSource::Microphone => &self.mic_pcm,
+        }
+    }
+
+    fn source_stt_tx(
+        &self,
+        source: CaptureSource,
+    ) -> &Mutex<Option<mpsc::SyncSender<SttAudioFrame>>> {
+        match source {
+            CaptureSource::SystemOutput => &self.sys_stt_tx,
+            CaptureSource::Microphone => &self.mic_stt_tx,
         }
     }
 
@@ -289,6 +313,12 @@ impl WasapiActivityMeter {
         if let Some(handle) = rt.worker.take() {
             let _ = handle.join();
         }
+        // A later microphone session must not read this one's audio.
+        self.shared
+            .mic_pcm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         self.shared.sys.running.store(false, Ordering::Release);
         self.shared.mic.running.store(false, Ordering::Release);
     }
@@ -313,9 +343,32 @@ impl ActivityMeter for WasapiActivityMeter {
         Some(rx)
     }
 
+    fn subscribe_stt_audio_for(
+        &self,
+        source: CaptureSource,
+    ) -> Option<mpsc::Receiver<SttAudioFrame>> {
+        let (tx, rx) = mpsc::sync_channel(STT_CHANNEL_FRAMES);
+        *self
+            .shared
+            .source_stt_tx(source)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+        Some(rx)
+    }
+
     fn system_pcm_16k(&self, from: Timestamp, to: Timestamp, max_ms: u64) -> Vec<f32> {
+        self.pcm_16k(CaptureSource::SystemOutput, from, to, max_ms)
+    }
+
+    fn pcm_16k(
+        &self,
+        source: CaptureSource,
+        from: Timestamp,
+        to: Timestamp,
+        max_ms: u64,
+    ) -> Vec<f32> {
         self.shared
-            .sys_pcm
+            .pcm(source)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extract_voiced(from, to, max_ms)
@@ -373,6 +426,23 @@ const MAX_UNPAIRED_FRAMES: usize = 5;
 struct SourceBatch {
     activity: Vec<ActivityFrame>,
     stt: VecDeque<PcmChunk>,
+}
+
+/// Sends `chunk` unmixed to the subscriber of `source`, dropping it when the channel is full.
+fn send_source_stt_frame(source: CaptureSource, chunk: &PcmChunk, shared: &SharedMeter) {
+    let mut sender = shared
+        .source_stt_tx(source)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(tx) = sender.as_ref() else { return };
+    let frame = SttAudioFrame {
+        at: chunk.start,
+        samples_16k: chunk.samples,
+        voiced: chunk.voiced,
+    };
+    if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(frame) {
+        *sender = None;
+    }
 }
 
 fn send_stt_frames(
@@ -520,26 +590,22 @@ fn process_source_tick(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .is_some();
-    let keep_pcm = matches!(source, CaptureSource::SystemOutput);
     // 1-frame scratch timeline: frames are collected here and pushed under the lock below.
     let mut sink = ActivityTimeline::with_capacity(1);
     let mut on_frame = |frame: ActivityFrame, pcm: Option<&[i16]>| {
         batch.activity.push(frame);
-        if keep_pcm || stream_stt {
-            let chunk = PcmChunk::from_frame(frame, pcm);
-            if keep_pcm {
-                shared
-                    .sys_pcm
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(chunk);
+        let chunk = PcmChunk::from_frame(frame, pcm);
+        shared
+            .pcm(source)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(chunk);
+        send_source_stt_frame(source, &chunk, shared);
+        if stream_stt {
+            if batch.stt.len() == STT_CHANNEL_FRAMES {
+                batch.stt.pop_front();
             }
-            if stream_stt {
-                if batch.stt.len() == STT_CHANNEL_FRAMES {
-                    batch.stt.pop_front();
-                }
-                batch.stt.push_back(chunk);
-            }
+            batch.stt.push_back(chunk);
         }
     };
 
@@ -1006,6 +1072,79 @@ mod tests {
             let pcm = meter.system_pcm_16k(start.add_ms(200), start.add_ms(1000), 800);
             assert_eq!(pcm, vec![0.5; 40 * 320]);
         }
+    }
+
+    #[test]
+    fn m5_source_channels_stay_separate_and_mic_pcm_ends_with_its_session() {
+        const SYS: CaptureSource = CaptureSource::SystemOutput;
+        const MIC: CaptureSource = CaptureSource::Microphone;
+        let clock = Arc::new(FakeUtcClock::new(0));
+        let meter = WasapiActivityMeter::new(SpeakerParams::default(), clock.clone());
+        let sys_rx = meter.subscribe_stt_audio_for(SYS).unwrap();
+        let mic_rx = meter.subscribe_stt_audio_for(MIC).unwrap();
+        let from = |run: i64| Timestamp::from_millis(run * 1000);
+        let switch = |run: i64, full: bool| {
+            meter
+                .start_sources(full, |meter, with_mic| {
+                    if run != 0 {
+                        clock.advance(1000);
+                    }
+                    open_stt_test_sources(meter, with_mic)
+                })
+                .unwrap();
+        };
+        let expect_frames = |rx: &mpsc::Receiver<SttAudioFrame>, run, sample: fn(i64) -> f32| {
+            for i in 0..50 {
+                let frame = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_eq!(frame.at, from(run).add_ms(20 * i));
+                assert_eq!(frame.samples_16k, [sample(i); 320]);
+                assert_eq!(frame.voiced, sample(i) != 0.0);
+            }
+        };
+        let sys_sample = |i| if i < 10 { 0.0 } else { 0.5 };
+        let mic_sample = |i| match i {
+            3 => 0.25,
+            0..10 => 0.0,
+            10 => 0.75,
+            _ => 0.25,
+        };
+        let mic_pcm = |run| meter.pcm_16k(MIC, from(run).add_ms(200), from(run + 1), 800);
+
+        // The same system receiver keeps working through SystemOnly -> Full -> SystemOnly.
+        switch(0, false);
+        expect_frames(&sys_rx, 0, sys_sample);
+        assert!(mic_rx.try_recv().is_err());
+
+        switch(1, true);
+        expect_frames(&sys_rx, 1, sys_sample);
+        expect_frames(&mic_rx, 1, mic_sample);
+        let mut expected = vec![0.75; 320];
+        expected.resize(40 * 320, 0.25);
+        assert_eq!(mic_pcm(1), expected);
+        assert_eq!(
+            meter.pcm_16k(SYS, from(1).add_ms(200), from(2), 800),
+            vec![0.5; 40 * 320]
+        );
+
+        switch(2, false);
+        assert!(mic_pcm(1).is_empty());
+        expect_frames(&sys_rx, 2, sys_sample);
+        assert!(mic_rx.try_recv().is_err());
+
+        switch(3, true);
+        expect_frames(&mic_rx, 3, mic_sample);
+        assert_eq!(mic_pcm(3), expected);
+        meter.stop();
+        assert!(mic_pcm(3).is_empty());
+        expect_frames(&sys_rx, 3, sys_sample);
+
+        // A dropped microphone receiver frees its slot and leaves the system stream alone.
+        drop(mic_rx);
+        switch(4, true);
+        expect_frames(&sys_rx, 4, sys_sample);
+        meter.stop();
+        assert!(meter.shared.mic_stt_tx.lock().unwrap().is_none());
+        assert!(meter.shared.sys_stt_tx.lock().unwrap().is_some());
     }
 
     #[test]

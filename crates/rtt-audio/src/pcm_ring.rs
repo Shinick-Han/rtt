@@ -1,4 +1,4 @@
-//! Fixed 30-second 16 kHz mono PCM ring of the system output, one 20ms chunk per
+//! Fixed 30-second 16 kHz mono PCM ring of one capture source, one 20ms chunk per
 //! activity frame, read back as voiced-trimmed audio for speaker embedding
 //! (`docs/m3-diarization-plan.md` Wave 2, `W2-m3-audio`).
 
@@ -86,6 +86,11 @@ impl SystemPcmRing {
             let _ = self.chunks.pop_front();
         }
         self.chunks.push_back(chunk);
+    }
+
+    /// Discards all buffered audio, keeping the allocation.
+    pub fn clear(&mut self) {
+        self.chunks.clear();
     }
 
     /// Audio of chunks starting in `[from, to)`, with unvoiced edges trimmed to 40ms,
