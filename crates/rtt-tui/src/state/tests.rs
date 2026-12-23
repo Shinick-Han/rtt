@@ -1156,6 +1156,26 @@ fn mu2_mu3_status_bar_mic_states_dual_levels_and_shrink_priority() {
     let x_ro = find_substr_x(&b_ro, 11, "Mic transcribe").expect("mic ro");
     assert_eq!(b_ro[(x_ro, 11)].fg, Color::Rgb(0x8c, 0x8c, 0x8c));
 
+    // MicMode::Room follows the same states; without captions it only records.
+    st.set_mic_state(MicMode::Room, MicCaptionsState::On);
+    assert!(status_row(&mut st, 80).1.contains("· Mic record ·"));
+    st.set_display_mode(DisplayMode::Translate);
+    for (captions, label, rgb) in [
+        (MicCaptionsState::On, "Mic room ", (0xc8, 0xc8, 0xc8)),
+        (MicCaptionsState::Off, "Mic room ", (0x8c, 0x8c, 0x8c)),
+        (MicCaptionsState::Pending, "Mic room…", (0x8c, 0x8c, 0x8c)),
+        (
+            MicCaptionsState::Failed("failed".to_string()),
+            "Mic room failed",
+            (0xf1, 0x4c, 0x4c),
+        ),
+    ] {
+        st.set_mic_state(MicMode::Room, captions);
+        let (buf, row) = status_row(&mut st, 80);
+        let x = find_substr_x(&buf, 11, label).unwrap_or_else(|| panic!("{label}: {row}"));
+        assert_eq!(buf[(x, 11)].fg, Color::Rgb(rgb.0, rgb.1, rgb.2), "{row}");
+    }
+
     // 6. Dual-track recording status bar & shrink priority:
     //    name -> mic level -> system level -> cost -> mic label; core & mode always stay.
     st.set_display_mode(DisplayMode::Translate);

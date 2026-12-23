@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use rtt_core::{Lang, ModelPurpose, NotesExport};
-use rtt_session_core::{SessionCommand, SettingsCommand};
+use rtt_session_core::{KeyOrigin, SessionCommand, SettingsCommand};
 
 use crate::keymap::{
     self, Action, Binding, BindingId, HintCandidates, HintItem, KeyContext, KeyMatch, ModMatch,
@@ -667,6 +667,13 @@ const SETTINGS_KEY_INPUT_HINTS: HintCandidates = &[&[
     HintItem::Full(B_KEY_INPUT_CANCEL),
 ]];
 
+/// Hints for the Soniox key input, which shares the `SettingsKeyInput` bindings but has no provider.
+pub(crate) const SONIOX_KEY_INPUT_HINTS: &[HintItem] = &[
+    HintItem::Full(B_KEY_INPUT_CONFIRM),
+    HintItem::Text("   "),
+    HintItem::Full(B_KEY_INPUT_CANCEL),
+];
+
 const SETTINGS_MODEL_PICKER_HINTS: HintCandidates = &[
     &[
         HintItem::KeyOnly(B_MODEL_PICKER_UP),
@@ -790,6 +797,7 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
 
     match &state.settings.sub_view {
         SettingsSubView::KeyInput(_) => perform_key_input(state, action, now),
+        SettingsSubView::SonioxKeyInput(_) => perform_soniox_key_input(state, action),
         SettingsSubView::LoadingModels { .. }
         | SettingsSubView::LoadingDestinations
         | SettingsSubView::LoadingReviewDatabases { .. } => perform_loading_cancel(state, action),
@@ -815,6 +823,7 @@ impl TuiState {
                 let (changed, _) = input.handle_char_key(key);
                 (changed, TuiAction::None)
             }
+            SettingsSubView::SonioxKeyInput(input) => (input.handle_char_key(key), TuiAction::None),
             SettingsSubView::ModelPicker(picker) => {
                 let (changed, _) = picker.handle_char_key(key);
                 (changed, TuiAction::None)
@@ -852,6 +861,32 @@ fn perform_key_input(
             };
             (true, act)
         }
+    }
+}
+
+fn perform_soniox_key_input(state: &mut TuiState, action: SettingsAction) -> (bool, TuiAction) {
+    let SettingsSubView::SonioxKeyInput(input) = &mut state.settings.sub_view else {
+        return (false, TuiAction::None);
+    };
+    match action {
+        SettingsAction::Confirm => {
+            let Some(key) = input.submit() else {
+                return (true, TuiAction::None);
+            };
+            state.settings.sub_view = SettingsSubView::Overview;
+            (
+                true,
+                TuiAction::Settings(SettingsCommand::SetSonioxKey(key)),
+            )
+        }
+        SettingsAction::Cancel => {
+            state.settings.sub_view = SettingsSubView::Overview;
+            (true, TuiAction::None)
+        }
+        SettingsAction::Backspace | SettingsAction::ClearInput => {
+            (input.perform_edit(action), TuiAction::None)
+        }
+        _ => (false, TuiAction::None),
     }
 }
 
@@ -1031,7 +1066,13 @@ fn perform_overview(
             (true, cmd.map_or(TuiAction::None, TuiAction::Settings))
         }
         SettingsAction::DeleteKey => {
-            let has_key = state.settings_status.key.is_some();
+            let status = &state.settings_status;
+            let has_key = if state.settings.selected_row == SettingsRow::SonioxKey {
+                // A key from the environment cannot be deleted here.
+                matches!(&status.soniox_key, Some(hint) if hint.origin == KeyOrigin::Stored)
+            } else {
+                status.key.is_some()
+            };
             let (changed, cmd) = state.settings.press_delete_key(has_key, now);
             match cmd {
                 Some(c) => (changed, TuiAction::Settings(c)),
@@ -1106,6 +1147,19 @@ fn cycle_overview_language(state: &mut TuiState, forward: bool) -> (bool, TuiAct
             (true, TuiAction::None)
         }
         SettingsRow::SpeakerVoices => (state.toggle_speaker_voices(), TuiAction::None),
+        SettingsRow::MicMode => {
+            let next = state.mic_mode().next();
+            // One step back in the four-mode cycle is three steps forward.
+            let mode = if forward { next } else { next.next().next() };
+            (true, TuiAction::Session(SessionCommand::SetMic(mode)))
+        }
+        SettingsRow::SonioxTranslate => {
+            let native = !state.settings_status.soniox_native_translate;
+            (
+                true,
+                TuiAction::Settings(SettingsCommand::SetSonioxNativeTranslate(native)),
+            )
+        }
         _ => (false, TuiAction::None),
     }
 }
@@ -1169,6 +1223,11 @@ fn activate_overview_row(state: &mut TuiState, now: Instant) -> (bool, TuiAction
             (true, TuiAction::None)
         }
         SettingsRow::SpeakerVoices => (state.toggle_speaker_voices(), TuiAction::None),
+        SettingsRow::MicMode | SettingsRow::SonioxTranslate => cycle_overview_language(state, true),
+        SettingsRow::SonioxKey => {
+            state.settings.sub_view = SettingsSubView::SonioxKeyInput(Default::default());
+            (true, TuiAction::None)
+        }
         SettingsRow::NotesEnabled => {
             state.settings.sub_view = SettingsSubView::Dropdown(SettingsDropdownState::live_notes(
                 state.settings_status.notes_enabled,

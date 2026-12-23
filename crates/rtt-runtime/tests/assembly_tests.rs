@@ -8,12 +8,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rtt_core::{
     CaptionEvent, CaptionSink, CaptionSource, EntryState, Phase, ReplyState, SentenceId,
-    SentenceUpdate, SourceStatus, StopToken, Timestamp, UiCommand, UiUpdate,
+    SentenceUpdate, SourceStatus, StopToken, Timestamp, UiCommand, UiSink, UiUpdate,
 };
 use rtt_llm::{KeySource, OpenAiClient};
 use rtt_runtime::assembly::{AssembledRuntime, AssemblyConfig};
 use rtt_runtime::panic_guard::ThreadExit;
 use rtt_runtime::SharedEngineGate;
+use rtt_session_core::EngineGate;
 use rtt_store::{load_config, load_recent_history, load_usage, UtcOffset, HISTORY_ID_BASE};
 use rtt_testkit::{
     FakeReplySuggester, FakeTranslator, ManualClock, RecordingUiSink, ReplayMode, ReplayRecord,
@@ -148,6 +149,8 @@ fn full_assembly_persists_history_and_usage_and_reloads_with_synthetic_ids() {
             vault_context: None,
             speaker_embedder: None,
             speaker_profiles: None,
+            soniox_key: Default::default(),
+            soniox_native_translate: Default::default(),
         },
         once_replay_factory(records),
         ui.clone(),
@@ -223,6 +226,8 @@ fn full_assembly_persists_history_and_usage_and_reloads_with_synthetic_ids() {
             vault_context: None,
             speaker_embedder: None,
             speaker_profiles: None,
+            soniox_key: Default::default(),
+            soniox_native_translate: Default::default(),
         },
         once_replay_factory(Vec::new()),
         ui2.clone(),
@@ -303,6 +308,8 @@ fn full_assembly_missing_key_emits_notice_and_keeps_recording_captions() {
             vault_context: None,
             speaker_embedder: None,
             speaker_profiles: None,
+            soniox_key: Default::default(),
+            soniox_native_translate: Default::default(),
         },
         once_replay_factory(records),
         ui.clone(),
@@ -339,6 +346,105 @@ fn full_assembly_missing_key_emits_notice_and_keeps_recording_captions() {
     let _ = fs::remove_dir_all(&data_dir);
 }
 
+/// Bills its audio only while closing, like a streaming source between two billing steps.
+struct BillsOnCloseSource;
+
+impl CaptionSource for BillsOnCloseSource {
+    fn run(self: Box<Self>, sink: CaptionSink, stop: StopToken) {
+        sink(CaptionEvent::Status(SourceStatus::Ready));
+        while !stop.is_stopped() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Closing a socket takes a moment.
+        std::thread::sleep(Duration::from_millis(50));
+        for _ in 0..20 {
+            sink(CaptionEvent::AudioBilled {
+                audio_ms: 100,
+                usd_micros: 12_500,
+            });
+        }
+        sink(CaptionEvent::Status(SourceStatus::Lost {
+            reason: "closing".to_string(),
+        }));
+    }
+}
+
+/// Holds the pipeline up on every stats update, so bills are still queued when the source is gone.
+struct SlowStatsSink(Arc<RecordingUiSink>);
+
+impl UiSink for SlowStatsSink {
+    fn send(&self, update: UiUpdate) {
+        if matches!(update, UiUpdate::Stats(_)) {
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        self.0.send(update);
+    }
+}
+
+#[test]
+fn audio_billed_while_closing_is_recorded_on_gate_stop_and_on_quit() {
+    for quit_command in [true, false] {
+        let data_dir = unique_temp_dir("final_bill");
+        let loaded = load_config(&data_dir);
+        let ui = Arc::new(RecordingUiSink::new());
+        let gate = Arc::new(SharedEngineGate::default());
+        let starts = Arc::new(Mutex::new(0));
+        let factory_starts = Arc::clone(&starts);
+        let notes_settings = rtt_core::SharedNotesSettings::new(loaded.config.notes_settings());
+        let (runtime, cmd_sink) = AssembledRuntime::start_gated(
+            AssemblyConfig {
+                data_dir: data_dir.clone(),
+                config: loaded.config,
+                startup_notices: Vec::new(),
+                translator: Arc::new(FakeTranslator::new()),
+                reply_suggester: Arc::new(FakeReplySuggester::new()),
+                note_taker: Arc::new(rtt_core::NullNoteTaker),
+                notes_settings,
+                llm_available: Arc::new(rtt_core::FixedAvailability(false)),
+                clock: Arc::new(ManualClock::from_millis(1_795_521_600_000)),
+                utc_offset: UtcOffset::UTC,
+                session_id: Some("session-bill".to_string()),
+                glossary: Vec::new(),
+                vault_context: None,
+                speaker_embedder: None,
+                speaker_profiles: None,
+                soniox_key: Default::default(),
+                soniox_native_translate: Default::default(),
+            },
+            Box::new(move || {
+                *factory_starts.lock().unwrap() += 1;
+                Box::new(BillsOnCloseSource)
+            }),
+            Arc::new(SlowStatsSink(ui.clone())),
+            gate.clone(),
+        )
+        .expect("start assembled runtime");
+        let started = |n| wait_until(Duration::from_secs(3), || *starts.lock().unwrap() == n);
+
+        assert!(started(1));
+        gate.set_captions(false);
+        assert!(wait_until(Duration::from_secs(3), || {
+            ui.updates()
+                .iter()
+                .any(|u| matches!(u, UiUpdate::Stats(stats) if stats.today_usd > 0.249))
+        }));
+        gate.set_captions(true);
+        assert!(started(2));
+        if quit_command {
+            cmd_sink(UiCommand::Quit);
+        }
+        let _ = runtime.shutdown();
+
+        let total: f64 = load_usage(&data_dir).days.values().sum();
+        assert!((total - 0.5).abs() < 1e-9, "all bills expected: {total}");
+        assert!(
+            !format!("{:?}", ui.updates()).contains("closing"),
+            "an intentional stop must not report Lost"
+        );
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+}
+
 #[test]
 fn full_assembly_caption_panic_is_caught_and_reported_as_notice() {
     let data_dir = unique_temp_dir("caption_panic");
@@ -363,6 +469,8 @@ fn full_assembly_caption_panic_is_caught_and_reported_as_notice() {
             vault_context: None,
             speaker_embedder: None,
             speaker_profiles: None,
+            soniox_key: Default::default(),
+            soniox_native_translate: Default::default(),
         },
         Box::new(|| Box::new(PanickingCaptionSource)),
         ui.clone(),

@@ -6,29 +6,41 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rtt_core::{
-    CaptionEvent, CaptionSink, CaptionSource, Clock, Config, DestinationLister, GlossaryEntry,
-    LlmAvailability, NoteSink, NoteTaker, NotesExport, Phase, ReplySuggester, ReviewDbLister,
-    ReviewTrigger, SecretText, SentenceId, SentenceUpdate, SharedNotesSettings, SharedPriceTable,
-    SpeakerEmbedder, SpeakerProfileStore, StopToken, SttBackend, SystemClock, Timestamp,
-    Translator, UiCommand, UiCommandSink, UiSink, VaultContextSource,
+    AudioOrigin, CaptionEvent, CaptionSink, CaptionSource, Clock, Config, DestinationLister,
+    GlossaryEntry, Lang, LlmAvailability, NoteSink, NoteTaker, NotesExport, Phase, ReplySuggester,
+    ReviewDbLister, ReviewTrigger, SecretText, SentenceId, SentenceUpdate, SharedNotesSettings,
+    SharedPriceTable, Speaker, SpeakerEmbedder, SpeakerProfileStore, StopToken, SttBackend,
+    SystemClock, Timestamp, Translator, UiCommand, UiCommandSink, UiSink, VaultContextSource,
 };
 use rtt_diarize::PolyVoiceEmbedder;
 use rtt_llm::{resolve_key, KeySource, KeyStore, LlmSwitch, OpenAiClient};
 use rtt_notes::{resolve_context_vault, NotesService, ObsidianContextSource};
 use rtt_pipeline::{spawn_pipeline_with_prices, PipelineDeps, PipelineHandle};
-use rtt_session_core::KeyHint;
+use rtt_session_core::{
+    CaptureSource, EngineGate, KeyHint, MicCaptionMode, SharedSonioxKey, SonioxKeyHint,
+    SonioxKeyStore,
+};
 use rtt_store::{
     load_config, load_glossary, update_config_keys, DataStore, FileSpeakerStore, UtcOffset,
 };
+use rtt_stt::{
+    DualCaptionSource, KeyProvider, OpenAiSttSource, SonioxLiveOptions, SonioxSttSource,
+    SonioxTranslation, StreamMeta, SttConfig, UnavailableCaptionSource,
+};
 
+use crate::credential::{resolve_soniox_key, SonioxCredentialStore};
 use crate::gate::{GateAction, SharedEngineGate, CAPTION_GATE_DEBOUNCE};
 use crate::panic_guard::{spawn_guarded, GuardedThread, ThreadExit};
 
 /// Maximum wait duration for [`NotesService::shutdown`] after pipeline stop (`notes-plan` 4.6).
 pub const NOTES_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
+/// Longest time [`AssembledRuntime::shutdown`] lets the pipeline work through events queued
+/// before `Quit`, such as the last billed audio.
+const PIPELINE_DRAIN_WAIT: Duration = Duration::from_secs(1);
 
 /// Dependencies needed to run the real `rtt-store` + `rtt-pipeline` + `CaptionSource` runtime.
 pub struct AssemblyConfig {
@@ -64,6 +76,10 @@ pub struct AssemblyConfig {
     pub speaker_embedder: Option<Arc<dyn SpeakerEmbedder>>,
     /// Saved speaker profile store (`speakers.json`) used with `speaker_embedder`.
     pub speaker_profiles: Option<Arc<dyn SpeakerProfileStore>>,
+    /// Soniox key shared with the caption streams and `SettingsController`.
+    pub soniox_key: SharedSonioxKey,
+    /// Live `soniox_native_translate` flag shared with the caption streams and `SettingsController`.
+    pub soniox_native_translate: Arc<AtomicBool>,
 }
 
 /// Speaker embedder and profile store attached to [`AssemblyConfig`] (M3).
@@ -118,45 +134,125 @@ pub fn resolve_openai_stt_key(store: &dyn KeyStore, source: &KeySource) -> Optio
     .and_then(|key| SecretText::new(key.expose()))
 }
 
-/// Builds a fresh streaming source for this gate opening. Live Captions uses the caller's factory.
-pub fn build_streaming_caption_source(
-    config: &Config,
-    glossary: &[GlossaryEntry],
-    gate: &SharedEngineGate,
-    openai_key: Option<SecretText>,
-    clock: Arc<dyn Clock>,
-) -> Option<Box<dyn CaptionSource>> {
-    use rtt_stt::{OpenAiSttSource, SonioxSttSource, SttConfig, UnavailableCaptionSource};
+/// What streaming caption sources need besides the gate. Kept for the whole session, so every
+/// gate opening shares one key handle and one connection counter.
+#[derive(Clone)]
+pub struct StreamingCaptionDeps {
+    /// Selects the backend and its model.
+    pub config: Config,
+    /// Terms used to bias recognition.
+    pub glossary: Vec<GlossaryEntry>,
+    /// Key for [`SttBackend::OpenAi`].
+    pub openai_key: Option<SecretText>,
+    /// Key for [`SttBackend::Soniox`], read on every connection attempt.
+    pub soniox_key: SharedSonioxKey,
+    /// Whether Soniox labels speakers.
+    pub diarize: bool,
+    /// Connection counter that keeps speaker labels of different connections apart.
+    pub conn_ids: Arc<AtomicU64>,
+    /// Session clock.
+    pub clock: Arc<dyn Clock>,
+}
 
-    let (key, missing) = match config.stt_backend {
+/// Builds a fresh streaming source for this gate opening: a system stream plus a microphone stream
+/// that follows [`MicCaptionMode`]. Live Captions uses the caller's factory.
+pub fn build_streaming_caption_source(
+    deps: &StreamingCaptionDeps,
+    gate: &Arc<SharedEngineGate>,
+) -> Option<Box<dyn CaptionSource>> {
+    let key: KeyProvider = match deps.config.stt_backend {
         SttBackend::LiveCaptions => return None,
-        SttBackend::OpenAi => (openai_key, "OpenAI API key required for OpenAI Realtime captions (set key in Settings or OPENAI_API_KEY)."),
-        SttBackend::Soniox => (
-            std::env::var("SONIOX_API_KEY").ok().and_then(SecretText::new),
-            "Set SONIOX_API_KEY environment variable to use Soniox captions.",
-        ),
-    };
-    let Some(key) = key else {
-        return Some(Box::new(UnavailableCaptionSource::new(missing)));
-    };
-    let Some(rx) = gate.subscribe_stt_audio() else {
-        return Some(Box::new(UnavailableCaptionSource::new(
-            "Audio capture unavailable for streaming captions.",
-        )));
+        SttBackend::OpenAi => {
+            let Some(key) = deps.openai_key.clone() else {
+                return Some(Box::new(UnavailableCaptionSource::new("OpenAI API key required for OpenAI Realtime captions (set key in Settings or OPENAI_API_KEY).")));
+            };
+            Arc::new(move || (0, Some(key.clone())))
+        }
+        SttBackend::Soniox => {
+            let shared = deps.soniox_key.clone();
+            Arc::new(move || shared.get())
+        }
     };
     let settings = SttConfig {
-        model: config.stt_model.clone(),
-        terms: glossary
+        model: deps.config.stt_model.clone(),
+        terms: deps
+            .glossary
             .iter()
             .take(rtt_stt::MAX_STT_TERMS)
             .map(|entry| entry.term.clone())
             .collect(),
     };
-    Some(match config.stt_backend {
-        SttBackend::OpenAi => Box::new(OpenAiSttSource::new(key, settings, rx, clock)),
-        SttBackend::Soniox => Box::new(SonioxSttSource::new(key, settings, rx, clock)),
-        SttBackend::LiveCaptions => unreachable!(),
-    })
+    let (deps, stream_gate) = (deps.clone(), Arc::clone(gate));
+    // `None` is the system stream.
+    let open_stream = move |mic: Option<MicCaptionMode>| -> Box<dyn CaptionSource> {
+        let capture = match mic {
+            None => CaptureSource::SystemOutput,
+            Some(_) => CaptureSource::Microphone,
+        };
+        let Some(rx) = stream_gate.subscribe_stt_audio_for(capture) else {
+            return Box::new(UnavailableCaptionSource::new(
+                "Audio capture unavailable for streaming captions.",
+            ));
+        };
+        let meta = stream_meta(mic, &deps.conn_ids);
+        let (key, settings, clock) = (Arc::clone(&key), settings.clone(), Arc::clone(&deps.clock));
+        if deps.config.stt_backend == SttBackend::OpenAi {
+            return Box::new(OpenAiSttSource::new_live(key, settings, rx, clock, meta));
+        }
+        let (gate, diarize) = (Arc::clone(&stream_gate), deps.diarize);
+        let options = Arc::new(move || SonioxLiveOptions {
+            translation: soniox_translation(&gate, mic),
+            diarize,
+        });
+        Box::new(SonioxSttSource::new_live(
+            key, settings, rx, clock, options, meta,
+        ))
+    };
+    Some(Box::new(DualCaptionSource::new(
+        open_stream(None),
+        gate.mic_caption_mode_arc(),
+        Box::new(move |mode| open_stream(Some(mode))),
+    )))
+}
+
+/// Tags for the system stream (`None`) or the microphone stream in `mic` mode.
+fn stream_meta(mic: Option<MicCaptionMode>, conn_ids: &Arc<AtomicU64>) -> StreamMeta {
+    StreamMeta {
+        audio_origin: Some(match mic {
+            None => AudioOrigin::System,
+            Some(_) => AudioOrigin::Mic,
+        }),
+        speaker: match mic {
+            None => Some(Speaker::Them),
+            Some(MicCaptionMode::Room) => None,
+            Some(_) => Some(Speaker::Me),
+        },
+        speaker_prefix: if mic.is_some() { "mic" } else { "sys" },
+        lazy_connect: mic.is_some(),
+        conn_ids: Arc::clone(conn_ids),
+    }
+}
+
+/// Translation the system stream (`None`) or the microphone stream in `mic` mode should run now.
+fn soniox_translation(gate: &SharedEngineGate, mic: Option<MicCaptionMode>) -> SonioxTranslation {
+    let translate_me = gate.translate_me();
+    let native = gate.soniox_native_translate_arc().load(Ordering::Acquire);
+    // The user's own untranslated speech is billed at the transcription-only rate.
+    let solo_untranslated = mic == Some(MicCaptionMode::Solo) && !translate_me;
+    if !gate.translation() || !native || solo_untranslated {
+        return SonioxTranslation::Off;
+    }
+    let target = gate.target_language();
+    if translate_me {
+        SonioxTranslation::TwoWay {
+            lang_a: target.soniox_code(),
+            lang_b: if target == Lang::En { "ko" } else { "en" },
+        }
+    } else {
+        SonioxTranslation::OneWay {
+            target: target.soniox_code(),
+        }
+    }
 }
 
 /// Output of [`prepare_assembly`]: runtime config plus shared [`LlmSwitch`],
@@ -174,6 +270,12 @@ pub struct PreparedAssembly {
     pub openai_stt_key: Option<SecretText>,
     /// Non-secret summary of the API key resolved at startup, if any.
     pub initial_key: Option<KeyHint>,
+    /// Soniox key resolved at startup, also held by `assembly`.
+    pub soniox_key: SharedSonioxKey,
+    /// Non-secret summary of the Soniox key resolved at startup, if any.
+    pub soniox_key_hint: Option<SonioxKeyHint>,
+    /// Live flag seeded from `config.json`, also held by `assembly`.
+    pub soniox_native_translate: Arc<AtomicBool>,
 }
 
 /// Builds the Obsidian vault context source for `config`. `cli_vault` (`rtt --vault`) wins over
@@ -197,12 +299,24 @@ pub fn build_obsidian_context_source(
 
 /// Loads `config.json` and `glossary.json` from `data_dir`, resolves the API key via
 /// `key_store` and `key_source`, wraps the resulting [`OpenAiClient`] in a shared [`LlmSwitch`],
-/// and constructs a [`PreparedAssembly`] for `rtt` (`onboard-plan` section 3.4).
+/// and constructs a [`PreparedAssembly`] for `rtt` (`onboard-plan` section 3.4). The Soniox key
+/// comes from [`SonioxCredentialStore`] or `SONIOX_API_KEY`.
 #[must_use]
 pub fn prepare_assembly(
     data_dir: &Path,
     key_store: &dyn KeyStore,
     key_source: KeySource,
+) -> PreparedAssembly {
+    prepare_assembly_with_soniox(data_dir, key_store, key_source, &SonioxCredentialStore)
+}
+
+/// [`prepare_assembly`] with an explicit Soniox key store.
+#[must_use]
+pub fn prepare_assembly_with_soniox(
+    data_dir: &Path,
+    key_store: &dyn KeyStore,
+    key_source: KeySource,
+    soniox_store: &dyn SonioxKeyStore,
 ) -> PreparedAssembly {
     let loaded = load_config(data_dir);
     let resolved = resolve_key(key_store, &key_source, &loaded.config);
@@ -240,6 +354,17 @@ pub fn prepare_assembly(
     let shared_prices = SharedPriceTable::new(loaded.config.prices.clone());
     let notes_settings = SharedNotesSettings::new(loaded.config.notes_settings());
 
+    let (soniox_secret, soniox_origin) = resolve_soniox_key(soniox_store);
+    let soniox_key_hint = soniox_secret
+        .as_ref()
+        .zip(soniox_origin)
+        .map(|(key, origin)| SonioxKeyHint {
+            last4: key.last4(),
+            origin,
+        });
+    let soniox_key = SharedSonioxKey::new(soniox_secret);
+    let soniox_native_translate = Arc::new(AtomicBool::new(loaded.config.soniox_native_translate));
+
     let vault_context = build_obsidian_context_source(&loaded.config, None);
     let (speaker_embedder, speaker_profiles) =
         build_diarizer(data_dir, loaded.config.speaker_diarization);
@@ -259,6 +384,8 @@ pub fn prepare_assembly(
         vault_context,
         speaker_embedder,
         speaker_profiles,
+        soniox_key: soniox_key.clone(),
+        soniox_native_translate: Arc::clone(&soniox_native_translate),
     };
 
     PreparedAssembly {
@@ -268,6 +395,9 @@ pub fn prepare_assembly(
         notes_settings,
         initial_key,
         openai_stt_key,
+        soniox_key,
+        soniox_key_hint,
+        soniox_native_translate,
     }
 }
 
@@ -287,6 +417,7 @@ pub struct AssembledShutdownReport {
 /// Shutdown order:
 /// 1. `StopToken::stop()` is triggered.
 /// 2. `captions` thread is joined first so no new events arrive and owned Live Captions closes.
+///    Its last act is to send `Quit` to the pipeline, behind the final billed audio.
 /// 3. `PipelineHandle::join()` flushes `usage.json` and joins all LLM worker threads.
 /// 4. `NotesService::shutdown(5 s)` flushes local writes and pending exports (`notes-plan` 4.6).
 pub struct AssembledRuntime {
@@ -294,6 +425,7 @@ pub struct AssembledRuntime {
     gate: Arc<SharedEngineGate>,
     captions_thread: GuardedThread,
     pipeline: PipelineHandle,
+    pipeline_stop: StopToken,
     notes_service: Arc<NotesService>,
 }
 
@@ -416,13 +548,15 @@ impl AssembledRuntime {
             cfg.translator,
             cfg.reply_suggester,
             Arc::clone(&ui_sink),
-            pipeline_stop,
+            pipeline_stop.clone(),
         )
         .with_llm_available(cfg.llm_available)
         .with_startup_notices(cfg.startup_notices)
         .with_utc_offset(cfg.utc_offset)
         .with_languages(gate.language_view())
         .with_translate_me(gate.translate_me_flag())
+        .with_mic_caption_mode(gate.mic_caption_mode_arc())
+        .with_soniox_native(cfg.soniox_native_translate, cfg.soniox_key)
         .with_note_taker(cfg.note_taker)
         .with_note_sink(Arc::clone(&notes_service) as Arc<dyn NoteSink>)
         .with_notes_settings(cfg.notes_settings)
@@ -458,6 +592,7 @@ impl AssembledRuntime {
         let supervisor_stop = stop.clone();
         let supervisor_gate = Arc::clone(&gate);
         let supervisor_ui = Arc::clone(&ui_sink);
+        let supervisor_quit = pipeline.ui_command_sink();
         let captions_thread = match spawn_guarded("captions", Arc::clone(&ui_sink), move || {
             run_caption_gate_loop(
                 supervisor_gate,
@@ -467,6 +602,8 @@ impl AssembledRuntime {
                 supervisor_stop,
                 CAPTION_GATE_DEBOUNCE,
             );
+            // Queued behind everything the closing source sent, including its last billed audio.
+            supervisor_quit(UiCommand::Quit);
         }) {
             Ok(handle) => handle,
             Err(err) => {
@@ -482,10 +619,12 @@ impl AssembledRuntime {
         let cmd_gate = Arc::clone(&gate);
         let command_sink: UiCommandSink = Box::new(move |cmd: UiCommand| {
             if cmd == UiCommand::Quit {
+                // The captions thread forwards `Quit` once its source has closed.
                 cmd_stop.stop();
                 cmd_gate.wake();
+            } else {
+                pipeline_cmd_sink(cmd);
             }
-            pipeline_cmd_sink(cmd);
         });
 
         Ok((
@@ -494,6 +633,7 @@ impl AssembledRuntime {
                 gate,
                 captions_thread,
                 pipeline,
+                pipeline_stop,
                 notes_service,
             },
             command_sink,
@@ -527,6 +667,11 @@ impl AssembledRuntime {
         self.gate.shutdown_mic();
         self.gate.wake();
         let captions = self.captions_thread.join();
+        // `join` drops whatever is still queued, so let the pipeline reach `Quit` first.
+        let deadline = Instant::now() + PIPELINE_DRAIN_WAIT;
+        while !self.pipeline_stop.is_stopped() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         self.pipeline.join();
         self.notes_service.shutdown(NOTES_SHUTDOWN_WAIT);
         log::info!(
@@ -639,12 +784,12 @@ fn start_gated_caption_source(
 
     let filtered_sink: CaptionSink = Box::new(move |event: CaptionEvent| {
         // G-5: Intentional gate stop or shutdown is not a source failure; suppress
-        // Lost/Unavailable and trailing events once stop has been requested.
-        if sink_gate_stopped.load(Ordering::Acquire) || sink_global_stop.is_stopped() {
-            return;
-        }
+        // Lost/Unavailable and trailing sentences once stop has been requested. Audio billed
+        // while closing was still paid for.
+        let stopping = sink_gate_stopped.load(Ordering::Acquire) || sink_global_stop.is_stopped();
         let event = match event {
             CaptionEvent::AudioBilled { .. } => event,
+            _ if stopping => return,
             CaptionEvent::Status(ref status) => {
                 log::info!(target: "rtt_app::captions", "SourceStatus::{status:?}");
                 event
@@ -711,48 +856,175 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn streaming_source_reports_missing_credentials_and_audio() {
-        // Isolate the Soniox environment lookup without changing the parent test process.
-        if std::env::var_os("SONIOX_API_KEY").is_some() {
-            assert!(std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "assembly::tests::streaming_source_reports_missing_credentials_and_audio"
-                ])
-                .env_remove("SONIOX_API_KEY")
-                .status()
-                .unwrap()
-                .success());
-            return;
+    fn streaming_deps(backend: SttBackend, key: Option<&str>) -> StreamingCaptionDeps {
+        StreamingCaptionDeps {
+            config: Config {
+                stt_backend: backend,
+                ..Config::default()
+            },
+            glossary: Vec::new(),
+            openai_key: key.and_then(SecretText::new),
+            soniox_key: SharedSonioxKey::new(key.and_then(SecretText::new)),
+            diarize: true,
+            conn_ids: Arc::default(),
+            clock: Arc::new(SystemClock),
         }
-        let gate = SharedEngineGate::default();
-        let mut config = Config::default();
-        assert!(
-            build_streaming_caption_source(&config, &[], &gate, None, Arc::new(SystemClock))
-                .is_none()
-        );
+    }
+
+    fn unavailable_reason(source: Box<dyn CaptionSource>) -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = StopToken::new();
+        stop.stop();
+        source.run(Box::new(move |event| tx.send(event).unwrap()), stop);
+        match rx.recv().unwrap() {
+            CaptionEvent::Status(rtt_core::SourceStatus::Unavailable { reason }) => reason,
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn streaming_source_reports_missing_openai_key_and_audio() {
+        let gate = Arc::new(SharedEngineGate::default());
+        let live_captions = streaming_deps(SttBackend::LiveCaptions, None);
+        assert!(build_streaming_caption_source(&live_captions, &gate).is_none());
         for (backend, key, message) in [
             (SttBackend::OpenAi, None, "OpenAI API key required"),
-            (SttBackend::Soniox, None, "Set SONIOX_API_KEY"),
             (
                 SttBackend::OpenAi,
-                SecretText::new("test"),
+                Some("test"),
                 "Audio capture unavailable",
             ),
+            // A missing Soniox key is reported by the source, which then waits for one.
+            (SttBackend::Soniox, None, "Audio capture unavailable"),
         ] {
-            config.stt_backend = backend;
-            let source =
-                build_streaming_caption_source(&config, &[], &gate, key, Arc::new(SystemClock))
-                    .unwrap();
-            let (tx, rx) = std::sync::mpsc::channel();
-            let stop = StopToken::new();
-            stop.stop();
-            source.run(Box::new(move |event| tx.send(event).unwrap()), stop);
-            assert!(
-                matches!(rx.recv().unwrap(), CaptionEvent::Status(rtt_core::SourceStatus::Unavailable { reason }) if reason.starts_with(message))
-            );
+            let deps = streaming_deps(backend, key);
+            let source = build_streaming_caption_source(&deps, &gate).unwrap();
+            let reason = unavailable_reason(source);
+            assert!(reason.starts_with(message), "{backend:?}: {reason}");
         }
+    }
+
+    /// Hands out receivers whose sender is gone, so streams end before connecting.
+    #[derive(Default)]
+    struct SubscriptionLog(Mutex<Vec<CaptureSource>>);
+
+    impl rtt_session_core::ActivityMeter for SubscriptionLog {
+        fn start(&self) -> Result<(), rtt_session_core::AudioError> {
+            Ok(())
+        }
+        fn stop(&self) {}
+        fn is_running(&self, _: CaptureSource) -> bool {
+            true
+        }
+        fn activity(
+            &self,
+            _: CaptureSource,
+            _: Timestamp,
+            _: Timestamp,
+        ) -> rtt_session_core::Activity {
+            rtt_session_core::Activity::default()
+        }
+        fn take_failure(&self) -> Option<rtt_session_core::AudioError> {
+            None
+        }
+        fn subscribe_stt_audio_for(
+            &self,
+            source: CaptureSource,
+        ) -> Option<std::sync::mpsc::Receiver<rtt_session_core::SttAudioFrame>> {
+            self.0.lock().unwrap().push(source);
+            Some(std::sync::mpsc::channel().1)
+        }
+    }
+
+    #[test]
+    fn streaming_source_opens_a_system_stream_and_a_mic_stream_per_mode() {
+        for backend in [SttBackend::OpenAi, SttBackend::Soniox] {
+            let meter = Arc::new(SubscriptionLog::default());
+            let gate = Arc::new(
+                SharedEngineGate::new(true, true)
+                    .with_speaker(meter.clone(), rtt_session_core::SpeakerParams::default()),
+            );
+            let deps = streaming_deps(backend, Some("test"));
+            let source = build_streaming_caption_source(&deps, &gate).unwrap();
+            let stop = StopToken::new();
+            let run_stop = stop.clone();
+            let run = std::thread::spawn(move || source.run(Box::new(|_| {}), run_stop));
+
+            let mut expected = vec![CaptureSource::SystemOutput];
+            for mode in [MicCaptionMode::Solo, MicCaptionMode::Room] {
+                gate.set_mic_caption_mode(mode);
+                expected.push(CaptureSource::Microphone);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while *meter.0.lock().unwrap() != expected {
+                    assert!(Instant::now() < deadline, "{backend:?} {mode:?}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            stop.stop();
+            run.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn stream_meta_tags_each_stream() {
+        let ids = Arc::default();
+        for (mic, origin, speaker, prefix, lazy) in [
+            (None, AudioOrigin::System, Some(Speaker::Them), "sys", false),
+            (
+                Some(MicCaptionMode::Solo),
+                AudioOrigin::Mic,
+                Some(Speaker::Me),
+                "mic",
+                true,
+            ),
+            (
+                Some(MicCaptionMode::Room),
+                AudioOrigin::Mic,
+                None,
+                "mic",
+                true,
+            ),
+        ] {
+            let meta = stream_meta(mic, &ids);
+            assert_eq!(meta.audio_origin, Some(origin));
+            assert_eq!(meta.speaker, speaker);
+            assert_eq!(meta.speaker_prefix, prefix);
+            assert_eq!(meta.lazy_connect, lazy);
+            assert!(Arc::ptr_eq(&meta.conn_ids, &ids));
+        }
+    }
+
+    #[test]
+    fn soniox_translation_follows_the_live_settings() {
+        const SYSTEM: Option<MicCaptionMode> = None;
+        const SOLO: Option<MicCaptionMode> = Some(MicCaptionMode::Solo);
+        const ROOM: Option<MicCaptionMode> = Some(MicCaptionMode::Room);
+        let gate = SharedEngineGate::new(true, true);
+        let one_way = SonioxTranslation::OneWay { target: "ko" };
+        assert_eq!(soniox_translation(&gate, SYSTEM), one_way);
+        assert_eq!(soniox_translation(&gate, ROOM), one_way);
+        assert_eq!(soniox_translation(&gate, SOLO), SonioxTranslation::Off);
+
+        gate.set_translate_me(true);
+        for (target, lang_a, lang_b) in [
+            (Lang::Ko, "ko", "en"),
+            (Lang::En, "en", "ko"),
+            (Lang::ZhHant, "zh", "en"),
+        ] {
+            gate.set_target_language(target);
+            for stream in [SYSTEM, SOLO, ROOM] {
+                assert_eq!(
+                    soniox_translation(&gate, stream),
+                    SonioxTranslation::TwoWay { lang_a, lang_b }
+                );
+            }
+        }
+
+        gate.set_soniox_native_translate(false);
+        assert_eq!(soniox_translation(&gate, SYSTEM), SonioxTranslation::Off);
+        gate.set_soniox_native_translate(true);
+        gate.set_translation(false);
+        assert_eq!(soniox_translation(&gate, SYSTEM), SonioxTranslation::Off);
     }
 
     #[test]

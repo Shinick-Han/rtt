@@ -1,15 +1,15 @@
 //! Shared runtime engine gate controlling live captions, translation, and mic attribution
 //! (G-3 through G-6, RT-1, RT-2).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rtt_core::{CaptionLocale, Lang, LanguageSettings, LanguageView, StopToken};
 use rtt_pipeline::{SpeakerAttribution, TranslationSwitch};
 use rtt_session_core::{
-    ActivityMeter, CaptionLocaleState, CaptionLocaleSwitch, EngineGate, MicCaptionsState,
-    MicCaptionsSwitch, SpeakerParams, WorkMode,
+    ActivityMeter, CaptionLocaleState, CaptionLocaleSwitch, CaptureSource, EngineGate,
+    MicCaptionMode, MicCaptionsState, MicCaptionsSwitch, SpeakerParams, SttAudioFrame, WorkMode,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -158,7 +158,9 @@ pub struct SharedEngineGate {
     captions_state: Mutex<CaptionsGateState>,
     captions_cv: Condvar,
     translation: TranslationSwitch,
-    mic_captions_flag: AtomicBool,
+    /// [`MicCaptionMode`] as `u8`, read live by the caption source and the pipeline.
+    mic_caption_mode: Arc<AtomicU8>,
+    soniox_native_translate: Arc<AtomicBool>,
     mic_switch: Arc<MicCaptionsSwitch>,
     locale_switch: Arc<CaptionLocaleSwitch>,
     locale_store: Arc<dyn CaptionLocaleStore>,
@@ -176,7 +178,7 @@ impl std::fmt::Debug for SharedEngineGate {
         f.debug_struct("SharedEngineGate")
             .field("captions", &self.captions())
             .field("translation", &self.translation())
-            .field("mic_captions", &self.mic_captions())
+            .field("mic_caption_mode", &self.mic_caption_mode())
             .field("locale_state", &self.locale_switch.state())
             .field("target_language", &self.target_language())
             .field("translate_me", &self.translate_me())
@@ -197,7 +199,8 @@ impl SharedEngineGate {
             }),
             captions_cv: Condvar::new(),
             translation: TranslationSwitch::new(translation),
-            mic_captions_flag: AtomicBool::new(false),
+            mic_caption_mode: Arc::new(AtomicU8::new(MicCaptionMode::Off as u8)),
+            soniox_native_translate: Arc::new(AtomicBool::new(true)),
             mic_switch: Arc::new(MicCaptionsSwitch::new()),
             locale_switch: Arc::new(CaptionLocaleSwitch::new(CaptionLocaleState::Unknown)),
             locale_store: Arc::new(Win32CaptionLocaleStore),
@@ -331,11 +334,29 @@ impl SharedEngineGate {
         self.reconcile_mic_effect();
     }
 
-    /// Subscribes a newly opened caption source to the activity meter's mixed audio.
-    pub fn subscribe_stt_audio(
+    /// Subscribes a newly opened caption stream to the activity meter's audio of `source`.
+    pub fn subscribe_stt_audio_for(
         &self,
-    ) -> Option<std::sync::mpsc::Receiver<rtt_session_core::SttAudioFrame>> {
-        self.speaker.as_ref()?.meter.subscribe_stt_audio()
+        source: CaptureSource,
+    ) -> Option<mpsc::Receiver<SttAudioFrame>> {
+        self.speaker.as_ref()?.meter.subscribe_stt_audio_for(source)
+    }
+
+    /// Returns the live [`MicCaptionMode`] (as `u8`) shared with caption streams and `rtt-pipeline`.
+    #[must_use]
+    pub fn mic_caption_mode_arc(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.mic_caption_mode)
+    }
+
+    /// Chooses whether Soniox (`true`) or the LLM provider translates captions.
+    pub fn set_soniox_native_translate(&self, on: bool) {
+        self.soniox_native_translate.store(on, Ordering::Release);
+    }
+
+    /// Returns the live `soniox_native_translate` flag shared with the pipeline and Settings.
+    #[must_use]
+    pub fn soniox_native_translate_arc(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.soniox_native_translate)
     }
 
     /// Turns speaker diarization metering on or off (M3) and reconciles the meter.
@@ -523,12 +544,24 @@ impl EngineGate for SharedEngineGate {
     }
 
     fn set_mic_captions(&self, on: bool) {
-        self.mic_captions_flag.store(on, Ordering::SeqCst);
-        self.reconcile_mic_effect();
+        self.set_mic_caption_mode(if on {
+            MicCaptionMode::Solo
+        } else {
+            MicCaptionMode::Off
+        });
     }
 
     fn mic_captions(&self) -> bool {
-        self.mic_captions_flag.load(Ordering::SeqCst)
+        self.mic_caption_mode() != MicCaptionMode::Off
+    }
+
+    fn set_mic_caption_mode(&self, mode: MicCaptionMode) {
+        self.mic_caption_mode.store(mode as u8, Ordering::SeqCst);
+        self.reconcile_mic_effect();
+    }
+
+    fn mic_caption_mode(&self) -> MicCaptionMode {
+        MicCaptionMode::from_u8(self.mic_caption_mode.load(Ordering::SeqCst))
     }
 
     fn mic_captions_state(&self) -> MicCaptionsState {
@@ -771,6 +804,40 @@ mod tests {
         // Captions off stops the meter.
         gate.set_captions(false);
         assert_eq!(meter.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn mic_caption_mode_opens_the_microphone_once_for_solo_and_room() {
+        let meter = Arc::new(FakeMeter::new(false));
+        let gate =
+            SharedEngineGate::new(true, true).with_speaker(meter.clone(), SpeakerParams::default());
+        gate.set_stt_needs_audio(true);
+        let live = gate.mic_caption_mode_arc();
+
+        for (mode, starts, system_only) in [
+            (MicCaptionMode::Solo, 1, 1),
+            (MicCaptionMode::Room, 1, 1),
+            (MicCaptionMode::Solo, 1, 1),
+            (MicCaptionMode::Off, 1, 2),
+            (MicCaptionMode::Room, 2, 2),
+        ] {
+            gate.set_mic_caption_mode(mode);
+            assert_eq!(gate.mic_caption_mode(), mode);
+            assert_eq!(live.load(Ordering::SeqCst), mode as u8);
+            assert_eq!(gate.mic_captions(), mode != MicCaptionMode::Off);
+            assert_eq!(gate.mic_switch().desired(), mode != MicCaptionMode::Off);
+            assert_eq!(meter.starts.load(Ordering::SeqCst), starts, "{mode:?}");
+            assert_eq!(
+                meter.sys_only_starts.load(Ordering::SeqCst),
+                system_only,
+                "{mode:?}"
+            );
+        }
+
+        gate.set_mic_captions(true);
+        assert_eq!(gate.mic_caption_mode(), MicCaptionMode::Solo);
+        gate.set_mic_captions(false);
+        assert_eq!(gate.mic_caption_mode(), MicCaptionMode::Off);
     }
 
     #[test]

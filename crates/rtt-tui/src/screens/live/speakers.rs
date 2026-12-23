@@ -13,7 +13,7 @@ use crate::theme::Theme;
 use crate::wrap::{display_width, truncate_to_width};
 
 /// Notice shown when `p` is pressed before any remote speaker was detected (M3).
-pub const NO_SPEAKERS_NOTICE: &str = "No remote speakers detected yet.";
+pub const NO_SPEAKERS_NOTICE: &str = "No speakers detected yet.";
 
 /// Speakers listed at once in the popup.
 const MAX_LISTED: usize = 6;

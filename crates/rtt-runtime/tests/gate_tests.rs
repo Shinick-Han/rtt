@@ -160,6 +160,8 @@ fn base_assembly_cfg(
         vault_context: None,
         speaker_embedder: None,
         speaker_profiles: None,
+        soniox_key: Default::default(),
+        soniox_native_translate: Default::default(),
     }
 }
 

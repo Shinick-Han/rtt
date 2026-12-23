@@ -29,7 +29,9 @@ pub use dropdown::{
     DropdownView, SettingsDropdownAction, SettingsDropdownKind, SettingsDropdownState,
     DROPDOWN_MAX_VISIBLE_ROWS,
 };
-pub use key_input::{render_key_input_rows, KeyInputAction, KeyInputFocus, KeyInputState};
+pub use key_input::{
+    render_key_input_rows, KeyInputAction, KeyInputFocus, KeyInputState, SonioxKeyInputState,
+};
 pub use model_picker::{
     format_model_price, format_probe_seconds, ModelPickerAction, ModelPickerState,
     ModelPickerUpdateResult,
@@ -126,6 +128,12 @@ pub enum SettingsRow {
     SpeakerVoices,
     /// Caption engine saved for the next launch.
     CaptionEngine,
+    /// Microphone handling, the same setting `F9` cycles (`Mic mode`).
+    MicMode,
+    /// Soniox API key hint (`Soniox key`).
+    SonioxKey,
+    /// Whether Soniox or the LLM provider translates Soniox captions (`Soniox translate`).
+    SonioxTranslate,
     /// Automatic live keynotes toggle (`Live notes`, N-U5).
     NotesEnabled,
     /// Notes and summary model (`Notes model`, N-U5).
@@ -138,7 +146,7 @@ pub enum SettingsRow {
 
 impl SettingsRow {
     /// All selectable rows in display order.
-    pub const ALL: [SettingsRow; 13] = [
+    pub const ALL: [SettingsRow; 16] = [
         Self::Provider,
         Self::Key,
         Self::TranslateModel,
@@ -148,6 +156,9 @@ impl SettingsRow {
         Self::TranslateMe,
         Self::SpeakerVoices,
         Self::CaptionEngine,
+        Self::MicMode,
+        Self::SonioxKey,
+        Self::SonioxTranslate,
         Self::NotesEnabled,
         Self::NotesModel,
         Self::NotesExport,
@@ -187,6 +198,8 @@ pub enum SettingsSubView {
     Overview,
     /// U-2 API key input (opened by `Enter` on `Provider` or `Key`).
     KeyInput(KeyInputState),
+    /// Soniox API key input (opened by `Enter` on `Soniox key`).
+    SonioxKeyInput(SonioxKeyInputState),
     /// Waiting for `SettingsUpdate::Models` after `Enter` on a model row.
     LoadingModels {
         /// Purpose whose model list is being fetched.
@@ -233,7 +246,7 @@ pub struct SettingsTabState {
     /// `LoadingDestinations`, `DestinationPicker`, `ReviewMenu`, `LoadingReviewDatabases`,
     /// or `ReviewDbPicker`).
     pub sub_view: SettingsSubView,
-    /// Two-step `Delete` confirmation expiry on the `Key` row.
+    /// Two-step `Delete` confirmation expiry on the `Key` or `Soniox key` row.
     pub pending_key_remove: Option<Instant>,
     /// Last successful probe result for the translation model (`(model_id, latency_ms)`).
     pub translate_probe: Option<(String, u64)>,
@@ -308,6 +321,7 @@ impl SettingsTabState {
     pub fn is_busy(&self) -> bool {
         match &self.sub_view {
             SettingsSubView::Overview
+            | SettingsSubView::SonioxKeyInput(_)
             | SettingsSubView::Dropdown(_)
             | SettingsSubView::DestinationPicker(_)
             | SettingsSubView::ReviewMenu(_)
@@ -321,12 +335,14 @@ impl SettingsTabState {
     }
 
     /// Returns `true` when the active Settings sub-view accepts free-text character typing
-    /// (`KeyInput` or `ModelPicker` filter), so plain letters such as `q` type instead of quitting.
+    /// (either key input or the `ModelPicker` filter), so plain letters such as `q` type instead of quitting.
     #[must_use]
     pub fn is_text_input(&self) -> bool {
         matches!(
             self.sub_view,
-            SettingsSubView::KeyInput(_) | SettingsSubView::ModelPicker(_)
+            SettingsSubView::KeyInput(_)
+                | SettingsSubView::SonioxKeyInput(_)
+                | SettingsSubView::ModelPicker(_)
         )
     }
 
@@ -342,24 +358,29 @@ impl SettingsTabState {
             | SettingsSubView::LoadingReviewDatabases { .. }
             | SettingsSubView::ReviewDbPicker(_) => true,
             SettingsSubView::ModelPicker(picker) => !picker.probe_both_then_apply(),
-            SettingsSubView::Overview | SettingsSubView::KeyInput(_) => false,
+            SettingsSubView::Overview
+            | SettingsSubView::KeyInput(_)
+            | SettingsSubView::SonioxKeyInput(_) => false,
         }
     }
 
-    /// Arms or confirms the two-step key deletion timer (U-4).
+    /// Arms or confirms the two-step deletion timer of the selected key row (U-4). `has_key` tells
+    /// whether that row has a key to remove.
     pub fn press_delete_key(
         &mut self,
         has_key: bool,
         now: Instant,
     ) -> (bool, Option<SettingsCommand>) {
-        if !has_key || self.selected_row != SettingsRow::Key {
-            return (false, None);
-        }
+        let remove = match self.selected_row {
+            SettingsRow::Key if has_key => SettingsCommand::RemoveKey,
+            SettingsRow::SonioxKey if has_key => SettingsCommand::RemoveSonioxKey,
+            _ => return (false, None),
+        };
         let confirmed = self.pending_key_remove.is_some_and(|expires| now < expires);
         if confirmed {
             self.pending_key_remove = None;
             self.alert = None;
-            (true, Some(SettingsCommand::RemoveKey))
+            (true, Some(remove))
         } else {
             self.pending_key_remove = Some(now + TRASH_CONFIRM_DURATION);
             self.alert = None;
@@ -644,6 +665,7 @@ impl TuiState {
         if self.settings_open {
             return match &mut self.settings.sub_view {
                 SettingsSubView::KeyInput(input) => input.handle_paste(text),
+                SettingsSubView::SonioxKeyInput(input) => input.handle_paste(text),
                 SettingsSubView::ModelPicker(picker) => picker.handle_paste(text),
                 _ => false,
             };

@@ -15,7 +15,7 @@ cargo run -p rtt-tui --release -- --theme auto
 Supported CLI options:
 
 ```text
-Usage: rtt [--help] [--version] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe] [--from <tag>] [--to <code>] [play <file>]
+Usage: rtt [--help] [--version] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe|room] [--from <tag>] [--to <code>] [play <file>]
 ```
 
 - `--theme auto|dark|light|plain` (default `auto`):
@@ -58,7 +58,7 @@ cargo run -p rtt-tui --release --example tui-demo -- --exit-after-ms 60000
 | `F3` | Switch mode (`Translate` / `Transcribe` / `Record only`) |
 | `F8` | Summarize the current note in the `Live` notes pane |
 | `Shift+F8` | Summarize the selected translation lines or timeline range in a popup, or reopen/close the range summary popup |
-| `F9` | Switch mic mode (`Mic off` / `Mic record` / `Mic transcribe`) |
+| `F9` | Switch mic mode (`Mic off` / `Mic record` / `Mic transcribe` / `Mic room`) |
 | `F10` | Open the language panel (`Caption language` and `Translate to`) |
 | `Ctrl+L` | Clear the `Live` screen |
 | `↑`, `↓`, `PgUp`, `PgDn` | Scroll history (pauses auto-follow when scrolling up) |

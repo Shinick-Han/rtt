@@ -4,12 +4,16 @@
 //! target `"RTT/api-key"` with `UserName` = [`Provider::code`], `CredentialBlob` = UTF-8 key
 //! bytes, and `Persist` = `CRED_PERSIST_LOCAL_MACHINE`.
 //!
+//! The Soniox key lives in its own credential, `"RTT/soniox-api-key"`, because it is not an LLM
+//! [`Provider`] key.
+//!
 //! All `unsafe` Win32 FFI calls for credential storage are isolated to this module.
 
 use std::ptr;
 
-use rtt_core::Provider;
+use rtt_core::{Provider, SecretText};
 use rtt_llm::{ApiKey, KeyStore, KeyStoreError, StoredKey};
+use rtt_session_core::{KeyOrigin, SonioxKeyStore};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::ERROR_NOT_FOUND;
 use windows::Win32::Security::Credentials::{
@@ -19,6 +23,9 @@ use windows::Win32::Security::Credentials::{
 
 /// Generic Windows Credential Manager target name for the active RTT API key (I-1).
 pub const CREDENTIAL_TARGET: &str = "RTT/api-key";
+
+/// Generic Windows Credential Manager target name for the Soniox API key.
+pub const SONIOX_CREDENTIAL_TARGET: &str = "RTT/soniox-api-key";
 
 /// Windows Credential Manager store (generic credential `"RTT/api-key"`).
 #[derive(Debug, Clone, Copy, Default)]
@@ -34,7 +41,26 @@ impl KeyStore for CredentialKeyStore {
     }
 
     fn delete(&self) -> Result<(), KeyStoreError> {
-        delete_target(CREDENTIAL_TARGET)
+        delete_generic_credential(CREDENTIAL_TARGET)
+    }
+}
+
+/// Windows Credential Manager store for the Soniox key (generic credential `"RTT/soniox-api-key"`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SonioxCredentialStore;
+
+impl SonioxKeyStore for SonioxCredentialStore {
+    fn load(&self) -> Result<Option<SecretText>, String> {
+        load_soniox_target(SONIOX_CREDENTIAL_TARGET).map_err(|err| err.0)
+    }
+
+    fn save(&self, key: &SecretText) -> Result<(), String> {
+        write_generic_credential(SONIOX_CREDENTIAL_TARGET, "soniox", key.expose().as_bytes())
+            .map_err(|err| err.0)
+    }
+
+    fn delete(&self) -> Result<(), String> {
+        delete_generic_credential(SONIOX_CREDENTIAL_TARGET).map_err(|err| err.0)
     }
 }
 
@@ -57,7 +83,8 @@ fn encode_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn load_target(target: &str) -> Result<Option<StoredKey>, KeyStoreError> {
+/// Reads a generic credential as `(user name, blob)`, or `None` when `target` does not exist.
+fn read_generic_credential(target: &str) -> Result<Option<(String, Vec<u8>)>, KeyStoreError> {
     let target_w = encode_wide(target);
     let mut cred_ptr: *mut CREDENTIALW = ptr::null_mut();
 
@@ -99,9 +126,6 @@ fn load_target(target: &str) -> Result<Option<StoredKey>, KeyStoreError> {
     let user_name = unsafe { cred.UserName.to_string() }.map_err(|_| {
         KeyStoreError("Could not read provider information from saved credential.".to_string())
     })?;
-    let provider = Provider::from_code(&user_name).ok_or_else(|| {
-        KeyStoreError("Saved credential has an invalid provider code.".to_string())
-    })?;
 
     if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
         return Err(KeyStoreError("Saved credential is empty.".to_string()));
@@ -111,18 +135,17 @@ fn load_target(target: &str) -> Result<Option<StoredKey>, KeyStoreError> {
     let blob = unsafe {
         std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize)
     };
-    let raw_key = std::str::from_utf8(blob)
-        .map_err(|_| KeyStoreError("Saved credential has an invalid format.".to_string()))?;
-    let key = ApiKey::new(raw_key)
-        .ok_or_else(|| KeyStoreError("Saved credential is empty.".to_string()))?;
-
-    Ok(Some(StoredKey { provider, key }))
+    Ok(Some((user_name, blob.to_vec())))
 }
 
-fn save_target(target: &str, stored: &StoredKey) -> Result<(), KeyStoreError> {
+fn write_generic_credential(
+    target: &str,
+    user_name: &str,
+    raw_bytes: &[u8],
+) -> Result<(), KeyStoreError> {
     let mut target_w = encode_wide(target);
-    let mut user_w = encode_wide(stored.provider.code());
-    let mut blob = stored.key.expose().as_bytes().to_vec();
+    let mut user_w = encode_wide(user_name);
+    let mut blob = raw_bytes.to_vec();
     let blob_len =
         u32::try_from(blob.len()).map_err(|_| KeyStoreError("API key is too long.".to_string()))?;
 
@@ -149,7 +172,7 @@ fn save_target(target: &str, stored: &StoredKey) -> Result<(), KeyStoreError> {
     })
 }
 
-fn delete_target(target: &str) -> Result<(), KeyStoreError> {
+fn delete_generic_credential(target: &str) -> Result<(), KeyStoreError> {
     let target_w = encode_wide(target);
 
     // SAFETY: `target_w` is a valid null-terminated UTF-16 string.
@@ -164,6 +187,68 @@ fn delete_target(target: &str) -> Result<(), KeyStoreError> {
     }
 }
 
+fn key_text(blob: &[u8]) -> Result<&str, KeyStoreError> {
+    std::str::from_utf8(blob)
+        .map_err(|_| KeyStoreError("Saved credential has an invalid format.".to_string()))
+}
+
+fn empty_key() -> KeyStoreError {
+    KeyStoreError("Saved credential is empty.".to_string())
+}
+
+fn load_target(target: &str) -> Result<Option<StoredKey>, KeyStoreError> {
+    let Some((user_name, blob)) = read_generic_credential(target)? else {
+        return Ok(None);
+    };
+    let provider = Provider::from_code(&user_name).ok_or_else(|| {
+        KeyStoreError("Saved credential has an invalid provider code.".to_string())
+    })?;
+    let key = ApiKey::new(key_text(&blob)?).ok_or_else(empty_key)?;
+    Ok(Some(StoredKey { provider, key }))
+}
+
+fn save_target(target: &str, stored: &StoredKey) -> Result<(), KeyStoreError> {
+    write_generic_credential(
+        target,
+        stored.provider.code(),
+        stored.key.expose().as_bytes(),
+    )
+}
+
+fn load_soniox_target(target: &str) -> Result<Option<SecretText>, KeyStoreError> {
+    let Some((_, blob)) = read_generic_credential(target)? else {
+        return Ok(None);
+    };
+    SecretText::new(key_text(&blob)?)
+        .ok_or_else(empty_key)
+        .map(Some)
+}
+
+/// Resolves the Soniox API key: the stored credential first, then `SONIOX_API_KEY`.
+#[must_use]
+pub fn resolve_soniox_key(store: &dyn SonioxKeyStore) -> (Option<SecretText>, Option<KeyOrigin>) {
+    let env_key = std::env::var("SONIOX_API_KEY")
+        .ok()
+        .and_then(SecretText::new);
+    resolve_soniox_key_from(store, env_key)
+}
+
+fn resolve_soniox_key_from(
+    store: &dyn SonioxKeyStore,
+    env_key: Option<SecretText>,
+) -> (Option<SecretText>, Option<KeyOrigin>) {
+    let stored = store.load().unwrap_or_else(|reason| {
+        log::warn!("could not load the saved Soniox key: {reason}");
+        None
+    });
+    let origin = if stored.is_some() {
+        Some(KeyOrigin::Stored)
+    } else {
+        env_key.as_ref().map(|_| KeyOrigin::EnvVar)
+    };
+    (stored.or(env_key), origin)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -174,7 +259,7 @@ mod tests {
 
     impl Drop for DeleteOnDrop {
         fn drop(&mut self) {
-            let _ = delete_target(&self.0);
+            let _ = delete_generic_credential(&self.0);
         }
     }
 
@@ -190,7 +275,7 @@ mod tests {
 
         // Initially absent; deleting absent target is Ok.
         assert_eq!(load_target(&target).expect("load absent"), None);
-        delete_target(&target).expect("delete absent");
+        delete_generic_credential(&target).expect("delete absent");
 
         // Save OpenRouter key and read it back, verifying provider code and key roundtrip.
         let first = StoredKey {
@@ -211,8 +296,56 @@ mod tests {
         assert_eq!(loaded_second, Some(second));
 
         // Delete and confirm absence (and idempotent second delete).
-        delete_target(&target).expect("delete credential");
+        delete_generic_credential(&target).expect("delete credential");
         assert_eq!(load_target(&target).expect("load after delete"), None);
-        delete_target(&target).expect("delete idempotent");
+        delete_generic_credential(&target).expect("delete idempotent");
+
+        // The Soniox credential is not tied to an LLM provider code.
+        let soniox = SecretText::new("soniox-synthetic-roundtrip-3333");
+        write_generic_credential(
+            &target,
+            "soniox",
+            soniox.as_ref().unwrap().expose().as_bytes(),
+        )
+        .expect("save soniox credential");
+        assert_eq!(load_soniox_target(&target).expect("load soniox"), soniox);
+        assert!(load_target(&target).is_err());
+        delete_generic_credential(&target).expect("delete soniox credential");
+        assert_eq!(load_soniox_target(&target).expect("after delete"), None);
+    }
+
+    struct MemorySonioxStore(std::sync::Mutex<Option<SecretText>>);
+
+    impl SonioxKeyStore for MemorySonioxStore {
+        fn load(&self) -> Result<Option<SecretText>, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn save(&self, key: &SecretText) -> Result<(), String> {
+            *self.0.lock().unwrap() = Some(key.clone());
+            Ok(())
+        }
+        fn delete(&self) -> Result<(), String> {
+            *self.0.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn soniox_key_prefers_the_stored_one_and_falls_back_to_the_environment() {
+        let store = MemorySonioxStore(std::sync::Mutex::new(None));
+        let stored = SecretText::new("soniox-stored-1111").unwrap();
+        let env = SecretText::new("soniox-env-2222");
+        assert_eq!(resolve_soniox_key_from(&store, None), (None, None));
+
+        store.save(&stored).unwrap();
+        assert_eq!(
+            resolve_soniox_key_from(&store, env.clone()),
+            (Some(stored), Some(KeyOrigin::Stored))
+        );
+        store.delete().unwrap();
+        assert_eq!(
+            resolve_soniox_key_from(&store, env.clone()),
+            (env, Some(KeyOrigin::EnvVar))
+        );
     }
 }

@@ -424,7 +424,7 @@ fn rt7_settings_review_row_values_menu_and_toggle_keyboard() {
     st.open_settings();
 
     // With room for the full overview, the Review row is visible below Export to with "On · RTT/Review".
-    let txt_80 = render_tui_text(&mut st, 80, 25);
+    let txt_80 = render_tui_text(&mut st, 80, 28);
     assert!(txt_80.contains("Export to"), "{txt_80}");
     assert!(txt_80.contains("Review"), "{txt_80}");
     assert!(txt_80.contains("On · RTT/Review"), "{txt_80}");
@@ -680,7 +680,7 @@ fn rt7_mouse_targets_review_row_menu_and_db_picker() {
     st.open_settings();
 
     // 1. Single-click Review row selects it; slow second click opens ReviewMenu.
-    let buf0 = render_to_buffer(&mut st, 80, 25);
+    let buf0 = render_to_buffer(&mut st, 80, 28);
     let (rev_x, rev_y) = find_text(&buf0, "On · Brief Reviews").expect("Review row");
     assert_eq!(click(&mut st, rev_x, rev_y, t0), (true, TuiAction::None));
     assert_eq!(st.settings_tab().selected_row, SettingsRow::NotesReview);

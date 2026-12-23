@@ -145,7 +145,13 @@ fn build_mic_segment(
     match mic_mode {
         MicMode::Off => None,
         MicMode::Record => Some(("Mic record", body)),
-        MicMode::Room => Some(("Mic room", body)),
+        MicMode::Room if mode == DisplayMode::RecordOnly => Some(("Mic record", body)),
+        MicMode::Room => Some(match mic_captions {
+            MicCaptionsState::Pending => ("Mic room…", muted),
+            MicCaptionsState::Failed(_) => ("Mic room failed", danger),
+            MicCaptionsState::On => ("Mic room", body),
+            MicCaptionsState::Off => ("Mic room", muted),
+        }),
         MicMode::Transcribe => {
             if mode == DisplayMode::RecordOnly {
                 Some(("Mic transcribe", muted))

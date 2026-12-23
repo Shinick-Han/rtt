@@ -121,6 +121,8 @@ fn assembled_runtime_handles_memo_pin_edit_remove_and_load_annotations() {
             vault_context: None,
             speaker_embedder: None,
             speaker_profiles: None,
+            soniox_key: Default::default(),
+            soniox_native_translate: Default::default(),
         },
         Box::new(|| {
             Box::new(ReplaySource::new(Vec::new(), ReplayMode::Immediate)) as Box<dyn CaptionSource>

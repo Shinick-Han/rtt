@@ -949,7 +949,10 @@ fn render_model_picker_footer(
             area.x,
             footer_y,
             width,
-            KeyContext::SettingsModelPicker,
+            (
+                KeyContext::SettingsModelPicker,
+                keymap::hint_candidates(KeyContext::SettingsModelPicker, width)[0],
+            ),
             ctx.theme,
             ctx.hit_map,
             buf,
