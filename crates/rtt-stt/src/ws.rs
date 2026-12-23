@@ -70,6 +70,7 @@ pub(crate) fn is_would_block(err: &Error) -> bool {
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum WsConnectError {
+    MissingKey,
     AuthRejected(u16),
     Transient(String),
 }

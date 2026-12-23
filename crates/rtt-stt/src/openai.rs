@@ -1,4 +1,7 @@
-use super::{Output, SttConfig, Turn, Window, DEFAULT_OPENAI_STT_MODEL};
+use super::{
+    Details, KeyProvider, Output, SonioxLiveOptions, StreamMeta, SttConfig, Turn, Window,
+    DEFAULT_OPENAI_STT_MODEL,
+};
 use crate::{
     audio::upsample_16k_to_24k,
     stream::{Provider, Source},
@@ -24,6 +27,19 @@ impl OpenAiSttSource {
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self(Source::new(api_key, config, audio_rx, clock))
+    }
+
+    /// Creates a source that follows key changes and tags sentences with their stream.
+    pub fn new_live(
+        key: KeyProvider,
+        config: SttConfig,
+        audio_rx: Receiver<SttAudioFrame>,
+        clock: Arc<dyn Clock>,
+        meta: StreamMeta,
+    ) -> Self {
+        let mut source = Source::new_with_key_provider(key, config, audio_rx, clock);
+        source.meta = meta;
+        Self(source)
     }
 }
 
@@ -55,7 +71,7 @@ impl Provider for OpenAiProtocolState {
     const MODEL: &'static str = DEFAULT_OPENAI_STT_MODEL;
     const URL: &'static str = "wss://api.openai.com/v1/realtime?intent=transcription";
 
-    fn init(model: &str, terms: &[String]) -> Value {
+    fn init(model: &str, terms: &[String], _: SonioxLiveOptions) -> Value {
         let terms = &terms[..terms.len().min(super::MAX_STT_TERMS)];
         let mut transcription = json!({"model":model});
         if !terms.is_empty() {
@@ -89,14 +105,20 @@ impl Provider for OpenAiProtocolState {
             "conversation.item.input_audio_transcription.delta" => {
                 let item = self.items.entry(field("item_id")?.to_owned()).or_default();
                 item.text.push_str(field("delta")?);
-                item.turn
-                    .emit(&item.text, Phase::Open, item.window, None, out);
+                let details = Details {
+                    window: item.window,
+                    ..Details::default()
+                };
+                item.turn.emit(&item.text, Phase::Open, details, out);
             }
             "conversation.item.input_audio_transcription.completed" => {
                 let mut item = self.items.remove(field("item_id")?).unwrap_or_default();
-                let window = Some(item.window.unwrap_or(fallback));
+                let details = Details {
+                    window: Some(item.window.unwrap_or(fallback)),
+                    ..Details::default()
+                };
                 item.turn
-                    .emit(field("transcript")?, Phase::Closed, window, None, out);
+                    .emit(field("transcript")?, Phase::Closed, details, out);
             }
             "error" | "conversation.item.input_audio_transcription.failed" => {
                 let e = &msg["error"];
