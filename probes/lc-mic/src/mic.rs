@@ -1,7 +1,10 @@
 //! Live Captions "Include microphone audio" UIA control state machine (`lc-mic get` / `set`).
 //!
-//! Navigation path confirmed by P-1 dump on Windows 11 25H2:
-//! `SettingsButton` (Invoke) -> `PreferencesButton` (Expand) -> `MicrophoneMenuFlyoutItem` (Toggle).
+//! Navigation path: `SettingsButton` (Invoke) -> one submenu (Expand) -> microphone item (Toggle).
+//! - Windows 11 26H2: `AudioSourceMenuFlyoutSubItem` -> `MicrophoneMenuFlyoutItem`.
+//! - Windows 11 25H2 (P-1 dump): `PreferencesButton` -> `MicrophoneMenuFlyoutItem`.
+//! - Older menu layout in newer builds: `PreferencesButton` / `PreferencesMenuFlyoutSubItem` ->
+//!   `LegacyMicrophoneMenuFlyoutItem`.
 //!
 //! Lookup always prefers exact `AutomationId`, falling back to localized Korean/English `Name`s
 //! while strictly ignoring `CaptionsScrollViewer` and caption text subtrees.
@@ -19,6 +22,11 @@ pub const SETTINGS_AUTOMATION_ID: &str = "SettingsButton";
 /// Localized fallback names for the Live Captions Settings button (Korean + English).
 pub const SETTINGS_NAMES: &[&str] = &["설정", "Settings"];
 
+/// `AutomationId` of the Audio source submenu item that holds the microphone item since 26H2.
+pub const AUDIO_SOURCE_AUTOMATION_ID: &str = "AudioSourceMenuFlyoutSubItem";
+/// Localized fallback names for the Audio source submenu item (Korean + English).
+pub const AUDIO_SOURCE_NAMES: &[&str] = &["오디오 원본", "Audio source"];
+
 /// `AutomationId` and localized fallback names for the Preferences submenu item.
 pub const PREFERENCES_AUTOMATION_ID: &str = "PreferencesButton";
 /// Localized fallback names for the Preferences submenu item (Korean + English).
@@ -28,6 +36,10 @@ pub const PREFERENCES_NAMES: &[&str] = &["기본 설정", "Preferences"];
 pub const MICROPHONE_AUTOMATION_ID: &str = "MicrophoneMenuFlyoutItem";
 /// Localized fallback names for the "Include microphone audio" toggle item (Korean + English).
 pub const MICROPHONE_NAMES: &[&str] = &["마이크 오디오 포함", "Include microphone audio"];
+
+/// How long Preferences must stay the only visible submenu before it is chosen, because
+/// `AudioSourceMenuFlyoutSubItem` can appear shortly after it.
+const SUBMENU_PREFS_SETTLE: Duration = Duration::from_millis(80);
 
 /// `AutomationId` of the optional Live Captions microphone error TeachingTip (diagnostic only).
 pub const MICROPHONE_ERROR_TIP_AUTOMATION_ID: &str = "MicrophoneErrorTip";
@@ -74,8 +86,8 @@ impl fmt::Display for HideStrategy {
 /// Target element matcher supporting `AutomationId`-first with localized Korean/English `Name` fallback.
 #[derive(Debug, Clone, Copy)]
 pub struct TargetSpec<'a> {
-    /// Preferred UIA `AutomationId`.
-    pub automation_id: &'a str,
+    /// Accepted UIA `AutomationId`s; the first one names this target in error messages.
+    pub automation_ids: &'a [&'a str],
     /// Fallback exact `Name` candidates (case-insensitive for ASCII).
     pub names: &'a [&'a str],
     /// Required pattern kind for this target.
@@ -87,7 +99,7 @@ pub struct TargetSpec<'a> {
 pub enum RequiredPattern {
     /// Requires `InvokePattern` (`SettingsButton`).
     Invoke,
-    /// Requires non-leaf `ExpandCollapsePattern` (`PreferencesButton`).
+    /// Requires non-leaf `ExpandCollapsePattern` (Audio source / Preferences submenu).
     Expand,
     /// Requires `TogglePattern` (`MicrophoneMenuFlyoutItem`).
     Toggle,
@@ -95,21 +107,28 @@ pub enum RequiredPattern {
 
 /// Spec for locating the Settings button.
 pub const SETTINGS_SPEC: TargetSpec<'static> = TargetSpec {
-    automation_id: SETTINGS_AUTOMATION_ID,
+    automation_ids: &[SETTINGS_AUTOMATION_ID],
     names: SETTINGS_NAMES,
     required_pattern: RequiredPattern::Invoke,
 };
 
+/// Spec for locating the Audio source submenu item.
+pub const AUDIO_SOURCE_SPEC: TargetSpec<'static> = TargetSpec {
+    automation_ids: &[AUDIO_SOURCE_AUTOMATION_ID],
+    names: AUDIO_SOURCE_NAMES,
+    required_pattern: RequiredPattern::Expand,
+};
+
 /// Spec for locating the Preferences submenu item.
 pub const PREFERENCES_SPEC: TargetSpec<'static> = TargetSpec {
-    automation_id: PREFERENCES_AUTOMATION_ID,
+    automation_ids: &[PREFERENCES_AUTOMATION_ID, "PreferencesMenuFlyoutSubItem"],
     names: PREFERENCES_NAMES,
     required_pattern: RequiredPattern::Expand,
 };
 
 /// Spec for locating the "Include microphone audio" toggle item.
 pub const MICROPHONE_SPEC: TargetSpec<'static> = TargetSpec {
-    automation_id: MICROPHONE_AUTOMATION_ID,
+    automation_ids: &[MICROPHONE_AUTOMATION_ID, "LegacyMicrophoneMenuFlyoutItem"],
     names: MICROPHONE_NAMES,
     required_pattern: RequiredPattern::Toggle,
 };
@@ -226,7 +245,8 @@ fn match_spec_node(node: &UiNode, spec: &TargetSpec<'_>) -> Option<MatchTier> {
     if is_caption_text_automation_id(&node.automation_id) {
         return None;
     }
-    if !node.automation_id.is_empty() && node.automation_id == spec.automation_id {
+    if !node.automation_id.is_empty() && spec.automation_ids.contains(&node.automation_id.as_str())
+    {
         return Some(MatchTier::ExactAutomationId);
     }
     let name_trimmed = node.name.trim();
@@ -287,7 +307,14 @@ fn read_toggle_bool(snapshot: &WindowTreeSnapshot, locator: &NodeLocator) -> Res
     }
 }
 
-/// Opens `SettingsButton` -> `PreferencesButton` until `MicrophoneMenuFlyoutItem` is present.
+/// Picks the submenu to expand (Audio source before Preferences) and its representative ID.
+fn find_mic_submenu(snapshot: &WindowTreeSnapshot) -> Option<(&'static str, NodeLocator)> {
+    [&AUDIO_SOURCE_SPEC, &PREFERENCES_SPEC]
+        .into_iter()
+        .find_map(|spec| find_spec_target(snapshot, spec).map(|loc| (spec.automation_ids[0], loc)))
+}
+
+/// Opens `SettingsButton` -> Audio source (or Preferences) until the microphone item is present.
 ///
 /// Returns `(snapshot, mic_locator, opened_depth)`. On error returns `(err_message, opened_depth)`
 /// so the caller can still close any menus that were opened before the failure.
@@ -302,26 +329,35 @@ fn open_microphone_item(
         return Ok((snap, mic_loc, opened_depth));
     }
 
-    // Step 1: Open SettingsMenuFlyout if PreferencesButton is not already visible.
-    if find_spec_target(&snap, &PREFERENCES_SPEC).is_none() {
-        let settings_loc = find_spec_target(&snap, &SETTINGS_SPEC).ok_or_else(|| {
-            (
-                "SettingsButton not found in Live Captions UIA tree".to_string(),
-                opened_depth,
-            )
-        })?;
-        backend.activate(&settings_loc).map_err(|e| {
-            (
-                format!("failed to invoke SettingsButton: {e}"),
-                opened_depth,
-            )
-        })?;
-        opened_depth += 1;
+    // Step 1: Open SettingsMenuFlyout if no submenu is visible, then wait for the submenu choice.
+    if find_spec_target(&snap, &AUDIO_SOURCE_SPEC).is_none() {
+        if find_spec_target(&snap, &PREFERENCES_SPEC).is_none() {
+            let settings_loc = find_spec_target(&snap, &SETTINGS_SPEC).ok_or_else(|| {
+                (
+                    "SettingsButton not found in Live Captions UIA tree".to_string(),
+                    opened_depth,
+                )
+            })?;
+            backend.activate(&settings_loc).map_err(|e| {
+                (
+                    format!("failed to invoke SettingsButton: {e}"),
+                    opened_depth,
+                )
+            })?;
+            opened_depth += 1;
+        }
 
+        let settle = wait_timeout.min(SUBMENU_PREFS_SETTLE);
+        let mut prefs_first_seen: Option<Instant> = None;
         snap = backend
             .wait_until(wait_timeout, &mut |s| {
-                find_spec_target(s, &PREFERENCES_SPEC).is_some()
+                if find_spec_target(s, &AUDIO_SOURCE_SPEC).is_some()
                     || find_spec_target(s, &MICROPHONE_SPEC).is_some()
+                {
+                    return true;
+                }
+                find_spec_target(s, &PREFERENCES_SPEC).is_some()
+                    && prefs_first_seen.get_or_insert_with(Instant::now).elapsed() >= settle
             })
             .map_err(|e| (e, opened_depth))?;
 
@@ -330,19 +366,17 @@ fn open_microphone_item(
         }
     }
 
-    // Step 2: Expand PreferencesButton submenu.
-    let prefs_loc = find_spec_target(&snap, &PREFERENCES_SPEC).ok_or_else(|| {
+    // Step 2: Expand the chosen submenu.
+    let (submenu, submenu_loc) = find_mic_submenu(&snap).ok_or_else(|| {
         (
-            "PreferencesButton not found after invoking SettingsButton".to_string(),
+            "AudioSourceMenuFlyoutSubItem or PreferencesButton not found after invoking SettingsButton"
+                .to_string(),
             opened_depth,
         )
     })?;
-    backend.activate(&prefs_loc).map_err(|e| {
-        (
-            format!("failed to expand PreferencesButton: {e}"),
-            opened_depth,
-        )
-    })?;
+    backend
+        .activate(&submenu_loc)
+        .map_err(|e| (format!("failed to expand {submenu}: {e}"), opened_depth))?;
     opened_depth += 1;
 
     snap = backend
@@ -353,7 +387,7 @@ fn open_microphone_item(
 
     let mic_loc = find_spec_target(&snap, &MICROPHONE_SPEC).ok_or_else(|| {
         (
-            "MicrophoneMenuFlyoutItem not found after expanding PreferencesButton".to_string(),
+            format!("MicrophoneMenuFlyoutItem not found after expanding {submenu}"),
             opened_depth,
         )
     })?;
@@ -564,6 +598,8 @@ pub const fn on_off(val: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use crate::tree::{control_type_label, NodePatterns};
 
     use super::*;
@@ -592,15 +628,84 @@ mod tests {
     #[derive(Clone, Copy)]
     enum NamingMode {
         AutomationIds,
+        AutomationIdsWithoutNames,
+        AutomationIdsWithOtherLanguage,
         KoreanFallbackOnly,
         EnglishFallbackOnly,
     }
 
+    impl NamingMode {
+        /// Returns the `(AutomationId, Name)` a node exposes in this mode.
+        fn label(
+            self,
+            aid: &'static str,
+            ko: &'static str,
+            en: &'static str,
+        ) -> (&'static str, &'static str) {
+            match self {
+                Self::AutomationIds => (aid, ko),
+                Self::AutomationIdsWithoutNames => (aid, ""),
+                Self::AutomationIdsWithOtherLanguage => (aid, "Andere Sprache"),
+                Self::KoreanFallbackOnly => ("", ko),
+                Self::EnglishFallbackOnly => ("", en),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MenuLayout {
+        /// `PreferencesButton` -> `MicrophoneMenuFlyoutItem`.
+        Win25H2,
+        /// `AudioSourceMenuFlyoutSubItem` -> `SystemAudioMenuFlyoutItem` + `MicrophoneMenuFlyoutItem`,
+        /// next to a `PreferencesButton` without a microphone item.
+        Win26H2,
+        /// `Win26H2` before `AudioSourceMenuFlyoutSubItem` has been added to the open flyout.
+        Win26H2Partial,
+        /// `PreferencesMenuFlyoutSubItem` -> `LegacyMicrophoneMenuFlyoutItem`.
+        Legacy,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Submenu {
+        AudioSource,
+        Preferences,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ToggleItem {
+        SystemAudio,
+        Microphone,
+    }
+
+    impl MenuLayout {
+        fn submenus(self) -> &'static [Submenu] {
+            match self {
+                Self::Win26H2 => &[Submenu::AudioSource, Submenu::Preferences],
+                Self::Win25H2 | Self::Win26H2Partial | Self::Legacy => &[Submenu::Preferences],
+            }
+        }
+
+        fn toggle_items(self, expanded: Submenu) -> &'static [ToggleItem] {
+            match (self, expanded) {
+                (Self::Win26H2, Submenu::AudioSource) => {
+                    &[ToggleItem::SystemAudio, ToggleItem::Microphone]
+                }
+                (Self::Win25H2 | Self::Legacy, Submenu::Preferences) => &[ToggleItem::Microphone],
+                _ => &[],
+            }
+        }
+    }
+
     struct FakeMicControlBackend {
         naming: NamingMode,
+        layout: MenuLayout,
+        /// Layouts that successive `wait_until` polls switch to; empty means a single poll.
+        scripted_layouts: VecDeque<MenuLayout>,
         hidden: bool,
-        stage: usize, // 0=closed, 1=settings open, 2=prefs open
+        stage: usize,      // 0=closed, 1=settings open, 2=submenu open
+        expanded: Submenu, // meaningful at stage 2
         mic_on: bool,
+        system_audio_on: bool,
         auto_close_on_toggle: bool,
         fail_prefs_missing: bool,
         fail_toggle: bool,
@@ -612,9 +717,13 @@ mod tests {
         fn new(naming: NamingMode, hidden: bool, mic_on: bool) -> Self {
             Self {
                 naming,
+                layout: MenuLayout::Win25H2,
+                scripted_layouts: VecDeque::new(),
                 hidden,
                 stage: 0,
+                expanded: Submenu::Preferences,
                 mic_on,
+                system_audio_on: true,
                 auto_close_on_toggle: true,
                 fail_prefs_missing: false,
                 fail_toggle: false,
@@ -623,28 +732,77 @@ mod tests {
             }
         }
 
-        fn build_snapshot(&self) -> WindowTreeSnapshot {
-            let (set_aid, set_name, pref_aid, pref_name, mic_aid, mic_name) = match self.naming {
-                NamingMode::AutomationIds => (
-                    "SettingsButton",
-                    "설정",
-                    "PreferencesButton",
-                    "기본 설정",
-                    "MicrophoneMenuFlyoutItem",
-                    "마이크 오디오 포함",
+        fn submenu_node(&self, submenu: Submenu) -> UiNode {
+            let (aid, name) = match (submenu, self.layout) {
+                (Submenu::AudioSource, _) => self.naming.label(
+                    "AudioSourceMenuFlyoutSubItem",
+                    "오디오 원본",
+                    "Audio source",
                 ),
-                NamingMode::KoreanFallbackOnly => {
-                    ("", "설정", "", "기본 설정", "", "마이크 오디오 포함")
+                (Submenu::Preferences, MenuLayout::Legacy) => {
+                    self.naming
+                        .label("PreferencesMenuFlyoutSubItem", "기본 설정", "Preferences")
                 }
-                NamingMode::EnglishFallbackOnly => (
-                    "",
-                    "Settings",
-                    "",
-                    "Preferences",
-                    "",
-                    "Include microphone audio",
+                (Submenu::Preferences, _) => {
+                    self.naming
+                        .label("PreferencesButton", "기본 설정", "Preferences")
+                }
+            };
+            node(
+                50011,
+                aid,
+                name,
+                "MenuFlyoutSubItem",
+                NodePatterns {
+                    expand_collapse: Some(if self.stage >= 2 && self.expanded == submenu {
+                        ExpandKind::Expanded
+                    } else {
+                        ExpandKind::Collapsed
+                    }),
+                    ..Default::default()
+                },
+                vec![],
+            )
+        }
+
+        fn toggle_node(&self, item: ToggleItem) -> UiNode {
+            let ((aid, name), on) = match item {
+                ToggleItem::SystemAudio => (
+                    self.naming.label(
+                        "SystemAudioMenuFlyoutItem",
+                        "시스템 오디오 포함",
+                        "Include system audio",
+                    ),
+                    self.system_audio_on,
+                ),
+                ToggleItem::Microphone => (
+                    self.naming.label(
+                        if self.layout == MenuLayout::Legacy {
+                            "LegacyMicrophoneMenuFlyoutItem"
+                        } else {
+                            "MicrophoneMenuFlyoutItem"
+                        },
+                        "마이크 오디오 포함",
+                        "Include microphone audio",
+                    ),
+                    self.mic_on,
                 ),
             };
+            node(
+                50011,
+                aid,
+                name,
+                "ToggleMenuFlyoutItem",
+                NodePatterns {
+                    toggle: Some(if on { ToggleKind::On } else { ToggleKind::Off }),
+                    ..Default::default()
+                },
+                vec![],
+            )
+        }
+
+        fn build_snapshot(&self) -> WindowTreeSnapshot {
+            let (set_aid, set_name) = self.naming.label("SettingsButton", "설정", "Settings");
 
             let main_window = node(
                 50032,
@@ -696,21 +854,11 @@ mod tests {
                         "",
                         "MenuFlyout",
                         NodePatterns::default(),
-                        vec![node(
-                            50011,
-                            pref_aid,
-                            pref_name,
-                            "MenuFlyoutSubItem",
-                            NodePatterns {
-                                expand_collapse: Some(if self.stage >= 2 {
-                                    ExpandKind::Expanded
-                                } else {
-                                    ExpandKind::Collapsed
-                                }),
-                                ..Default::default()
-                            },
-                            vec![],
-                        )],
+                        self.layout
+                            .submenus()
+                            .iter()
+                            .map(|&submenu| self.submenu_node(submenu))
+                            .collect(),
                     )],
                 ));
             }
@@ -727,21 +875,11 @@ mod tests {
                         "",
                         "MenuFlyout",
                         NodePatterns::default(),
-                        vec![node(
-                            50011,
-                            mic_aid,
-                            mic_name,
-                            "ToggleMenuFlyoutItem",
-                            NodePatterns {
-                                toggle: Some(if self.mic_on {
-                                    ToggleKind::On
-                                } else {
-                                    ToggleKind::Off
-                                }),
-                                ..Default::default()
-                            },
-                            vec![],
-                        )],
+                        self.layout
+                            .toggle_items(self.expanded)
+                            .iter()
+                            .map(|&item| self.toggle_node(item))
+                            .collect(),
                     )],
                 ));
             }
@@ -783,6 +921,7 @@ mod tests {
                 }
                 ActivationKind::Expand => {
                     self.trace.push("expand".to_string());
+                    self.expanded = self.layout.submenus()[*locator.child_indices.last().unwrap()];
                     if self.stage < 2 {
                         self.stage = 2;
                     }
@@ -791,13 +930,17 @@ mod tests {
             Ok(())
         }
 
-        fn toggle(&mut self, _locator: &NodeLocator) -> Result<(), String> {
+        fn toggle(&mut self, locator: &NodeLocator) -> Result<(), String> {
             self.trace.push("toggle".to_string());
             self.toggle_calls += 1;
             if self.fail_toggle {
                 return Err("synthetic toggle error".to_string());
             }
-            self.mic_on = !self.mic_on;
+            let items = self.layout.toggle_items(self.expanded);
+            match items[*locator.child_indices.last().unwrap()] {
+                ToggleItem::SystemAudio => self.system_audio_on = !self.system_audio_on,
+                ToggleItem::Microphone => self.mic_on = !self.mic_on,
+            }
             if self.auto_close_on_toggle {
                 self.stage = 0;
             }
@@ -809,9 +952,15 @@ mod tests {
             _timeout: Duration,
             predicate: &mut dyn FnMut(&WindowTreeSnapshot) -> bool,
         ) -> Result<WindowTreeSnapshot, String> {
-            let snap = self.build_snapshot();
-            let _ = predicate(&snap);
-            Ok(snap)
+            loop {
+                if let Some(layout) = self.scripted_layouts.pop_front() {
+                    self.layout = layout;
+                }
+                let snap = self.build_snapshot();
+                if predicate(&snap) || self.scripted_layouts.is_empty() {
+                    return Ok(snap);
+                }
+            }
         }
 
         fn close_menus(&mut self, depth: usize) {
@@ -924,6 +1073,74 @@ mod tests {
                     format!("rehide:{strategy}"),
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn win26h2_audio_source_submenu_gets_and_sets_mic_without_touching_system_audio() {
+        for mode in [
+            NamingMode::AutomationIdsWithoutNames,
+            NamingMode::KoreanFallbackOnly,
+            NamingMode::EnglishFallbackOnly,
+        ] {
+            let mut backend = FakeMicControlBackend::new(mode, false, false);
+            backend.layout = MenuLayout::Win26H2;
+            let timeout = Duration::from_millis(50);
+
+            let got = run_mic_get(&mut backend, HideStrategy::Restore, timeout).expect("get");
+            assert!(!got.enabled);
+            assert_eq!(backend.trace, ["invoke", "expand", "close:2"]);
+
+            // The flyout auto-closes on toggle, so set reopens it once to verify.
+            backend.trace.clear();
+            let set_on = run_mic_set(&mut backend, true, HideStrategy::Restore, timeout)
+                .expect("set on succeeds");
+            assert!(!set_on.before && set_on.after && set_on.toggled);
+            assert_eq!(backend.toggle_calls, 1);
+            assert_eq!(
+                backend.trace,
+                ["invoke", "expand", "toggle", "invoke", "expand", "close:2"]
+            );
+            assert_eq!(backend.expanded, Submenu::AudioSource);
+            assert!(backend.mic_on);
+            assert!(backend.system_audio_on);
+        }
+    }
+
+    #[test]
+    fn legacy_mic_item_under_preferences_sub_item_works_in_other_languages() {
+        let mut backend =
+            FakeMicControlBackend::new(NamingMode::AutomationIdsWithOtherLanguage, false, false);
+        backend.layout = MenuLayout::Legacy;
+        let timeout = Duration::from_millis(50);
+
+        let set_on = run_mic_set(&mut backend, true, HideStrategy::Restore, timeout)
+            .expect("set on succeeds");
+        assert!(set_on.after && set_on.toggled);
+        let got = run_mic_get(&mut backend, HideStrategy::Restore, timeout).expect("get");
+        assert!(got.enabled);
+    }
+
+    #[test]
+    fn audio_source_appearing_after_preferences_is_still_selected() {
+        // (stage before the call, layouts seen by the polls that follow)
+        let after_invoke = (0, vec![MenuLayout::Win26H2Partial, MenuLayout::Win26H2]);
+        let already_open = (1, vec![MenuLayout::Win26H2]);
+        for (stage, polls) in [after_invoke, already_open] {
+            let mut backend = FakeMicControlBackend::new(NamingMode::AutomationIds, false, false);
+            backend.layout = MenuLayout::Win26H2Partial;
+            backend.stage = stage;
+            backend.scripted_layouts = polls.into();
+
+            let set_on = run_mic_set(
+                &mut backend,
+                true,
+                HideStrategy::Restore,
+                Duration::from_millis(1500),
+            )
+            .expect("set on succeeds");
+            assert!(set_on.after && set_on.toggled);
+            assert_eq!(backend.expanded, Submenu::AudioSource);
         }
     }
 }
