@@ -33,7 +33,7 @@ rtt --version
 rtt --help
 ```
 
-Use `--stt <backend>` to select `live-captions`, `openai`, or `soniox` for one run.
+Use `--stt <backend>` to select `live-captions`, `openai`, or `soniox` for one run. Run `rtt dictate` for standalone global voice typing into any focused terminal or app (see [Dictate](#dictate)).
 
 ## Updating
 
@@ -82,6 +82,24 @@ language, it shows the original line and skips the translation call.
 
 In `config.json`, `stt_backend` selects the saved engine. Set `stt_model` to
 override its model, or leave it empty to use the engine default.
+
+## Dictate
+
+`rtt dictate` runs a lightweight standalone voice-typing CLI (separate from the `rtt` meeting TUI, so both can run side by side). It captures your microphone on a global Windows hotkey, streams audio to Soniox real-time STT (`stt-rt-v6`, reusing your saved Soniox key from `F1 Settings` or `SONIOX_API_KEY`, plus `glossary.json` terms), and injects the finalized text into the focused window via chunked `SendInput(KEYEVENTF_UNICODE)` without touching the Windows clipboard.
+
+```powershell
+# Default: toggle with Ctrl+Alt+Space, mixed ko+en raw transcription, manual Enter
+rtt dictate
+
+# Push-to-talk (hold to speak, release to type) with a custom hotkey
+rtt dictate --hold --hotkey ctrl+shift+f9
+
+# Real-time one-way translation to English + auto-press Enter after delivery
+rtt dictate --to en --submit
+```
+
+- **Target safety**: locks the foreground window (`HWND`, PID, and focused control) when recording stops, waits for held modifier keys to release, verifies focus before each chunk, rejects raw line breaks (`CR`/`LF`), and stops immediately on partial delivery without pressing `Enter`.
+- **Consecutive utterances**: delivers overlapping utterances in strict FIFO order and exits cleanly on `Ctrl+C`.
 
 ## Say
 

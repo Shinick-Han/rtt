@@ -13,6 +13,36 @@ use rtt_session_core::{MicMode, WorkMode};
 
 use crate::theme::ThemeChoice;
 
+/// Default global hotkey chord for standalone voice dictation (`rtt dictate`).
+pub const DEFAULT_DICTATE_HOTKEY: &str = "ctrl+alt+space";
+
+/// Parsed CLI options for standalone voice dictation (`rtt dictate`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DictateCliArgs {
+    /// Global hotkey chord (default: `"ctrl+alt+space"`).
+    pub hotkey: String,
+    /// When `true`, hold the hotkey to speak (push-to-talk); when `false`, toggle start/stop.
+    pub hold: bool,
+    /// Optional target language for Soniox one-way translation (`--to <code>`).
+    pub to: Option<Lang>,
+    /// When `true`, sends `Enter` strictly after text delivery (`--submit`).
+    pub submit: bool,
+    /// Whether `-h` or `--help` was requested for `rtt dictate`.
+    pub help: bool,
+}
+
+impl Default for DictateCliArgs {
+    fn default() -> Self {
+        Self {
+            hotkey: DEFAULT_DICTATE_HOTKEY.to_string(),
+            hold: false,
+            to: None,
+            submit: false,
+            help: false,
+        }
+    }
+}
+
 /// Parsed CLI options for launching `rtt` (U-10, MU-6, U-L5).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CliArgs {
@@ -50,9 +80,13 @@ pub struct CliArgs {
     pub version: bool,
     /// Whether `-h` or `--help` was requested (`en-plan` 11.3 H-1).
     pub help: bool,
+    /// Standalone voice dictation subcommand (`rtt dictate [options]`).
+    pub dictate: Option<DictateCliArgs>,
 }
 
-const USAGE: &str = "Usage: rtt [--help] [--version] [--keys] [--merge-reviews] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe|room] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [--stt <backend>] [--no-diarize] [play <file>]";
+const USAGE: &str = "Usage: rtt [--help] [--version] [--keys] [--merge-reviews] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe|room] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [--stt <backend>] [--no-diarize] [play <file>] | rtt dictate [options]";
+const DICTATE_USAGE: &str =
+    "Usage: rtt dictate [--hotkey <chord>] [--hold] [--to <code>] [--submit] [--help]";
 
 /// Returns the formatted `--help` text for `rtt` (`en-plan` 11.3 H-3, H-4).
 #[must_use]
@@ -69,6 +103,7 @@ pub fn help_text() -> String {
          Usage:\n\
          \x20\x20rtt [options]              Start live captions\n\
          \x20\x20rtt [options] play <file>  Open an audio file\n\
+         \x20\x20rtt dictate [options]      Voice-type into any focused window\n\
          \n\
          Options:\n\
          \x20\x20--mode <mode>    Start mode: translate, transcribe, record-only\n\
@@ -125,6 +160,34 @@ fn wrap_comma_list(items: &[&str], max_width: usize) -> String {
     lines.join("\n")
 }
 
+/// Returns the formatted `--help` text for `rtt dictate`.
+#[must_use]
+pub fn dictate_help_text() -> String {
+    let lang_codes: Vec<&str> = Lang::ALL.iter().map(|l| l.code()).collect();
+    let langs_block = wrap_comma_list(&lang_codes, 80);
+
+    format!(
+        "rtt dictate {APP_VERSION}\n\
+         Voice-type into any focused terminal, CLI agent, or app using Soniox STT.\n\
+         \n\
+         Usage:\n\
+         \x20\x20rtt dictate [options]\n\
+         \n\
+         Options:\n\
+         \x20\x20--hotkey <chord>  Global hotkey (default: {DEFAULT_DICTATE_HOTKEY})\n\
+         \x20\x20--hold            Push-to-talk: hold to speak, release to type\n\
+         \x20\x20--to <code>       Translate speech into target language before typing\n\
+         \x20\x20--submit          Press Enter automatically after typing text\n\
+         \x20\x20-h, --help        Print this help\n\
+         \n\
+         Target languages (--to):\n\
+         {langs_block}\n\
+         \n\
+         Note: Do not switch tabs inside the same terminal window while using --submit.\n\
+         Requires SONIOX_API_KEY (saved in rtt F1 Settings or environment).\n"
+    )
+}
+
 /// Parses `rtt` command-line arguments (excluding `argv[0]`).
 pub fn parse_cli_args<I, S>(args: I) -> Result<CliArgs, String>
 where
@@ -132,6 +195,13 @@ where
     S: AsRef<str>,
 {
     let args: Vec<S> = args.into_iter().collect();
+    if args.first().is_some_and(|a| a.as_ref() == "dictate") {
+        let dictate = parse_dictate_args(&args[1..])?;
+        return Ok(CliArgs {
+            dictate: Some(dictate),
+            ..CliArgs::default()
+        });
+    }
     if args.iter().any(|a| matches!(a.as_ref(), "-h" | "--help")) {
         return Ok(CliArgs {
             help: true,
@@ -241,6 +311,66 @@ where
     Ok(out)
 }
 
+fn parse_dictate_args<S: AsRef<str>>(args: &[S]) -> Result<DictateCliArgs, String> {
+    if args.iter().any(|a| matches!(a.as_ref(), "-h" | "--help")) {
+        return Ok(DictateCliArgs {
+            help: true,
+            ..DictateCliArgs::default()
+        });
+    }
+
+    let mut out = DictateCliArgs::default();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let s = arg.as_ref();
+        if s == "--hold" {
+            out.hold = true;
+        } else if s == "--submit" {
+            out.submit = true;
+        } else if s == "--hotkey" {
+            let val = it
+                .next()
+                .ok_or("Missing value for --hotkey (e.g. ctrl+alt+space)")?;
+            out.hotkey = parse_dictate_hotkey(val.as_ref())?;
+        } else if let Some(val) = s.strip_prefix("--hotkey=") {
+            out.hotkey = parse_dictate_hotkey(val)?;
+        } else if s == "--to" {
+            let val = it.next().ok_or_else(|| {
+                format!("Missing value for --to (allowed: {})", allowed_lang_codes())
+            })?;
+            out.to = Some(parse_target_lang(val.as_ref())?);
+        } else if let Some(val) = s.strip_prefix("--to=") {
+            out.to = Some(parse_target_lang(val)?);
+        } else {
+            return Err(format!("Unknown dictate argument: {s} ({DICTATE_USAGE})"));
+        }
+    }
+
+    Ok(out)
+}
+
+fn parse_dictate_hotkey(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Empty value for --hotkey (e.g. ctrl+alt+space)".to_string());
+    }
+    let parsed = rtt_uicommon::hotkey::parse_hotkey(trimmed).ok_or_else(|| {
+        format!("Invalid --hotkey value: {trimmed} (example: ctrl+alt+space, ctrl+shift+f9)")
+    })?;
+    if parsed.is_bare_enter() {
+        return Err(
+            "Invalid --hotkey: bare Enter cannot be used as the global dictation hotkey"
+                .to_string(),
+        );
+    }
+    if parsed.is_ctrl_c() {
+        return Err(
+            "Invalid --hotkey: Ctrl+C cannot be used as the global dictation hotkey".to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
 fn parse_work_mode(raw: &str) -> Result<WorkMode, String> {
     WorkMode::parse(raw.trim()).ok_or_else(|| {
         format!("Unknown --mode value: {raw} (allowed: record-only, transcribe, translate)")
@@ -342,6 +472,7 @@ mod tests {
                 keys: false,
                 version: false,
                 help: false,
+                dictate: None,
             })
         );
 
@@ -363,6 +494,7 @@ mod tests {
                 keys: false,
                 version: false,
                 help: false,
+                dictate: None,
             })
         );
 
@@ -648,5 +780,59 @@ mod tests {
                 locale.tag()
             );
         }
+    }
+
+    #[test]
+    fn parses_dictate_subcommand_flags_conflicts_and_help() {
+        let defaults = parse_cli_args(["dictate"]).expect("dictate defaults");
+        assert_eq!(defaults.dictate, Some(DictateCliArgs::default()));
+
+        let full = parse_cli_args([
+            "dictate",
+            "--hotkey",
+            "ctrl+shift+f9",
+            "--hold",
+            "--to",
+            "en",
+            "--submit",
+        ])
+        .expect("dictate full flags");
+        assert_eq!(
+            full.dictate,
+            Some(DictateCliArgs {
+                hotkey: "ctrl+shift+f9".to_string(),
+                hold: true,
+                to: Some(Lang::En),
+                submit: true,
+                help: false,
+            })
+        );
+
+        let help = parse_cli_args(["dictate", "--help"]).expect("dictate --help");
+        assert!(help.dictate.as_ref().is_some_and(|d| d.help));
+        for line in dictate_help_text().lines() {
+            assert!(
+                line.chars().count() <= 80,
+                "dictate_help_text exceeds 80 columns ({}): {line}",
+                line.chars().count()
+            );
+        }
+
+        // Reject dangerous hotkey conflicts regardless of --submit (D10, P12).
+        for bad_chord in ["enter", "Return", "ctrl+c", "Control+C", "ctrl+a+b"] {
+            assert!(
+                parse_cli_args(["dictate", "--hotkey", bad_chord]).is_err(),
+                "expected conflict/invalid error for {bad_chord}"
+            );
+        }
+        // Reject removed draft flags (anti-defensive-build CUT).
+        for removed in ["--toggle", "--ptt", "--topic=foo", "--paste=ctrl+v"] {
+            assert!(
+                parse_cli_args(["dictate", removed]).is_err(),
+                "expected removed option error for {removed}"
+            );
+        }
+        assert!(parse_cli_args(["dictate", "--hotkey", "ctrl+bogus"]).is_err());
+        assert!(parse_cli_args(["dictate", "--bogus"]).is_err());
     }
 }

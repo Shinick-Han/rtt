@@ -4,12 +4,14 @@
 //! Streaming speech-to-text caption sources for RTT.
 
 pub mod audio;
+mod dictate;
 mod dual;
 mod openai;
 mod soniox;
 mod stream;
 mod ws;
 
+pub use dictate::{transcribe_soniox_utterance, DictationError, DictationOptions, DictationResult};
 pub use dual::{DualCaptionSource, MicSourceFactory};
 pub use openai::OpenAiSttSource;
 use rtt_core::{

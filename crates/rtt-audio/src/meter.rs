@@ -29,6 +29,7 @@ pub type FrameObserver = Arc<dyn Fn(CaptureSource, ActivityFrame) + Send + Sync>
 struct SourceSlot {
     running: AtomicBool,
     failed: AtomicBool,
+    capture_lost: AtomicBool,
     timeline: Mutex<ActivityTimeline>,
     format: Mutex<Option<(u32, u16)>>,
 }
@@ -38,6 +39,7 @@ impl SourceSlot {
         Self {
             running: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            capture_lost: AtomicBool::new(false),
             timeline: Mutex::new(ActivityTimeline::new()),
             format: Mutex::new(None),
         }
@@ -123,12 +125,19 @@ impl SharedMeter {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MeterMode {
+    SystemOnly,
+    Full,
+    MicOnly,
+}
+
 struct MeterRuntime {
     // Dropped before joining worker so cpal callbacks stop cleanly first.
     _sys_stream: Option<Stream>,
     _mic_stream: Option<Stream>,
     worker: Option<JoinHandle<()>>,
-    with_mic: bool,
+    mode: MeterMode,
 }
 
 struct OpenedSource {
@@ -165,19 +174,19 @@ impl WasapiActivityMeter {
         }
     }
 
-    /// Opens the system output, plus the microphone when `with_mic`. A call in the other mode
-    /// stops and reopens, so the microphone is open only while asked for.
+    /// Opens the audio sources selected by `mode`. A call in a different mode stops and reopens,
+    /// so the microphone is open only while asked for.
     fn start_sources(
         &self,
-        with_mic: bool,
-        open: impl FnOnce(&Self, bool) -> Result<MeterRuntime, AudioError>,
+        mode: MeterMode,
+        open: impl FnOnce(&Self, MeterMode) -> Result<MeterRuntime, AudioError>,
     ) -> Result<(), AudioError> {
         let mut rt_guard = self
             .runtime
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if rt_guard.as_ref().is_some_and(|rt| rt.with_mic == with_mic) {
+        if rt_guard.as_ref().is_some_and(|rt| rt.mode == mode) {
             return Ok(());
         }
         if let Some(rt) = rt_guard.take() {
@@ -187,24 +196,47 @@ impl WasapiActivityMeter {
         self.shared.stop_requested.store(false, Ordering::Release);
         self.shared.sys.failed.store(false, Ordering::Release);
         self.shared.mic.failed.store(false, Ordering::Release);
+        self.shared.sys.capture_lost.store(false, Ordering::Release);
+        self.shared.mic.capture_lost.store(false, Ordering::Release);
         *self
             .shared
             .pending_failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 
-        *rt_guard = Some(open(self, with_mic)?);
+        *rt_guard = Some(open(self, mode)?);
         Ok(())
     }
 
-    fn open_sources(&self, with_mic: bool) -> Result<MeterRuntime, AudioError> {
-        let sys_res = open_meter_source(CaptureSource::SystemOutput, Arc::clone(&self.shared));
-        let mic_res = with_mic
+    /// Starts capturing only the default microphone (without opening system output loopback).
+    pub fn start_mic_only(&self) -> Result<(), AudioError> {
+        self.start_sources(MeterMode::MicOnly, Self::open_sources)
+    }
+
+    /// Returns `true` if microphone capture encountered any device failure, `AudioRing` overflow,
+    /// or `sync_channel` backpressure drop during the current/last session.
+    #[must_use]
+    pub fn has_mic_capture_loss(&self) -> bool {
+        self.shared.mic.capture_lost.load(Ordering::Acquire)
+            || self.shared.mic.failed.load(Ordering::Acquire)
+            || self
+                .shared
+                .pending_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
+    }
+
+    fn open_sources(&self, mode: MeterMode) -> Result<MeterRuntime, AudioError> {
+        let sys_res = matches!(mode, MeterMode::SystemOnly | MeterMode::Full)
+            .then(|| open_meter_source(CaptureSource::SystemOutput, Arc::clone(&self.shared)));
+        let mic_res = matches!(mode, MeterMode::Full | MeterMode::MicOnly)
             .then(|| open_meter_source(CaptureSource::Microphone, Arc::clone(&self.shared)));
 
         let (sys_opened, mic_opened) = match (sys_res, mic_res) {
-            (Err(e_sys), None) => return Err(e_sys),
-            (Err(e_sys), Some(Err(e_mic))) => {
+            (Some(Err(e_sys)), None) => return Err(e_sys),
+            (None, Some(Err(e_mic))) => return Err(e_mic),
+            (Some(Err(e_sys)), Some(Err(e_mic))) => {
                 // Neither source opened -> return error (prefer NoDevice if present).
                 if e_sys.kind == AudioErrorKind::NoDevice {
                     return Err(e_sys);
@@ -214,7 +246,7 @@ impl WasapiActivityMeter {
                 }
                 return Err(e_sys);
             }
-            (s, m) => (s.ok(), m.and_then(Result::ok)),
+            (s, m) => (s.and_then(Result::ok), m.and_then(Result::ok)),
         };
 
         let start_ts = self.clock.now();
@@ -277,6 +309,7 @@ impl WasapiActivityMeter {
         let shared_worker = Arc::clone(&self.shared);
         let clock_worker = Arc::clone(&self.clock);
         let config = self.config;
+        let drain_on_stop = mode == MeterMode::MicOnly;
         let worker = thread::Builder::new()
             .name("rtt-audio-meter".to_owned())
             .spawn(move || {
@@ -286,6 +319,7 @@ impl WasapiActivityMeter {
                     start_ts,
                     sys_worker_src,
                     mic_worker_src,
+                    drain_on_stop,
                     shared_worker,
                 );
             })
@@ -302,16 +336,25 @@ impl WasapiActivityMeter {
             _sys_stream: sys_stream,
             _mic_stream: mic_stream,
             worker: Some(worker),
-            with_mic,
+            mode,
         })
     }
 
     fn shutdown(&self, mut rt: MeterRuntime) {
-        self.shared.stop_requested.store(true, Ordering::Release);
-        drop(rt._sys_stream.take());
-        drop(rt._mic_stream.take());
-        if let Some(handle) = rt.worker.take() {
-            let _ = handle.join();
+        if rt.mode == MeterMode::MicOnly {
+            // Stop CPAL capture first so the worker performs a final drain + tail flush cleanly.
+            drop(rt._mic_stream.take());
+            self.shared.stop_requested.store(true, Ordering::Release);
+            if let Some(handle) = rt.worker.take() {
+                let _ = handle.join();
+            }
+        } else {
+            self.shared.stop_requested.store(true, Ordering::Release);
+            drop(rt._sys_stream.take());
+            drop(rt._mic_stream.take());
+            if let Some(handle) = rt.worker.take() {
+                let _ = handle.join();
+            }
         }
         // A later microphone session must not read this one's audio.
         self.shared
@@ -326,11 +369,11 @@ impl WasapiActivityMeter {
 
 impl ActivityMeter for WasapiActivityMeter {
     fn start(&self) -> Result<(), AudioError> {
-        self.start_sources(true, Self::open_sources)
+        self.start_sources(MeterMode::Full, Self::open_sources)
     }
 
     fn start_system_only(&self) -> Result<(), AudioError> {
-        self.start_sources(false, Self::open_sources)
+        self.start_sources(MeterMode::SystemOnly, Self::open_sources)
     }
 
     fn subscribe_stt_audio(&self) -> Option<mpsc::Receiver<SttAudioFrame>> {
@@ -440,8 +483,17 @@ fn send_source_stt_frame(source: CaptureSource, chunk: &PcmChunk, shared: &Share
         samples_16k: chunk.samples,
         voiced: chunk.voiced,
     };
-    if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(frame) {
-        *sender = None;
+    match tx.try_send(frame) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(_)) => {
+            shared
+                .slot(source)
+                .capture_lost
+                .store(true, Ordering::Release);
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            *sender = None;
+        }
     }
 }
 
@@ -498,6 +550,7 @@ fn run_meter_loop(
     start_ts: Timestamp,
     mut sys_src: Option<(AudioRingConsumer, u32)>,
     mut mic_src: Option<(AudioRingConsumer, u32)>,
+    drain_on_stop: bool,
     shared: Arc<SharedMeter>,
 ) {
     let mut sys_core = SourceMeterCore::new(config);
@@ -569,6 +622,22 @@ fn run_meter_loop(
         thread::sleep(Duration::from_millis(12));
     }
 
+    if drain_on_stop && mic_core.is_active() && !shared.mic.failed.load(Ordering::Acquire) {
+        if let Some((cons, _)) = &mut mic_src {
+            let now = clock.now();
+            process_source_tick_inner(
+                CaptureSource::Microphone,
+                cons,
+                &mut mic_core,
+                now,
+                &mut scratch,
+                &mut mic_batch,
+                &shared,
+                true,
+            );
+        }
+    }
+
     sys_core.stop();
     mic_core.stop();
     shared.sys.running.store(false, Ordering::Release);
@@ -584,12 +653,27 @@ fn process_source_tick(
     batch: &mut SourceBatch,
     shared: &SharedMeter,
 ) {
+    process_source_tick_inner(source, consumer, core, now, scratch, batch, shared, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_source_tick_inner(
+    source: CaptureSource,
+    consumer: &mut AudioRingConsumer,
+    core: &mut SourceMeterCore,
+    now: Timestamp,
+    scratch: &mut [i16],
+    batch: &mut SourceBatch,
+    shared: &SharedMeter,
+    final_flush: bool,
+) {
     batch.activity.clear();
-    let stream_stt = shared
-        .stt_tx
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some();
+    let stream_stt = !final_flush
+        && shared
+            .stt_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
     // 1-frame scratch timeline: frames are collected here and pushed under the lock below.
     let mut sink = ActivityTimeline::with_capacity(1);
     let mut on_frame = |frame: ActivityFrame, pcm: Option<&[i16]>| {
@@ -618,11 +702,24 @@ fn process_source_tick(
         }
         got_audio = true;
         // Account for dropped frames (if any) via silence padding on the next timestamp step.
-        let _ = consumer.take_dropped_frames();
+        if consumer.take_dropped_frames() > 0 {
+            shared
+                .slot(source)
+                .capture_lost
+                .store(true, Ordering::Release);
+        }
         core.ingest_frames(&scratch[..popped], now, &mut sink, &mut on_frame);
     }
+    if consumer.take_dropped_frames() > 0 {
+        shared
+            .slot(source)
+            .capture_lost
+            .store(true, Ordering::Release);
+    }
 
-    if !got_audio {
+    if final_flush {
+        core.flush_tail(&mut sink, &mut on_frame);
+    } else if !got_audio {
         core.tick_idle(now, &mut sink, |frame| on_frame(frame, None));
     }
 
@@ -699,6 +796,19 @@ fn open_meter_source(
     })
 }
 
+fn handle_stream_error(shared: &SharedMeter, source: CaptureSource, err: cpal::Error) {
+    if err.kind() == cpal::ErrorKind::Xrun {
+        // Keep meeting streams alive on WASAPI discontinuity, but flag loss for MicOnly dictation (F3).
+        shared
+            .slot(source)
+            .capture_lost
+            .store(true, Ordering::Release);
+        return;
+    }
+    log::warn!("rtt-audio activity meter {source:?} stream error: {err}");
+    shared.record_failure(source, map_cpal_err(err));
+}
+
 fn build_mono_meter_stream(
     device: &cpal::Device,
     stream_config: StreamConfig,
@@ -708,13 +818,7 @@ fn build_mono_meter_stream(
     source: CaptureSource,
     shared: Arc<SharedMeter>,
 ) -> Result<Stream, AudioError> {
-    let err_callback = move |err: cpal::Error| {
-        if err.kind() == cpal::ErrorKind::Xrun {
-            return;
-        }
-        log::warn!("rtt-audio activity meter {source:?} stream error: {err}");
-        shared.record_failure(source, map_cpal_err(err));
-    };
+    let err_callback = move |err: cpal::Error| handle_stream_error(&shared, source, err);
 
     let res = match sample_format {
         SampleFormat::F32 => device.build_input_stream(
@@ -901,6 +1005,7 @@ mod tests {
                 Timestamp::from_millis(10_000),
                 Some((sys_cons, 48_000)),
                 Some((mic_cons, 48_000)),
+                false,
                 shared_worker,
             );
         });
@@ -1010,7 +1115,7 @@ mod tests {
     // Feed the real meter worker through synthetic device rings, using the normal mode switch.
     fn open_stt_test_sources(
         meter: &WasapiActivityMeter,
-        with_mic: bool,
+        mode: MeterMode,
     ) -> Result<MeterRuntime, AudioError> {
         let source = |mic| {
             let (mut producer, consumer) = audio_ring(48_000, 1);
@@ -1026,18 +1131,28 @@ mod tests {
             }
             (consumer, 48_000)
         };
-        let sys = Some(source(false));
-        let mic = with_mic.then(|| source(true));
+        let sys = matches!(mode, MeterMode::SystemOnly | MeterMode::Full).then(|| source(false));
+        let mic = matches!(mode, MeterMode::Full | MeterMode::MicOnly).then(|| source(true));
         let shared = meter.shared.clone();
         let clock = meter.clock.clone();
         let start = clock.now();
         let config = meter.config;
-        let worker = thread::spawn(move || run_meter_loop(config, clock, start, sys, mic, shared));
+        let worker = thread::spawn(move || {
+            run_meter_loop(
+                config,
+                clock,
+                start,
+                sys,
+                mic,
+                mode == MeterMode::MicOnly,
+                shared,
+            )
+        });
         Ok(MeterRuntime {
             _sys_stream: None,
             _mic_stream: None,
             worker: Some(worker),
-            with_mic,
+            mode,
         })
     }
 
@@ -1048,12 +1163,17 @@ mod tests {
         let rx = meter.subscribe_stt_audio().unwrap();
         for (run, full) in [false, true, false].into_iter().enumerate() {
             let start = Timestamp::from_millis(run as i64 * 1000);
+            let mode = if full {
+                MeterMode::Full
+            } else {
+                MeterMode::SystemOnly
+            };
             meter
-                .start_sources(full, |meter, with_mic| {
+                .start_sources(mode, |meter, mode| {
                     if run != 0 {
                         clock.advance(1000);
                     }
-                    open_stt_test_sources(meter, with_mic)
+                    open_stt_test_sources(meter, mode)
                 })
                 .unwrap();
             for i in 0..50 {
@@ -1075,6 +1195,157 @@ mod tests {
     }
 
     #[test]
+    fn mic_only_mode_streams_only_microphone_frames() {
+        let clock = Arc::new(FakeUtcClock::new(0));
+        let meter = WasapiActivityMeter::new(SpeakerParams::default(), clock.clone());
+        let sys_rx = meter
+            .subscribe_stt_audio_for(CaptureSource::SystemOutput)
+            .unwrap();
+        let mic_rx = meter
+            .subscribe_stt_audio_for(CaptureSource::Microphone)
+            .unwrap();
+        meter
+            .start_sources(MeterMode::MicOnly, open_stt_test_sources)
+            .unwrap();
+        for i in 0..50 {
+            let frame = mic_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(frame.at, Timestamp::from_millis(20 * i));
+            let sample = match i {
+                3 => 0.25,
+                0..10 => 0.0,
+                10 => 0.75,
+                _ => 0.25,
+            };
+            assert_eq!(frame.samples_16k, [sample; 320]);
+        }
+        assert!(sys_rx.try_recv().is_err());
+        assert!(!meter.has_mic_capture_loss());
+        meter.stop();
+    }
+
+    #[test]
+    fn mic_only_stop_flushes_sub_20ms_tail_and_reports_ring_and_channel_loss() {
+        // 1. Sub-20ms trailing tail (e.g. 10ms = 480 samples at 48 kHz) is zero-padded and emitted on stop.
+        let clock = Arc::new(FakeUtcClock::new(0));
+        let meter = WasapiActivityMeter::new(SpeakerParams::default(), clock.clone());
+        let mic_rx = meter
+            .subscribe_stt_audio_for(CaptureSource::Microphone)
+            .unwrap();
+        meter
+            .start_sources(MeterMode::MicOnly, |meter, mode| {
+                let (mut producer, consumer) = audio_ring(48_000, 1);
+                // 1 full 20ms frame (960 samples) + 10ms tail (480 samples).
+                producer.push_interleaved(&[16_384; 960]);
+                producer.push_interleaved(&[8_192; 480]);
+                let shared = meter.shared.clone();
+                let clock = meter.clock.clone();
+                let start = clock.now();
+                let config = meter.config;
+                let worker = thread::spawn(move || {
+                    run_meter_loop(
+                        config,
+                        clock,
+                        start,
+                        None,
+                        Some((consumer, 48_000)),
+                        true,
+                        shared,
+                    )
+                });
+                Ok(MeterRuntime {
+                    _sys_stream: None,
+                    _mic_stream: None,
+                    worker: Some(worker),
+                    mode,
+                })
+            })
+            .unwrap();
+        let first = mic_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first.samples_16k, [0.5; 320]);
+        meter.stop();
+        let tail = mic_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // First half (160 samples = 10ms) has 0.25, second half zero-padded to 0.0.
+        assert_eq!(&tail.samples_16k[..160], &[0.25; 160]);
+        assert_eq!(&tail.samples_16k[160..], &[0.0; 160]);
+        assert!(!meter.has_mic_capture_loss());
+
+        // 2. AudioRing overflow sets capture_lost.
+        let meter2 = WasapiActivityMeter::new(SpeakerParams::default(), clock.clone());
+        let _rx2 = meter2
+            .subscribe_stt_audio_for(CaptureSource::Microphone)
+            .unwrap();
+        meter2
+            .start_sources(MeterMode::MicOnly, |meter, mode| {
+                let (mut producer, consumer) = audio_ring(960, 1);
+                // Push 2 frames into a 1-frame ring -> guaranteed ring overflow.
+                producer.push_interleaved(&[8_192; 960]);
+                producer.push_interleaved(&[8_192; 960]);
+                let shared = meter.shared.clone();
+                let clock = meter.clock.clone();
+                let start = clock.now();
+                let config = meter.config;
+                let worker = thread::spawn(move || {
+                    run_meter_loop(
+                        config,
+                        clock,
+                        start,
+                        None,
+                        Some((consumer, 48_000)),
+                        true,
+                        shared,
+                    )
+                });
+                Ok(MeterRuntime {
+                    _sys_stream: None,
+                    _mic_stream: None,
+                    worker: Some(worker),
+                    mode,
+                })
+            })
+            .unwrap();
+        meter2.stop();
+        assert!(meter2.has_mic_capture_loss());
+
+        // 3. Full sync_channel sets capture_lost.
+        let meter3 = WasapiActivityMeter::new(SpeakerParams::default(), clock);
+        let _unread_rx = meter3
+            .subscribe_stt_audio_for(CaptureSource::Microphone)
+            .unwrap();
+        meter3
+            .start_sources(MeterMode::MicOnly, |meter, mode| {
+                let (mut producer, consumer) = audio_ring(48_000 * 4, 1);
+                // 120 frames > STT_CHANNEL_FRAMES (100) with unread receiver -> channel Full.
+                for _ in 0..120 {
+                    producer.push_interleaved(&[8_192; 960]);
+                }
+                let shared = meter.shared.clone();
+                let clock = meter.clock.clone();
+                let start = clock.now();
+                let config = meter.config;
+                let worker = thread::spawn(move || {
+                    run_meter_loop(
+                        config,
+                        clock,
+                        start,
+                        None,
+                        Some((consumer, 48_000)),
+                        true,
+                        shared,
+                    )
+                });
+                Ok(MeterRuntime {
+                    _sys_stream: None,
+                    _mic_stream: None,
+                    worker: Some(worker),
+                    mode,
+                })
+            })
+            .unwrap();
+        meter3.stop();
+        assert!(meter3.has_mic_capture_loss());
+    }
+
+    #[test]
     fn m5_source_channels_stay_separate_and_mic_pcm_ends_with_its_session() {
         const SYS: CaptureSource = CaptureSource::SystemOutput;
         const MIC: CaptureSource = CaptureSource::Microphone;
@@ -1084,12 +1355,17 @@ mod tests {
         let mic_rx = meter.subscribe_stt_audio_for(MIC).unwrap();
         let from = |run: i64| Timestamp::from_millis(run * 1000);
         let switch = |run: i64, full: bool| {
+            let mode = if full {
+                MeterMode::Full
+            } else {
+                MeterMode::SystemOnly
+            };
             meter
-                .start_sources(full, |meter, with_mic| {
+                .start_sources(mode, |meter, mode| {
                     if run != 0 {
                         clock.advance(1000);
                     }
-                    open_stt_test_sources(meter, with_mic)
+                    open_stt_test_sources(meter, mode)
                 })
                 .unwrap();
         };
@@ -1165,6 +1441,7 @@ mod tests {
                 Timestamp::from_millis(10_000),
                 Some((sys_cons, 48_000)),
                 None,
+                false,
                 shared_worker,
             );
         });
@@ -1208,5 +1485,31 @@ mod tests {
             );
         }
         assert!(!meter.is_running(CaptureSource::Microphone));
+    }
+
+    #[test]
+    fn f3_xrun_flags_capture_lost_without_failing_stream() {
+        let clock = Arc::new(FakeUtcClock::new(10_000));
+        let meter = WasapiActivityMeter::new(SpeakerParams::default(), clock);
+        assert!(!meter.has_mic_capture_loss());
+
+        // WASAPI discontinuity (Xrun) marks capture_lost for MicOnly without killing the stream.
+        handle_stream_error(
+            &meter.shared,
+            CaptureSource::Microphone,
+            cpal::Error::new(cpal::ErrorKind::Xrun),
+        );
+        assert!(meter.has_mic_capture_loss());
+        assert!(!meter.shared.mic.failed.load(Ordering::Acquire));
+        assert!(meter.take_failure().is_none());
+
+        // Fatal device error marks failed and records pending failure.
+        handle_stream_error(
+            &meter.shared,
+            CaptureSource::Microphone,
+            cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable),
+        );
+        assert!(meter.shared.mic.failed.load(Ordering::Acquire));
+        assert!(meter.take_failure().is_some());
     }
 }
