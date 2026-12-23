@@ -945,7 +945,12 @@ fn replaced_key_ends_the_missing_and_rejected_waits() {
         })
     };
     assert_eq!(next_event(&rx), starting);
-    assert_eq!(next_event(&rx), unavailable("STT API key is not set"));
+    assert_eq!(
+        next_event(&rx),
+        unavailable(
+            "STT API key is not set (add one in F1 Settings or set SONIOX_API_KEY / OPENAI_API_KEY)."
+        )
+    );
     assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
     *shared.lock().unwrap() = (1, SecretText::new("bad"));
     assert_eq!(next_event(&rx), starting);

@@ -245,7 +245,10 @@ impl Source {
                     continue;
                 }
                 Ok(SessionEnd::OptionsChanged) => continue,
-                Err(WsConnectError::MissingKey) => "STT API key is not set".to_owned(),
+                Err(WsConnectError::MissingKey) => {
+                    "STT API key is not set (add one in F1 Settings or set SONIOX_API_KEY / OPENAI_API_KEY)."
+                        .to_owned()
+                }
                 Err(WsConnectError::AuthRejected(code)) => {
                     format!("STT authorization rejected (HTTP {code})")
                 }

@@ -114,17 +114,17 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 ╭ Live · Sessions ────────────────────────────────────────────────── Settings ─╮
 │                                                                              │
 │ ╭ Settings ────────────────────────────────────────────────────────────────╮ │
-│ │   Provider            OpenAI                                             │ │
-│ │   Key                 …f2a9   Credential Manager                        ││ │
-│ │   Translation model   gpt-5.4-mini                                      ││ │
-│ │   Reply model         gpt-5.4-mini                                      ││ │
-│ │                                                                         ││ │
-│ │ Language                                                                ││ │
-│─│   Caption language    English (US)                                      ││─│
+│ │   Reply model         gpt-5.4-mini                                       │ │
+│ │                                                                          │ │
+│ │ Language                                                                 │ │
+│ │   Caption language    English (US)                                      ││ │
 │ │   Translate to        Korean                                            ││ │
 │ │   Translate my speech Off                                               ││ │
-│ │   Speaker voices      On                                                ││ │
+│─│   Speaker voices      On                                                ││─│
 │ │   Caption engine      Live Captions                                     ││ │
+│ │   Mic mode            Off                                               ││ │
+│ │   Soniox key          Not set                                           ││ │
+│ │   Soniox translate    Native                                            ││ │
 │ │                                                                         ││ │
 │─│ Notes                                                                   ││─│
 │ │   Live notes          On                                                ││ │
@@ -143,11 +143,11 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 ╭ Live · Sessions ────────────────────── Settings ─╮
 │                                                  │
 │ ╭ Settings ────────────────────────────────────╮ │
-│ │   Translate my speech Off                    │ │
-│ │   Speaker voices      On                     │ │
-│ │   Caption engine      Live Captions          │ │
+│ │   Mic mode            Off                    │ │
+│ │   Soniox key          Not set                │ │
+│ │   Soniox translate    Native                 │ │
 │ │                                              │ │
-│ │ Notes                                       ││ │
+│ │ Notes                                        │ │
 │ │   Live notes          On                    ││ │
 │─│   Notes model         Same as translation   ││─│
 │ │   Export to           Obsidian · Work       ││ │
@@ -166,17 +166,17 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 ╭ Live · Sessions ────────────────────────────────────────────────── Settings ─╮
 │                                                                              │
 │ ╭ Settings ────────────────────────────────────────────────────────────────╮ │
-│ │   Provider            OpenAI                                             │ │
-│ │   Key                 …f2a9   Credential Manager                        ││ │
-│ │   Translation model   gpt-5.4-mini                                      ││ │
-│ │   Reply model         gpt-5.4-mini                                      ││ │
-│ │                                                                         ││ │
-│ │ Language                                                                ││ │
-│─│   Caption language    English (US)                                      ││─│
+│ │   Reply model         gpt-5.4-mini                                       │ │
+│ │                                                                          │ │
+│ │ Language                                                                 │ │
+│ │   Caption language    English (US)                                      ││ │
 │ │   Translate to        Korean                                            ││ │
 │ │   Translate my speech Off                                               ││ │
-│ │   Speaker voices      On                                                ││ │
+│─│   Speaker voices      On                                                ││─│
 │ │   Caption engine      Live Captions                                     ││ │
+│ │   Mic mode            Off                                               ││ │
+│ │   Soniox key          Not set                                           ││ │
+│ │   Soniox translate    Native                                            ││ │
 │ │                                                                         ││ │
 │─│ Notes                 ╭──────────────╮                                  ││─│
 │ │   Live notes          │ Check now    │                                  ││ │
@@ -195,11 +195,11 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 ╭ Live · Sessions ────────────────────── Settings ─╮
 │                                                  │
 │ ╭ Settings ────────────────────────────────────╮ │
-│ │   Translate my speech Off                    │ │
-│ │   Speaker voices      On                     │ │
-│ │   Caption engine      Live Captions          │ │
+│ │   Mic mode            Off                    │ │
+│ │   Soniox key          Not set                │ │
+│ │   Soniox translate    Native                 │ │
 │ │                                              │ │
-│ │ Notes                 ╭──────────────╮      ││ │
+│ │ Notes                 ╭──────────────╮       │ │
 │ │   Live notes          │ Check now    │      ││ │
 │─│   Notes model         │ Off          │ion   ││─│
 │ │   Export to           ╰──────────────╯      ││ │
@@ -218,17 +218,17 @@ Generated via `ratatui::TestBackend` with synthetic data (zero windows, zero sou
 ╭ Live · Sessions ────────────────────────────────────────────────── Settings ─╮
 │                                                                              │
 │ ╭ Settings ────────────────────────────────────────────────────────────────╮ │
-│ │   Provider            OpenAI                                             │ │
-│ │   Key                 …f2a9   Credential Manager                        ││ │
-│ │   Translation model   gpt-5.4-mini                                      ││ │
-│ │   Reply model         gpt-5.4-mini                                      ││ │
-│ │                                                                         ││ │
-│ │ Language                                                                ││ │
-│─│   Caption language    English (US)                                      ││─│
+│ │   Reply model         gpt-5.4-mini                                       │ │
+│ │                                                                          │ │
+│ │ Language                                                                 │ │
+│ │   Caption language    English (US)                                      ││ │
 │ │   Translate to        Korean                                            ││ │
 │ │   Translate my speech Off                                               ││ │
-│ │   Spe╭──────────────────────────────────────────────────────────────────╮│ │
-│ │   Cap│ Meeting Archive                                                  ││ │
+│─│   Speaker voices      On                                                ││─│
+│ │   Caption engine      Live Captions                                     ││ │
+│ │   Mic mode            Off                                               ││ │
+│ │   Son╭──────────────────────────────────────────────────────────────────╮│ │
+│ │   Son│ Meeting Archive                                                  ││ │
 │ │      │ Brief Reviews                                                    ││ │
 │─│ Notes│ Scratch Notes                                                    ││─│
 │ │   Liv│ Team Decisions                                                   ││ │
