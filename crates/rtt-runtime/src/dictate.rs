@@ -3,14 +3,14 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 
 use rtt_audio::WasapiActivityMeter;
 use rtt_core::{Lang, SecretText, StopToken, SystemClock};
 use rtt_session_core::{ActivityMeter, CaptureSource, SpeakerParams};
-use rtt_stt::transcribe_soniox_utterance;
-pub use rtt_stt::{DictationError, DictationOptions, DictationResult};
+use rtt_stt::transcribe_soniox_utterance_with_updates;
+pub use rtt_stt::{DictationError, DictationOptions, DictationResult, DictationUpdate};
 
 use crate::credential::{resolve_soniox_key, SonioxCredentialStore};
 
@@ -77,6 +77,27 @@ impl ActiveUtterance {
         options: DictationOptions,
         app_stop: StopToken,
     ) -> Result<Self, String> {
+        Self::start_inner(api_key, options, app_stop, None)
+    }
+
+    /// Same as [`ActiveUtterance::start`], also returning live transcript updates. The receiver
+    /// disconnects once the STT worker exits.
+    pub fn start_streaming(
+        api_key: SecretText,
+        options: DictationOptions,
+        app_stop: StopToken,
+    ) -> Result<(Self, mpsc::Receiver<DictationUpdate>), String> {
+        let (tx, rx) = mpsc::channel();
+        let utterance = Self::start_inner(api_key, options, app_stop, Some(tx))?;
+        Ok((utterance, rx))
+    }
+
+    fn start_inner(
+        api_key: SecretText,
+        options: DictationOptions,
+        app_stop: StopToken,
+        updates: Option<mpsc::Sender<DictationUpdate>>,
+    ) -> Result<Self, String> {
         let meter = WasapiActivityMeter::new(SpeakerParams::default(), Arc::new(SystemClock));
         let audio_rx = meter
             .subscribe_stt_audio_for(CaptureSource::Microphone)
@@ -90,12 +111,13 @@ impl ActiveUtterance {
         let worker = thread::Builder::new()
             .name("rtt-dictate-stt".to_string())
             .spawn(move || {
-                transcribe_soniox_utterance(
+                transcribe_soniox_utterance_with_updates(
                     api_key,
                     &options,
                     audio_rx,
                     &app_stop,
                     &worker_utterance_stop,
+                    updates,
                 )
             })
             .map_err(|err| {
@@ -110,11 +132,19 @@ impl ActiveUtterance {
         })
     }
 
-    /// Returns `true` if the microphone failed/dropped frames or the STT worker already exited
-    /// early while recording is still active.
+    /// Returns the token that cancels only this utterance, for use from another thread.
+    #[must_use]
+    pub fn cancel_token(&self) -> StopToken {
+        self.utterance_stop.clone()
+    }
+
+    /// Returns `true` if this utterance was cancelled, the microphone failed/dropped frames, or
+    /// the STT worker already exited early while recording is still active.
     #[must_use]
     pub fn has_early_failure(&self) -> bool {
-        self.meter.has_mic_capture_loss() || self.worker.is_finished()
+        self.utterance_stop.is_stopped()
+            || self.meter.has_mic_capture_loss()
+            || self.worker.is_finished()
     }
 
     /// Stops microphone capture, drains trailing `< 20ms` audio, reads final capture loss after
@@ -166,6 +196,12 @@ impl ActiveUtterance {
 }
 
 impl PendingUtterance {
+    /// Returns `true` once the STT worker has exited, so [`PendingUtterance::wait`] will not block.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.worker.is_finished()
+    }
+
     /// Waits for Soniox finalization and enforces that capture loss takes priority over empty
     /// audio (`audio_ms == 0`).
     pub fn wait(self) -> Result<DictationResult, DictationError> {
@@ -278,5 +314,44 @@ mod tests {
             worker: finished_worker,
         };
         assert_eq!(failed.abort(), Some("auth rejected".to_string()));
+    }
+
+    #[test]
+    fn cancel_token_reports_early_failure_while_worker_is_still_running() {
+        let (release, wait_release) = mpsc::channel::<()>();
+        let utterance = ActiveUtterance {
+            meter: WasapiActivityMeter::new(SpeakerParams::default(), Arc::new(SystemClock)),
+            utterance_stop: StopToken::new(),
+            worker: thread::spawn(move || {
+                let _ = wait_release.recv();
+                Err(DictationError::Cancelled)
+            }),
+        };
+        assert!(!utterance.has_early_failure());
+        utterance.cancel_token().stop();
+        assert!(!utterance.worker.is_finished());
+        assert!(utterance.has_early_failure());
+        drop(release);
+        utterance.cancel();
+    }
+
+    #[test]
+    fn pending_utterance_is_finished_once_worker_exits() {
+        let (release, wait_release) = mpsc::channel::<()>();
+        let pending = PendingUtterance {
+            worker: thread::spawn(move || {
+                let _ = wait_release.recv();
+                Err(DictationError::Cancelled)
+            }),
+            capture_error: None,
+        };
+        assert!(!pending.is_finished());
+        drop(release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pending.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pending.is_finished());
+        assert_eq!(pending.wait(), Err(DictationError::Cancelled));
     }
 }
