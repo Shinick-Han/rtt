@@ -281,9 +281,10 @@ impl LiveCaptionsController {
 
     /// Reads whether Windows Live Captions' "Include microphone audio" option is enabled (CAP-1).
     ///
-    /// Navigates `SettingsButton` -> `PreferencesButton` -> `MicrophoneMenuFlyoutItem` via UI
-    /// Automation. If this controller hid the window, temporarily reveals it without stealing
-    /// focus (`SW_SHOWNOACTIVATE`) and re-applies hidden state afterwards even on error.
+    /// Navigates `SettingsButton` -> `AudioSourceMenuFlyoutSubItem` (older builds:
+    /// `PreferencesButton`) -> `MicrophoneMenuFlyoutItem` via UI Automation. If this controller hid
+    /// the window, temporarily reveals it without stealing focus (`SW_SHOWNOACTIVATE`) and
+    /// re-applies hidden state afterwards even on error.
     pub fn include_microphone(&self) -> Result<bool, ControllerError> {
         crate::mic_menu::win32_include_microphone(self.hwnd, self.hid_window)
     }
