@@ -401,7 +401,7 @@ impl HotkeyHandle {
             on_failed();
             return Self::unregistered(stop);
         };
-        Self::spawn_hotkey_thread(stop.clone(), move |tid, ready_tx, stop, _| {
+        Self::spawn_hotkey_thread(stop.clone(), move |tid, ready_tx, stop, held| {
             run_chord_loop(
                 hotkey_spec,
                 parsed,
@@ -409,6 +409,7 @@ impl HotkeyHandle {
                 ready_tx,
                 stop,
                 HotkeyAction::Trigger(on_trigger),
+                held,
                 Some(on_failed),
             );
         })
@@ -443,8 +444,8 @@ impl HotkeyHandle {
         match parse_hotkey_trigger(&hotkey_spec) {
             None => Err(format!("Invalid hotkey specification: {hotkey_spec:?}")),
             Some(HotkeyTrigger::Chord(parsed)) => {
-                Self::spawn_hotkey_thread(stop, move |tid, ready_tx, stop, _| {
-                    run_chord_loop(hotkey_spec, parsed, tid, ready_tx, stop, action, None);
+                Self::spawn_hotkey_thread(stop, move |tid, ready_tx, stop, held| {
+                    run_chord_loop(hotkey_spec, parsed, tid, ready_tx, stop, action, held, None);
                 })
             }
             Some(HotkeyTrigger::RightCtrl) => {
@@ -503,8 +504,9 @@ impl HotkeyHandle {
         self.thread_id.is_some()
     }
 
-    /// Returns the shared flag indicating whether a swallowed trigger key (e.g. `rctrl`) is
-    /// currently held down, used by text injection to preserve consecutive-PTT waiting.
+    /// Returns the shared flag indicating whether the push-to-talk trigger key (`rctrl` or a
+    /// held `RegisterHotKey` chord/bare key) is currently held down, used by text injection to
+    /// preserve consecutive-PTT waiting.
     #[must_use]
     pub fn trigger_held(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.trigger_held)
@@ -542,6 +544,27 @@ impl Drop for HotkeyHandle {
     }
 }
 
+fn run_chord_hold_cycle(
+    thread_stop: &StopToken,
+    trigger_held: &AtomicBool,
+    poll: Duration,
+    mut is_held: impl FnMut() -> bool,
+    on_event: &dyn Fn(HoldEvent),
+) {
+    trigger_held.store(true, Ordering::Release);
+    on_event(HoldEvent::Press);
+    while !thread_stop.is_stopped() && is_held() {
+        if !poll.is_zero() {
+            thread::sleep(poll);
+        }
+    }
+    trigger_held.store(false, Ordering::Release);
+    if !thread_stop.is_stopped() {
+        on_event(HoldEvent::Release);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_chord_loop(
     hotkey_spec: String,
     parsed: ParsedHotkey,
@@ -549,6 +572,7 @@ fn run_chord_loop(
     ready_tx: mpsc::SyncSender<Result<u32, String>>,
     thread_stop: StopToken,
     action: HotkeyAction,
+    trigger_held: Arc<AtomicBool>,
     on_failed: Option<Box<dyn FnOnce() + Send + 'static>>,
 ) {
     // SAFETY: Registers a thread-owned hotkey (`HWND::default()`) with validated modifiers/VK.
@@ -580,18 +604,17 @@ fn run_chord_loop(
         if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == HOTKEY_ID {
             match &action {
                 HotkeyAction::Trigger(on_trigger) => on_trigger(),
-                HotkeyAction::Hold(on_event) => {
-                    on_event(HoldEvent::Press);
-                    while !thread_stop.is_stopped() && is_chord_held(parsed) {
-                        thread::sleep(HOLD_POLL_INTERVAL);
-                    }
-                    if !thread_stop.is_stopped() {
-                        on_event(HoldEvent::Release);
-                    }
-                }
+                HotkeyAction::Hold(on_event) => run_chord_hold_cycle(
+                    &thread_stop,
+                    &trigger_held,
+                    HOLD_POLL_INTERVAL,
+                    || is_chord_held(parsed),
+                    on_event.as_ref(),
+                ),
             }
         }
     }
+    trigger_held.store(false, Ordering::Release);
 
     // SAFETY: Unregisters the thread-owned hotkey ID registered above.
     unsafe {
@@ -759,6 +782,125 @@ mod tests {
             }
             handle.stop_and_join();
         }
+    }
+
+    #[test]
+    fn bare_hotkey_hold_updates_trigger_held_and_blocks_guarded_enter_until_released() {
+        use std::num::{NonZeroIsize, NonZeroU32};
+
+        // 1. Real RegisterHotKey thread for a bare key (`f13`) must drive `handle.trigger_held()`.
+        let (tx, rx) = mpsc::channel::<(HoldEvent, bool)>();
+        let stop = StopToken::new();
+        let observed_held = Arc::new(std::sync::OnceLock::<Arc<AtomicBool>>::new());
+        let observed_cb = Arc::clone(&observed_held);
+
+        if let Ok(handle) = HotkeyHandle::start_hold_checked(
+            "f13".to_string(),
+            stop,
+            Box::new(move |ev| {
+                let flag = observed_cb
+                    .get()
+                    .map(|f| f.load(Ordering::Acquire))
+                    .unwrap_or(false);
+                let _ = tx.send((ev, flag));
+            }),
+        ) {
+            let _ = observed_held.set(handle.trigger_held());
+            let tid = handle.thread_id().expect("registered bare hotkey thread");
+            // SAFETY: Posts synthetic `WM_HOTKEY` to our own active hotkey thread.
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_HOTKEY, WPARAM(HOTKEY_ID as usize), LPARAM(0));
+            }
+            assert_eq!(
+                rx.recv_timeout(Duration::from_millis(500)),
+                Ok((HoldEvent::Press, true))
+            );
+            assert_eq!(
+                rx.recv_timeout(Duration::from_millis(500)),
+                Ok((HoldEvent::Release, false))
+            );
+            assert!(!handle.trigger_held().load(Ordering::Acquire));
+            handle.stop_and_join();
+        }
+
+        // 2. Direct wiring: `run_chord_hold_cycle` drives `trigger_held` passed to
+        //    `inject_enter_guarded_with`, delaying utterance 1 Enter until bare-key release.
+        let held = Arc::new(AtomicBool::new(false));
+        let key_down = Arc::new(AtomicBool::new(true));
+        let cycle_held = Arc::clone(&held);
+        let cycle_key = Arc::clone(&key_down);
+        let stop = StopToken::new();
+        let cycle_stop = stop.clone();
+        let (press_tx, press_rx) = mpsc::sync_channel(1);
+        let (rel_tx, rel_rx) = mpsc::sync_channel(1);
+
+        let holder = thread::spawn(move || {
+            run_chord_hold_cycle(
+                &cycle_stop,
+                &cycle_held,
+                Duration::from_millis(5),
+                || cycle_key.load(Ordering::Acquire),
+                &|ev| match ev {
+                    HoldEvent::Press => {
+                        let _ = press_tx.send(());
+                    }
+                    HoldEvent::Release => {
+                        let _ = rel_tx.send(());
+                    }
+                    HoldEvent::Cancel => {}
+                },
+            );
+        });
+
+        press_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("Press emitted");
+        assert!(held.load(Ordering::Acquire));
+
+        let target = crate::inject::TargetIdentity {
+            top_hwnd: NonZeroIsize::new(1).unwrap(),
+            pid: NonZeroU32::new(1).unwrap(),
+            focus_hwnd: NonZeroIsize::new(2).unwrap(),
+        };
+        let enter_held = Arc::clone(&held);
+        let enter_stop = stop.clone();
+        let enter_sent = Arc::new(AtomicBool::new(false));
+        let enter_sent_out = Arc::clone(&enter_sent);
+        let enter_worker = thread::spawn(move || {
+            crate::inject::inject_enter_guarded_with(
+                target,
+                crate::inject::StopSignals {
+                    app: &enter_stop,
+                    utterance: None,
+                },
+                Duration::ZERO,
+                Duration::from_millis(5),
+                &enter_held,
+                || false,
+                || Ok(target),
+                |inputs| {
+                    assert!(
+                        !enter_held.load(Ordering::Acquire),
+                        "Enter must wait until bare-key hold clears trigger_held"
+                    );
+                    enter_sent_out.store(true, Ordering::Release);
+                    inputs.len() as u32
+                },
+            )
+        });
+
+        thread::sleep(Duration::from_millis(40));
+        assert!(
+            !enter_sent.load(Ordering::Acquire),
+            "Enter must not fire while bare hotkey is still held"
+        );
+        key_down.store(false, Ordering::Release);
+        rel_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("Release emitted");
+        holder.join().unwrap();
+        assert_eq!(enter_worker.join().unwrap(), Ok(()));
+        assert!(enter_sent.load(Ordering::Acquire));
     }
 
     #[test]

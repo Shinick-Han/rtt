@@ -59,6 +59,15 @@ impl std::fmt::Display for DictationError {
     }
 }
 
+/// Incremental transcript update emitted while an utterance is still streaming.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DictationUpdate {
+    /// Newly finalized text since the previous delta, with Soniox spacing kept verbatim.
+    FinalDelta(String),
+    /// Current non-final preview text, replacing the previous one (empty when cleared).
+    Interim(String),
+}
+
 /// Accumulates strictly finalized Soniox tokens across an entire dictation utterance.
 #[derive(Default)]
 struct DictationAccumulator {
@@ -69,6 +78,8 @@ struct DictationAccumulator {
     last_final_proc_ms: u64,
     last_total_proc_ms: u64,
     finished: bool,
+    final_emitted_len: usize,
+    last_interim: String,
 }
 
 impl DictationAccumulator {
@@ -81,7 +92,12 @@ impl DictationAccumulator {
 
     /// Processes one Soniox JSON message and returns `true` only if meaningful forward progress
     /// occurred (new final token, advancing audio processed timestamp, or `finished: true`).
-    fn push_message(&mut self, msg: &Value) -> Result<bool, WsConnectError> {
+    /// Text changes are also sent to `updates` when present.
+    fn push_message(
+        &mut self,
+        msg: &Value,
+        updates: Option<&mpsc::Sender<DictationUpdate>>,
+    ) -> Result<bool, WsConnectError> {
         if let Some(code) = status_code(&msg["error_code"]) {
             return Err(WsConnectError::status(code));
         }
@@ -94,6 +110,8 @@ impl DictationAccumulator {
         }
 
         let mut progressed = false;
+        let mut msg_interim = String::new();
+        let mut original_interim = String::new();
 
         if let Some(ms) = msg["final_audio_proc_ms"].as_u64() {
             if ms > self.last_final_proc_ms {
@@ -115,10 +133,20 @@ impl DictationAccumulator {
                     continue;
                 }
                 let is_final = token["is_final"].as_bool().ok_or("invalid Soniox token")?;
+                let status = token["translation_status"].as_str().unwrap_or("none");
                 if !is_final {
+                    if updates.is_some() {
+                        match (self.translating, status) {
+                            (true, "original") => original_interim.push_str(text),
+                            (true, "translation" | "none") => msg_interim.push_str(text),
+                            (false, status) if status != "translation" => {
+                                msg_interim.push_str(text)
+                            }
+                            _ => {}
+                        }
+                    }
                     continue;
                 }
-                let status = token["translation_status"].as_str().unwrap_or("none");
                 let non_ws = !text.trim().is_empty();
 
                 if !self.translating {
@@ -155,7 +183,39 @@ impl DictationAccumulator {
             self.finished = true;
             progressed = true;
         }
+        if let Some(tx) = updates {
+            // Until a translation arrives, preview the original speech instead.
+            if msg_interim.is_empty() {
+                msg_interim = original_interim;
+            }
+            self.emit_updates(msg_interim, tx)?;
+        }
         Ok(progressed)
+    }
+
+    /// Sends newly finalized text, then the interim preview if it changed. A dropped receiver is
+    /// ignored because the final result is still returned to the caller.
+    fn emit_updates(
+        &mut self,
+        interim: String,
+        tx: &mpsc::Sender<DictationUpdate>,
+    ) -> Result<(), WsConnectError> {
+        let delta = &self.final_out[self.final_emitted_len..];
+        if !delta.is_empty() {
+            // Consumers type deltas immediately, so reject raw CR/LF before sending any of it.
+            if delta.contains('\r') || delta.contains('\n') {
+                return Err(WsConnectError::Transient(
+                    "Transcribed text contains line breaks; skipped injection".to_owned(),
+                ));
+            }
+            let _ = tx.send(DictationUpdate::FinalDelta(delta.to_owned()));
+            self.final_emitted_len = self.final_out.len();
+        }
+        if interim != self.last_interim {
+            self.last_interim = interim;
+            let _ = tx.send(DictationUpdate::Interim(self.last_interim.clone()));
+        }
+        Ok(())
     }
 
     fn into_verified_text(self) -> Result<String, DictationError> {
@@ -295,6 +355,30 @@ pub fn transcribe_soniox_utterance(
     app_stop: &StopToken,
     utterance_stop: &StopToken,
 ) -> Result<DictationResult, DictationError> {
+    transcribe_soniox_utterance_with_updates(
+        api_key,
+        options,
+        audio_rx,
+        app_stop,
+        utterance_stop,
+        None,
+    )
+}
+
+/// Same as [`transcribe_soniox_utterance`], additionally sending each [`DictationUpdate`] to
+/// `updates` as Soniox produces it. The sender is dropped when this function returns.
+///
+/// Deltas already sent are not retracted if the utterance later fails, so callers must still check
+/// the returned result. With `updates` set, a line break fails the utterance as soon as it is
+/// finalized instead of at the end.
+pub fn transcribe_soniox_utterance_with_updates(
+    api_key: SecretText,
+    options: &DictationOptions,
+    audio_rx: Receiver<SttAudioFrame>,
+    app_stop: &StopToken,
+    utterance_stop: &StopToken,
+    updates: Option<mpsc::Sender<DictationUpdate>>,
+) -> Result<DictationResult, DictationError> {
     let mut buffered = VecDeque::new();
     let (mut ws, audio_closed) = connect_while_buffering(
         api_key,
@@ -314,6 +398,7 @@ pub fn transcribe_soniox_utterance(
         app_stop,
         utterance_stop,
         DEFAULT_STALL_TIMEOUT,
+        updates.as_ref(),
     );
     let _ = ws.close(None);
     result
@@ -329,6 +414,7 @@ fn run_utterance_session<S: Read + Write>(
     app_stop: &StopToken,
     utterance_stop: &StopToken,
     stall_timeout: Duration,
+    updates: Option<&mpsc::Sender<DictationUpdate>>,
 ) -> Result<DictationResult, DictationError> {
     let model = if options.model.is_empty() {
         DEFAULT_SONIOX_STT_MODEL
@@ -365,7 +451,7 @@ fn run_utterance_session<S: Read + Write>(
                 Ok(Message::Text(text)) => {
                     let msg: Value = serde_json::from_str(&text)
                         .map_err(|_| DictationError::Failed("invalid Soniox JSON".to_owned()))?;
-                    if acc.push_message(&msg).map_err(format_ws_error)? {
+                    if acc.push_message(&msg, updates).map_err(format_ws_error)? {
                         last_io_progress = Instant::now();
                     }
                     if acc.finished {
@@ -542,29 +628,38 @@ mod tests {
     fn accumulator_ignores_interim_and_joins_final_korean_english_tokens() {
         let mut acc = DictationAccumulator::new(false);
         assert!(!acc
-            .push_message(&json!({
-                "tokens": [{"text": "임시", "is_final": false}]
-            }))
+            .push_message(
+                &json!({
+                    "tokens": [{"text": "임시", "is_final": false}]
+                }),
+                None
+            )
             .unwrap());
         assert!(acc
-            .push_message(&json!({
-                "tokens": [
-                    {"text": "그", "is_final": true},
-                    {"text": " 코드", "is_final": true},
-                    {"text": " 수정", "is_final": true},
-                    {"text": "<end>", "is_final": true}
-                ]
-            }))
+            .push_message(
+                &json!({
+                    "tokens": [
+                        {"text": "그", "is_final": true},
+                        {"text": " 코드", "is_final": true},
+                        {"text": " 수정", "is_final": true},
+                        {"text": "<end>", "is_final": true}
+                    ]
+                }),
+                None
+            )
             .unwrap());
         assert!(acc
-            .push_message(&json!({
-                "tokens": [
-                    {"text": " Please", "is_final": true},
-                    {"text": " check", "is_final": true},
-                    {"text": "<fin>", "is_final": true}
-                ],
-                "finished": true
-            }))
+            .push_message(
+                &json!({
+                    "tokens": [
+                        {"text": " Please", "is_final": true},
+                        {"text": " check", "is_final": true},
+                        {"text": "<fin>", "is_final": true}
+                    ],
+                    "finished": true
+                }),
+                None
+            )
             .unwrap());
         assert_eq!(
             acc.into_verified_text().unwrap(),
@@ -586,7 +681,7 @@ mod tests {
                 {"text": " Please test it.", "is_final": true, "translation_status": "translation"}
             ],
             "finished": true
-        }))
+        }), None)
         .unwrap();
         assert_eq!(
             acc.into_verified_text().unwrap(),
@@ -602,7 +697,7 @@ mod tests {
                     {"text": " hotkey.rs", "is_final": true, "translation_status": "none"}
                 ],
                 "finished": true
-            }))
+            }), None)
             .unwrap();
         assert!(matches!(
             missing.into_verified_text(),
@@ -615,7 +710,7 @@ mod tests {
             .push_message(&json!({
                 "tokens": [{"text": "check hotkey.rs", "is_final": true, "translation_status": "none"}],
                 "finished": true
-            }))
+            }), None)
             .unwrap();
         assert_eq!(same_lang.into_verified_text().unwrap(), "check hotkey.rs");
     }
@@ -653,6 +748,7 @@ mod tests {
             &StopToken::new(),
             &StopToken::new(),
             Duration::from_secs(2),
+            None,
         )
         .expect("short buffered utterance must succeed");
         server.join().unwrap();
@@ -664,10 +760,13 @@ mod tests {
     fn f2_accumulator_rejects_leading_trailing_and_embedded_newlines_before_trim() {
         for raw in ["hello\n", "\r\nhello", "hello\nworld", "hello\r", "\n"] {
             let mut acc = DictationAccumulator::new(false);
-            acc.push_message(&json!({
-                "tokens": [{"text": raw, "is_final": true}],
-                "finished": true
-            }))
+            acc.push_message(
+                &json!({
+                    "tokens": [{"text": raw, "is_final": true}],
+                    "finished": true
+                }),
+                None,
+            )
             .unwrap();
             assert!(
                 matches!(acc.into_verified_text(), Err(DictationError::Failed(_))),
@@ -677,19 +776,25 @@ mod tests {
 
         let mut padded = DictationAccumulator::new(false);
         padded
-            .push_message(&json!({
-                "tokens": [{"text": "  hello world  ", "is_final": true}],
-                "finished": true
-            }))
+            .push_message(
+                &json!({
+                    "tokens": [{"text": "  hello world  ", "is_final": true}],
+                    "finished": true
+                }),
+                None,
+            )
             .unwrap();
         assert_eq!(padded.into_verified_text().unwrap(), "hello world");
 
         let mut spaces = DictationAccumulator::new(false);
         spaces
-            .push_message(&json!({
-                "tokens": [{"text": "   ", "is_final": true}],
-                "finished": true
-            }))
+            .push_message(
+                &json!({
+                    "tokens": [{"text": "   ", "is_final": true}],
+                    "finished": true
+                }),
+                None,
+            )
             .unwrap();
         assert_eq!(spaces.into_verified_text().unwrap(), "");
     }
@@ -698,13 +803,22 @@ mod tests {
     fn f4_independent_final_and_total_proc_ms_progress() {
         let mut acc = DictationAccumulator::new(false);
         assert!(acc
-            .push_message(&json!({"final_audio_proc_ms": 760, "total_audio_proc_ms": 880}))
+            .push_message(
+                &json!({"final_audio_proc_ms": 760, "total_audio_proc_ms": 880}),
+                None
+            )
             .unwrap());
         assert!(acc
-            .push_message(&json!({"final_audio_proc_ms": 860, "total_audio_proc_ms": 880}))
+            .push_message(
+                &json!({"final_audio_proc_ms": 860, "total_audio_proc_ms": 880}),
+                None
+            )
             .unwrap());
         assert!(!acc
-            .push_message(&json!({"final_audio_proc_ms": 860, "total_audio_proc_ms": 880}))
+            .push_message(
+                &json!({"final_audio_proc_ms": 860, "total_audio_proc_ms": 880}),
+                None
+            )
             .unwrap());
     }
 
@@ -741,6 +855,7 @@ mod tests {
             &StopToken::new(),
             &StopToken::new(),
             Duration::from_secs(2),
+            None,
         )
         .unwrap_err();
         server.join().unwrap();
@@ -789,6 +904,7 @@ mod tests {
             &StopToken::new(),
             &StopToken::new(),
             Duration::from_millis(120),
+            None,
         )
         .unwrap_err();
         let elapsed = started.elapsed();
@@ -829,6 +945,7 @@ mod tests {
             &stop,
             &StopToken::new(),
             Duration::from_secs(5),
+            None,
         )
         .unwrap_err();
         assert_eq!(err, DictationError::Cancelled);
@@ -863,6 +980,7 @@ mod tests {
             &app_stop,
             &utterance_stop,
             Duration::from_secs(5),
+            None,
         )
         .unwrap_err();
         assert_eq!(err, DictationError::Cancelled);
@@ -988,6 +1106,7 @@ mod tests {
             &StopToken::new(),
             &StopToken::new(),
             Duration::from_secs(2),
+            None,
         )
         .expect("backpressure should flush cleanly without duplicates");
         server.join().unwrap();
@@ -1054,11 +1173,196 @@ mod tests {
             &StopToken::new(),
             &StopToken::new(),
             Duration::from_millis(120),
+            None,
         )
         .expect("closing audio during write backpressure must reset stall timer");
         releaser.join().unwrap();
         server.join().unwrap();
         assert!(client_ws.get_ref().pcm_blocks_hit > 0);
         assert_eq!(res.text, "anchor ok");
+    }
+
+    fn final_delta(text: &str) -> DictationUpdate {
+        DictationUpdate::FinalDelta(text.to_owned())
+    }
+
+    fn interim(text: &str) -> DictationUpdate {
+        DictationUpdate::Interim(text.to_owned())
+    }
+
+    #[test]
+    fn updates_emit_final_deltas_in_order_with_verbatim_spacing() {
+        let (tx, rx) = mpsc::channel();
+        let mut acc = DictationAccumulator::new(false);
+        for tokens in [
+            json!([{"text": " 그", "is_final": true}, {"text": " 코드", "is_final": true}]),
+            json!([]),
+            json!([{"text": "를  ", "is_final": true}, {"text": "<end>", "is_final": true}]),
+            json!([{"text": " fix", "is_final": true}, {"text": "<fin>", "is_final": true}]),
+        ] {
+            acc.push_message(&json!({"tokens": tokens}), Some(&tx))
+                .unwrap();
+        }
+        acc.push_message(&json!({"finished": true}), Some(&tx))
+            .unwrap();
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [
+                final_delta(" 그 코드"),
+                final_delta("를  "),
+                final_delta(" fix")
+            ]
+        );
+        assert_eq!(acc.into_verified_text().unwrap(), "그 코드를   fix");
+    }
+
+    #[test]
+    fn updates_dedupe_interim_and_clear_it_when_finalized() {
+        let (tx, rx) = mpsc::channel();
+        let mut acc = DictationAccumulator::new(false);
+        let preview = json!({"tokens": [
+            {"text": "안녕", "is_final": false},
+            {"text": "<end>", "is_final": false}
+        ]});
+        // Interim text is not progress, so it must not refresh the stall timer.
+        assert!(!acc.push_message(&preview, Some(&tx)).unwrap());
+        assert!(!acc.push_message(&preview, Some(&tx)).unwrap());
+        acc.push_message(
+            &json!({"tokens": [
+                {"text": "안녕", "is_final": true},
+                {"text": "하세요", "is_final": false}
+            ]}),
+            Some(&tx),
+        )
+        .unwrap();
+        acc.push_message(
+            &json!({"tokens": [{"text": "하세요", "is_final": true}], "finished": true}),
+            Some(&tx),
+        )
+        .unwrap();
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [
+                interim("안녕"),
+                final_delta("안녕"),
+                interim("하세요"),
+                final_delta("하세요"),
+                interim(""),
+            ]
+        );
+        assert_eq!(acc.into_verified_text().unwrap(), "안녕하세요");
+    }
+
+    #[test]
+    fn updates_reject_line_breaks_before_trim_without_emitting_the_delta() {
+        for raw in ["\n", " next\r", "\r\nnext", "a\nb"] {
+            let (tx, rx) = mpsc::channel();
+            let mut acc = DictationAccumulator::new(false);
+            acc.push_message(
+                &json!({"tokens": [{"text": "ok", "is_final": true}]}),
+                Some(&tx),
+            )
+            .unwrap();
+            let err = acc
+                .push_message(
+                    &json!({"tokens": [
+                        {"text": raw, "is_final": true},
+                        {"text": "later", "is_final": false}
+                    ]}),
+                    Some(&tx),
+                )
+                .unwrap_err();
+            assert!(matches!(err, WsConnectError::Transient(_)), "{raw:?}");
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), [final_delta("ok")]);
+        }
+    }
+
+    #[test]
+    fn session_streams_updates_and_fails_early_on_a_line_break() {
+        let (mut client_ws, server) = loopback_ws(|mut ws| {
+            let _init = ws.read().unwrap();
+            for text in ["first", " second\n"] {
+                let msg = json!({"tokens": [{"text": text, "is_final": true}]});
+                ws.send(Message::text(msg.to_string())).unwrap();
+            }
+            // Hold the socket open until the client gives up.
+            while ws.read().is_ok() {}
+        });
+        // The recording is still active (`_audio_tx` alive), so only the line break can end this.
+        let (_audio_tx, audio_rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let err = run_utterance_session(
+            &mut client_ws,
+            &DictationOptions::default(),
+            &audio_rx,
+            &mut VecDeque::new(),
+            false,
+            &StopToken::new(),
+            &StopToken::new(),
+            Duration::from_secs(2),
+            Some(&tx),
+        )
+        .unwrap_err();
+        drop(client_ws);
+        server.join().unwrap();
+        assert_eq!(
+            err,
+            DictationError::Failed(
+                "Transcribed text contains line breaks; skipped injection".to_owned()
+            )
+        );
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [final_delta("first")]);
+    }
+
+    #[test]
+    fn updates_in_translation_mode_preview_original_but_only_finalize_target_text() {
+        let (tx, rx) = mpsc::channel();
+        let mut acc = DictationAccumulator::new(true);
+        for tokens in [
+            // Only the original is known yet: preview it.
+            json!([{"text": "고쳐줘", "is_final": false, "translation_status": "original"}]),
+            // A translation preview replaces the original one.
+            json!([
+                {"text": "고쳐줘", "is_final": true, "translation_status": "original"},
+                {"text": " 지금", "is_final": false, "translation_status": "original"},
+                {"text": "Fix it", "is_final": false, "translation_status": "translation"}
+            ]),
+            json!([{"text": "Fix it.", "is_final": true, "translation_status": "translation"}]),
+        ] {
+            acc.push_message(&json!({"tokens": tokens}), Some(&tx))
+                .unwrap();
+        }
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [
+                interim("고쳐줘"),
+                interim("Fix it"),
+                final_delta("Fix it."),
+                interim(""),
+            ]
+        );
+
+        // Streaming the `none` part does not excuse a missing translation.
+        let mut missing = DictationAccumulator::new(true);
+        missing
+            .push_message(
+                &json!({
+                    "tokens": [
+                        {"text": "수정해줘", "is_final": true, "translation_status": "original"},
+                        {"text": " hotkey.rs", "is_final": true, "translation_status": "none"}
+                    ],
+                    "finished": true
+                }),
+                Some(&tx),
+            )
+            .unwrap();
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [final_delta(" hotkey.rs")]
+        );
+        assert!(matches!(
+            missing.into_verified_text(),
+            Err(DictationError::Failed(_))
+        ));
     }
 }

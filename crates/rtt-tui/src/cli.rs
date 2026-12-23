@@ -16,6 +16,21 @@ use crate::theme::ThemeChoice;
 /// Default global hotkey for standalone voice dictation (`rtt dictate`).
 pub const DEFAULT_DICTATE_HOTKEY: &str = "rctrl";
 
+/// Shortcuts owned by the `--edit` draft editor; a global hotkey would swallow them.
+const EDIT_SHORTCUTS: [&str; 6] = ["f2", "ctrl+s", "ctrl+y", "ctrl+v", "ctrl+w", "ctrl+u"];
+
+/// Delivery mode for standalone voice dictation (`rtt dictate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DictateMode {
+    /// Deliver finalized utterance text once after recording stops (default).
+    #[default]
+    Batch,
+    /// Stream finalized tokens into the locked target window while speaking (`--live`).
+    Live,
+    /// Open an interactive terminal draft editor before sending or copying (`--edit`).
+    Edit,
+}
+
 /// Parsed CLI options for standalone voice dictation (`rtt dictate`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictateCliArgs {
@@ -23,6 +38,8 @@ pub struct DictateCliArgs {
     pub hotkey: String,
     /// When `true`, hold the hotkey to speak (push-to-talk); when `false`, toggle start/stop.
     pub hold: bool,
+    /// How transcribed text is delivered (`--live` or `--edit`; batch by default).
+    pub mode: DictateMode,
     /// Optional target language for Soniox one-way translation (`--to <code>`).
     pub to: Option<Lang>,
     /// When `true`, sends `Enter` strictly after text delivery (`--submit`).
@@ -36,6 +53,7 @@ impl Default for DictateCliArgs {
         Self {
             hotkey: DEFAULT_DICTATE_HOTKEY.to_string(),
             hold: false,
+            mode: DictateMode::Batch,
             to: None,
             submit: false,
             help: false,
@@ -86,7 +104,7 @@ pub struct CliArgs {
 
 const USAGE: &str = "Usage: rtt [--help] [--version] [--keys] [--merge-reviews] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe|room] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [--stt <backend>] [--no-diarize] [play <file>] | rtt dictate [options]";
 const DICTATE_USAGE: &str =
-    "Usage: rtt dictate [--hotkey <chord>] [--hold] [--to <code>] [--submit] [--help]";
+    "Usage: rtt dictate [--hotkey <chord>] [--hold] [--live | --edit] [--to <code>] [--submit] [--help]";
 
 /// Returns the formatted `--help` text for `rtt` (`en-plan` 11.3 H-3, H-4).
 #[must_use]
@@ -176,6 +194,8 @@ pub fn dictate_help_text() -> String {
          Options:\n\
          \x20\x20--hotkey <key>    Global hotkey (default: {DEFAULT_DICTATE_HOTKEY}; e.g. ctrl+shift+f9)\n\
          \x20\x20--hold            Push-to-talk: hold to speak, release to type\n\
+         \x20\x20--live            Type finalized words while you speak\n\
+         \x20\x20--edit            Edit a draft first; F2/Ctrl+S sends, Ctrl+Y copies\n\
          \x20\x20--to <code>       Translate speech into target language before typing\n\
          \x20\x20--submit          Press Enter automatically after typing text\n\
          \x20\x20-h, --help        Print this help\n\
@@ -183,7 +203,10 @@ pub fn dictate_help_text() -> String {
          Target languages (--to):\n\
          {langs_block}\n\
          \n\
-         Note: With rctrl, Right Ctrl chords are disabled (use Left Ctrl+C to quit).\n\
+         Note: With rctrl, Right Ctrl chords are disabled. Use Left Ctrl for shortcuts:\n\
+         Ctrl+C to quit, and Ctrl+S/Y/V/W/U in --edit.\n\
+         --live --hold needs rctrl or a key without modifiers (e.g. pause, f13).\n\
+         --live and --edit cannot be used together.\n\
          Do not switch tabs inside the same terminal window while using --submit.\n\
          Requires SONIOX_API_KEY (saved in rtt F1 Settings or environment).\n"
     )
@@ -328,6 +351,16 @@ fn parse_dictate_args<S: AsRef<str>>(args: &[S]) -> Result<DictateCliArgs, Strin
             out.hold = true;
         } else if s == "--submit" {
             out.submit = true;
+        } else if s == "--live" || s == "--edit" {
+            let mode = if s == "--live" {
+                DictateMode::Live
+            } else {
+                DictateMode::Edit
+            };
+            if out.mode != DictateMode::Batch && out.mode != mode {
+                return Err("--live and --edit cannot be used together".to_string());
+            }
+            out.mode = mode;
         } else if s == "--hotkey" {
             let val = it
                 .next()
@@ -347,7 +380,36 @@ fn parse_dictate_args<S: AsRef<str>>(args: &[S]) -> Result<DictateCliArgs, Strin
         }
     }
 
+    validate_dictate_mode_hotkey(&out)?;
     Ok(out)
+}
+
+/// Rejects hotkeys that cannot work with the selected mode, regardless of flag order.
+fn validate_dictate_mode_hotkey(args: &DictateCliArgs) -> Result<(), String> {
+    use rtt_uicommon::hotkey::{parse_hotkey, parse_hotkey_trigger, HotkeyTrigger};
+
+    let hotkey = &args.hotkey;
+    let Some(HotkeyTrigger::Chord(chord)) = parse_hotkey_trigger(hotkey) else {
+        return Ok(());
+    };
+    match args.mode {
+        DictateMode::Live if args.hold && chord.chord_modifiers() != 0 => Err(format!(
+            "Invalid --hotkey for --live --hold: {hotkey} (text cannot be typed while modifier \
+             keys are held; drop --hold to toggle, or use --hotkey rctrl or a bare key such as \
+             pause)"
+        )),
+        DictateMode::Edit
+            if EDIT_SHORTCUTS
+                .iter()
+                .any(|shortcut| parse_hotkey(shortcut) == Some(chord)) =>
+        {
+            Err(format!(
+                "Invalid --hotkey for --edit: {hotkey} is an editor shortcut (reserved: {})",
+                EDIT_SHORTCUTS.join(", ")
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn parse_dictate_hotkey(raw: &str) -> Result<String, String> {
@@ -823,6 +885,7 @@ mod tests {
             Some(DictateCliArgs {
                 hotkey: "ctrl+shift+f9".to_string(),
                 hold: true,
+                mode: DictateMode::Batch,
                 to: Some(Lang::En),
                 submit: true,
                 help: false,
@@ -866,5 +929,98 @@ mod tests {
         }
         assert!(parse_cli_args(["dictate", "--hotkey", "ctrl+bogus"]).is_err());
         assert!(parse_cli_args(["dictate", "--bogus"]).is_err());
+    }
+
+    fn dictate_args(flags: &[&str]) -> Result<DictateCliArgs, String> {
+        parse_dictate_args(flags)
+    }
+
+    #[test]
+    fn dictate_mode_parses_live_and_edit_and_rejects_both() {
+        assert_eq!(dictate_args(&[]).unwrap().mode, DictateMode::Batch);
+        assert_eq!(dictate_args(&["--live"]).unwrap().mode, DictateMode::Live);
+        assert_eq!(dictate_args(&["--edit"]).unwrap().mode, DictateMode::Edit);
+        for flags in [["--live", "--edit"], ["--edit", "--live"]] {
+            assert_eq!(
+                dictate_args(&flags).unwrap_err(),
+                "--live and --edit cannot be used together"
+            );
+        }
+    }
+
+    #[test]
+    fn dictate_live_hold_rejects_modifier_chords_in_any_flag_order() {
+        assert_eq!(
+            dictate_args(&["--live", "--hold"]).unwrap().hotkey,
+            DEFAULT_DICTATE_HOTKEY
+        );
+        for key in ["rctrl", "pause", "insert", "f13"] {
+            let args = dictate_args(&["--live", "--hold", "--hotkey", key]).unwrap();
+            assert_eq!((args.mode, args.hold), (DictateMode::Live, true), "{key}");
+        }
+        for chord in ["ctrl+shift+f9", "alt+f9", "shift+f9", "win+f9"] {
+            for flags in [
+                ["--live", "--hold", "--hotkey", chord],
+                ["--hotkey", chord, "--hold", "--live"],
+            ] {
+                let err = dictate_args(&flags).unwrap_err();
+                assert!(err.contains("modifier keys are held"), "{flags:?}: {err}");
+                assert!(err.contains("--hotkey rctrl"), "{flags:?}: {err}");
+            }
+        }
+        // Toggle mode releases the chord before typing, and batch hold is unchanged.
+        assert!(dictate_args(&["--live", "--hotkey", "ctrl+shift+f9"]).is_ok());
+        assert!(dictate_args(&["--hold", "--hotkey", "ctrl+shift+f9"]).is_ok());
+    }
+
+    #[test]
+    fn dictate_edit_rejects_editor_shortcuts_in_any_flag_order() {
+        for key in [
+            "f2",
+            "ctrl+s",
+            "ctrl+y",
+            "ctrl+v",
+            "ctrl+w",
+            "ctrl+u",
+            "Control+S",
+        ] {
+            for flags in [["--edit", "--hotkey", key], ["--hotkey", key, "--edit"]] {
+                let err = dictate_args(&flags).unwrap_err();
+                assert!(err.contains("editor shortcut"), "{flags:?}: {err}");
+            }
+            assert!(
+                dictate_args(&["--hotkey", key]).is_ok(),
+                "batch must still accept {key}"
+            );
+        }
+        assert!(dictate_args(&["--edit"]).is_ok());
+        for key in ["ctrl+shift+f9", "ctrl+shift+s", "ctrl+f2"] {
+            assert!(
+                dictate_args(&["--edit", "--hotkey", key]).is_ok(),
+                "--edit must accept {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn dictate_help_lists_modes_within_80_columns_and_english_only() {
+        let text = dictate_help_text();
+        for needle in ["--live", "--edit", "Left Ctrl", "Ctrl+C", "Ctrl+S/Y/V/W/U"] {
+            assert!(text.contains(needle), "help missing {needle}");
+        }
+        for flag in ["--live", "--edit"] {
+            assert!(DICTATE_USAGE.contains(flag), "usage missing {flag}");
+        }
+        for line in text.lines() {
+            assert!(line.chars().count() <= 80, "over 80 columns: {line}");
+        }
+        assert!(text.ends_with('\n') && !text.ends_with("\n\n"));
+        assert!(
+            !text.chars().any(|c| matches!(
+                c,
+                '\u{AC00}'..='\u{D7A3}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}'
+            )),
+            "dictate_help_text must not contain Hangul"
+        );
     }
 }
