@@ -431,12 +431,51 @@ enum SendKeyKind {
 }
 
 impl SendKeyKind {
+    fn from_press(key: &KeyEvent) -> Option<Self> {
+        if key.kind != KeyEventKind::Press {
+            return None;
+        }
+        match key.code {
+            KeyCode::F(2) => Some(Self::F2),
+            KeyCode::Char(ch) if is_ctrl(key) && is_letter(ch, 's') => Some(Self::CtrlS),
+            _ => None,
+        }
+    }
+
     /// Matches `s` without `Ctrl` too, so lifting `Ctrl` first still counts as releasing `Ctrl+S`.
     fn from_release(code: KeyCode) -> Option<Self> {
         match code {
             KeyCode::F(2) => Some(Self::F2),
             KeyCode::Char(ch) if is_letter(ch, 's') => Some(Self::CtrlS),
             _ => None,
+        }
+    }
+}
+
+/// Independent held-key latches for `F2` and `Ctrl+S`, updated even while sending so neither
+/// auto-repeat nor overlapping holds can fire a send without a physical key release.
+#[derive(Debug, Default)]
+struct SendKeyLatches {
+    f2: bool,
+    ctrl_s: bool,
+}
+
+impl SendKeyLatches {
+    fn any(&self) -> bool {
+        self.f2 || self.ctrl_s
+    }
+
+    fn latch(&mut self, kind: SendKeyKind) {
+        match kind {
+            SendKeyKind::F2 => self.f2 = true,
+            SendKeyKind::CtrlS => self.ctrl_s = true,
+        }
+    }
+
+    fn release(&mut self, kind: SendKeyKind) {
+        match kind {
+            SendKeyKind::F2 => self.f2 = false,
+            SendKeyKind::CtrlS => self.ctrl_s = false,
         }
     }
 }
@@ -459,7 +498,7 @@ struct Editor<A, P> {
     active: Option<(A, Transcript)>,
     finalizing: VecDeque<(Outcome<P>, Transcript)>,
     sending: Option<SendTask>,
-    send_key_latch: Option<SendKeyKind>,
+    send_latches: SendKeyLatches,
     paste: PasteFilter,
     status: String,
     body_width: usize,
@@ -477,7 +516,7 @@ impl<A, P> Editor<A, P> {
             active: None,
             finalizing: VecDeque::new(),
             sending: None,
-            send_key_latch: None,
+            send_latches: SendKeyLatches::default(),
             paste: PasteFilter::default(),
             body_width: 80,
         }
@@ -599,14 +638,14 @@ impl<A, P> Editor<A, P> {
 
     fn on_key(&mut self, key: KeyEvent, tick: u64) -> ControlFlow<()> {
         if key.kind == KeyEventKind::Release {
-            if self.send_key_latch == SendKeyKind::from_release(key.code) {
-                self.send_key_latch = None;
+            if let Some(kind) = SendKeyKind::from_release(key.code) {
+                self.send_latches.release(kind);
             }
             return ControlFlow::Continue(());
         }
         // A key that helps confirm the editor window must not also send on that same evidence.
         let own_window_known = self.targets.self_top_hwnd.is_some();
-        if key.kind == KeyEventKind::Press && !own_window_known && self.send_key_latch.is_none() {
+        if key.kind == KeyEventKind::Press && !own_window_known && !self.send_latches.any() {
             self.targets
                 .observe_key_press((self.host.foreground)(), tick);
         }
@@ -614,14 +653,24 @@ impl<A, P> Editor<A, P> {
             return ControlFlow::Break(());
         }
         for key in self.paste.feed(key) {
+            if !self.paste.in_paste {
+                if let Some(kind) = SendKeyKind::from_press(&key) {
+                    let blocked = self.send_latches.any();
+                    self.send_latches.latch(kind);
+                    if self.sending.is_none() && !blocked {
+                        self.on_send_key(own_window_known);
+                    }
+                    continue;
+                }
+            }
             if self.sending.is_none() {
-                self.apply_key(key, own_window_known);
+                self.apply_key(key);
             }
         }
         ControlFlow::Continue(())
     }
 
-    fn apply_key(&mut self, key: KeyEvent, own_window_known: bool) {
+    fn apply_key(&mut self, key: KeyEvent) {
         let press = key.kind == KeyEventKind::Press;
         if self.paste.in_paste {
             match key.code {
@@ -636,10 +685,9 @@ impl<A, P> Editor<A, P> {
             return;
         }
         match key.code {
-            KeyCode::F(2) if press => self.on_send_key(SendKeyKind::F2, own_window_known),
             KeyCode::Char(ch) if is_ctrl(&key) => {
                 if press {
-                    self.on_ctrl_letter(ch, own_window_known);
+                    self.on_ctrl_letter(ch);
                 }
             }
             // Plain Alt chords are not text, but AltGr (Ctrl+Alt) characters are.
@@ -659,10 +707,8 @@ impl<A, P> Editor<A, P> {
         }
     }
 
-    fn on_ctrl_letter(&mut self, ch: char, own_window_known: bool) {
-        if is_letter(ch, 's') {
-            self.on_send_key(SendKeyKind::CtrlS, own_window_known);
-        } else if is_letter(ch, 'y') {
+    fn on_ctrl_letter(&mut self, ch: char) {
+        if is_letter(ch, 'y') {
             self.copy_draft();
         } else if is_letter(ch, 'v') {
             match (self.host.read_clipboard)() {
@@ -689,13 +735,7 @@ impl<A, P> Editor<A, P> {
         }
     }
 
-    fn on_send_key(&mut self, kind: SendKeyKind, own_window_known: bool) {
-        // Windows reports auto-repeat as Press, so any send key must be released before firing
-        // again (stopping recording, confirming the editor window, or retrying a failed send).
-        if self.send_key_latch.is_some() {
-            return;
-        }
-        self.send_key_latch = Some(kind);
+    fn on_send_key(&mut self, own_window_known: bool) {
         if self.stop_recording() {
             return;
         }
@@ -1528,6 +1568,55 @@ mod tests {
         // After Release, a fresh Press can retry.
         *r.send_result.lock().unwrap() = Ok(());
         r.release(KeyCode::F(2), NONE);
+        r.press(KeyCode::F(2), NONE);
+        r.release(KeyCode::F(2), NONE);
+        r.wait_for_send();
+        assert_eq!(r.sent().len(), 2);
+        assert_eq!(r.ed.draft.text, "");
+
+        // Overlapping F2 + Ctrl+S hold while finalizing must keep Ctrl+S latched after F2 release.
+        let mut r = rig();
+        r.type_text("overlap ");
+        r.record_from(A);
+        r.world.say(0, "ok");
+        r.press(KeyCode::F(2), NONE);
+        r.press(KeyCode::Char('s'), CTRL);
+        r.release(KeyCode::F(2), NONE);
+        r.world.finish(0);
+        r.ed.drain_utterances();
+        for _ in 0..3 {
+            r.press(KeyCode::Char('s'), CTRL);
+        }
+        assert!(r.ed.sending.is_none() && r.sent().is_empty());
+        r.release(KeyCode::Char('s'), NONE);
+        r.press(KeyCode::Char('s'), CTRL);
+        r.release(KeyCode::Char('s'), NONE);
+        r.wait_for_send();
+        assert_eq!(r.sent(), [("overlap ok".to_string(), A)]);
+
+        // Re-holding a send key while `sending.is_some()` must stay latched across partial failure.
+        let mut r = rig();
+        r.send_blocks.store(true, Ordering::Release);
+        *r.send_result.lock().unwrap() = Err(InjectDeliveryError::Failed {
+            reason: "partial".to_string(),
+            partial: true,
+        });
+        r.target(A);
+        r.type_text("mid");
+        r.press(KeyCode::F(2), NONE);
+        r.release(KeyCode::F(2), NONE);
+        assert!(r.ed.sending.is_some());
+        r.press(KeyCode::F(2), NONE);
+        r.send_blocks.store(false, Ordering::Release);
+        r.wait_for_send();
+        assert_eq!(r.sent().len(), 1);
+        for _ in 0..3 {
+            r.press(KeyCode::F(2), NONE);
+        }
+        assert!(r.ed.sending.is_none());
+        assert_eq!(r.sent().len(), 1);
+        r.release(KeyCode::F(2), NONE);
+        *r.send_result.lock().unwrap() = Ok(());
         r.press(KeyCode::F(2), NONE);
         r.release(KeyCode::F(2), NONE);
         r.wait_for_send();
