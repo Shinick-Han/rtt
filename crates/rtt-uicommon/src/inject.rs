@@ -239,6 +239,13 @@ fn wait_for_modifiers_released_with(
     ensure_ready_with(target, stop, capture_target)
 }
 
+fn is_input_held(
+    is_modifier_held: &mut impl FnMut() -> bool,
+    trigger_held: Option<&AtomicBool>,
+) -> bool {
+    is_modifier_held() || trigger_held.is_some_and(|f| f.load(Ordering::Acquire))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inject_text_with(
     text: &str,
@@ -247,6 +254,7 @@ fn inject_text_with(
     stop: &StopToken,
     pacing: Duration,
     mod_poll: Duration,
+    trigger_held: Option<&AtomicBool>,
     mut is_modifier_held: impl FnMut() -> bool,
     mut capture_target: impl FnMut() -> Result<TargetIdentity, String>,
     mut send_fn: impl FnMut(&[INPUT]) -> Result<(), InjectError>,
@@ -261,6 +269,7 @@ fn inject_text_with(
     }
 
     let batches = build_unicode_batches(text, DEFAULT_UNICODE_CHUNK_CHARS);
+    let mut is_held = || is_input_held(&mut is_modifier_held, trigger_held);
 
     for (idx, batch) in batches.iter().enumerate() {
         if idx > 0 && !pacing.is_zero() {
@@ -270,7 +279,7 @@ fn inject_text_with(
             target,
             stop,
             mod_poll,
-            &mut is_modifier_held,
+            &mut is_held,
             &mut capture_target,
         )?;
         send_fn(batch)?;
@@ -284,7 +293,7 @@ fn inject_text_with(
             target,
             stop,
             mod_poll,
-            &mut is_modifier_held,
+            &mut is_held,
             &mut capture_target,
         )?;
         let enter = build_enter_inputs();
@@ -292,6 +301,27 @@ fn inject_text_with(
     }
 
     Ok(())
+}
+
+fn inject_text_live(
+    text: &str,
+    target: TargetIdentity,
+    opts: InjectOptions,
+    stop: &StopToken,
+    trigger_held: Option<&AtomicBool>,
+) -> Result<(), InjectError> {
+    inject_text_with(
+        text,
+        target,
+        opts,
+        stop,
+        CHUNK_PACING_DELAY,
+        MODIFIER_POLL_INTERVAL,
+        trigger_held,
+        any_modifier_held,
+        TargetIdentity::capture,
+        send_inputs,
+    )
 }
 
 /// Injects `text` into `target` via chunked `SendInput(KEYEVENTF_UNICODE)` without touching the
@@ -305,17 +335,19 @@ pub fn inject_text(
     opts: InjectOptions,
     stop: &StopToken,
 ) -> Result<(), InjectError> {
-    inject_text_with(
-        text,
-        target,
-        opts,
-        stop,
-        CHUNK_PACING_DELAY,
-        MODIFIER_POLL_INTERVAL,
-        any_modifier_held,
-        TargetIdentity::capture,
-        send_inputs,
-    )
+    inject_text_live(text, target, opts, stop, None)
+}
+
+/// Same as [`inject_text`], plus waits while a swallowed push-to-talk trigger key (`trigger_held`,
+/// e.g. `rctrl`) is physically held so utterance 1 does not interleave with utterance 2.
+pub fn inject_text_guarded(
+    text: &str,
+    target: TargetIdentity,
+    opts: InjectOptions,
+    stop: &StopToken,
+    trigger_held: &AtomicBool,
+) -> Result<(), InjectError> {
+    inject_text_live(text, target, opts, stop, Some(trigger_held))
 }
 
 /// Single process-wide atomic flag required because Win32 `PHANDLER_ROUTINE` carries no user
@@ -481,6 +513,7 @@ mod tests {
             &stop,
             Duration::ZERO,
             Duration::from_millis(10),
+            None,
             || started.elapsed() < Duration::from_millis(520),
             || Ok(target),
             |_| {
@@ -512,6 +545,7 @@ mod tests {
             &stop,
             Duration::ZERO,
             Duration::ZERO,
+            None,
             || {
                 let n = held_polls.get();
                 if n > 0 {
@@ -552,6 +586,7 @@ mod tests {
             &stop,
             Duration::ZERO,
             Duration::ZERO,
+            None,
             || false,
             || Ok(target),
             |_| {
@@ -566,5 +601,44 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, InjectError::Failed(_)));
         assert_eq!(send_calls, 2); // chunk 1 ok, chunk 2 failed, Enter never sent
+    }
+
+    #[test]
+    fn rctrl_trigger_held_delays_delivery_and_enter_until_released() {
+        let stop = StopToken::new();
+        let target = dummy_target();
+        let trigger_held = std::sync::Arc::new(AtomicBool::new(true));
+        let release_flag = std::sync::Arc::clone(&trigger_held);
+
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            release_flag.store(false, Ordering::Release);
+        });
+
+        let started = std::time::Instant::now();
+        let mut batches_sent = 0usize;
+        let res = inject_text_with(
+            "first utterance",
+            target,
+            InjectOptions { submit: true },
+            &stop,
+            Duration::ZERO,
+            Duration::from_millis(10),
+            Some(&trigger_held),
+            || false,
+            || Ok(target),
+            |_| {
+                assert!(
+                    !trigger_held.load(Ordering::Acquire),
+                    "must not inject text or Enter while rctrl trigger is held for utterance 2"
+                );
+                batches_sent += 1;
+                Ok(())
+            },
+        );
+        releaser.join().unwrap();
+        assert_eq!(res, Ok(()));
+        assert!(started.elapsed() >= Duration::from_millis(70));
+        assert_eq!(batches_sent, 2); // text + Enter
     }
 }

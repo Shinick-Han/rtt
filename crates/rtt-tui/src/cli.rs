@@ -13,13 +13,13 @@ use rtt_session_core::{MicMode, WorkMode};
 
 use crate::theme::ThemeChoice;
 
-/// Default global hotkey chord for standalone voice dictation (`rtt dictate`).
-pub const DEFAULT_DICTATE_HOTKEY: &str = "ctrl+alt+space";
+/// Default global hotkey for standalone voice dictation (`rtt dictate`).
+pub const DEFAULT_DICTATE_HOTKEY: &str = "rctrl";
 
 /// Parsed CLI options for standalone voice dictation (`rtt dictate`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictateCliArgs {
-    /// Global hotkey chord (default: `"ctrl+alt+space"`).
+    /// Global hotkey (`"rctrl"` or a chord such as `"ctrl+shift+f9"`).
     pub hotkey: String,
     /// When `true`, hold the hotkey to speak (push-to-talk); when `false`, toggle start/stop.
     pub hold: bool,
@@ -174,7 +174,7 @@ pub fn dictate_help_text() -> String {
          \x20\x20rtt dictate [options]\n\
          \n\
          Options:\n\
-         \x20\x20--hotkey <chord>  Global hotkey (default: {DEFAULT_DICTATE_HOTKEY})\n\
+         \x20\x20--hotkey <key>    Global hotkey (default: {DEFAULT_DICTATE_HOTKEY}; e.g. ctrl+shift+f9)\n\
          \x20\x20--hold            Push-to-talk: hold to speak, release to type\n\
          \x20\x20--to <code>       Translate speech into target language before typing\n\
          \x20\x20--submit          Press Enter automatically after typing text\n\
@@ -183,7 +183,8 @@ pub fn dictate_help_text() -> String {
          Target languages (--to):\n\
          {langs_block}\n\
          \n\
-         Note: Do not switch tabs inside the same terminal window while using --submit.\n\
+         Note: With rctrl, Right Ctrl chords are disabled (use Left Ctrl+C to quit).\n\
+         Do not switch tabs inside the same terminal window while using --submit.\n\
          Requires SONIOX_API_KEY (saved in rtt F1 Settings or environment).\n"
     )
 }
@@ -330,7 +331,7 @@ fn parse_dictate_args<S: AsRef<str>>(args: &[S]) -> Result<DictateCliArgs, Strin
         } else if s == "--hotkey" {
             let val = it
                 .next()
-                .ok_or("Missing value for --hotkey (e.g. ctrl+alt+space)")?;
+                .ok_or("Missing value for --hotkey (e.g. rctrl or ctrl+shift+f9)")?;
             out.hotkey = parse_dictate_hotkey(val.as_ref())?;
         } else if let Some(val) = s.strip_prefix("--hotkey=") {
             out.hotkey = parse_dictate_hotkey(val)?;
@@ -352,23 +353,29 @@ fn parse_dictate_args<S: AsRef<str>>(args: &[S]) -> Result<DictateCliArgs, Strin
 fn parse_dictate_hotkey(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("Empty value for --hotkey (e.g. ctrl+alt+space)".to_string());
+        return Err("Empty value for --hotkey (e.g. rctrl or ctrl+shift+f9)".to_string());
     }
-    let parsed = rtt_uicommon::hotkey::parse_hotkey(trimmed).ok_or_else(|| {
-        format!("Invalid --hotkey value: {trimmed} (example: ctrl+alt+space, ctrl+shift+f9)")
+    let parsed = rtt_uicommon::hotkey::parse_hotkey_trigger(trimmed).ok_or_else(|| {
+        format!("Invalid --hotkey value: {trimmed} (example: rctrl, ctrl+shift+f9)")
     })?;
-    if parsed.is_bare_enter() {
-        return Err(
-            "Invalid --hotkey: bare Enter cannot be used as the global dictation hotkey"
-                .to_string(),
-        );
+    match parsed {
+        rtt_uicommon::hotkey::HotkeyTrigger::RightCtrl => Ok("rctrl".to_string()),
+        rtt_uicommon::hotkey::HotkeyTrigger::Chord(chord) => {
+            if chord.is_bare_enter() {
+                return Err(
+                    "Invalid --hotkey: bare Enter cannot be used as the global dictation hotkey"
+                        .to_string(),
+                );
+            }
+            if chord.is_ctrl_c() {
+                return Err(
+                    "Invalid --hotkey: Ctrl+C cannot be used as the global dictation hotkey"
+                        .to_string(),
+                );
+            }
+            Ok(trimmed.to_string())
+        }
     }
-    if parsed.is_ctrl_c() {
-        return Err(
-            "Invalid --hotkey: Ctrl+C cannot be used as the global dictation hotkey".to_string(),
-        );
-    }
-    Ok(trimmed.to_string())
 }
 
 fn parse_work_mode(raw: &str) -> Result<WorkMode, String> {
@@ -785,7 +792,21 @@ mod tests {
     #[test]
     fn parses_dictate_subcommand_flags_conflicts_and_help() {
         let defaults = parse_cli_args(["dictate"]).expect("dictate defaults");
-        assert_eq!(defaults.dictate, Some(DictateCliArgs::default()));
+        let default_dictate = defaults.dictate.expect("dictate subcommand");
+        assert_eq!(default_dictate.hotkey, "rctrl");
+        assert!(!default_dictate.hold);
+        assert_eq!(default_dictate, DictateCliArgs::default());
+
+        let hold_default = parse_cli_args(["dictate", "--hold"]).expect("dictate --hold defaults");
+        let hold_dictate = hold_default.dictate.expect("dictate hold subcommand");
+        assert_eq!(hold_dictate.hotkey, "rctrl");
+        assert!(hold_dictate.hold);
+
+        let rctrl_upper = parse_cli_args(["dictate", "--hotkey", " RCTRL "])
+            .expect("case-insensitive rctrl")
+            .dictate
+            .unwrap();
+        assert_eq!(rctrl_upper.hotkey, "rctrl");
 
         let full = parse_cli_args([
             "dictate",
@@ -818,8 +839,19 @@ mod tests {
             );
         }
 
-        // Reject dangerous hotkey conflicts regardless of --submit (D10, P12).
-        for bad_chord in ["enter", "Return", "ctrl+c", "Control+C", "ctrl+a+b"] {
+        // Reject dangerous hotkey conflicts and unsupported rctrl combinations/aliases.
+        for bad_chord in [
+            "enter",
+            "Return",
+            "ctrl+c",
+            "Control+C",
+            "ctrl+a+b",
+            "rightctrl",
+            "rcontrol",
+            "alt+rctrl",
+            "ctrl+rctrl",
+            "rctrl+a",
+        ] {
             assert!(
                 parse_cli_args(["dictate", "--hotkey", bad_chord]).is_err(),
                 "expected conflict/invalid error for {bad_chord}"
