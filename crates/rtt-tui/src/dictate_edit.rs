@@ -579,6 +579,7 @@ impl<A, P> Editor<A, P> {
         match event {
             Event::Key(key) => return self.on_key(key, tick),
             Event::Paste(text) if self.sending.is_none() => self.draft.insert_pasted(&text),
+            Event::FocusLost | Event::FocusGained => self.send_key_latch = None,
             _ => {}
         }
         ControlFlow::Continue(())
@@ -610,6 +611,30 @@ impl<A, P> Editor<A, P> {
 
     fn apply_key(&mut self, key: KeyEvent, own_window_known: bool) {
         let press = key.kind == KeyEventKind::Press;
+        if press {
+            let pressed_send = match key.code {
+                KeyCode::F(2) => Some(SendKeyKind::F2),
+                KeyCode::Char(ch) if is_ctrl(&key) && is_letter(ch, 's') => {
+                    Some(SendKeyKind::CtrlS)
+                }
+                _ => None,
+            };
+            if self.send_key_latch.is_some() && pressed_send != self.send_key_latch {
+                self.send_key_latch = None;
+            }
+        }
+        if self.paste.in_paste {
+            match key.code {
+                KeyCode::Enter | KeyCode::Tab => self.draft.insert_char(' '),
+                KeyCode::Char(ch)
+                    if !is_ctrl(&key) && key.modifiers & ALT_GR != KeyModifiers::ALT =>
+                {
+                    self.draft.insert_char(ch);
+                }
+                _ => {}
+            }
+            return;
+        }
         match key.code {
             KeyCode::F(2) if press => self.on_send_key(SendKeyKind::F2, own_window_known),
             KeyCode::Char(ch) if is_ctrl(&key) => {
@@ -621,8 +646,6 @@ impl<A, P> Editor<A, P> {
             KeyCode::Char(ch) if key.modifiers & ALT_GR != KeyModifiers::ALT => {
                 self.draft.insert_char(ch);
             }
-            KeyCode::Enter if self.paste.in_paste => self.draft.insert_char(' '),
-            KeyCode::Tab if self.paste.in_paste => self.draft.insert_char('\t'),
             KeyCode::Enter if press => self.on_enter(),
             KeyCode::Backspace => self.draft.backspace(),
             KeyCode::Delete => self.draft.delete(),
@@ -1434,6 +1457,18 @@ mod tests {
             r.wait_for_send();
             assert_eq!(r.sent(), [("x speech".to_string(), A)]);
         }
+
+        // Focus loss or typing another key also clears a stale latch so it never wedges.
+        let mut r = rig();
+        r.type_text("ok");
+        r.record_from(A);
+        r.press(KeyCode::F(2), NONE);
+        r.world.finish(0);
+        r.ed.drain_utterances();
+        let _ = r.ed.on_event(Event::FocusLost, 0);
+        r.press(KeyCode::F(2), NONE);
+        r.wait_for_send();
+        assert_eq!(r.sent(), [("ok".to_string(), A)]);
     }
 
     #[test]
@@ -1477,7 +1512,9 @@ mod tests {
         r.press(KeyCode::Esc, NONE);
         r.type_text("[200~e");
         r.press(KeyCode::Enter, NONE);
-        r.press(KeyCode::Enter, NONE);
+        r.press(KeyCode::Tab, NONE);
+        r.press(KeyCode::F(2), NONE);
+        r.press(KeyCode::Char('s'), CTRL);
         r.type_text("f[2");
         r.press(KeyCode::Esc, NONE);
         r.type_text("[201~");

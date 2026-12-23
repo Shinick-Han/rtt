@@ -391,6 +391,7 @@ fn run_live_control_loop(
                             end_rx,
                         };
                         active = Some((utterance, end_tx));
+                        last_health_check = Instant::now();
                         if live_tx.send(job).is_err() {
                             break;
                         }
