@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use rtt_audio::WasapiActivityMeter;
 use rtt_core::{Clock, Lang, SecretText, StopToken, SystemClock};
 use rtt_session_core::{ActivityMeter, CaptureSource, SpeakerParams, SttAudioFrame};
+pub use rtt_store::{load_dictate_prefs, save_dictate_prefs, DictatePrefs, DictatePrefsLoadResult};
 use rtt_store::{StoreError, DEFAULT_USAGE_LOCK_TIMEOUT};
 use rtt_stt::audio::usd_micros_for_audio_mode;
 use rtt_stt::{transcribe_soniox_utterance_with_updates, DEFAULT_SONIOX_STT_MODEL};
@@ -57,7 +58,6 @@ pub fn load_dictate_options(data_dir: &Path, translate_to: Option<Lang>) -> Dict
         model,
         terms,
         translate_to: translate_to.map(Lang::soniox_code),
-        max_endpoint_delay_ms: None,
     }
 }
 
@@ -803,7 +803,6 @@ mod tests {
         assert_eq!(opts.model, "");
         assert_eq!(opts.terms, vec!["rtt-uicommon", "Soniox"]);
         assert_eq!(opts.translate_to, Some("en"));
-        assert_eq!(opts.max_endpoint_delay_ms, None);
 
         std::fs::write(tmp.join("config.json"), r#"{"stt_model": "stt-rt-v6"}"#).unwrap();
         let opts2 = load_dictate_options(&tmp, None);

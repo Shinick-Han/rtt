@@ -19,6 +19,9 @@ pub const DEFAULT_DICTATE_HOTKEY: &str = "rctrl";
 /// Shortcuts owned by the `--edit` draft editor; a global hotkey would swallow them.
 const EDIT_SHORTCUTS: [&str; 6] = ["f2", "ctrl+s", "ctrl+y", "ctrl+v", "ctrl+w", "ctrl+u"];
 
+/// Bare keys owned by the `rtt dictate` Control TUI; a global hotkey would swallow them.
+pub(crate) const CONTROL_SHORTCUTS: [&str; 7] = ["m", "h", "r", "p", "t", "s", "q"];
+
 /// Delivery mode for standalone voice dictation (`rtt dictate`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DictateMode {
@@ -217,12 +220,18 @@ pub fn dictate_help_text() -> String {
          Target languages (--to):\n\
          {langs_block}\n\
          \n\
+         Control TUI keys (without --edit):\n\
+         \x20\x20m Live/Batch    h Hold/Toggle    r Remote on/off    p Show/hide QR\n\
+         \x20\x20t Translate     s Auto-Enter     q or Ctrl+C Quit\n\
+         Changes made with these keys are saved to dictate.json. Command-line flags\n\
+         override the saved settings for one run and are not saved.\n\
+         \n\
          Note: With rctrl, Right Ctrl chords are disabled. Use Left Ctrl for shortcuts:\n\
          Ctrl+C to quit, and Ctrl+S/Y/V/W/U in --edit.\n\
          --live --hold needs rctrl or a key without modifiers (e.g. pause, f13).\n\
          --live and --edit cannot be used together.\n\
-         --remote needs tailcat 0.8.0 or later (scoop install tailcat) and cannot be\n\
-         used with --edit, --hold, or --hotkey.\n\
+         --remote needs tailcat 0.8.0 or later (scoop install tailcat). The local\n\
+         hotkey and --hold keep working with it; --edit cannot be used with it.\n\
          Do not switch tabs in the same terminal window while using --live or --submit.\n\
          Requires SONIOX_API_KEY (saved in rtt F1 Settings or environment).\n"
     )
@@ -395,7 +404,6 @@ fn parse_dictate_args<S: AsRef<str>>(args: &[S]) -> Result<DictateCliArgs, Strin
     }
 
     let mut out = DictateCliArgs::default();
-    let mut hotkey_explicit = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let s = arg.as_ref();
@@ -420,10 +428,8 @@ fn parse_dictate_args<S: AsRef<str>>(args: &[S]) -> Result<DictateCliArgs, Strin
                 .next()
                 .ok_or("Missing value for --hotkey (e.g. rctrl or ctrl+shift+f9)")?;
             out.hotkey = parse_dictate_hotkey(val.as_ref())?;
-            hotkey_explicit = true;
         } else if let Some(val) = s.strip_prefix("--hotkey=") {
             out.hotkey = parse_dictate_hotkey(val)?;
-            hotkey_explicit = true;
         } else if s == "--to" {
             let val = it.next().ok_or_else(|| {
                 format!("Missing value for --to (allowed: {})", allowed_lang_codes())
@@ -436,22 +442,16 @@ fn parse_dictate_args<S: AsRef<str>>(args: &[S]) -> Result<DictateCliArgs, Strin
         }
     }
 
-    validate_dictate_mode_hotkey(&out, hotkey_explicit)?;
+    validate_dictate_mode_hotkey(&out)?;
     Ok(out)
 }
 
 /// Rejects flags and hotkeys that cannot work with the selected mode, regardless of flag order.
-fn validate_dictate_mode_hotkey(
-    args: &DictateCliArgs,
-    hotkey_explicit: bool,
-) -> Result<(), String> {
+fn validate_dictate_mode_hotkey(args: &DictateCliArgs) -> Result<(), String> {
     use rtt_uicommon::hotkey::{parse_hotkey, parse_hotkey_trigger, HotkeyTrigger};
 
     if args.remote && args.mode == DictateMode::Edit {
         return Err("--remote cannot be used with --edit".to_string());
-    }
-    if args.remote && (args.hold || hotkey_explicit) {
-        return Err("--remote does not use a local hotkey or --hold".to_string());
     }
 
     let hotkey = &args.hotkey;
@@ -472,6 +472,16 @@ fn validate_dictate_mode_hotkey(
             Err(format!(
                 "Invalid --hotkey for --edit: {hotkey} is an editor shortcut (reserved: {})",
                 EDIT_SHORTCUTS.join(", ")
+            ))
+        }
+        DictateMode::Batch | DictateMode::Live
+            if CONTROL_SHORTCUTS
+                .iter()
+                .any(|shortcut| parse_hotkey(shortcut) == Some(chord)) =>
+        {
+            Err(format!(
+                "Invalid --hotkey: {hotkey} is a dictate control shortcut (reserved: {})",
+                CONTROL_SHORTCUTS.join(", ")
             ))
         }
         _ => Ok(()),
@@ -1097,20 +1107,95 @@ mod tests {
     }
 
     #[test]
-    fn dictate_remote_rejects_edit_hold_and_explicit_hotkey_in_any_flag_order() {
-        const EDIT: &str = "--remote cannot be used with --edit";
-        const LOCAL: &str = "--remote does not use a local hotkey or --hold";
-        for (flags, expected) in [
-            (&["--remote", "--edit"][..], EDIT),
-            (&["--edit", "--remote"], EDIT),
-            (&["--remote", "--hold"], LOCAL),
-            (&["--hold", "--remote"], LOCAL),
-            (&["--remote", "--hotkey", "rctrl"], LOCAL),
-            (&["--hotkey", "rctrl", "--remote"], LOCAL),
-            (&["--remote", "--hotkey=rctrl"], LOCAL),
-            (&["--remote", "--hotkey", "f24"], LOCAL),
+    fn dictate_remote_rejects_edit_and_accepts_hold_and_hotkey_in_any_flag_order() {
+        for flags in [["--remote", "--edit"], ["--edit", "--remote"]] {
+            assert_eq!(
+                dictate_args(&flags).unwrap_err(),
+                "--remote cannot be used with --edit",
+                "{flags:?}"
+            );
+        }
+
+        for (flags, mode, hold, hotkey) in [
+            (
+                &["--remote", "--hold"][..],
+                DictateMode::Batch,
+                true,
+                "rctrl",
+            ),
+            (&["--hold", "--remote"], DictateMode::Batch, true, "rctrl"),
+            (
+                &["--live", "--hold", "--remote"],
+                DictateMode::Live,
+                true,
+                "rctrl",
+            ),
+            (
+                &["--remote", "--hotkey", "rctrl"],
+                DictateMode::Batch,
+                false,
+                "rctrl",
+            ),
+            (
+                &["--hotkey", "pause", "--remote"],
+                DictateMode::Batch,
+                false,
+                "pause",
+            ),
+            (
+                &["--remote", "--hotkey=f24"],
+                DictateMode::Batch,
+                false,
+                "f24",
+            ),
         ] {
-            assert_eq!(dictate_args(flags).unwrap_err(), expected, "{flags:?}");
+            let expected = DictateCliArgs {
+                hotkey: hotkey.to_string(),
+                hold,
+                mode,
+                remote: true,
+                ..DictateCliArgs::default()
+            };
+            assert_eq!(dictate_args(flags).unwrap(), expected, "{flags:?}");
+        }
+
+        // --remote does not lift the --live --hold modifier-chord restriction.
+        for flags in [
+            ["--remote", "--live", "--hold", "--hotkey", "ctrl+shift+f9"],
+            ["--hotkey", "ctrl+shift+f9", "--hold", "--live", "--remote"],
+        ] {
+            let err = dictate_args(&flags).unwrap_err();
+            assert!(err.contains("modifier keys are held"), "{flags:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn dictate_batch_and_live_reject_bare_control_shortcuts_in_any_flag_order() {
+        for key in ["m", "h", "r", "p", "t", "s", "q", "M"] {
+            for flags in [
+                &["--hotkey", key][..],
+                &["--live", "--hotkey", key],
+                &["--hotkey", key, "--live"],
+                &["--hold", "--remote", "--hotkey", key],
+            ] {
+                assert_eq!(
+                    dictate_args(flags).unwrap_err(),
+                    format!(
+                        "Invalid --hotkey: {key} is a dictate control shortcut \
+                         (reserved: m, h, r, p, t, s, q)"
+                    ),
+                    "{flags:?}"
+                );
+            }
+            assert!(
+                dictate_args(&["--edit", "--hotkey", key]).is_ok(),
+                "--edit must accept {key}"
+            );
+        }
+        for key in ["ctrl+m", "alt+q", "f2", "pause", "rctrl"] {
+            for flags in [&["--hotkey", key][..], &["--live", "--hotkey", key]] {
+                assert_eq!(dictate_args(flags).unwrap().hotkey, key, "{flags:?}");
+            }
         }
     }
 
@@ -1126,6 +1211,8 @@ mod tests {
             "Left Ctrl",
             "Ctrl+C",
             "Ctrl+S/Y/V/W/U",
+            "Control TUI keys (without --edit):\n",
+            "saved to dictate.json",
         ] {
             assert!(text.contains(needle), "help missing {needle}");
         }

@@ -7,14 +7,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rtt_core::{
-    Config, EntryState, GlossaryEntry, NotesExport, Price, Provider, SentenceId, StopToken,
+    Config, EntryState, GlossaryEntry, Lang, NotesExport, Price, Provider, SentenceId, StopToken,
     Timestamp,
 };
 use rtt_store::{
     add_day_cost, add_day_cost_within, format_rfc3339_millis, load_config, load_day_cost_strict,
-    load_day_cost_strict_within, load_glossary, load_recent_history, load_usage, load_usage_strict,
-    parse_config_str, parse_glossary_str, parse_rfc3339_timestamp, prune_history, round_usd_6,
-    save_day_cost, update_config_keys, DataStore, StoreError, DEFAULT_USAGE_LOCK_TIMEOUT,
+    load_day_cost_strict_within, load_dictate_prefs, load_glossary, load_recent_history,
+    load_usage, load_usage_strict, parse_config_str, parse_glossary_str, parse_rfc3339_timestamp,
+    prune_history, round_usd_6, save_day_cost, save_dictate_prefs, update_config_keys, DataStore,
+    DictatePrefs, DictatePrefsLoadResult, StoreError, DEFAULT_USAGE_LOCK_TIMEOUT,
     GLOSSARY_FILE_NAME, HISTORY_ID_BASE,
 };
 use time::UtcOffset;
@@ -1241,4 +1242,179 @@ fn concurrent_add_day_cost_loses_nothing() {
     for t in 0..THREADS {
         assert_eq!(loaded.days[&format!("2026-11-{:02}", t + 1)], 0.015);
     }
+}
+
+#[test]
+fn dictate_prefs_missing_file_loads_defaults_and_creates_nothing() {
+    let dir = TempDir::new("dictate-missing");
+    let missing = dir.path().join("missing");
+    assert_eq!(
+        load_dictate_prefs(&missing),
+        DictatePrefsLoadResult::default()
+    );
+    assert!(!missing.exists());
+
+    assert_eq!(
+        load_dictate_prefs(dir.path()),
+        DictatePrefsLoadResult::default()
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn dictate_prefs_round_trip_all_fields() {
+    let dir = TempDir::new("dictate-round-trip");
+    let data_dir = dir.path().join("nested");
+    let off = DictatePrefs::default();
+    let cases = [
+        DictatePrefs {
+            live: true,
+            hold: true,
+            remote: true,
+            to: Some(Lang::ZhHans),
+            submit: true,
+        },
+        // One field at a time, so swapped keys cannot pass.
+        DictatePrefs {
+            live: true,
+            ..off.clone()
+        },
+        DictatePrefs {
+            hold: true,
+            ..off.clone()
+        },
+        DictatePrefs {
+            remote: true,
+            ..off.clone()
+        },
+        DictatePrefs {
+            submit: true,
+            ..off.clone()
+        },
+        off,
+    ];
+    for prefs in cases {
+        save_dictate_prefs(&data_dir, &prefs).unwrap();
+        let raw = fs::read_to_string(data_dir.join("dictate.json")).unwrap();
+        assert!(raw.ends_with("}\n"));
+        let saved: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({
+                "live": prefs.live,
+                "hold": prefs.hold,
+                "remote": prefs.remote,
+                "to": prefs.to.map(Lang::code),
+                "submit": prefs.submit,
+            })
+        );
+        assert_eq!(
+            load_dictate_prefs(&data_dir),
+            DictatePrefsLoadResult {
+                prefs,
+                ..Default::default()
+            }
+        );
+    }
+    // No temporary file is left behind.
+    assert_eq!(fs::read_dir(&data_dir).unwrap().count(), 1);
+}
+
+#[test]
+fn dictate_prefs_save_preserves_unknown_keys() {
+    let dir = TempDir::new("dictate-unknown");
+    let path = dir.path().join("dictate.json");
+    fs::write(
+        &path,
+        "\u{feff}{\"live\": true, \"to\": \"ko\", \"future\": {\"a\": [null, 1]}}",
+    )
+    .unwrap();
+
+    let mut loaded = load_dictate_prefs(dir.path());
+    assert_eq!(loaded.notices, Vec::<String>::new());
+    assert_eq!(loaded.prefs.to, Some(Lang::Ko));
+    loaded.prefs.to = None;
+    save_dictate_prefs(dir.path(), &loaded.prefs).unwrap();
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({
+            "live": true,
+            "hold": false,
+            "remote": false,
+            "to": null,
+            "submit": false,
+            "future": {"a": [null, 1]}
+        })
+    );
+}
+
+#[test]
+fn dictate_prefs_invalid_fields_fall_back_individually_with_notices() {
+    let dir = TempDir::new("dictate-invalid-field");
+    let path = dir.path().join("dictate.json");
+    let valid = serde_json::json!({
+        "live": true, "hold": true, "remote": true, "to": "zh-Hans", "submit": true
+    });
+    for (key, bad) in [
+        ("live", serde_json::json!("yes")),
+        ("hold", serde_json::json!(1)),
+        ("remote", serde_json::json!(null)),
+        ("to", serde_json::json!("xx")),
+        ("to", serde_json::json!(false)),
+        ("submit", serde_json::json!([])),
+    ] {
+        let mut root = valid.clone();
+        root[key] = bad;
+        fs::write(&path, root.to_string()).unwrap();
+
+        let loaded = load_dictate_prefs(dir.path());
+        assert_eq!(
+            loaded.prefs,
+            DictatePrefs {
+                live: key != "live",
+                hold: key != "hold",
+                remote: key != "remote",
+                to: (key != "to").then_some(Lang::ZhHans),
+                submit: key != "submit",
+            }
+        );
+        assert!(!loaded.corrupt, "{key}");
+        assert_eq!(loaded.notices.len(), 1, "{key}");
+        assert!(loaded.notices[0].contains(&format!("\"{key}\"")), "{key}");
+    }
+}
+
+#[test]
+fn dictate_prefs_corrupt_file_loads_defaults_and_refuses_overwrite() {
+    let dir = TempDir::new("dictate-corrupt");
+    let path = dir.path().join("dictate.json");
+    let assert_refused = || {
+        let loaded = load_dictate_prefs(dir.path());
+        assert_eq!(loaded.prefs, DictatePrefs::default());
+        assert!(loaded.corrupt);
+        assert_eq!(loaded.notices.len(), 1);
+
+        match save_dictate_prefs(dir.path(), &DictatePrefs::default()) {
+            Err(StoreError::Io { path: at, source }) => {
+                assert_eq!((at, source.kind()), (path.clone(), ErrorKind::InvalidData));
+            }
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    };
+
+    // The last case is not UTF-8, so it fails while reading.
+    for raw in [&b""[..], b"{ broken", b"[1, 2]", b"null", b"\xff\xfe"] {
+        fs::write(&path, raw).unwrap();
+        assert_refused();
+        assert_eq!(fs::read(&path).unwrap(), raw);
+    }
+
+    // A directory in place of the file is a read error, not a missing file.
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_refused();
 }
