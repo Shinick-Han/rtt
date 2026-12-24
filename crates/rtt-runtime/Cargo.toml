@@ -6,6 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
+getrandom.workspace = true
 log = { workspace = true, features = ["std"] }
 rtt-audio.workspace = true
 rtt-captions.workspace = true

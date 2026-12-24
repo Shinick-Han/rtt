@@ -43,6 +43,10 @@ rustls-platform-verifier = "0.7"
 base64 = "0.22"
 url = "2"
 
+# Remote mobile dictation (docs/dictate-remote-tailcat-plan.md v4, C-CCR)
+getrandom = "0.4"
+qrcode = { version = "0.14", default-features = false }
+
 # Internal workspace crates
 rtt-stt = { path = "crates/rtt-stt" }
 rtt-audio = { path = "crates/rtt-audio" }
