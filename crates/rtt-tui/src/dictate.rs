@@ -156,7 +156,7 @@ pub fn run_dictate_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<(), Str
     let DictateSessionInit {
         _instance_guard,
         api_key,
-        mut stt_options,
+        stt_options,
         cost_recorder,
     } = init_dictate_session(data_dir, args.to)?;
     let config = DeliveryConfig {
@@ -205,8 +205,6 @@ pub fn run_dictate_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<(), Str
     let trigger_held = hotkey_handle.trigger_held();
 
     if args.mode == DictateMode::Live {
-        // Confirm words sooner after a pause (500 ms is the shortest Soniox accepts).
-        stt_options.max_endpoint_delay_ms = Some(500);
         let (live_tx, live_rx) = mpsc::channel();
         let worker_stop = app_stop.clone();
         let live_worker = thread::Builder::new()
@@ -1304,16 +1302,12 @@ where
 fn run_remote_dictation(
     args: &DictateCliArgs,
     api_key: &SecretText,
-    mut stt_options: DictationOptions,
+    stt_options: DictationOptions,
     config: DeliveryConfig,
     cost_recorder: &Arc<DictateCostRecorder>,
     app_stop: &StopToken,
 ) -> Result<(), String> {
     let live = args.mode == DictateMode::Live;
-    if live {
-        // Same early confirmation as local `--live`.
-        stt_options.max_endpoint_delay_ms = Some(500);
-    }
     let bridge = RemoteBridge::start(&mode_label(args.to), app_stop.clone(), ctrl_c_requested)?;
 
     let state = SharedSendState::default();

@@ -30,8 +30,6 @@ pub struct DictationOptions {
     pub terms: Vec<String>,
     /// Optional Soniox target language code (e.g. `"en"`) for one-way translated dictation.
     pub translate_to: Option<&'static str>,
-    /// Soniox `max_endpoint_delay_ms` (500 to 3000); `None` keeps the server default.
-    pub max_endpoint_delay_ms: Option<u32>,
 }
 
 /// Finalized result of a single dictation utterance.
@@ -445,9 +443,9 @@ fn run_utterance_session<S: Read + Write>(
         diarize: false,
     };
     let mut init = SonioxProtocolState::init(model, &options.terms, live_opts);
-    if let Some(ms) = options.max_endpoint_delay_ms {
-        init["max_endpoint_delay_ms"] = serde_json::json!(ms);
-    }
+    // Dictation ends explicitly on hotkey/PTT release (EOF), so disable automatic endpointing
+    // to prevent mid-sentence pauses from forcing premature periods and locking words early.
+    init["enable_endpoint_detection"] = serde_json::json!(false);
     let mut pending_write =
         !writable(ws.send(Message::text(init.to_string()))).map_err(format_ws_error)?;
 
@@ -1201,37 +1199,33 @@ mod tests {
     }
 
     #[test]
-    fn init_payload_includes_max_endpoint_delay_only_when_set() {
-        for (delay, expected) in [(Some(500), Some(json!(500))), (None, None)] {
-            let (init_tx, init_rx) = mpsc::channel();
-            let (mut client_ws, server) = loopback_ws(move |mut ws| {
-                let init = ws.read().unwrap().into_text().unwrap();
-                init_tx.send(init.to_string()).unwrap();
-                // Hold the socket open until the client is done.
-                while ws.read().is_ok() {}
-            });
-            let (audio_tx, audio_rx) = mpsc::channel();
-            drop(audio_tx);
-            run_utterance_session(
-                &mut client_ws,
-                &DictationOptions {
-                    max_endpoint_delay_ms: delay,
-                    ..DictationOptions::default()
-                },
-                &audio_rx,
-                &mut VecDeque::new(),
-                true,
-                &StopToken::new(),
-                &StopToken::new(),
-                Duration::from_secs(2),
-                None,
-            )
-            .unwrap();
-            drop(client_ws);
-            server.join().unwrap();
-            let init: Value = serde_json::from_str(&init_rx.recv().unwrap()).unwrap();
-            assert_eq!(init.get("max_endpoint_delay_ms"), expected.as_ref());
-        }
+    fn init_payload_disables_endpoint_detection() {
+        let (init_tx, init_rx) = mpsc::channel();
+        let (mut client_ws, server) = loopback_ws(move |mut ws| {
+            let init = ws.read().unwrap().into_text().unwrap();
+            init_tx.send(init.to_string()).unwrap();
+            // Hold the socket open until the client is done.
+            while ws.read().is_ok() {}
+        });
+        let (audio_tx, audio_rx) = mpsc::channel();
+        drop(audio_tx);
+        run_utterance_session(
+            &mut client_ws,
+            &DictationOptions::default(),
+            &audio_rx,
+            &mut VecDeque::new(),
+            true,
+            &StopToken::new(),
+            &StopToken::new(),
+            Duration::from_secs(2),
+            None,
+        )
+        .unwrap();
+        drop(client_ws);
+        server.join().unwrap();
+        let init: Value = serde_json::from_str(&init_rx.recv().unwrap()).unwrap();
+        assert_eq!(init.get("enable_endpoint_detection"), Some(&json!(false)));
+        assert_eq!(init.get("max_endpoint_delay_ms"), None);
     }
 
     fn update(final_delta: &str, interim: &str) -> DictationUpdate {

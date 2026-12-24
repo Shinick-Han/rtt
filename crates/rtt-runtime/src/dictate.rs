@@ -57,7 +57,6 @@ pub fn load_dictate_options(data_dir: &Path, translate_to: Option<Lang>) -> Dict
         model,
         terms,
         translate_to: translate_to.map(Lang::soniox_code),
-        max_endpoint_delay_ms: None,
     }
 }
 
@@ -803,7 +802,6 @@ mod tests {
         assert_eq!(opts.model, "");
         assert_eq!(opts.terms, vec!["rtt-uicommon", "Soniox"]);
         assert_eq!(opts.translate_to, Some("en"));
-        assert_eq!(opts.max_endpoint_delay_ms, None);
 
         std::fs::write(tmp.join("config.json"), r#"{"stt_model": "stt-rt-v6"}"#).unwrap();
         let opts2 = load_dictate_options(&tmp, None);

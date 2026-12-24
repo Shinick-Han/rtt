@@ -117,7 +117,7 @@ rtt dictate --live --remote
 
 `rtt dictate --live` locks the focused window when recording starts and types your words at the cursor as you speak, before they are final. When Soniox revises them, only the changed ending is erased with `Backspace` and retyped. Changing focus stops the utterance and leaves the text typed so far.
 
-- **Timing**: `--live` asks Soniox to finalize speech sooner after a pause (`max_endpoint_delay_ms: 500`). ASCII, complete Hangul syllables, kana, and common Han characters are typed right away. At any other character, such as an emoji or accented letter, typing waits until the text is final.
+- **Punctuation and typing**: dictation leaves automatic endpoint detection off so mid-sentence pauses do not insert premature periods before you finish speaking. ASCII, complete Hangul syllables, kana, and common Han characters are typed right away; at any other character, such as an emoji or accented letter, typing waits until the text is final.
 - **`--live --to`**: types only the translation. The original speech appears in the `rtt dictate` console preview.
 - **Keep the cursor still**: while speaking, do not move the cursor or switch tabs or split panes inside the same terminal window; `rtt` cannot detect this. In inputs with a length limit, autocomplete, or auto-closing brackets, `Backspace` can delete the wrong number of characters. Use `rtt dictate --hold` or `--edit` there.
 - **`--live --hold`**: use `rctrl` or a key without modifiers (such as `pause` or `f13`). Chords like `ctrl+shift+f9` are rejected because their held modifiers would turn typed text into shortcuts.
