@@ -398,10 +398,12 @@ impl Transcript {
     fn drain_into(&mut self, draft: &mut DraftBuffer) -> bool {
         loop {
             match self.updates.try_recv() {
-                Ok(DictationUpdate::FinalDelta(delta)) => {
-                    draft.append_dictated(&delta, &mut self.started);
+                Ok(update) => {
+                    if !update.final_delta.is_empty() {
+                        draft.append_dictated(&update.final_delta, &mut self.started);
+                    }
+                    self.interim = update.interim;
                 }
-                Ok(DictationUpdate::Interim(text)) => self.interim = text,
                 Err(err) => return err == mpsc::TryRecvError::Disconnected,
             }
         }
@@ -999,7 +1001,12 @@ mod tests {
 
     impl World {
         fn say(&self, speech: usize, delta: &str) {
-            let update = DictationUpdate::FinalDelta(delta.to_string());
+            let update = DictationUpdate {
+                final_delta: delta.to_string(),
+                interim: String::new(),
+                interim_is_source_fallback: false,
+                is_final_packet: false,
+            };
             self.speeches.borrow()[speech].0.send(update).unwrap();
         }
 
@@ -1073,7 +1080,12 @@ mod tests {
             is_finished: |speech| speech.control.finished.get(),
             wait: |speech| {
                 for delta in speech.control.last.borrow().iter() {
-                    let update = DictationUpdate::FinalDelta((*delta).to_string());
+                    let update = DictationUpdate {
+                        final_delta: (*delta).to_string(),
+                        interim: String::new(),
+                        interim_is_source_fallback: false,
+                        is_final_packet: true,
+                    };
                     speech.tx.send(update).unwrap();
                 }
                 match *speech.control.error.borrow() {
@@ -1788,7 +1800,12 @@ mod tests {
         let mut r = rig();
         r.record_from(A);
         r.world.say(0, "hello");
-        let interim = DictationUpdate::Interim(" wor".to_string());
+        let interim = DictationUpdate {
+            final_delta: String::new(),
+            interim: " wor".to_string(),
+            interim_is_source_fallback: false,
+            is_final_packet: false,
+        };
         r.world.speeches.borrow()[0].0.send(interim).unwrap();
         r.ed.drain_utterances();
         let (rows, cursor) = screen(&mut r.ed, 80, 8);
