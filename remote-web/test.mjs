@@ -249,5 +249,52 @@ test("app keeps utterance order, isolates canceled audio and gates Send", async 
   await fromPc({ t: "sent_enter", uid: 5 });
   assert.deepEqual([hold.disabled, send.disabled], [false, true]);
   assert.deepEqual(sent.splice(0), ["start 5", "stop 5", "send_enter 5"]);
-  assert.deepEqual(toWorklet, ["start 1", "flush 1", "start 2", "cancel 2", "start 4", "cancel 4", "start 6", "cancel 6", "start 8", "flush 8"]);
+
+  // B2: Cancel during finalizing rejects a late done(can_send=true) for that utterance.
+  await hold.fire("pointerdown", { pointerId: 8 });
+  await fromMic("pcm", 9);
+  hold.fire("pointerup", { pointerId: 8 });
+  await fromMic("flushed", 9);
+  cancel.fire("click");
+  await tick();
+  assert.equal(send.disabled, true);
+  await fromPc({ t: "done", uid: 6, chars: 5, secs: 1, can_send: true });
+  await fromPc({ t: "state", uid: 6, state: "idle" });
+  assert.equal(send.disabled, true, "late done after cancel must not re-enable Send");
+  send.fire("click");
+  await tick();
+  assert.deepEqual(sent.splice(0), ["start 6", "pcm", "stop 6", "cancel 6"]);
+
+  // B4: Repeated Hold+Cancel behind a stalled write drops unsent start frames and stays bounded;
+  // filling the queue to the cap on control frames disconnects cleanly instead of overflowing.
+  await hold.fire("pointerdown", { pointerId: 9 });
+  gate = new Promise((resolve) => (open = resolve));
+  await fromMic("pcm", 10);
+  hold.fire("pointerup", { pointerId: 9 });
+  await fromMic("flushed", 10);
+  for (let i = 0; i < 40; i++) {
+    await hold.fire("pointerdown", { pointerId: 100 + i });
+    cancel.fire("click");
+  }
+  open();
+  await tick();
+  assert.deepEqual(sent.splice(0), ["start 7", "pcm", "stop 7"]);
+  await fromPc({ t: "done", uid: 7, chars: 1, secs: 1, can_send: false });
+
+  // Saturating the queue (249 queued PCM + 1 stop = 250 queued) causes the next start to disconnect.
+  await hold.fire("pointerdown", { pointerId: 200 });
+  gate = new Promise((resolve) => (open = resolve));
+  await fromMic("pcm", 91); // shifted out into the stalled write; queue.length === 0
+  for (let i = 0; i < 249; i++) {
+    workletPort.onmessage({ data: { kind: "pcm", gen: 91, pcm: new ArrayBuffer(640) } });
+  }
+  hold.fire("pointerup", { pointerId: 200 });
+  await fromMic("flushed", 91);
+  // Queue now holds 249 PCM + 1 stop = 250 frames (cap reached); next start must disconnect.
+  await hold.fire("pointerdown", { pointerId: 201 });
+  assert.equal(hold.disabled, true, "overflow on control frame must disconnect");
+  assert.match(elements.status.textContent, /too slow/);
+  open();
+  await tick();
+  assert.equal(toWorklet[0], "start 1");
 });

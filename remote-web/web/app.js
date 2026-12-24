@@ -18,6 +18,7 @@ let uid = 0; // latest utterance
 let captureGen = 0; // worklet output from any other generation is stale
 let capture = null; // { uid, gen, flushing } until its stop or cancel is queued
 let finalizing = false; // the PC is still working on the latest utterance
+let awaitingDoneUid = null; // uid whose final done we still expect
 let sendableUid = null;
 let enterPending = false;
 let activePointerId = null;
@@ -76,7 +77,7 @@ async function connect() {
     current = link = { conn, queue: [], writing: false };
     connecting = false;
     render();
-    enqueue({ bytes: encodeJson({ t: "hello", v: 1, token: credentials.token }) });
+    enqueue({ bytes: encodeJson({ t: "hello", v: 1, token: credentials.token }), kind: "hello" });
     const decoder = new MessageDecoder();
     for (;;) {
       const chunk = await conn.read();
@@ -97,6 +98,7 @@ function disconnect(text, isError) {
   ready = false;
   abortCapture();
   finalizing = false;
+  awaitingDoneUid = null;
   sendableUid = null;
   enterPending = false;
   if (old) old.conn.close();
@@ -107,11 +109,19 @@ function disconnect(text, isError) {
 }
 
 // The only path to conn.write, so frames leave in the order they were queued.
-async function enqueue(frame) {
+function enqueue(frame) {
   const current = link;
-  if (!current) return;
+  if (!current) return false;
+  if (current.queue.length >= MAX_QUEUED) {
+    disconnect("Disconnected: the connection is too slow", true);
+    return false;
+  }
   current.queue.push(frame);
-  if (current.writing) return;
+  if (!current.writing) void drainQueue(current);
+  return true;
+}
+
+async function drainQueue(current) {
   current.writing = true;
   try {
     while (link === current && current.queue.length > 0) {
@@ -124,7 +134,7 @@ async function enqueue(frame) {
 }
 
 function onMessage(msg) {
-  const latest = msg.uid === uid && !capture;
+  const awaiting = msg.uid === awaitingDoneUid && !capture;
   switch (msg.t) {
     case "ready":
       ready = true;
@@ -132,20 +142,24 @@ function onMessage(msg) {
       requestWakeLock();
       break;
     case "state":
-      if (latest && finalizing && msg.state === "idle") {
+      if (awaiting && finalizing && msg.state === "idle") {
         finalizing = false;
+        awaitingDoneUid = null;
         setStatus("Ready");
       }
       break;
     case "draft":
-      if (msg.uid === uid) setDraft(msg.final_text, msg.interim);
+      if (msg.uid === uid && (capture || msg.uid === awaitingDoneUid)) {
+        setDraft(msg.final_text, msg.interim);
+      }
       break;
     case "done":
-      if (!latest) break;
+      if (!awaiting) break;
       if (msg.chars > 0) setStatus(`Typed ${msg.chars} characters`);
       else if (finalizing) setStatus("No speech detected");
       finalizing = false;
-      sendableUid = msg.can_send ? uid : null;
+      awaitingDoneUid = null;
+      sendableUid = msg.can_send ? msg.uid : null;
       break;
     case "sent_enter":
       enterPending = false;
@@ -157,6 +171,7 @@ function onMessage(msg) {
         enterPending = false;
         if (msg.uid === uid) {
           finalizing = false;
+          if (msg.uid === awaitingDoneUid) awaitingDoneUid = null;
           abortCapture();
         }
       }
@@ -220,16 +235,20 @@ async function enableMic() {
 }
 
 function onCaptured({ data }) {
-  if (!capture || data.gen !== capture.gen) return;
+  if (!capture || !link || data.gen !== capture.gen) return;
   if (data.kind === "pcm") {
-    if (link.queue.length >= MAX_QUEUED) {
+    if (link.queue.length >= MAX_QUEUED - 1) {
       abortCapture("Canceled: the connection is too slow", true);
     } else {
-      enqueue({ bytes: encodePcm(data.pcm), uid: capture.uid });
+      enqueue({ bytes: encodePcm(data.pcm), uid: capture.uid, kind: "pcm" });
     }
   } else {
-    enqueue({ bytes: encodeJson({ t: "stop", uid: capture.uid }), uid: capture.uid });
+    const doneUid = capture.uid;
     capture = null;
+    if (!enqueue({ bytes: encodeJson({ t: "stop", uid: doneUid }), uid: doneUid, kind: "stop" })) {
+      return;
+    }
+    awaitingDoneUid = doneUid;
     finalizing = true;
     setStatus("Finalizing…");
     render();
@@ -251,14 +270,18 @@ async function onHoldDown(e) {
       setStatus(`Microphone unavailable: ${err.message}`, true);
       return;
     }
-    if (activePointerId !== e.pointerId || capture) return;
+    if (activePointerId !== e.pointerId || capture || !canHold()) return;
   }
   uid += 1;
   captureGen += 1;
-  capture = { uid, gen: captureGen, flushing: false };
   finalizing = false;
+  awaitingDoneUid = null;
   sendableUid = null;
-  enqueue({ bytes: encodeJson({ t: "start", uid }) });
+  if (!enqueue({ bytes: encodeJson({ t: "start", uid }), uid, kind: "start" })) {
+    activePointerId = null;
+    return;
+  }
+  capture = { uid, gen: captureGen, flushing: false };
   mic.node.port.postMessage({ cmd: "start", gen: captureGen });
   setDraft("", "");
   setStatus("Listening…");
@@ -275,10 +298,18 @@ function onHoldUp(e) {
   render();
 }
 
-// Tells the PC to drop an utterance, skipping its audio that is still queued here.
+// Tells the PC to drop an utterance, skipping unsent frames for it still queued here.
 function sendCancel(target) {
-  if (link) link.queue = link.queue.filter((frame) => frame.uid !== target);
-  enqueue({ bytes: encodeJson({ t: "cancel", uid: target }) });
+  if (!link) return;
+  let droppedStart = false;
+  link.queue = link.queue.filter((frame) => {
+    if (frame.uid !== target) return true;
+    if (frame.kind === "start") droppedStart = true;
+    return false;
+  });
+  if (!droppedStart) {
+    enqueue({ bytes: encodeJson({ t: "cancel", uid: target }), uid: target, kind: "cancel" });
+  }
 }
 
 function abortCapture(text, isError) {
@@ -287,9 +318,10 @@ function abortCapture(text, isError) {
     const { uid: target, gen } = capture;
     capture = null;
     captureGen += 1;
+    awaitingDoneUid = null;
     mic.node.port.postMessage({ cmd: "cancel", gen });
     sendCancel(target);
-    if (text) setStatus(text, isError);
+    if (text && link) setStatus(text, isError);
   }
   render();
 }
@@ -299,16 +331,21 @@ function onCancel() {
     abortCapture("Canceled");
   } else if (finalizing) {
     finalizing = false;
+    awaitingDoneUid = null;
+    sendableUid = null;
     sendCancel(uid);
-    setStatus("Canceled");
+    if (link) setStatus("Canceled");
     render();
   }
 }
 
 function onSend() {
   if (!canSend()) return;
-  enqueue({ bytes: encodeJson({ t: "send_enter", uid: sendableUid }) });
+  const targetUid = sendableUid;
   sendableUid = null;
+  if (!enqueue({ bytes: encodeJson({ t: "send_enter", uid: targetUid }), uid: targetUid, kind: "send_enter" })) {
+    return;
+  }
   enterPending = true;
   setStatus("Sending…");
   render();

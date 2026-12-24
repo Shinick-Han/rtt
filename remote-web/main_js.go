@@ -102,8 +102,7 @@ func pingUntil(ctx context.Context, cl *tailcat.Client) error {
 //	  port: number,
 //	  read: () => Promise<Uint8Array|null>, // null on EOF; no concurrent calls
 //	  write: (Uint8Array) => Promise,
-//	  closeWrite: () => Promise, // half-close, netcat style
-//	  close: () => {}, // call once; releases all four functions
+//	  close: () => {}, // call once; releases all three functions
 //	}
 //
 // read is pull-based: the browser only reads from netstack when the
@@ -111,7 +110,7 @@ func pingUntil(ctx context.Context, cl *tailcat.Client) error {
 // rather than filling browser memory.
 func makeJSConn(c net.Conn, port uint16, onClose func()) js.Value {
 	buf := make([]byte, 64<<10)
-	var read, write, closeWrite, closeConn js.Func
+	var read, write, closeConn js.Func
 	read = js.FuncOf(func(this js.Value, args []js.Value) any {
 		return makePromise(func() (any, error) {
 			n, err := c.Read(buf)
@@ -139,34 +138,21 @@ func makeJSConn(c net.Conn, port uint16, onClose func()) js.Value {
 			return js.Undefined(), nil
 		})
 	})
-	closeWrite = js.FuncOf(func(this js.Value, args []js.Value) any {
-		return makePromise(func() (any, error) {
-			cw, ok := c.(interface{ CloseWrite() error })
-			if !ok {
-				return nil, errors.New("connection does not support half-close")
-			}
-			if err := cw.CloseWrite(); err != nil {
-				return nil, err
-			}
-			return js.Undefined(), nil
-		})
-	})
 	closeConn = js.FuncOf(func(this js.Value, args []js.Value) any {
 		c.Close()
 		if onClose != nil {
 			onClose()
 		}
-		for _, f := range []js.Func{read, write, closeWrite, closeConn} {
+		for _, f := range []js.Func{read, write, closeConn} {
 			f.Release()
 		}
 		return nil
 	})
 	return js.ValueOf(map[string]any{
-		"port":       int(port),
-		"read":       read,
-		"write":      write,
-		"closeWrite": closeWrite,
-		"close":      closeConn,
+		"port":  int(port),
+		"read":  read,
+		"write": write,
+		"close": closeConn,
 	})
 }
 

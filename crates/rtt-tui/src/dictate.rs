@@ -756,6 +756,9 @@ fn type_utterance<P>(
         Err(DictationError::Cancelled) => return Err(cancelled()),
         Err(DictationError::Failed(err)) => return Err(Some(format!("[error] {err}"))),
     };
+    if stopped() {
+        return Err(cancelled());
+    }
 
     // Type the last confirmed words and delete whatever was never confirmed.
     let plan = tracker.plan_revision(&closing_text, "", false);
@@ -1139,6 +1142,12 @@ where
         } else if let Some((_, stop)) = self.last_stopped.take_if(|(last, _)| *last == uid) {
             stop.stop();
         }
+        if let Some(conn) = &self.conn {
+            let id = (conn.conn_gen, uid);
+            lock_state(&self.state)
+                .sendable
+                .take_if(|(send_id, _)| *send_id == id);
+        }
     }
 
     fn send_enter(&mut self, conn: RemoteConn, uid: u64) {
@@ -1202,14 +1211,16 @@ fn run_remote_dictation(
     let state = SharedSendState::default();
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (worker_stop, worker_state) = (app_stop.clone(), state.clone());
-    let inject_stop = app_stop.clone();
-    let inject_fn = move |op: LiveOp<'_>, target, conn_stop: &_, utterance_stop: &_| match op {
+    let inject_fn = move |op: LiveOp<'_>, target, primary_stop: &_, secondary_stop: &_| match op {
         LiveOp::Revise { backspaces, text } => {
-            inject_live_revision(backspaces, text, target, conn_stop, utterance_stop)
+            inject_live_revision(backspaces, text, target, primary_stop, secondary_stop)
         }
-        LiveOp::Enter => {
-            inject_enter_guarded(target, &inject_stop, conn_stop, &AtomicBool::new(false))
-        }
+        LiveOp::Enter => inject_enter_guarded(
+            target,
+            primary_stop,
+            secondary_stop,
+            &AtomicBool::new(false),
+        ),
     };
     let worker = thread::Builder::new()
         .name("rtt-dictate-remote".to_string())
@@ -1353,8 +1364,8 @@ fn run_remote_delivery_loop<P>(
                     let paused = "[error] Partial text remains in target; press Enter on the PC";
                     Err(Some(paused.to_string()))
                 } else {
-                    // A manual Enter has no utterance of its own to cancel.
-                    inject_fn(LiveOp::Enter, target, &conn.stop, &conn.stop).map_err(enter_failure)
+                    // A manual Enter has no utterance of its own; watch app shutdown and conn_stop.
+                    inject_fn(LiveOp::Enter, target, &app_stop, &conn.stop).map_err(enter_failure)
                 };
                 if let Err(Some(_)) = &sent {
                     dirty_submit_targets.insert(target);
@@ -1410,24 +1421,31 @@ fn run_remote_delivery_loop<P>(
             }
             Ok(secs)
         });
+        let utterance_stop = job.utterance_stop.clone();
         // Releases the finalizing mark, which may still be queued in `job`.
         drop(job);
         drop(finalizing);
 
-        match outcome {
-            Ok(secs) => {
-                let id = (conn.conn_gen, uid);
-                let mut state = lock_state(&state);
-                let can_send = state.is_idle()
-                    && state.latest_started == Some(id)
-                    && !opts.submit
-                    && chars > 0
-                    && !paused
-                    && !conn.stop.is_stopped();
-                if can_send {
-                    state.sendable = Some((id, target));
-                }
-                drop(state);
+        let finalized = outcome.and_then(|secs| {
+            let id = (conn.conn_gen, uid);
+            let mut state = lock_state(&state);
+            if utterance_stop.is_stopped() {
+                return Err(Some("[cancelled]".to_string()));
+            }
+            let can_send = state.is_idle()
+                && state.latest_started == Some(id)
+                && !opts.submit
+                && chars > 0
+                && !paused
+                && !conn.stop.is_stopped();
+            if can_send {
+                state.sendable = Some((id, target));
+            }
+            Ok((secs, can_send))
+        });
+
+        match finalized {
+            Ok((secs, can_send)) => {
                 if chars == 0 {
                     show(LiveLine::Notice("[empty]".to_string()));
                     conn.notice(uid, "info", "[empty]");
@@ -2789,5 +2807,93 @@ mod tests {
         assert!(lines[2].starts_with("    \u{2588}\u{2580}"));
         assert_eq!(render_qr(&url, (cols - 1, rows)), None);
         assert_eq!(render_qr(&url, (cols, rows - 1)), None);
+    }
+
+    #[test]
+    fn remote_cancel_during_auto_enter_and_zero_edit_finalizing_blocks_submit() {
+        // B1: Cancel while auto-Enter waits for modifiers cancels Enter and marks target dirty.
+        let mut submit_remote = Remote::new(true, true, vec![], vec![]);
+        submit_remote.connect(1);
+        let speech = submit_remote.start(1, 1);
+        speech
+            .updates_tx
+            .send(DictationUpdate {
+                final_delta: String::new(),
+                interim: "deploy".to_string(),
+                interim_is_source_fallback: false,
+                is_final_packet: false,
+            })
+            .unwrap();
+        submit_remote.expect("back 0 type \"deploy\"");
+        submit_remote.modifiers_held.store(true, Ordering::Release);
+        speech
+            .updates_tx
+            .send(DictationUpdate {
+                final_delta: "deploy".to_string(),
+                interim: String::new(),
+                interim_is_source_fallback: false,
+                is_final_packet: true,
+            })
+            .unwrap();
+        submit_remote.msg(1, RemoteClientMsg::Stop { uid: 1 });
+        submit_remote.expect("1> finalizing 1");
+        speech.finish("deploy");
+        // Closing revision needs 0 keys, so delivery immediately waits inside auto-Enter.
+        thread::sleep(Duration::from_millis(20));
+        submit_remote.msg(1, RemoteClientMsg::Cancel { uid: 1 });
+        submit_remote
+            .expect("1> info 1 [cancelled] (text remains in target; Enter paused for this target)");
+        submit_remote.expect("1> idle 1");
+        submit_remote.modifiers_held.store(false, Ordering::Release);
+        assert_eq!(submit_remote.speak(1, 2, "ok"), "chars=2 can_send=false");
+        let log = submit_remote.close();
+        assert!(!log.iter().any(|entry| entry == "ENTER"));
+
+        // B2: Cancel during finalizing when closing revision needs 0 keys must still cancel and
+        // mark target dirty; Cancel after Done must also revoke sendable so SendEnter is rejected.
+        let mut remote = Remote::new(true, false, vec![], vec![]);
+        remote.connect(1);
+        let speech = remote.start(1, 1);
+        speech
+            .updates_tx
+            .send(DictationUpdate {
+                final_delta: String::new(),
+                interim: "hi".to_string(),
+                interim_is_source_fallback: false,
+                is_final_packet: false,
+            })
+            .unwrap();
+        remote.expect("back 0 type \"hi\"");
+        speech
+            .updates_tx
+            .send(DictationUpdate {
+                final_delta: "hi".to_string(),
+                interim: String::new(),
+                interim_is_source_fallback: false,
+                is_final_packet: true,
+            })
+            .unwrap();
+        remote.msg(1, RemoteClientMsg::Stop { uid: 1 });
+        remote.expect("1> finalizing 1");
+        remote.msg(1, RemoteClientMsg::Cancel { uid: 1 });
+        speech.finish("hi");
+        remote
+            .expect("1> info 1 [cancelled] (text remains in target; Enter paused for this target)");
+        remote.expect("1> idle 1");
+        remote.msg(1, RemoteClientMsg::SendEnter { uid: 1 });
+        remote.expect("1> error 1 Nothing ready to send");
+        let log = remote.close();
+        assert!(!log.iter().any(|entry| entry.starts_with("1> done 1")));
+        assert!(!log.iter().any(|entry| entry == "ENTER"));
+
+        // Cancel arriving right after Done revokes sendable on PC too.
+        let mut late = Remote::new(false, false, vec![], vec![]);
+        late.connect(1);
+        assert_eq!(late.speak(1, 1, "ok"), "chars=2 can_send=true");
+        late.msg(1, RemoteClientMsg::Cancel { uid: 1 });
+        late.msg(1, RemoteClientMsg::SendEnter { uid: 1 });
+        late.expect("1> error 1 Nothing ready to send");
+        let log = late.close();
+        assert!(!log.iter().any(|entry| entry == "ENTER"));
     }
 }

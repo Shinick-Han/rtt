@@ -507,12 +507,12 @@ impl Shared {
         }
         if let Some(conn_gen) = self.activate(&conn) {
             self.read_events(conn_gen, &conn);
+            conn.close();
             let mut state = lock(&self.state);
             if state.active.as_ref().is_some_and(|a| Arc::ptr_eq(a, &conn)) {
                 state.active = None;
             }
             drop(state);
-            conn.close();
             let _ = self.events.send(RemoteEvent::Disconnected { conn_gen });
         } else {
             conn.close();
@@ -584,7 +584,8 @@ impl RemoteBridge {
 
     /// Same as [`RemoteBridge::start`] without `tailcat`, for tests: the pairing URL carries the
     /// loopback `ip:port` as its address.
-    pub fn start_loopback_only(
+    #[cfg(test)]
+    fn start_loopback_only(
         mode_label: &str,
         app_stop: StopToken,
         is_stopped: impl Fn() -> bool + Send + Sync + 'static,
@@ -599,7 +600,8 @@ impl RemoteBridge {
         let mut raw = [0; 16];
         getrandom::fill(&mut raw)
             .map_err(|err| format!("Could not create a session token: {err}"))?;
-        let token = SecretText::new(URL_SAFE_NO_PAD.encode(raw)).expect("16 bytes encode to text");
+        let token = SecretText::new(URL_SAFE_NO_PAD.encode(raw))
+            .ok_or_else(|| "Could not create a session token".to_owned())?;
 
         let bind_error = |err| format!("Could not open the local remote port: {err}");
         let listener = TcpListener::bind("127.0.0.1:0").map_err(bind_error)?;
@@ -705,8 +707,16 @@ impl TailcatSidecar {
             io::ErrorKind::NotFound => INSTALL_TAILCAT.to_owned(),
             _ => format!("Could not start tailcat: {err}"),
         })?);
-        let stdout = child.0.stdout.take().expect("stdout is piped");
-        let stderr = child.0.stderr.take().expect("stderr is piped");
+        let stdout = child
+            .0
+            .stdout
+            .take()
+            .ok_or_else(|| "Could not capture tailcat stdout".to_owned())?;
+        let stderr = child
+            .0
+            .stderr
+            .take()
+            .ok_or_else(|| "Could not capture tailcat stderr".to_owned())?;
 
         // Both pipes are read until the child exits, so it never blocks on a full pipe.
         let last_error = thread::spawn(move || last_safe_line(BufReader::new(stderr)));
@@ -1249,5 +1259,23 @@ mod tests {
         // The pipe reaches EOF only because the child is gone.
         stdout.read_to_end(&mut Vec::new()).unwrap();
         assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn eof_stops_old_connection_before_next_connected_event() {
+        let bridge = bridge();
+        let (mut prev_client, _, mut prev_stop, _) = pair(&bridge);
+        for _ in 0..20 {
+            drop(prev_client);
+            let (next_client, _, next_stop, _) = pair(&bridge);
+            assert!(
+                prev_stop.is_stopped(),
+                "old connection token must stop before the replacement connects"
+            );
+            prev_client = next_client;
+            prev_stop = next_stop;
+        }
+        drop(prev_client);
+        bridge.shutdown();
     }
 }

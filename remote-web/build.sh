@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Build the static site: bash build.sh [outdir]
+# Build the static site into dist/.
 # PAGES_BUILD=1 ships only the gzipped wasm.
 set -euo pipefail
 cd "$(dirname "$0")"
-out="${1:-dist}"
+out="dist"
 
 [ -f go.sum ] || go mod tidy
 

@@ -36,7 +36,7 @@ jobs:
 
       # build.sh runs "go mod tidy" first while go.sum is not committed.
       - name: Build site
-        run: PAGES_BUILD=1 bash build.sh dist
+        run: PAGES_BUILD=1 bash build.sh
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v5
