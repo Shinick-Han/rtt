@@ -12,8 +12,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN,
-    VK_RWIN, VK_SHIFT,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_LWIN, VK_MENU,
+    VK_RETURN, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetGUIThreadInfo, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
@@ -214,6 +214,21 @@ pub fn build_unicode_batches(text: &str, chunk_chars: usize) -> Vec<Vec<INPUT>> 
     batches
 }
 
+/// Splits `count` `Backspace` presses into batches of at most `chunk_chars` presses (at least 1),
+/// each press being a key-down and key-up event.
+#[must_use]
+pub fn build_backspace_batches(count: usize, chunk_chars: usize) -> Vec<Vec<INPUT>> {
+    let limit = chunk_chars.max(1);
+    let press = [
+        vk_input(VK_BACK, KEYBD_EVENT_FLAGS(0)),
+        vk_input(VK_BACK, KEYEVENTF_KEYUP),
+    ];
+    (0..count)
+        .step_by(limit)
+        .map(|start| press.repeat(limit.min(count - start)))
+        .collect()
+}
+
 /// Builds the 2 Win32 keyboard input events for pressing and releasing `Enter`.
 #[must_use]
 pub fn build_enter_inputs() -> [INPUT; 2] {
@@ -320,6 +335,48 @@ fn deliver_batch_with(
     })
 }
 
+/// Sends `batches` in order with `pacing` between them, stopping at the first error. `partial` in
+/// that error covers every batch, not just the failing one.
+#[allow(clippy::too_many_arguments)]
+fn deliver_batches_with(
+    batches: &[Vec<INPUT>],
+    target: TargetIdentity,
+    stops: StopSignals<'_>,
+    pacing: Duration,
+    mod_poll: Duration,
+    mut is_held: impl FnMut() -> bool,
+    mut capture_target: impl FnMut() -> Result<TargetIdentity, String>,
+    mut send_fn: impl FnMut(&[INPUT]) -> u32,
+) -> Result<(), InjectDeliveryError> {
+    let mut any_sent = false;
+    for (idx, batch) in batches.iter().enumerate() {
+        if idx > 0 && !pacing.is_zero() {
+            thread::sleep(pacing);
+        }
+        deliver_batch_with(
+            batch,
+            target,
+            stops,
+            &mut any_sent,
+            mod_poll,
+            &mut is_held,
+            &mut capture_target,
+            &mut send_fn,
+        )?;
+    }
+    Ok(())
+}
+
+fn reject_line_breaks(text: &str) -> Result<(), InjectDeliveryError> {
+    if text.contains('\r') || text.contains('\n') {
+        return Err(InjectDeliveryError::Failed {
+            reason: "Transcribed text contains line breaks; skipped injection".to_string(),
+            partial: false,
+        });
+    }
+    Ok(())
+}
+
 fn is_input_held(
     is_modifier_held: &mut impl FnMut() -> bool,
     trigger_held: Option<&AtomicBool>,
@@ -337,43 +394,56 @@ fn inject_text_with(
     mod_poll: Duration,
     trigger_held: Option<&AtomicBool>,
     mut is_modifier_held: impl FnMut() -> bool,
-    mut capture_target: impl FnMut() -> Result<TargetIdentity, String>,
-    mut send_fn: impl FnMut(&[INPUT]) -> u32,
+    capture_target: impl FnMut() -> Result<TargetIdentity, String>,
+    send_fn: impl FnMut(&[INPUT]) -> u32,
 ) -> Result<(), InjectDeliveryError> {
     if text.is_empty() {
         return Ok(());
     }
-    if text.contains('\r') || text.contains('\n') {
-        return Err(InjectDeliveryError::Failed {
-            reason: "Transcribed text contains line breaks; skipped injection".to_string(),
-            partial: false,
-        });
-    }
+    reject_line_breaks(text)?;
 
     let mut batches = build_unicode_batches(text, DEFAULT_UNICODE_CHUNK_CHARS);
     if opts.submit {
         batches.push(build_enter_inputs().to_vec());
     }
-    let mut is_held = || is_input_held(&mut is_modifier_held, trigger_held);
-    let mut any_sent = false;
+    deliver_batches_with(
+        &batches,
+        target,
+        stops,
+        pacing,
+        mod_poll,
+        || is_input_held(&mut is_modifier_held, trigger_held),
+        capture_target,
+        send_fn,
+    )
+}
 
-    for (idx, batch) in batches.iter().enumerate() {
-        if idx > 0 && !pacing.is_zero() {
-            thread::sleep(pacing);
-        }
-        deliver_batch_with(
-            batch,
-            target,
-            stops,
-            &mut any_sent,
-            mod_poll,
-            &mut is_held,
-            &mut capture_target,
-            &mut send_fn,
-        )?;
-    }
-
-    Ok(())
+#[allow(clippy::too_many_arguments)]
+fn inject_live_revision_with(
+    backspaces: usize,
+    text: &str,
+    target: TargetIdentity,
+    stops: StopSignals<'_>,
+    pacing: Duration,
+    mod_poll: Duration,
+    is_modifier_held: impl FnMut() -> bool,
+    capture_target: impl FnMut() -> Result<TargetIdentity, String>,
+    send_fn: impl FnMut(&[INPUT]) -> u32,
+) -> Result<(), InjectDeliveryError> {
+    // Checked before building batches, so rejected text never costs the user a deletion.
+    reject_line_breaks(text)?;
+    let mut batches = build_backspace_batches(backspaces, DEFAULT_UNICODE_CHUNK_CHARS);
+    batches.extend(build_unicode_batches(text, DEFAULT_UNICODE_CHUNK_CHARS));
+    deliver_batches_with(
+        &batches,
+        target,
+        stops,
+        pacing,
+        mod_poll,
+        is_modifier_held,
+        capture_target,
+        send_fn,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -469,21 +539,45 @@ pub fn inject_text_guarded_detailed(
     inject_text_live(text, target, opts, stops, Some(trigger_held))
 }
 
-/// Injects one confirmed piece of a still-running utterance, never sending `Enter`.
-///
-/// Waits only for OS modifier keys, not the push-to-talk trigger, because the trigger is normally
-/// still held while the user speaks. Either stop token cancels before the next batch.
+/// Injects one piece of a still-running utterance, never sending `Enter`. Same as
+/// [`inject_live_revision`] with no backspaces.
 pub fn inject_text_stream_chunk(
     text: &str,
     target: TargetIdentity,
     app_stop: &StopToken,
     utterance_stop: &StopToken,
 ) -> Result<(), InjectDeliveryError> {
-    let stops = StopSignals {
-        app: app_stop,
-        utterance: Some(utterance_stop),
-    };
-    inject_text_live(text, target, InjectOptions { submit: false }, stops, None)
+    inject_live_revision(0, text, target, app_stop, utterance_stop)
+}
+
+/// Revises text already typed into `target` during a still-running utterance: presses `Backspace`
+/// `backspaces` times, then types `text`. Never sends `Enter`.
+///
+/// Rejects CR/LF in `text` before deleting anything. Waits only for OS modifier keys, not the
+/// push-to-talk trigger, because the trigger is normally still held while the user speaks. Either
+/// stop token cancels before the next batch. Never retries: `partial: true` means some of the
+/// deletions or text may already have reached `target`.
+pub fn inject_live_revision(
+    backspaces: usize,
+    text: &str,
+    target: TargetIdentity,
+    app_stop: &StopToken,
+    utterance_stop: &StopToken,
+) -> Result<(), InjectDeliveryError> {
+    inject_live_revision_with(
+        backspaces,
+        text,
+        target,
+        StopSignals {
+            app: app_stop,
+            utterance: Some(utterance_stop),
+        },
+        CHUNK_PACING_DELAY,
+        MODIFIER_POLL_INTERVAL,
+        any_modifier_held,
+        TargetIdentity::capture,
+        send_inputs,
+    )
 }
 
 /// Sends the closing `Enter` for text already streamed into `target`.
@@ -780,6 +874,180 @@ mod tests {
         );
     }
 
+    fn vk_events(batch: &[INPUT]) -> Vec<(VIRTUAL_KEY, KEYBD_EVENT_FLAGS)> {
+        batch
+            .iter()
+            .map(|inp| unsafe { (inp.Anonymous.ki.wVk, inp.Anonymous.ki.dwFlags) })
+            .collect()
+    }
+
+    #[test]
+    fn build_backspace_batches_splits_down_up_pairs_at_chunk_limit() {
+        let press = [(VK_BACK, KEYBD_EVENT_FLAGS(0)), (VK_BACK, KEYEVENTF_KEYUP)];
+        // (count, chunk, expected presses per batch)
+        let cases: [(usize, usize, &[usize]); 6] = [
+            (0, 32, &[]),
+            (1, 32, &[1]),
+            (32, 32, &[32]),
+            (33, 32, &[32, 1]),
+            (40, 32, &[32, 8]),
+            (2, 0, &[1, 1]),
+        ];
+        for (count, chunk, presses) in cases {
+            let batches = build_backspace_batches(count, chunk);
+            let actual: Vec<_> = batches.iter().map(|b| vk_events(b)).collect();
+            let expected: Vec<_> = presses.iter().map(|&n| press.repeat(n)).collect();
+            assert_eq!(actual, expected, "count {count} chunk {chunk}");
+        }
+    }
+
+    /// Runs `inject_live_revision_with` with no modifier held. `capture` and `send` receive the
+    /// number of batches sent so far. Returns the result and the batches passed to `send`.
+    fn revise(
+        backspaces: usize,
+        text: &str,
+        stops: StopSignals<'_>,
+        capture: impl Fn(usize) -> TargetIdentity,
+        mut send: impl FnMut(usize, &[INPUT]) -> u32,
+    ) -> (Result<(), InjectDeliveryError>, Vec<Vec<INPUT>>) {
+        let sent = std::cell::RefCell::new(Vec::new());
+        let res = inject_live_revision_with(
+            backspaces,
+            text,
+            dummy_target(),
+            stops,
+            Duration::ZERO,
+            Duration::ZERO,
+            || false,
+            || Ok(capture(sent.borrow().len())),
+            |batch| {
+                let accepted = send(sent.borrow().len(), batch);
+                sent.borrow_mut().push(batch.to_vec());
+                accepted
+            },
+        );
+        (res, sent.into_inner())
+    }
+
+    fn accept_all(_: usize, batch: &[INPUT]) -> u32 {
+        batch.len() as u32
+    }
+
+    #[test]
+    fn live_revision_sends_backspaces_then_text() {
+        let stop = StopToken::new();
+        let (res, sent) = revise(40, "가나", app_only(&stop), |_| dummy_target(), accept_all);
+        assert_eq!(res, Ok(()));
+        assert_eq!(sent.iter().map(Vec::len).collect::<Vec<_>>(), [64, 16, 4]);
+        assert!(sent[..2]
+            .iter()
+            .all(|b| vk_events(b).iter().all(|&(vk, _)| vk == VK_BACK)));
+        let scans: Vec<u16> = sent[2]
+            .iter()
+            .map(|inp| unsafe { inp.Anonymous.ki.wScan })
+            .collect();
+        assert_eq!(scans, [0xAC00, 0xAC00, 0xB098, 0xB098]);
+    }
+
+    #[test]
+    fn live_revision_rejects_line_breaks_before_deleting_and_skips_empty() {
+        let stop = StopToken::new();
+        for backspaces in [0, 5] {
+            for text in ["a\nb", "a\r\nb", "a\r"] {
+                let (res, sent) = revise(
+                    backspaces,
+                    text,
+                    app_only(&stop),
+                    |_| dummy_target(),
+                    accept_all,
+                );
+                assert!(
+                    matches!(res, Err(InjectDeliveryError::Failed { partial: false, .. })),
+                    "{text:?}: {res:?}"
+                );
+                assert!(sent.is_empty());
+            }
+        }
+        let (res, sent) = revise(0, "", app_only(&stop), |_| dummy_target(), accept_all);
+        assert_eq!(res, Ok(()));
+        assert!(sent.is_empty());
+    }
+
+    #[test]
+    fn live_revision_failure_or_interruption_reports_partial_and_never_retries() {
+        let app = StopToken::new();
+        let target = dummy_target();
+        // 40 backspaces + short text = batches 0 and 1 (Backspace), 2 (text).
+        // (failing batch, events accepted by it, expected partial)
+        for (fail_at, accepted, expect_partial) in [
+            (0, 0, false),
+            (0, 1, true),
+            (1, 0, true),
+            (2, 0, true),
+            (2, 1, true),
+        ] {
+            let (res, sent) = revise(
+                40,
+                "가나",
+                app_only(&app),
+                |_| target,
+                |idx, batch| {
+                    if idx == fail_at {
+                        accepted
+                    } else {
+                        batch.len() as u32
+                    }
+                },
+            );
+            assert!(
+                matches!(res, Err(InjectDeliveryError::Failed { partial, .. }) if partial == expect_partial),
+                "batch {fail_at} accepted {accepted}: {res:?}"
+            );
+            assert_eq!(sent.len(), fail_at + 1);
+        }
+
+        // Focus change or utterance stop once `done` batches were sent.
+        for done in 0..3 {
+            let moved = |sent: usize| {
+                if sent == done {
+                    other_input_in(target)
+                } else {
+                    target
+                }
+            };
+            let (res, sent) = revise(40, "가나", app_only(&app), moved, accept_all);
+            assert!(
+                matches!(res, Err(InjectDeliveryError::Failed { partial, .. }) if partial == (done > 0)),
+                "focus change after {done}: {res:?}"
+            );
+            assert_eq!(sent.len(), done);
+
+            let utterance = StopToken::new();
+            if done == 0 {
+                utterance.stop();
+            }
+            let stops = StopSignals {
+                app: &app,
+                utterance: Some(&utterance),
+            };
+            let (res, sent) = revise(
+                40,
+                "가나",
+                stops,
+                |_| target,
+                |idx, batch| {
+                    if idx + 1 == done {
+                        utterance.stop();
+                    }
+                    batch.len() as u32
+                },
+            );
+            let partial = done > 0;
+            assert_eq!(res, Err(InjectDeliveryError::Cancelled { partial }));
+            assert_eq!(sent.len(), done);
+        }
+    }
+
     #[test]
     fn inject_text_rejects_newlines_regardless_of_submit_and_skips_empty() {
         let stop = StopToken::new();
@@ -967,6 +1235,10 @@ mod tests {
         for (app, utterance) in [(&running, &stopped), (&stopped, &running)] {
             assert_eq!(
                 inject_text_stream_chunk("hi", target, app, utterance),
+                cancelled
+            );
+            assert_eq!(
+                inject_live_revision(2, "hi", target, app, utterance),
                 cancelled
             );
             assert_eq!(

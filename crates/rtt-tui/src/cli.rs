@@ -25,7 +25,7 @@ pub enum DictateMode {
     /// Deliver finalized utterance text once after recording stops (default).
     #[default]
     Batch,
-    /// Stream finalized tokens into the locked target window while speaking (`--live`).
+    /// Type live speech at the cursor, revising it as words become final (`--live`).
     Live,
     /// Open an interactive terminal draft editor before sending or copying (`--edit`).
     Edit,
@@ -194,7 +194,7 @@ pub fn dictate_help_text() -> String {
          Options:\n\
          \x20\x20--hotkey <key>    Global hotkey (default: {DEFAULT_DICTATE_HOTKEY}; e.g. ctrl+shift+f9)\n\
          \x20\x20--hold            Push-to-talk: hold to speak, release to type\n\
-         \x20\x20--live            Type finalized words while you speak\n\
+         \x20\x20--live            Type live speech at the cursor while you speak\n\
          \x20\x20--edit            Edit a draft first; F2/Ctrl+S sends, Ctrl+Y copies\n\
          \x20\x20--to <code>       Translate speech into target language before typing\n\
          \x20\x20--submit          Press Enter automatically after typing text\n\
@@ -207,7 +207,7 @@ pub fn dictate_help_text() -> String {
          Ctrl+C to quit, and Ctrl+S/Y/V/W/U in --edit.\n\
          --live --hold needs rctrl or a key without modifiers (e.g. pause, f13).\n\
          --live and --edit cannot be used together.\n\
-         Do not switch tabs inside the same terminal window while using --submit.\n\
+         Do not switch tabs in the same terminal window while using --live or --submit.\n\
          Requires SONIOX_API_KEY (saved in rtt F1 Settings or environment).\n"
     )
 }
@@ -1005,7 +1005,14 @@ mod tests {
     #[test]
     fn dictate_help_lists_modes_within_80_columns_and_english_only() {
         let text = dictate_help_text();
-        for needle in ["--live", "--edit", "Left Ctrl", "Ctrl+C", "Ctrl+S/Y/V/W/U"] {
+        for needle in [
+            "  --live            Type live speech at the cursor while you speak\n",
+            "Do not switch tabs in the same terminal window while using --live or --submit.\n",
+            "--edit",
+            "Left Ctrl",
+            "Ctrl+C",
+            "Ctrl+S/Y/V/W/U",
+        ] {
             assert!(text.contains(needle), "help missing {needle}");
         }
         for flag in ["--live", "--edit"] {
