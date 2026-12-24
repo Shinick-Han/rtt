@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#111214">
+  <title>RTT Remote</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="wasm_exec.js" defer></script>
+  <script src="app.js" type="module"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p id="status" role="status">Loading…</p>
+      <button id="reconnect" disabled>Reconnect</button>
+    </header>
+    <p id="draft" lang=""><span id="final"></span><span id="interim"></span></p>
+    <section id="controls">
+      <button id="enable-mic">Tap to Enable Microphone</button>
+      <button id="hold" disabled>Hold to Speak</button>
+      <button id="cancel" disabled>Cancel</button>
+      <button id="send" disabled>Send ↵</button>
+    </section>
+  </main>
+  <footer><a href="LICENSE-TAILCAT">Tailcat license</a></footer>
+</body>
+</html>
