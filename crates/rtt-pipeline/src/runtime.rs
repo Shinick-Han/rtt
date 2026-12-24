@@ -716,6 +716,7 @@ fn build_engine(
         deps.llm_available.available(),
         deps.startup_notices,
     )
+    .with_stop_token(deps.stop)
     .with_llm_available(deps.llm_available)
     .with_history_load_limit(deps.history_load_limit)
     .with_translation_switch(translation_switch)
@@ -767,8 +768,14 @@ pub fn spawn_pipeline_with_prices(
         .spawn(move || {
             engine.start();
             // Emit initial stats right away once started if needed, or on first tick.
-            while !loop_stop.is_stopped() {
+            loop {
+                // Stop only on an idle wakeup so inputs queued before `stop()` still count.
                 let input = match rx.recv_timeout(LOOP_TICK_SLICE) {
+                    Ok(PipelineInput::Tick) | Err(RecvTimeoutError::Timeout)
+                        if loop_stop.is_stopped() =>
+                    {
+                        break
+                    }
                     Ok(ev) => ev,
                     Err(RecvTimeoutError::Timeout) => PipelineInput::Tick,
                     Err(RecvTimeoutError::Disconnected) => break,
