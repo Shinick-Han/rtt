@@ -1584,3 +1584,63 @@ fn h6_help_flags_print_help_text_and_exit_zero_without_tty() {
         );
     }
 }
+
+fn run_usage(data_dir: &std::path::Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_rtt"))
+        .arg("usage")
+        .args(args)
+        .env("RTT_DATA_DIR", data_dir)
+        .output()
+        .expect("spawn rtt usage");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn usage_prints_totals_and_skipped_entries_without_tty() {
+    let data_dir = unique_temp_dir("usage_ok");
+    let (code, stdout, stderr) = run_usage(&data_dir, &[]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(stdout.starts_with("RTT Usage (local estimate)\n"));
+    assert!(stdout.ends_with("\nNo usage recorded yet.\n"));
+    assert_eq!(fs::read_dir(&data_dir).unwrap().count(), 0);
+
+    // `config.json` is never read, so a broken one does not matter.
+    fs::write(data_dir.join("config.json"), "{broken").unwrap();
+    let usage_json = r#"{"2020-01-02": 1.5, "2020-01-03": 0.75, "9999-12-31": 9.0}"#;
+    fs::write(data_dir.join("usage.json"), usage_json).unwrap();
+    let (code, stdout, stderr) = run_usage(&data_dir, &[]);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        stderr,
+        "Warning: Skipped 1 future date entries in usage.json.\n"
+    );
+    assert!(stdout.contains("  All time (2 days)       $2.2500\n"));
+    assert!(stdout.ends_with(
+        "  2020-01-02              $1.5000  ################\n  \
+         2020-01-03              $0.7500  ########\n"
+    ));
+    assert!(stdout.lines().all(|line| line.len() <= 80));
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn usage_fails_with_the_file_path_when_usage_json_is_broken() {
+    let data_dir = unique_temp_dir("usage_broken");
+    for broken in ["", "{\"2020-01-02\": 1.5"] {
+        fs::write(data_dir.join("usage.json"), broken).unwrap();
+        let (code, stdout, stderr) = run_usage(&data_dir, &[]);
+        assert_eq!(code, Some(1), "{broken:?}");
+        assert_eq!(stdout, "");
+        assert!(stderr.contains("usage.json"), "{broken:?}: {stderr}");
+    }
+
+    // Help needs no usage file.
+    let (code, stdout, stderr) = run_usage(&data_dir, &["--help"]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert_eq!(stdout, rtt_tui::usage_help_text());
+    let _ = fs::remove_dir_all(&data_dir);
+}
