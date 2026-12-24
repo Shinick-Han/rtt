@@ -1,0 +1,49 @@
+name: Remote web
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'remote-web/**'
+      - '.github/workflows/remote-pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  deploy:
+    name: Build and deploy
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    defaults:
+      run:
+        working-directory: remote-web
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: remote-web/go.mod
+          cache-dependency-path: remote-web/go.mod
+
+      # build.sh runs "go mod tidy" first while go.sum is not committed.
+      - name: Build site
+        run: PAGES_BUILD=1 bash build.sh dist
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: remote-web/dist
+          include-hidden-files: true
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
