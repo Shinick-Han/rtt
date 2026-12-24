@@ -11,6 +11,7 @@ pub mod cli;
 pub mod current_renderer;
 pub mod dictate;
 pub mod dictate_edit;
+pub(crate) mod dictate_tui;
 pub mod explorer;
 #[cfg(any(test, feature = "testing"))]
 pub mod fake_backend;
