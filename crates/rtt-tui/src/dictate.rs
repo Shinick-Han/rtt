@@ -5,8 +5,9 @@
 //! Soniox real-time STT, and delivers finalized text in FIFO order via a dedicated delivery
 //! worker without touching the Windows clipboard or printing raw transcripts to the console.
 //!
-//! With `--live` (`docs/dictate-live-edit-plan.md` v4 section 5), confirmed words are typed while
-//! the user is still speaking, and a terminal `stderr` shows the unconfirmed preview on one line.
+//! With `--live` (`docs/dictate-live-interim-plan.md` v3), speech is typed at the cursor before it
+//! is confirmed and revised in place with `Backspace`; a terminal `stderr` also previews it on one
+//! line.
 
 use std::collections::HashSet;
 use std::io::{self, IsTerminal, Write};
@@ -25,7 +26,7 @@ use rtt_runtime::single_instance::{InstanceAcquire, SingleInstanceGuard};
 use rtt_runtime::APP_VERSION;
 use rtt_uicommon::hotkey::{HoldEvent, HotkeyHandle};
 use rtt_uicommon::inject::{
-    ctrl_c_requested, inject_enter_guarded, inject_text_guarded, inject_text_stream_chunk,
+    ctrl_c_requested, inject_enter_guarded, inject_live_revision, inject_text_guarded,
     is_shutdown_requested, ConsoleCtrlGuard, InjectDeliveryError, InjectError, InjectOptions,
     TargetIdentity,
 };
@@ -87,7 +88,7 @@ pub fn run_dictate_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<(), Str
     let DictateSessionInit {
         _instance_guard,
         api_key,
-        stt_options,
+        mut stt_options,
     } = init_dictate_session(data_dir, args.to)?;
     let inject_opts = InjectOptions {
         submit: args.submit,
@@ -122,6 +123,8 @@ pub fn run_dictate_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<(), Str
     let trigger_held = hotkey_handle.trigger_held();
 
     if args.mode == DictateMode::Live {
+        // Confirm words sooner after a pause (500 ms is the shortest Soniox accepts).
+        stt_options.max_endpoint_delay_ms = Some(500);
         let (live_tx, live_rx) = mpsc::channel();
         let worker_stop = app_stop.clone();
         let live_worker = thread::Builder::new()
@@ -321,7 +324,8 @@ fn print_banner(args: &DictateCliArgs) {
     );
     let live = args.mode == DictateMode::Live;
     if live {
-        println!("Live: confirmed words are typed as you speak, into the window focused at start.");
+        println!("Live: speech is typed at the cursor as you speak and corrected with Backspace.");
+        println!("Keep the cursor, window and terminal tab where they are while speaking.");
         if args.hold && args.submit {
             println!(
                 "Back-to-back holds wait for the previous Enter, sent once the key is released."
@@ -472,6 +476,131 @@ enum LiveLine<'a> {
     Notice(String),
 }
 
+/// Keyboard input the live worker sends to the target.
+enum LiveOp<'a> {
+    Revise { backspaces: usize, text: &'a str },
+    Enter,
+}
+
+/// Characters that may be typed before they are confirmed: each is one UTF-16 unit and never joins
+/// a neighbor into one grapheme (UAX #29), so one `Backspace` removes exactly one of them.
+fn is_safe_interim_char(ch: char) -> bool {
+    matches!(
+        ch,
+        ' '..='~'
+            | '\u{AC00}'..='\u{D7A3}'
+            | '\u{3041}'..='\u{3096}'
+            | '\u{30A1}'..='\u{30FA}'
+            | '\u{4E00}'..='\u{9FFF}'
+    )
+}
+
+fn safe_interim_prefix(s: &str) -> &str {
+    let end = s.find(|ch| !is_safe_interim_char(ch)).unwrap_or(s.len());
+    &s[..end]
+}
+
+/// Leading consonants that merge with a following Hangul syllable (UAX #29 GB6).
+fn is_hangul_leading_jamo(ch: char) -> bool {
+    matches!(ch, '\u{1100}'..='\u{115F}' | '\u{A960}'..='\u{A97C}')
+}
+
+/// What one live utterance has typed so far. Only `typed_tail` may ever be deleted.
+#[derive(Default)]
+struct LiveDraftTracker {
+    locked_final_chars: usize,
+    typed_tail: String,
+    final_ends_with_combinable_jamo: bool,
+}
+
+/// Edit that turns `typed_tail` into newly confirmed text plus the new unconfirmed tail.
+struct PlannedRevision {
+    backspaces: usize,
+    append: String,
+    added_final_chars: usize,
+    next_tail: String,
+    next_ends_with_jamo: bool,
+}
+
+impl LiveDraftTracker {
+    fn plan_revision(
+        &self,
+        final_delta: &str,
+        interim: &str,
+        is_source_fallback: bool,
+    ) -> PlannedRevision {
+        let nothing_locked = self.locked_final_chars == 0;
+        let new_final = if nothing_locked {
+            final_delta.trim_start()
+        } else {
+            final_delta
+        };
+        let next_ends_with_jamo = new_final
+            .chars()
+            .last()
+            .map_or(self.final_ends_with_combinable_jamo, is_hangul_leading_jamo);
+        let raw_interim = if is_source_fallback || next_ends_with_jamo {
+            ""
+        } else {
+            safe_interim_prefix(interim)
+        };
+        let new_interim = if nothing_locked && new_final.is_empty() {
+            raw_interim.trim_start()
+        } else {
+            raw_interim
+        };
+
+        let desired = format!("{new_final}{new_interim}");
+        let common_bytes: usize = self
+            .typed_tail
+            .chars()
+            .zip(desired.chars())
+            .take_while(|(typed, wanted)| typed == wanted)
+            .map(|(ch, _)| ch.len_utf8())
+            .sum();
+        PlannedRevision {
+            backspaces: self.typed_tail[common_bytes..].chars().count(),
+            append: desired[common_bytes..].to_string(),
+            added_final_chars: new_final.chars().count(),
+            next_tail: new_interim.to_string(),
+            next_ends_with_jamo,
+        }
+    }
+
+    fn commit_revision(&mut self, plan: PlannedRevision) {
+        self.locked_final_chars += plan.added_final_chars;
+        self.typed_tail = plan.next_tail;
+        self.final_ends_with_combinable_jamo = plan.next_ends_with_jamo;
+    }
+
+    /// Sends `plan` if it changes the target, and commits it unless sending failed. `ever_typed`
+    /// becomes `true` once any input may have reached the target.
+    fn apply(
+        &mut self,
+        plan: PlannedRevision,
+        ever_typed: &mut bool,
+        send: impl FnOnce(LiveOp<'_>) -> Result<(), InjectDeliveryError>,
+    ) -> Result<(), InjectDeliveryError> {
+        // Words confirmed exactly as typed need no input but must still be locked.
+        if plan.backspaces > 0 || !plan.append.is_empty() {
+            let sent = send(LiveOp::Revise {
+                backspaces: plan.backspaces,
+                text: &plan.append,
+            });
+            *ever_typed |= match &sent {
+                Ok(()) => true,
+                Err(
+                    InjectDeliveryError::Cancelled { partial }
+                    | InjectDeliveryError::Failed { partial, .. },
+                ) => *partial,
+            };
+            sent?;
+        }
+        self.commit_revision(plan);
+        Ok(())
+    }
+}
+
 fn run_live_delivery_loop(
     rx: mpsc::Receiver<LiveDeliveryJob>,
     opts: InjectOptions,
@@ -484,9 +613,13 @@ fn run_live_delivery_loop(
         opts,
         app_stop,
         PendingUtterance::wait,
-        |chunk, target, utterance_stop| match chunk {
-            Some(text) => inject_text_stream_chunk(text, target, &inject_stop, utterance_stop),
-            None => inject_enter_guarded(target, &inject_stop, utterance_stop, &trigger_held),
+        |op, target, utterance_stop| match op {
+            LiveOp::Revise { backspaces, text } => {
+                inject_live_revision(backspaces, text, target, &inject_stop, utterance_stop)
+            }
+            LiveOp::Enter => {
+                inject_enter_guarded(target, &inject_stop, utterance_stop, &trigger_held)
+            }
         },
         |line| match line {
             LiveLine::Preview(text) => show_preview(text),
@@ -496,8 +629,9 @@ fn run_live_delivery_loop(
     );
 }
 
-/// Types live utterances strictly in order as their words are confirmed, checking each final
-/// result before any `Enter` (`inject_fn(None, ..)`).
+/// Types live utterances strictly in order, revising unconfirmed words in place, and checks each
+/// final result before the closing revision and any `Enter`. A failed or cancelled utterance is
+/// left as typed: its target may have changed, so nothing is deleted.
 ///
 /// A target left holding text from a failed or cancelled utterance gets no automatic `Enter` for
 /// the rest of the run, so the leftover is never submitted together with a later utterance.
@@ -506,11 +640,7 @@ fn run_live_delivery_loop_with<P>(
     opts: InjectOptions,
     app_stop: StopToken,
     mut wait_fn: impl FnMut(P) -> Result<DictationResult, DictationError>,
-    mut inject_fn: impl FnMut(
-        Option<&str>,
-        TargetIdentity,
-        &StopToken,
-    ) -> Result<(), InjectDeliveryError>,
+    mut inject_fn: impl FnMut(LiveOp<'_>, TargetIdentity, &StopToken) -> Result<(), InjectDeliveryError>,
     mut show: impl FnMut(LiveLine<'_>),
 ) {
     let mut dirty_submit_targets: HashSet<TargetIdentity> = HashSet::new();
@@ -522,39 +652,50 @@ fn run_live_delivery_loop_with<P>(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         let stopped = || is_shutdown_requested(&app_stop) || job.utterance_stop.is_stopped();
-        let (mut typed_chars, mut any_typed, mut body_complete) = (0, false, false);
+        let mut tracker = LiveDraftTracker::default();
+        let (mut ever_typed, mut body_complete) = (false, false);
+        let mut deferred_final_delta = String::new();
 
         // Yields the notice for an utterance that did not complete normally.
         let mut notice = 'utterance: {
             while !stopped() {
-                let delta = match job.updates_rx.recv_timeout(EVENT_POLL) {
-                    Ok(DictationUpdate::FinalDelta(delta)) => delta,
-                    Ok(DictationUpdate::Interim(text)) => {
-                        show(LiveLine::Preview(&text));
-                        continue;
-                    }
+                let mut batch = match job.updates_rx.recv_timeout(EVENT_POLL) {
+                    Ok(update) => update,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
-                let chunk = if any_typed {
-                    delta.as_str()
-                } else {
-                    delta.trim_start()
-                };
-                if chunk.is_empty() || stopped() {
-                    continue;
+                let mut disconnected = false;
+                while !batch.is_final_packet && !disconnected {
+                    match job.updates_rx.try_recv() {
+                        Ok(next) => {
+                            batch.final_delta.push_str(&next.final_delta);
+                            batch = DictationUpdate {
+                                final_delta: batch.final_delta,
+                                ..next
+                            };
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => disconnected = true,
+                    }
                 }
-                match inject_fn(Some(chunk), job.target, &job.utterance_stop) {
-                    Ok(()) => {
-                        typed_chars += chunk.chars().count();
-                        any_typed = true;
-                    }
-                    Err(InjectDeliveryError::Cancelled { partial }) => {
-                        any_typed |= partial;
-                        break;
-                    }
-                    Err(InjectDeliveryError::Failed { reason, partial }) => {
-                        any_typed |= partial;
+                // The stream is over: change nothing more until the result is known to be good.
+                if batch.is_final_packet || disconnected || stopped() {
+                    deferred_final_delta = batch.final_delta;
+                    break;
+                }
+
+                show(LiveLine::Preview(&batch.interim));
+                let plan = tracker.plan_revision(
+                    &batch.final_delta,
+                    &batch.interim,
+                    batch.interim_is_source_fallback,
+                );
+                match tracker.apply(plan, &mut ever_typed, |op| {
+                    inject_fn(op, job.target, &job.utterance_stop)
+                }) {
+                    Ok(()) => {}
+                    Err(InjectDeliveryError::Cancelled { .. }) => break,
+                    Err(InjectDeliveryError::Failed { reason, .. }) => {
                         // The control loop sees an early failure and closes the microphone.
                         job.utterance_stop.stop();
                         break 'utterance format!("[error] {reason}");
@@ -584,22 +725,40 @@ fn run_live_delivery_loop_with<P>(
                 }
             };
             let secs = match wait_fn(pending) {
-                Ok(_) if !any_typed => {
-                    show(LiveLine::Notice("[empty]".to_string()));
-                    continue 'jobs;
-                }
                 Ok(res) => (res.audio_ms as f64) / 1000.0,
                 Err(DictationError::Cancelled) if is_shutdown_requested(&app_stop) => break 'jobs,
                 Err(DictationError::Cancelled) => break 'utterance "[cancelled]".to_string(),
                 Err(DictationError::Failed(err)) => break 'utterance format!("[error] {err}"),
             };
+
+            // Type the last confirmed words and delete whatever was never confirmed.
+            let plan = tracker.plan_revision(&deferred_final_delta, "", false);
+            match tracker.apply(plan, &mut ever_typed, |op| {
+                inject_fn(op, job.target, &job.utterance_stop)
+            }) {
+                Ok(()) => {}
+                Err(InjectDeliveryError::Cancelled { .. }) => {
+                    if is_shutdown_requested(&app_stop) {
+                        break 'jobs;
+                    }
+                    break 'utterance "[cancelled]".to_string();
+                }
+                Err(InjectDeliveryError::Failed { reason, .. }) => {
+                    break 'utterance format!("[error] {reason}");
+                }
+            }
+            let chars = tracker.locked_final_chars;
+            if chars == 0 {
+                show(LiveLine::Notice("[empty]".to_string()));
+                continue 'jobs;
+            }
             body_complete = true;
 
-            let mut sent = format!("[sent {typed_chars} chars | {secs:.1}s]");
+            let mut sent = format!("[sent {chars} chars | {secs:.1}s]");
             if opts.submit && dirty_submit_targets.contains(&job.target) {
                 sent.push_str(" (auto-Enter paused for this target after prior partial failure; press Enter manually or restart rtt dictate)");
             } else if opts.submit {
-                match inject_fn(None, job.target, &job.utterance_stop) {
+                match inject_fn(LiveOp::Enter, job.target, &job.utterance_stop) {
                     Ok(()) => {}
                     Err(InjectDeliveryError::Cancelled { .. }) => {
                         if is_shutdown_requested(&app_stop) {
@@ -621,7 +780,7 @@ fn run_live_delivery_loop_with<P>(
             continue 'jobs;
         };
 
-        if any_typed {
+        if ever_typed {
             let left = if body_complete {
                 "text"
             } else {
@@ -780,10 +939,43 @@ mod tests {
         assert!(delivered.lock().unwrap().is_empty());
     }
 
+    /// Updates of one utterance after its first burst. The worker previews each burst it applies,
+    /// and that preview releases the next one, so bursts never merge and the stream stays open
+    /// until the last burst was applied.
+    struct Feed {
+        bursts: VecDeque<Vec<DictationUpdate>>,
+        updates_tx: Option<mpsc::Sender<DictationUpdate>>,
+        /// Closes the stream together with the last burst instead of after it was applied.
+        close_with_last: bool,
+    }
+
+    impl Feed {
+        fn advance(&mut self) {
+            if let (Some(tx), Some(burst)) = (&self.updates_tx, self.bursts.pop_front()) {
+                for update in burst {
+                    // The worker may already have given up on this utterance.
+                    let _ = tx.send(update);
+                }
+                if !(self.close_with_last && self.bursts.is_empty()) {
+                    return;
+                }
+            }
+            self.updates_tx = None;
+        }
+    }
+
+    struct LiveScript {
+        job: LiveDeliveryJob<FakePending>,
+        feed: Feed,
+    }
+
     /// Fake typing target. Scripted results are used in order; once empty, calls succeed.
     #[derive(Default)]
     struct FakeDelivery {
+        /// One per job; the front one belongs to the utterance being delivered.
+        feeds: VecDeque<Feed>,
         log: Arc<Mutex<Vec<String>>>,
+        previews: Arc<Mutex<Vec<String>>>,
         chunk_results: VecDeque<Result<(), InjectDeliveryError>>,
         enter_results: VecDeque<Result<(), InjectDeliveryError>>,
         trigger_held: Arc<AtomicBool>,
@@ -804,17 +996,24 @@ mod tests {
                 InjectOptions { submit },
                 app_stop,
                 |pending| pending,
-                |chunk, target, utterance_stop| {
+                |op, target, utterance_stop| {
                     let id = target.top_hwnd.get();
-                    let results = if let Some(text) = chunk {
-                        push(format!("{id}:type {text:?}"));
-                        &mut self.chunk_results
-                    } else {
-                        while self.trigger_held.load(Ordering::Acquire) {
-                            thread::sleep(Duration::from_millis(1));
+                    let results = match op {
+                        LiveOp::Revise { backspaces, text } => {
+                            let back = match backspaces {
+                                0 => String::new(),
+                                n => format!("back {n} "),
+                            };
+                            push(format!("{id}:{back}type {text:?}"));
+                            &mut self.chunk_results
                         }
-                        push(format!("{id}:enter"));
-                        &mut self.enter_results
+                        LiveOp::Enter => {
+                            while self.trigger_held.load(Ordering::Acquire) {
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            push(format!("{id}:enter"));
+                            &mut self.enter_results
+                        }
                     };
                     let res = results.pop_front().unwrap_or(Ok(()));
                     if matches!(res, Err(InjectDeliveryError::Cancelled { .. })) {
@@ -823,8 +1022,19 @@ mod tests {
                     res
                 },
                 |line| match line {
-                    LiveLine::Preview(_) => {}
-                    LiveLine::Sent(line) | LiveLine::Notice(line) => push(line),
+                    LiveLine::Preview(text) => {
+                        if !text.is_empty() {
+                            self.previews.lock().unwrap().push(text.to_string());
+                        }
+                        if let Some(feed) = self.feeds.front_mut() {
+                            feed.advance();
+                        }
+                    }
+                    // Every utterance ends with exactly one of these.
+                    LiveLine::Sent(line) | LiveLine::Notice(line) => {
+                        push(line);
+                        self.feeds.pop_front();
+                    }
                 },
             );
         }
@@ -844,37 +1054,65 @@ mod tests {
         })
     }
 
-    /// An utterance whose words and ending are already queued.
-    fn live_job(
-        id: isize,
-        deltas: &[&str],
-        end: LiveUtteranceEnd<FakePending>,
-    ) -> LiveDeliveryJob<FakePending> {
-        let (updates_tx, updates_rx) = mpsc::channel();
-        for delta in deltas {
-            updates_tx
-                .send(DictationUpdate::FinalDelta(delta.to_string()))
-                .unwrap();
-        }
-        let (end_tx, end_rx) = mpsc::channel();
-        end_tx.send(end).unwrap();
-        LiveDeliveryJob {
-            target: target(id),
-            updates_rx,
-            utterance_stop: StopToken::new(),
-            end_rx,
+    fn update(final_delta: &str, interim: &str) -> DictationUpdate {
+        DictationUpdate {
+            final_delta: final_delta.to_string(),
+            interim: interim.to_string(),
+            interim_is_source_fallback: false,
+            is_final_packet: false,
         }
     }
 
-    fn run_live(
-        submit: bool,
-        delivery: FakeDelivery,
-        jobs: Vec<LiveDeliveryJob<FakePending>>,
-    ) -> Vec<String> {
+    fn final_packet(final_delta: &str) -> DictationUpdate {
+        DictationUpdate {
+            is_final_packet: true,
+            ..update(final_delta, "")
+        }
+    }
+
+    /// An utterance that delivers `bursts` one at a time; its ending is already queued.
+    fn live_script(
+        id: isize,
+        bursts: Vec<Vec<DictationUpdate>>,
+        close_with_last: bool,
+        end: LiveUtteranceEnd<FakePending>,
+    ) -> LiveScript {
+        let (updates_tx, updates_rx) = mpsc::channel();
+        let mut feed = Feed {
+            bursts: bursts.into(),
+            updates_tx: Some(updates_tx),
+            close_with_last,
+        };
+        feed.advance();
+        let (end_tx, end_rx) = mpsc::channel();
+        end_tx.send(end).unwrap();
+        LiveScript {
+            job: LiveDeliveryJob {
+                target: target(id),
+                updates_rx,
+                utterance_stop: StopToken::new(),
+                end_rx,
+            },
+            feed,
+        }
+    }
+
+    /// An utterance whose words are confirmed one delta at a time.
+    fn live_job(id: isize, deltas: &[&str], end: LiveUtteranceEnd<FakePending>) -> LiveScript {
+        let bursts = deltas.iter().map(|delta| vec![update(delta, "")]);
+        live_script(id, bursts.collect(), false, end)
+    }
+
+    fn wait_failed(reason: &str) -> LiveUtteranceEnd<FakePending> {
+        LiveUtteranceEnd::Finished(Err(DictationError::Failed(reason.to_string())))
+    }
+
+    fn run_live(submit: bool, mut delivery: FakeDelivery, jobs: Vec<LiveScript>) -> Vec<String> {
         let log = delivery.log.clone();
         let (tx, rx) = mpsc::channel();
-        for job in jobs {
+        for LiveScript { job, feed } in jobs {
             tx.send(job).unwrap();
+            delivery.feeds.push_back(feed);
         }
         drop(tx);
         delivery.run(rx, submit, StopToken::new());
@@ -946,7 +1184,7 @@ mod tests {
             &["a", "b", "never typed"],
             LiveUtteranceEnd::EarlyFailed(None),
         );
-        let first_stop = first.utterance_stop.clone();
+        let first_stop = first.job.utterance_stop.clone();
         let log = run_live(false, delivery, vec![first, live_job(2, &["c"], done())]);
         assert!(first_stop.is_stopped());
         assert_eq!(
@@ -995,7 +1233,7 @@ mod tests {
             ),
             (
                 FakeDelivery::default(),
-                LiveUtteranceEnd::Finished(Err(DictationError::Failed(no_translation.into()))),
+                wait_failed(no_translation),
                 "[error] Soniox returned no translation for spoken text (partial text",
             ),
         ];
@@ -1031,6 +1269,262 @@ mod tests {
         }
     }
 
+    /// Applies one revision the way the worker does and returns what it would send.
+    fn revise(tracker: &mut LiveDraftTracker, final_delta: &str, interim: &str) -> (usize, String) {
+        let plan = tracker.plan_revision(final_delta, interim, false);
+        assert!(plan.backspaces <= tracker.typed_tail.chars().count());
+        let sent = (plan.backspaces, plan.append.clone());
+        tracker.commit_revision(plan);
+        sent
+    }
+
+    #[test]
+    fn tracker_revises_only_the_changed_unconfirmed_tail() {
+        // Each step: (final_delta, interim), (backspaces, typed text), confirmed chars so far.
+        type Step<'a> = ((&'a str, &'a str), (usize, &'a str), usize);
+        let cases: [&[Step]; 3] = [
+            &[
+                (("", "안녕"), (0, "안녕"), 0),
+                (("", "안녕하세요"), (0, "하세요"), 0),
+                // Confirmed exactly as typed: nothing to send, but the words are locked.
+                (("안녕하세요", ""), (0, ""), 5),
+                (("", " 코드"), (0, " 코드"), 5),
+                (("", " 코드를"), (0, "를"), 5),
+                (("", " 고드름"), (3, "고드름"), 5),
+                (("", ""), (4, ""), 5),
+            ],
+            &[
+                (("", "I red"), (0, "I red"), 0),
+                (("I ", "read a"), (1, "ad a"), 2),
+                (("read", " the"), (1, "the"), 6),
+                (("", ""), (4, ""), 6),
+            ],
+            // Leading whitespace is dropped only until something is confirmed.
+            &[
+                (("", "  Hi"), (0, "Hi"), 0),
+                ((" ", " Hi"), (0, ""), 0),
+                ((" Hi", " there"), (0, " there"), 2),
+                ((" there ", ""), (0, " "), 9),
+                (("  you", ""), (0, "  you"), 14),
+            ],
+        ];
+        for steps in cases {
+            let mut tracker = LiveDraftTracker::default();
+            for &((final_delta, interim), (backspaces, text), locked) in steps {
+                let sent = revise(&mut tracker, final_delta, interim);
+                assert_eq!(
+                    sent,
+                    (backspaces, text.to_string()),
+                    "{final_delta:?} {interim:?}"
+                );
+                assert_eq!(tracker.locked_final_chars, locked);
+            }
+        }
+    }
+
+    #[test]
+    fn tracker_withholds_combining_and_control_characters_until_confirmed() {
+        assert_eq!(safe_interim_prefix("aZ~ 가힣あア漢"), "aZ~ 가힣あア漢");
+        for unsafe_text in [
+            "\u{ff76}\u{ff9e}", // Halfwidth katakana with a voiced sound mark
+            "\u{301}",
+            "\u{1100}\u{1161}",
+            "\u{1f600}",
+            "\u{200d}",
+            "\t",
+            "\u{a0}",
+            "\r",
+            "\n",
+        ] {
+            let text = format!("a{unsafe_text}b");
+            let mut tracker = LiveDraftTracker::default();
+            assert_eq!(revise(&mut tracker, "", &text), (0, "a".to_string()));
+            let rest = text[1..].to_string();
+            assert_eq!(revise(&mut tracker, &text, ""), (0, rest), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn tracker_withholds_syllables_that_would_join_a_confirmed_leading_jamo() {
+        for jamo in ["\u{1100}", "\u{a960}"] {
+            let mut tracker = LiveDraftTracker::default();
+            assert_eq!(revise(&mut tracker, jamo, "가"), (0, jamo.to_string()));
+            assert_eq!(revise(&mut tracker, "", "가나"), (0, String::new()));
+            assert_eq!(revise(&mut tracker, "가", "나"), (0, "가나".to_string()));
+        }
+    }
+
+    #[test]
+    fn live_merges_queued_updates_into_one_revision() {
+        let bursts = vec![
+            vec![update("", "I red")],
+            vec![
+                update("I ", "read"),
+                update("read", " a"),
+                update("", " the"),
+            ],
+        ];
+        let job = live_script(1, bursts, false, done());
+        assert_eq!(
+            run_live(false, FakeDelivery::default(), vec![job]),
+            [
+                "1:type \"I red\"",
+                "1:back 1 type \"ad the\"",
+                "1:back 4 type \"\"",
+                "[sent 6 chars | 1.5s]",
+            ]
+        );
+    }
+
+    #[test]
+    fn live_applies_the_closing_updates_only_after_a_good_result() {
+        let closings = [
+            (vec![update("one", " t"), update(" two", "")], true),
+            (vec![update("one", " t"), final_packet(" two")], false),
+        ];
+        for (closing, close_with_last) in closings {
+            let job = |end| {
+                let bursts = vec![vec![update("", "on it")], closing.clone()];
+                live_script(1, bursts, close_with_last, end)
+            };
+            assert_eq!(
+                run_live(false, FakeDelivery::default(), vec![job(done())]),
+                [
+                    "1:type \"on it\"",
+                    "1:back 3 type \"e two\"",
+                    "[sent 7 chars | 1.5s]",
+                ]
+            );
+            for (end, report) in [
+                (wait_failed("mic lost"), "[error] mic lost"),
+                (
+                    LiveUtteranceEnd::EarlyFailed(Some("closed".into())),
+                    "[error] closed",
+                ),
+                (LiveUtteranceEnd::Cancelled, "[cancelled]"),
+            ] {
+                let log = run_live(false, FakeDelivery::default(), vec![job(end)]);
+                let report = format!("{report} (partial text remains in target)");
+                assert_eq!(log, ["1:type \"on it\"", report.as_str()]);
+            }
+        }
+    }
+
+    /// An utterance whose unconfirmed text turned out to be noise.
+    fn noise_job(end: LiveUtteranceEnd<FakePending>) -> LiveScript {
+        let bursts = vec![vec![update("", "음")], vec![final_packet("")]];
+        live_script(1, bursts, false, end)
+    }
+
+    #[test]
+    fn live_unconfirmed_text_left_by_a_failed_result_pauses_enter() {
+        let jobs = vec![
+            noise_job(wait_failed("Microphone frames were dropped during capture")),
+            // A clean empty utterance must not lift the pause.
+            noise_job(done()),
+            live_job(1, &["a"], done()),
+        ];
+        assert_eq!(
+            run_live(true, FakeDelivery::default(), jobs),
+            [
+                "1:type \"음\"",
+                "[error] Microphone frames were dropped during capture (partial text remains in target; auto-Enter paused for this target)",
+                "1:type \"음\"",
+                "1:back 1 type \"\"",
+                "[empty]",
+                "1:type \"a\"",
+                PAUSED_SENT,
+            ]
+        );
+    }
+
+    #[test]
+    fn live_clean_empty_utterance_erases_its_text_and_keeps_enter_active() {
+        let jobs = vec![noise_job(done()), live_job(1, &["a"], done())];
+        assert_eq!(
+            run_live(true, FakeDelivery::default(), jobs),
+            [
+                "1:type \"음\"",
+                "1:back 1 type \"\"",
+                "[empty]",
+                "1:type \"a\"",
+                "1:enter",
+                "[sent 1 chars | 1.5s]",
+            ]
+        );
+    }
+
+    #[test]
+    fn live_failed_closing_revision_pauses_enter_only_if_something_was_typed() {
+        let cancelled = || Err(InjectDeliveryError::Cancelled { partial: false });
+        for (error, report) in [
+            (failed("focus changed", false), "[error] focus changed"),
+            (cancelled(), "[cancelled]"),
+        ] {
+            let nothing_typed = FakeDelivery {
+                chunk_results: VecDeque::from([error.clone()]),
+                ..FakeDelivery::default()
+            };
+            let jobs = vec![
+                live_script(1, vec![vec![final_packet("hi")]], false, done()),
+                live_job(1, &["a"], done()),
+            ];
+            assert_eq!(
+                run_live(true, nothing_typed, jobs),
+                [
+                    "1:type \"hi\"",
+                    report,
+                    "1:type \"a\"",
+                    "1:enter",
+                    "[sent 1 chars | 1.5s]",
+                ]
+            );
+
+            let interim_typed = FakeDelivery {
+                chunk_results: VecDeque::from([Ok(()), error]),
+                ..FakeDelivery::default()
+            };
+            let bursts = vec![vec![update("", "ho")], vec![final_packet("hi")]];
+            let jobs = vec![
+                live_script(1, bursts, false, done()),
+                live_job(1, &["a"], done()),
+            ];
+            let report = format!(
+                "{report} (partial text remains in target; auto-Enter paused for this target)"
+            );
+            assert_eq!(
+                run_live(true, interim_typed, jobs),
+                [
+                    "1:type \"ho\"",
+                    "1:back 1 type \"i\"",
+                    report.as_str(),
+                    "1:type \"a\"",
+                    PAUSED_SENT,
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn live_source_language_fallback_is_previewed_but_never_typed() {
+        let source = DictationUpdate {
+            interim_is_source_fallback: true,
+            ..update("", "안녕")
+        };
+        let bursts = vec![
+            vec![source],
+            vec![update("", "Hel")],
+            vec![final_packet("Hello")],
+        ];
+        let delivery = FakeDelivery::default();
+        let previews = delivery.previews.clone();
+        assert_eq!(
+            run_live(false, delivery, vec![live_script(1, bursts, false, done())]),
+            ["1:type \"Hel\"", "1:type \"lo\"", "[sent 5 chars | 1.5s]",]
+        );
+        assert_eq!(*previews.lock().unwrap(), ["안녕", "Hel"]);
+    }
+
     #[test]
     fn live_app_stop_exits_within_500ms_while_speaking_or_awaiting_the_end() {
         for still_speaking in [true, false] {
@@ -1047,7 +1541,7 @@ mod tests {
                 end_rx,
             })
             .unwrap();
-            tx.send(live_job(1, &["queued"], done())).unwrap();
+            tx.send(live_job(1, &["queued"], done()).job).unwrap();
             let _open_updates = still_speaking.then_some(updates_tx);
 
             let worker_stop = app_stop.clone();
