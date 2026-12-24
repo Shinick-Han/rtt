@@ -64,6 +64,13 @@ impl Default for DictateCliArgs {
     }
 }
 
+/// Parsed CLI options for the usage summary (`rtt usage`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageCliArgs {
+    /// Whether `-h` or `--help` was requested for `rtt usage`.
+    pub help: bool,
+}
+
 /// Parsed CLI options for launching `rtt` (U-10, MU-6, U-L5).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CliArgs {
@@ -103,9 +110,11 @@ pub struct CliArgs {
     pub help: bool,
     /// Standalone voice dictation subcommand (`rtt dictate [options]`).
     pub dictate: Option<DictateCliArgs>,
+    /// Estimated API usage summary subcommand (`rtt usage [--help]`).
+    pub usage: Option<UsageCliArgs>,
 }
 
-const USAGE: &str = "Usage: rtt [--help] [--version] [--keys] [--merge-reviews] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe|room] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [--stt <backend>] [--no-diarize] [play <file>] | rtt dictate [options]";
+const USAGE: &str = "Usage: rtt [--help] [--version] [--keys] [--merge-reviews] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe|room] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [--stt <backend>] [--no-diarize] [play <file>] | rtt dictate [options] | rtt usage";
 const DICTATE_USAGE: &str =
     "Usage: rtt dictate [--hotkey <chord>] [--hold] [--live | --edit] [--to <code>] [--submit] [--remote] [--help]";
 
@@ -125,6 +134,7 @@ pub fn help_text() -> String {
          \x20\x20rtt [options]              Start live captions\n\
          \x20\x20rtt [options] play <file>  Open an audio file\n\
          \x20\x20rtt dictate [options]      Voice-type into any focused window\n\
+         \x20\x20rtt usage                  Show estimated API usage summary\n\
          \n\
          Options:\n\
          \x20\x20--mode <mode>    Start mode: translate, transcribe, record-only\n\
@@ -218,6 +228,21 @@ pub fn dictate_help_text() -> String {
     )
 }
 
+/// Returns the formatted `--help` text for `rtt usage`.
+#[must_use]
+pub fn usage_help_text() -> String {
+    format!(
+        "rtt usage {APP_VERSION}\n\
+         Show estimated local API usage from usage.json.\n\
+         \n\
+         Usage:\n\
+         \x20\x20rtt usage [--help]\n\
+         \n\
+         Displays today, last 7 days, this month, all-time totals, and recent daily\n\
+         usage from %LOCALAPPDATA%\\RTT\\usage.json (or RTT_DATA_DIR).\n"
+    )
+}
+
 /// Parses `rtt` command-line arguments (excluding `argv[0]`).
 pub fn parse_cli_args<I, S>(args: I) -> Result<CliArgs, String>
 where
@@ -229,6 +254,13 @@ where
         let dictate = parse_dictate_args(&args[1..])?;
         return Ok(CliArgs {
             dictate: Some(dictate),
+            ..CliArgs::default()
+        });
+    }
+    if args.first().is_some_and(|a| a.as_ref() == "usage") {
+        let usage = parse_usage_args(&args[1..])?;
+        return Ok(CliArgs {
+            usage: Some(usage),
             ..CliArgs::default()
         });
     }
@@ -339,6 +371,19 @@ where
     }
 
     Ok(out)
+}
+
+fn parse_usage_args<S: AsRef<str>>(args: &[S]) -> Result<UsageCliArgs, String> {
+    if args.iter().any(|a| matches!(a.as_ref(), "-h" | "--help")) {
+        return Ok(UsageCliArgs { help: true });
+    }
+    match args.first() {
+        None => Ok(UsageCliArgs { help: false }),
+        Some(arg) => Err(format!(
+            "Unknown argument for rtt usage: {} (Usage: rtt usage [--help])",
+            arg.as_ref()
+        )),
+    }
 }
 
 fn parse_dictate_args<S: AsRef<str>>(args: &[S]) -> Result<DictateCliArgs, String> {
@@ -563,6 +608,7 @@ mod tests {
                 version: false,
                 help: false,
                 dictate: None,
+                usage: None,
             })
         );
 
@@ -585,6 +631,7 @@ mod tests {
                 version: false,
                 help: false,
                 dictate: None,
+                usage: None,
             })
         );
 
@@ -1096,5 +1143,54 @@ mod tests {
             )),
             "dictate_help_text must not contain Hangul"
         );
+    }
+
+    #[test]
+    fn usage_subcommand_parses_help_first_and_rejects_unknown_arguments() {
+        let cases: [(&[&str], bool); 4] = [
+            (&["usage"], false),
+            (&["usage", "-h"], true),
+            (&["usage", "--help"], true),
+            (&["usage", "--bad", "--help"], true),
+        ];
+        for (args, help) in cases {
+            assert_eq!(
+                parse_cli_args(args),
+                Ok(CliArgs {
+                    usage: Some(UsageCliArgs { help }),
+                    ..CliArgs::default()
+                }),
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            parse_cli_args(["usage", "--bad"]),
+            Err("Unknown argument for rtt usage: --bad (Usage: rtt usage [--help])".to_string())
+        );
+    }
+
+    #[test]
+    fn usage_help_texts_fit_80_columns_and_are_english_only() {
+        assert!(USAGE.ends_with(" | rtt usage"));
+        assert!(help_text()
+            .contains("\n  rtt usage                  Show estimated API usage summary\n"));
+
+        let text = usage_help_text();
+        assert!(text.starts_with(&format!("rtt usage {APP_VERSION}\n")));
+        assert!(text.contains("\n  rtt usage [--help]\n"));
+        assert!(text.contains("%LOCALAPPDATA%\\RTT\\usage.json (or RTT_DATA_DIR)"));
+        for text in [help_text(), text] {
+            for line in text.lines() {
+                assert!(line.chars().count() <= 80, "over 80 columns: {line}");
+            }
+            assert!(text.ends_with('\n') && !text.ends_with("\n\n"));
+            assert!(
+                !text.chars().any(|c| matches!(
+                    c,
+                    '\u{AC00}'..='\u{D7A3}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}'
+                )),
+                "help must not contain Hangul: {text}"
+            );
+        }
     }
 }
