@@ -21,8 +21,9 @@ use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
 use rtt_core::{Lang, SecretText, StopToken};
 use rtt_runtime::dictate::{
-    load_dictate_options, resolve_dictate_key, ActiveUtterance, DictationError, DictationOptions,
-    DictationResult, DictationUpdate, PendingUtterance, DICTATE_MUTEX_NAME,
+    current_local_date, load_dictate_options, resolve_dictate_key, ActiveUtterance,
+    DictateCostRecorder, DictationError, DictationOptions, DictationResult, DictationUpdate,
+    PendingUtterance, TodayCost, DICTATE_MUTEX_NAME,
 };
 use rtt_runtime::remote::{
     PcmFramePacker, RemoteBridge, RemoteClientMsg, RemoteEvent, RemoteServerMsg,
@@ -42,6 +43,10 @@ use crate::cli::{DictateCliArgs, DictateMode};
 
 const EVENT_POLL: Duration = Duration::from_millis(20);
 const HEALTH_POLL: Duration = Duration::from_millis(50);
+/// Time from the start of shutdown until unsaved usage is given up.
+pub(crate) const USAGE_SAVE_BUDGET: Duration = Duration::from_millis(400);
+/// Longest wait for today's cost before a `[sent ...]` line is printed without it.
+const TODAY_COST_WAIT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DictateSignal {
@@ -56,11 +61,56 @@ struct DeliveryJob {
     target: TargetIdentity,
 }
 
-/// Shared single-instance lock, API key, and STT options initialized for all `rtt dictate` modes.
+/// What the delivery workers need besides their queue.
+struct DeliveryConfig {
+    inject: InjectOptions,
+    /// `None` leaves costs out of the output.
+    cost: Option<Arc<DictateCostRecorder>>,
+}
+
+/// Formats the line for a delivered utterance, with today's cost if it is known in time.
+fn format_sent_line(
+    chars: usize,
+    secs: f64,
+    cost: Option<&DictateCostRecorder>,
+    stop: &StopToken,
+) -> String {
+    let today =
+        cost.map(|cost| cost.resolve_today_cost(&current_local_date(), stop, TODAY_COST_WAIT));
+    match today {
+        Some(TodayCost::Amount(usd)) => {
+            format!("[sent {chars} chars | {secs:.1}s | today ${usd:.4}]")
+        }
+        _ => format!("[sent {chars} chars | {secs:.1}s]"),
+    }
+}
+
+fn usage_warning(err: &str) -> String {
+    format!("[warn] Could not save usage.json: {err}")
+}
+
+/// Shows a usage save error that was not shown yet.
+fn show_usage_warning(cost: Option<&DictateCostRecorder>, show: &mut impl FnMut(LiveLine<'_>)) {
+    if let Some(err) = cost.and_then(DictateCostRecorder::take_unreported_error) {
+        show(LiveLine::Preview(""));
+        show(LiveLine::Notice(usage_warning(&err)));
+    }
+}
+
+/// Saves the remaining usage until `deadline` and warns if some of it could not be saved.
+pub(crate) fn finish_usage(cost_recorder: &DictateCostRecorder, deadline: Instant) {
+    if let Some(err) = cost_recorder.finish_by(deadline) {
+        eprintln!("{}", usage_warning(&err));
+    }
+}
+
+/// Shared single-instance lock, API key, STT options, and cost recorder initialized for all
+/// `rtt dictate` modes.
 pub(crate) struct DictateSessionInit {
     pub(crate) _instance_guard: SingleInstanceGuard,
     pub(crate) api_key: SecretText,
     pub(crate) stt_options: DictationOptions,
+    pub(crate) cost_recorder: Arc<DictateCostRecorder>,
 }
 
 pub(crate) fn init_dictate_session(
@@ -82,6 +132,7 @@ pub(crate) fn init_dictate_session(
         _instance_guard: instance_guard,
         api_key,
         stt_options,
+        cost_recorder: DictateCostRecorder::new(data_dir.to_path_buf()),
     })
 }
 
@@ -100,15 +151,26 @@ pub fn run_dictate_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<(), Str
         _instance_guard,
         api_key,
         mut stt_options,
+        cost_recorder,
     } = init_dictate_session(data_dir, args.to)?;
-    let inject_opts = InjectOptions {
-        submit: args.submit,
+    let config = DeliveryConfig {
+        inject: InjectOptions {
+            submit: args.submit,
+        },
+        cost: Some(Arc::clone(&cost_recorder)),
     };
 
     let _ctrl_guard = ConsoleCtrlGuard::install()?;
     let app_stop = StopToken::new();
     if args.remote {
-        return run_remote_dictation(args, &api_key, stt_options, inject_opts, &app_stop);
+        return run_remote_dictation(
+            args,
+            &api_key,
+            stt_options,
+            config,
+            &cost_recorder,
+            &app_stop,
+        );
     }
 
     let (sig_tx, sig_rx) = mpsc::channel::<DictateSignal>();
@@ -143,12 +205,20 @@ pub fn run_dictate_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<(), Str
         let worker_stop = app_stop.clone();
         let live_worker = thread::Builder::new()
             .name("rtt-dictate-live".to_string())
-            .spawn(move || run_live_delivery_loop(live_rx, inject_opts, worker_stop, trigger_held))
+            .spawn(move || run_live_delivery_loop(live_rx, config, worker_stop, trigger_held))
             .map_err(|err| format!("Could not spawn delivery worker: {err}"))?;
         print_banner(args);
-        run_live_control_loop(&sig_rx, live_tx, &api_key, &stt_options, &app_stop);
+        let shutdown_deadline = run_live_control_loop(
+            &sig_rx,
+            live_tx,
+            &api_key,
+            &stt_options,
+            &cost_recorder,
+            &app_stop,
+        );
         let _ = live_worker.join();
         hotkey_handle.stop_and_join();
+        finish_usage(&cost_recorder, shutdown_deadline);
         let _ = writeln!(io::stderr(), "rtt dictate stopped.");
         return Ok(());
     }
@@ -157,19 +227,21 @@ pub fn run_dictate_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<(), Str
     let delivery_stop = app_stop.clone();
     let delivery_worker = thread::Builder::new()
         .name("rtt-dictate-deliver".to_string())
-        .spawn(move || run_delivery_loop(delivery_rx, inject_opts, delivery_stop, trigger_held))
+        .spawn(move || run_delivery_loop(delivery_rx, config, delivery_stop, trigger_held))
         .map_err(|err| format!("Could not spawn delivery worker: {err}"))?;
 
     print_banner(args);
 
     let mut active: Option<ActiveUtterance> = None;
     let mut last_health_check = Instant::now();
+    let mut last_day = current_local_date();
 
     while !app_stop.is_stopped() {
         if ctrl_c_requested() {
             app_stop.stop();
             break;
         }
+        cost_recorder.check_day_rollover(&mut last_day);
 
         if let Some(ref utterance) = active {
             if last_health_check.elapsed() >= HEALTH_POLL {
@@ -214,7 +286,11 @@ pub fn run_dictate_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<(), Str
         };
 
         if should_start {
-            match ActiveUtterance::start(api_key.clone(), stt_options.clone(), app_stop.clone()) {
+            match cost_recorder.start_utterance(
+                api_key.clone(),
+                stt_options.clone(),
+                app_stop.clone(),
+            ) {
                 Ok(utterance) => {
                     active = Some(utterance);
                     last_health_check = Instant::now();
@@ -242,6 +318,7 @@ pub fn run_dictate_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<(), Str
 
     // Strict shutdown sequence (docs/dictate-plan.md 2.4):
     // 1. Signal stop immediately.
+    let shutdown_deadline = Instant::now() + USAGE_SAVE_BUDGET;
     app_stop.stop();
     // 2. Cancel active recording.
     if let Some(utterance) = active.take() {
@@ -252,6 +329,8 @@ pub fn run_dictate_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<(), Str
     // 4. Join delivery worker and hotkey thread before dropping ConsoleCtrlGuard.
     let _ = delivery_worker.join();
     hotkey_handle.stop_and_join();
+    // 5. Save what the joined workers recorded.
+    finish_usage(&cost_recorder, shutdown_deadline);
 
     let _ = writeln!(io::stderr(), "rtt dictate stopped.");
     Ok(())
@@ -259,21 +338,23 @@ pub fn run_dictate_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<(), Str
 
 fn run_delivery_loop(
     rx: mpsc::Receiver<DeliveryJob>,
-    opts: InjectOptions,
+    config: DeliveryConfig,
     stop: StopToken,
     trigger_held: Arc<AtomicBool>,
 ) {
     run_delivery_loop_with(
         rx,
         stop,
+        config.cost.as_deref(),
         |job| (job.target, job.pending.wait()),
-        |text, target, stop| inject_text_guarded(text, target, opts, stop, &trigger_held),
+        |text, target, stop| inject_text_guarded(text, target, config.inject, stop, &trigger_held),
     );
 }
 
 fn run_delivery_loop_with<J, W, I>(
     rx: mpsc::Receiver<J>,
     stop: StopToken,
+    cost: Option<&DictateCostRecorder>,
     mut wait_fn: W,
     mut inject_fn: I,
 ) where
@@ -295,6 +376,9 @@ fn run_delivery_loop_with<J, W, I>(
             break;
         }
         let (target, outcome) = wait_fn(job);
+        if let Some(err) = cost.and_then(DictateCostRecorder::take_unreported_error) {
+            eprintln!("{}", usage_warning(&err));
+        }
         match outcome {
             Ok(res) if res.text.is_empty() => {
                 eprintln!("[empty]");
@@ -307,7 +391,7 @@ fn run_delivery_loop_with<J, W, I>(
                 let secs = (res.audio_ms as f64) / 1000.0;
                 match inject_fn(&res.text, target, &stop) {
                     Ok(()) => {
-                        println!("[sent {chars} chars | {secs:.1}s]");
+                        println!("{}", format_sent_line(chars, secs, cost, &stop));
                     }
                     Err(InjectError::Cancelled) => break,
                     Err(InjectError::Failed(err)) => {
@@ -380,17 +464,20 @@ struct LiveDeliveryJob<P = PendingUtterance> {
 }
 
 /// Records utterances on hotkey signals until shutdown, then cancels the active recording and
-/// closes the delivery queue.
+/// closes the delivery queue. Returns the deadline for saving the remaining usage.
 fn run_live_control_loop(
     sig_rx: &mpsc::Receiver<DictateSignal>,
     live_tx: mpsc::Sender<LiveDeliveryJob>,
     api_key: &SecretText,
     stt_options: &DictationOptions,
+    cost_recorder: &Arc<DictateCostRecorder>,
     app_stop: &StopToken,
-) {
+) -> Instant {
     let mut active: Option<(ActiveUtterance, mpsc::Sender<LiveUtteranceEnd>)> = None;
+    let mut last_day = current_local_date();
 
     while !is_shutdown_requested(app_stop) {
+        cost_recorder.check_day_rollover(&mut last_day);
         if let Some((utterance, end_tx)) = active.take_if(|(u, _)| u.has_early_failure()) {
             // A failed send means the worker already reported this utterance.
             let _ = end_tx.send(LiveUtteranceEnd::EarlyFailed(utterance.abort()));
@@ -414,12 +501,13 @@ fn run_live_control_loop(
             }
             DictateSignal::Start | DictateSignal::Toggle if active.is_none() => {
                 let started = TargetIdentity::capture().and_then(|target| {
-                    ActiveUtterance::start_streaming(
-                        api_key.clone(),
-                        stt_options.clone(),
-                        app_stop.clone(),
-                    )
-                    .map(|(utterance, updates_rx)| (target, utterance, updates_rx))
+                    cost_recorder
+                        .start_streaming_utterance(
+                            api_key.clone(),
+                            stt_options.clone(),
+                            app_stop.clone(),
+                        )
+                        .map(|(utterance, updates_rx)| (target, utterance, updates_rx))
                 });
                 match started {
                     Ok((target, utterance, updates_rx)) => {
@@ -453,10 +541,12 @@ fn run_live_control_loop(
         }
     }
 
+    let shutdown_deadline = Instant::now() + USAGE_SAVE_BUDGET;
     app_stop.stop();
     if let Some((utterance, _end_tx)) = active {
         utterance.cancel();
     }
+    shutdown_deadline
 }
 
 /// Replaces the one-line preview when `stderr` is a terminal; empty text clears it.
@@ -638,14 +728,14 @@ fn print_live_line(line: LiveLine<'_>) {
 
 fn run_live_delivery_loop(
     rx: mpsc::Receiver<LiveDeliveryJob>,
-    opts: InjectOptions,
+    config: DeliveryConfig,
     app_stop: StopToken,
     trigger_held: Arc<AtomicBool>,
 ) {
     let inject_stop = app_stop.clone();
     run_live_delivery_loop_with(
         rx,
-        opts,
+        config,
         app_stop,
         PendingUtterance::wait,
         |op, target, utterance_stop| match op {
@@ -780,12 +870,13 @@ fn type_utterance<P>(
 /// the rest of the run, so the leftover is never submitted together with a later utterance.
 fn run_live_delivery_loop_with<P>(
     rx: mpsc::Receiver<LiveDeliveryJob<P>>,
-    opts: InjectOptions,
+    config: DeliveryConfig,
     app_stop: StopToken,
     mut wait_fn: impl FnMut(P) -> Result<DictationResult, DictationError>,
     mut inject_fn: impl FnMut(LiveOp<'_>, TargetIdentity, &StopToken) -> Result<(), InjectDeliveryError>,
     mut show: impl FnMut(LiveLine<'_>),
 ) {
+    let DeliveryConfig { inject: opts, cost } = config;
     let mut dirty_submit_targets: HashSet<TargetIdentity> = HashSet::new();
 
     'jobs: while !is_shutdown_requested(&app_stop) {
@@ -810,6 +901,7 @@ fn run_live_delivery_loop_with<P>(
                 |text| show(LiveLine::Preview(text)),
                 |_| {},
             );
+            show_usage_warning(cost.as_deref(), &mut show);
             let secs = match typed {
                 Ok(secs) => secs,
                 Err(Some(notice)) => break 'utterance notice,
@@ -822,10 +914,8 @@ fn run_live_delivery_loop_with<P>(
             }
             body_complete = true;
 
-            let mut sent = format!("[sent {chars} chars | {secs:.1}s]");
-            if opts.submit && dirty_submit_targets.contains(&job.target) {
-                sent.push_str(" (auto-Enter paused for this target after prior partial failure; press Enter manually or restart rtt dictate)");
-            } else if opts.submit {
+            let paused = opts.submit && dirty_submit_targets.contains(&job.target);
+            if opts.submit && !paused {
                 let entered = inject_fn(LiveOp::Enter, job.target, &job.utterance_stop);
                 match entered.map_err(enter_failure) {
                     Ok(()) => {}
@@ -833,6 +923,11 @@ fn run_live_delivery_loop_with<P>(
                     Err(None) => break 'utterance "[cancelled]".to_string(),
                     Err(Some(notice)) => break 'utterance notice,
                 }
+            }
+            // After `Enter`, which must not wait for the cost.
+            let mut sent = format_sent_line(chars, secs, cost.as_deref(), &app_stop);
+            if paused {
+                sent.push_str(" (auto-Enter paused for this target after prior partial failure; press Enter manually or restart rtt dictate)");
             }
             show(LiveLine::Sent(sent));
             continue 'jobs;
@@ -1198,7 +1293,8 @@ fn run_remote_dictation(
     args: &DictateCliArgs,
     api_key: &SecretText,
     mut stt_options: DictationOptions,
-    opts: InjectOptions,
+    config: DeliveryConfig,
+    cost_recorder: &Arc<DictateCostRecorder>,
     app_stop: &StopToken,
 ) -> Result<(), String> {
     let live = args.mode == DictateMode::Live;
@@ -1228,7 +1324,7 @@ fn run_remote_dictation(
             let (wait_fn, show) = (PendingUtterance::wait, print_live_line);
             run_remote_delivery_loop(
                 cmd_rx,
-                opts,
+                config,
                 worker_stop,
                 worker_state,
                 wait_fn,
@@ -1245,10 +1341,12 @@ fn run_remote_dictation(
         let target = TargetIdentity::capture()?;
         let (key, options) = (api_key.clone(), stt_options.clone());
         if live {
-            ActiveUtterance::start_external_streaming(key, options, audio_rx, conn_stop)
+            cost_recorder
+                .start_external_streaming_utterance(key, options, audio_rx, conn_stop)
                 .map(|(utterance, updates_rx)| (target, utterance, Some(updates_rx)))
         } else {
-            ActiveUtterance::start_external(key, options, audio_rx, conn_stop)
+            cost_recorder
+                .start_external_utterance(key, options, audio_rx, conn_stop)
                 .map(|utterance| (target, utterance, None))
         }
     };
@@ -1260,7 +1358,9 @@ fn run_remote_dictation(
         active: None,
         last_stopped: None,
     };
+    let mut last_day = current_local_date();
     while !is_shutdown_requested(app_stop) {
+        cost_recorder.check_day_rollover(&mut last_day);
         let event = bridge.events_rx().recv_timeout(EVENT_POLL);
         control.check_early_failure();
         // Only a timeout can fail here: `bridge` keeps the channel open.
@@ -1269,6 +1369,7 @@ fn run_remote_dictation(
         }
     }
 
+    let shutdown_deadline = Instant::now() + USAGE_SAVE_BUDGET;
     app_stop.stop();
     // Also stops `conn_stop`, which releases a worker waiting for a result or typing.
     bridge.stop_active_connection();
@@ -1276,6 +1377,7 @@ fn run_remote_dictation(
     drop(control);
     let _ = worker.join();
     bridge.shutdown();
+    finish_usage(cost_recorder, shutdown_deadline);
     let _ = writeln!(io::stderr(), "rtt dictate stopped.");
     Ok(())
 }
@@ -1334,7 +1436,7 @@ fn enter_failure(err: InjectDeliveryError) -> Option<String> {
 /// manual `Enter` for the rest of the run.
 fn run_remote_delivery_loop<P>(
     rx: mpsc::Receiver<RemoteDeliveryCmd<P>>,
-    opts: InjectOptions,
+    config: DeliveryConfig,
     app_stop: StopToken,
     state: SharedSendState,
     mut wait_fn: impl FnMut(P) -> Result<DictationResult, DictationError>,
@@ -1346,6 +1448,7 @@ fn run_remote_delivery_loop<P>(
     ) -> Result<(), InjectDeliveryError>,
     mut show: impl FnMut(LiveLine<'_>),
 ) {
+    let DeliveryConfig { inject: opts, cost } = config;
     let mut dirty_submit_targets: HashSet<TargetIdentity> = HashSet::new();
 
     while !is_shutdown_requested(&app_stop) {
@@ -1412,6 +1515,7 @@ fn run_remote_delivery_loop<P>(
                 }
             },
         );
+        show_usage_warning(cost.as_deref(), &mut show);
         let chars = tracker.locked_final_chars;
         let paused = dirty_submit_targets.contains(&target);
         let outcome = typed.and_then(|secs| {
@@ -1450,7 +1554,7 @@ fn run_remote_delivery_loop<P>(
                     show(LiveLine::Notice("[empty]".to_string()));
                     conn.notice(uid, "info", "[empty]");
                 } else {
-                    let mut sent = format!("[sent {chars} chars | {secs:.1}s]");
+                    let mut sent = format_sent_line(chars, secs, cost.as_deref(), &app_stop);
                     if paused {
                         sent.push_str(
                             " (Enter paused for this target after prior partial failure)",
@@ -1524,6 +1628,7 @@ mod tests {
             run_delivery_loop_with(
                 rx,
                 stop,
+                None,
                 |(handle, tgt)| (tgt, handle.join().unwrap()),
                 |text, tgt, _| {
                     delivered_out
@@ -1584,6 +1689,7 @@ mod tests {
         run_delivery_loop_with(
             rx,
             stop,
+            None,
             |res| (target(1), res),
             |text, _, _| {
                 delivered_out.lock().unwrap().push(text.to_string());
@@ -1609,6 +1715,7 @@ mod tests {
             run_delivery_loop_with(
                 rx,
                 worker_stop,
+                None,
                 |label| {
                     while !wait_stop.is_stopped() {
                         thread::sleep(Duration::from_millis(10));
@@ -1675,6 +1782,7 @@ mod tests {
         chunk_results: VecDeque<Result<(), InjectDeliveryError>>,
         enter_results: VecDeque<Result<(), InjectDeliveryError>>,
         trigger_held: Arc<AtomicBool>,
+        cost: Option<Arc<DictateCostRecorder>>,
     }
 
     type FakePending = Result<DictationResult, DictationError>;
@@ -1689,7 +1797,10 @@ mod tests {
             let push = |line: String| self.log.lock().unwrap().push(line);
             run_live_delivery_loop_with(
                 rx,
-                InjectOptions { submit },
+                DeliveryConfig {
+                    inject: InjectOptions { submit },
+                    cost: self.cost.clone(),
+                },
                 app_stop,
                 |pending| pending,
                 |op, target, utterance_stop| {
@@ -1726,6 +1837,7 @@ mod tests {
                             feed.advance();
                         }
                     }
+                    LiveLine::Notice(line) if line.starts_with("[warn]") => push(line),
                     // Every utterance ends with exactly one of these.
                     LiveLine::Sent(line) | LiveLine::Notice(line) => {
                         push(line);
@@ -2336,6 +2448,8 @@ mod tests {
         speech_rx: mpsc::Receiver<Speech>,
         worker: Option<thread::JoinHandle<()>>,
         log: Arc<Mutex<Vec<String>>>,
+        /// `[...]` lines shown on the PC.
+        pc_lines: Arc<Mutex<Vec<String>>>,
         modifiers_held: Arc<AtomicBool>,
     }
 
@@ -2367,6 +2481,16 @@ mod tests {
             text_results: Vec<Result<(), InjectDeliveryError>>,
             enter_results: Vec<Result<(), InjectDeliveryError>>,
         ) -> Self {
+            Self::with_cost(live, submit, text_results, enter_results, None)
+        }
+
+        fn with_cost(
+            live: bool,
+            submit: bool,
+            text_results: Vec<Result<(), InjectDeliveryError>>,
+            enter_results: Vec<Result<(), InjectDeliveryError>>,
+            cost: Option<Arc<DictateCostRecorder>>,
+        ) -> Self {
             let (cmd_tx, cmd_rx) = mpsc::channel();
             let (speech_tx, speech_rx) = mpsc::channel();
             let start_fn: StartFake = Box::new(move |audio_rx, conn_stop| {
@@ -2387,8 +2511,10 @@ mod tests {
             });
             let state = SharedSendState::default();
             let log = Arc::<Mutex<Vec<String>>>::default();
+            let pc_lines = Arc::<Mutex<Vec<String>>>::default();
             let modifiers_held = Arc::<AtomicBool>::default();
 
+            let shown = pc_lines.clone();
             let (worker_state, input_log) = (state.clone(), log.clone());
             let held = modifiers_held.clone();
             let (mut texts, mut enters) =
@@ -2418,12 +2544,19 @@ mod tests {
             let worker = thread::spawn(move || {
                 run_remote_delivery_loop(
                     cmd_rx,
-                    InjectOptions { submit },
+                    DeliveryConfig {
+                        inject: InjectOptions { submit },
+                        cost,
+                    },
                     StopToken::new(),
                     worker_state,
                     wait_fake,
                     inject_fn,
-                    |_| {},
+                    |line| {
+                        if let LiveLine::Sent(line) | LiveLine::Notice(line) = line {
+                            shown.lock().unwrap().push(line);
+                        }
+                    },
                 );
             });
             let control = RemoteControl {
@@ -2439,6 +2572,7 @@ mod tests {
                 speech_rx,
                 worker: Some(worker),
                 log,
+                pc_lines,
                 modifiers_held,
             }
         }
@@ -2899,5 +3033,163 @@ mod tests {
         late.expect("1> error 1 Nothing ready to send");
         let log = late.close();
         assert!(!log.iter().any(|entry| entry == "ENTER"));
+    }
+
+    // Usage cost
+
+    fn cost_recorder(
+        tag: &str,
+        usage_json: &str,
+    ) -> (std::path::PathBuf, Arc<DictateCostRecorder>) {
+        let name = format!("rtt_tui_dictate_cost_{tag}_{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("usage.json"), usage_json).unwrap();
+        let recorder = DictateCostRecorder::new(dir.clone());
+        (dir, recorder)
+    }
+
+    /// A recorder with today's saved cost of $0.0142.
+    fn seeded_recorder(tag: &str) -> (std::path::PathBuf, Arc<DictateCostRecorder>) {
+        let today = current_local_date();
+        cost_recorder(tag, &format!("{{\"{today}\": 0.0142}}"))
+    }
+
+    /// A recorder that has just failed to save an utterance to a broken `usage.json`.
+    fn failed_recorder(tag: &str) -> (std::path::PathBuf, Arc<DictateCostRecorder>) {
+        let (dir, recorder) = cost_recorder(tag, "{broken");
+        let today = current_local_date();
+        recorder.enqueue(today.clone(), 100);
+        let wait_limit = Duration::from_secs(5);
+        let cost = recorder.resolve_today_cost(&today, &StopToken::new(), wait_limit);
+        assert_eq!(cost, TodayCost::Failed);
+        (dir, recorder)
+    }
+
+    #[test]
+    fn sent_line_adds_the_cost_of_today_only_when_it_is_known() {
+        let stop = StopToken::new();
+        assert_eq!(
+            format_sent_line(5, 1.5, None, &stop),
+            "[sent 5 chars | 1.5s]"
+        );
+        let (dir, recorder) = seeded_recorder("sent_line");
+        assert_eq!(
+            format_sent_line(5, 1.5, Some(&recorder), &stop),
+            "[sent 5 chars | 1.5s | today $0.0142]"
+        );
+        recorder.enqueue(current_local_date(), 1_000);
+        assert_eq!(
+            format_sent_line(5, 1.5, Some(&recorder), &stop),
+            "[sent 5 chars | 1.5s | today $0.0152]"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (dir, recorder) = failed_recorder("sent_line_failed");
+        assert_eq!(
+            format_sent_line(5, 1.5, Some(&recorder), &stop),
+            "[sent 5 chars | 1.5s]"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_consumes_the_save_warning_and_still_delivers() {
+        let (dir, recorder) = failed_recorder("batch");
+        let (tx, rx) = mpsc::channel::<FakePending>();
+        let result = DictationResult {
+            text: "valid".to_string(),
+            audio_ms: 100,
+        };
+        tx.send(Ok(result)).unwrap();
+        drop(tx);
+        let mut delivered = Vec::new();
+        run_delivery_loop_with(
+            rx,
+            StopToken::new(),
+            Some(&recorder),
+            |res| (target(1), res),
+            |text, _, _| {
+                delivered.push(text.to_string());
+                Ok(())
+            },
+        );
+        assert_eq!(delivered, ["valid"]);
+        assert_eq!(recorder.take_unreported_error(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_shows_the_cost_after_enter() {
+        let (dir, recorder) = seeded_recorder("live");
+        let delivery = FakeDelivery {
+            cost: Some(recorder),
+            ..FakeDelivery::default()
+        };
+        assert_eq!(
+            run_live(true, delivery, vec![live_job(1, &["Hello"], done())]),
+            [
+                "1:type \"Hello\"",
+                "1:enter",
+                "[sent 5 chars | 1.5s | today $0.0142]",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_warns_once_about_a_failed_save_and_still_delivers() {
+        let (dir, recorder) = failed_recorder("live_failed");
+        let delivery = FakeDelivery {
+            cost: Some(recorder),
+            ..FakeDelivery::default()
+        };
+        let jobs = vec![
+            live_job(1, &["Hello"], done()),
+            live_job(1, &["World"], done()),
+        ];
+        let log = run_live(false, delivery, jobs);
+        assert!(log[1].starts_with("[warn] Could not save usage.json: "));
+        assert_eq!(log[0], "1:type \"Hello\"");
+        assert_eq!(
+            log[2..],
+            [
+                "[sent 5 chars | 1.5s]",
+                "1:type \"World\"",
+                "[sent 5 chars | 1.5s]",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_shows_the_cost_and_a_failed_save_on_the_pc_only() {
+        for live in [true, false] {
+            let (dir, recorder) = seeded_recorder(&format!("remote_{live}"));
+            let mut remote = Remote::with_cost(live, false, vec![], vec![], Some(recorder));
+            remote.connect(1);
+            assert_eq!(remote.speak(1, 1, "one"), "chars=3 can_send=true");
+            let pc_lines = remote.pc_lines.clone();
+            remote.close();
+            assert_eq!(
+                *pc_lines.lock().unwrap(),
+                ["[sent 3 chars | 1.5s | today $0.0142]"]
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+
+            let (dir, recorder) = failed_recorder(&format!("remote_failed_{live}"));
+            let mut remote = Remote::with_cost(live, false, vec![], vec![], Some(recorder));
+            remote.connect(1);
+            assert_eq!(remote.speak(1, 1, "one"), "chars=3 can_send=true");
+            let pc_lines = remote.pc_lines.clone();
+            let log = remote.close();
+            assert!(log.iter().all(|line| !line.contains("usage.json")));
+            let pc_lines = pc_lines.lock().unwrap();
+            assert_eq!(pc_lines.len(), 2);
+            assert!(pc_lines[0].starts_with("[warn] Could not save usage.json: "));
+            assert_eq!(pc_lines[1], "[sent 3 chars | 1.5s]");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
