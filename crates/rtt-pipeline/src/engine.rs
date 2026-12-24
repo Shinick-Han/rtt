@@ -1,9 +1,11 @@
 //! Single-threaded pipeline state machine implementing T4.2-T4.6, P1-P11, and R1-R5.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rtt_core::{
     Annotation, AudioOrigin, BriefOutput, BriefRequest, CancelToken, CaptionEvent, Clock,
@@ -12,13 +14,16 @@ use rtt_core::{
     LanguageView, LlmAvailability, LlmError, LogEntry, NoteId, NoteSink, Phase, PromptContext,
     ReplyOutput, ReplyRequest, ReplyState, SaveOutcome, SaveRange, SentenceId, SentenceUpdate,
     SharedNotesSettings, SharedPriceTable, Speaker, SpeakerEmbedder, SpeakerProfile,
-    SpeakerProfileStore, SttBackend, SummaryOutput, SummaryRequest, Timestamp, TranslateOutput,
-    TranslateRequest, UiCommand, UiSink, UiUpdate,
+    SpeakerProfileStore, StopToken, SttBackend, SummaryOutput, SummaryRequest, Timestamp,
+    TranslateOutput, TranslateRequest, UiCommand, UiSink, UiUpdate,
 };
 use rtt_session_core::{
     CaptureSource, MicCaptionMode, MicCaptionsState, SharedSonioxKey, SpeakerParams,
 };
-use rtt_store::{local_date_string, local_day_bounds, DataStore, RangeSummaryFile, UtcOffset};
+use rtt_store::{
+    local_date_string, local_day_bounds, DataStore, RangeSummaryFile, StoreError, UtcOffset,
+    DEFAULT_USAGE_LOCK_TIMEOUT,
+};
 
 use crate::diarize::{DiarizeState, SpeakerTracker, MAX_EMBED_AUDIO_MS};
 use crate::notes::{
@@ -77,6 +82,8 @@ const REPLY_FALLBACK_LINES: usize = 6;
 const REPLY_DELTA_MIN_INTERVAL_MS: u64 = 100;
 const STATS_INTERVAL_MS: u64 = 1_000;
 const USAGE_SAVE_INTERVAL_MS: u64 = 15_000;
+/// Total lock wait shared by every unsaved day in the shutdown flush.
+const SHUTDOWN_FLUSH_BUDGET: Duration = Duration::from_millis(250);
 
 /// Resolves `(source, target)` for Say compose translation from current [`LanguageSettings`]
 /// (`say-plan` 3.2, C-1).
@@ -762,6 +769,8 @@ pub struct PipelineEngine {
 
     history_write_error_notified: bool,
     usage_write_error_notified: bool,
+    stop: Option<StopToken>,
+    shutdown_flushed: bool,
 
     saved_dir: Option<PathBuf>,
     started_at: Option<Timestamp>,
@@ -841,6 +850,8 @@ impl PipelineEngine {
             last_usage_save_at: now,
             history_write_error_notified: false,
             usage_write_error_notified: false,
+            stop: None,
+            shutdown_flushed: false,
             saved_dir: None,
             started_at: None,
             last_clear_at: None,
@@ -853,6 +864,13 @@ impl PipelineEngine {
             soniox_native_translate: Arc::new(AtomicBool::new(false)),
             soniox_key: SharedSonioxKey::default(),
         }
+    }
+
+    /// Attaches the shutdown token that cuts short periodic `usage.json` lock waits.
+    #[must_use]
+    pub fn with_stop_token(mut self, stop: StopToken) -> Self {
+        self.stop = Some(stop);
+        self
     }
 
     /// Attaches the live [`MicCaptionMode`]; `Room` separates local speakers by voice.
@@ -1236,7 +1254,7 @@ impl PipelineEngine {
         actions
     }
 
-    /// Cancels any in-flight work and flushes unsaved `usage.json` to disk.
+    /// Cancels any in-flight work and flushes unsaved `usage.json` to disk on the first call.
     pub fn shutdown(&mut self) {
         if let Some(ref c) = self.in_flight_closed {
             c.cancel.cancel();
@@ -1252,16 +1270,11 @@ impl PipelineEngine {
         }
         self.notes.shutdown();
         self.range_summary.shutdown();
-        let now = self.clock.now();
-        if let Some((prev_day, prev_usd)) = self.cost_meter.check_rollover(now) {
-            self.persist_day_cost(&prev_day, prev_usd);
-        }
-        if self.cost_meter.is_dirty() {
-            let day = self.cost_meter.current_day().to_string();
-            let usd = self.cost_meter.today_usd();
-            if self.persist_day_cost(&day, usd) {
-                self.cost_meter.mark_saved();
-            }
+        if !self.shutdown_flushed {
+            self.shutdown_flushed = true;
+            let deadline = Instant::now() + SHUTDOWN_FLUSH_BUDGET;
+            self.cost_meter.check_rollover(self.clock.now());
+            self.flush_usage_days(false, Some(deadline));
         }
     }
 
@@ -1342,8 +1355,8 @@ impl PipelineEngine {
             CaptionEvent::AudioBilled { usd_micros, .. } => {
                 let now = self.clock.now();
                 let usd = usd_micros as f64 / 1_000_000.0;
-                if let Some((day, total)) = self.cost_meter.record_direct_usd(usd, now) {
-                    self.persist_day_cost(&day, total);
+                if self.cost_meter.record_direct_usd(usd, now).is_some() {
+                    self.flush_usage_days(true, None);
                 }
                 self.evaluate_budget_guard(now);
                 self.emit_stats(now);
@@ -2466,10 +2479,12 @@ impl PipelineEngine {
 
         match outcome {
             Ok(output) => {
-                if let Some((prev_day, prev_usd)) =
-                    self.cost_meter.record_usage(&output.usage, now, true)
+                if self
+                    .cost_meter
+                    .record_usage(&output.usage, now, true)
+                    .is_some()
                 {
-                    self.persist_day_cost(&prev_day, prev_usd);
+                    self.flush_usage_days(true, None);
                 }
                 self.evaluate_budget_guard(now);
                 self.ui.send(UiUpdate::Compose {
@@ -2732,9 +2747,8 @@ impl PipelineEngine {
         match effect {
             NoteCallEffect::None => {}
             NoteCallEffect::Usage(usage) => {
-                if let Some((prev_day, prev_usd)) = self.cost_meter.record_usage(&usage, now, false)
-                {
-                    self.persist_day_cost(&prev_day, prev_usd);
+                if self.cost_meter.record_usage(&usage, now, false).is_some() {
+                    self.flush_usage_days(true, None);
                 }
             }
             NoteCallEffect::MissingKey => {
@@ -2913,10 +2927,12 @@ impl PipelineEngine {
         let now = self.clock.now();
         match outcome {
             Ok(output) => {
-                if let Some((prev_day, prev_usd)) =
-                    self.cost_meter.record_usage(&output.usage, now, false)
+                if self
+                    .cost_meter
+                    .record_usage(&output.usage, now, false)
+                    .is_some()
                 {
-                    self.persist_day_cost(&prev_day, prev_usd);
+                    self.flush_usage_days(true, None);
                 }
                 self.evaluate_budget_guard(now);
                 self.ui.send(UiUpdate::Reply(ReplyState::Done(output)));
@@ -2993,10 +3009,12 @@ impl PipelineEngine {
             || dropped_for_me
         {
             if let Ok(output) = outcome {
-                if let Some((prev_day, prev_usd)) =
-                    self.cost_meter.record_usage(&output.usage, now, true)
+                if self
+                    .cost_meter
+                    .record_usage(&output.usage, now, true)
+                    .is_some()
                 {
-                    self.persist_day_cost(&prev_day, prev_usd);
+                    self.flush_usage_days(true, None);
                 }
                 self.evaluate_budget_guard(now);
             }
@@ -3013,10 +3031,12 @@ impl PipelineEngine {
 
         match outcome {
             Ok(output) => {
-                if let Some((prev_day, prev_usd)) =
-                    self.cost_meter.record_usage(&output.usage, now, true)
+                if self
+                    .cost_meter
+                    .record_usage(&output.usage, now, true)
+                    .is_some()
                 {
-                    self.persist_day_cost(&prev_day, prev_usd);
+                    self.flush_usage_days(true, None);
                 }
                 self.evaluate_budget_guard(now);
                 let (source_lang, target_lang) = finished_langs.unwrap_or_else(|| {
@@ -3204,8 +3224,8 @@ impl PipelineEngine {
         let now = self.clock.now();
 
         // Check midnight rollover on every tick (A4.5).
-        if let Some((prev_day, prev_usd)) = self.cost_meter.check_rollover(now) {
-            self.persist_day_cost(&prev_day, prev_usd);
+        if self.cost_meter.check_rollover(now).is_some() {
+            self.flush_usage_days(true, None);
         }
 
         // RT-3: Poll activity meter for asynchronous failures and notify once.
@@ -3266,16 +3286,11 @@ impl PipelineEngine {
             self.emit_stats(now);
         }
 
-        // Save usage.json every 15 seconds when dirty (T4.5).
-        if self.cost_meter.is_dirty()
-            && now.saturating_elapsed_ms(self.last_usage_save_at) >= USAGE_SAVE_INTERVAL_MS
+        // Save unsaved spend to usage.json every 15 seconds (T4.5).
+        if now.saturating_elapsed_ms(self.last_usage_save_at) >= USAGE_SAVE_INTERVAL_MS
+            && self.flush_usage_days(false, None)
         {
-            let day = self.cost_meter.current_day().to_string();
-            let usd = self.cost_meter.today_usd();
             self.last_usage_save_at = now;
-            if self.persist_day_cost(&day, usd) {
-                self.cost_meter.mark_saved();
-            }
         }
     }
 
@@ -3955,22 +3970,57 @@ impl PipelineEngine {
         }
     }
 
-    fn persist_day_cost(&mut self, day: &str, usd: f64) -> bool {
-        let Some(ref store) = self.store else {
-            return true;
+    /// Adds unsaved spend to `usage.json` day by day, leaving whatever fails for the next flush.
+    ///
+    /// Without `shutdown_deadline` the flush yields to the stop token; with it, all days share the
+    /// time left for lock waits. Returns whether a save was attempted, so a failing file is retried
+    /// after the usual interval rather than on every tick.
+    fn flush_usage_days(&mut self, past_only: bool, shutdown_deadline: Option<Instant>) -> bool {
+        let pending = self.cost_meter.pending_flushes(past_only);
+        if pending.is_empty() {
+            return false;
+        }
+        let Some(store) = self.store.clone() else {
+            return false;
         };
-        match store.save_day_cost(day, usd) {
-            Ok(()) => true,
-            Err(err) => {
-                log::warn!("failed to save usage.json: {err}");
-                if !self.usage_write_error_notified {
-                    self.usage_write_error_notified = true;
-                    self.ui.send(UiUpdate::Notice(format!(
-                        "Could not save usage file: {err}"
-                    )));
-                }
-                false
+        let mut attempted = false;
+        for (day, delta_micros) in pending {
+            let (lock_timeout, stop) = match shutdown_deadline {
+                Some(deadline) => (deadline.saturating_duration_since(Instant::now()), None),
+                None => (DEFAULT_USAGE_LOCK_TIMEOUT, self.stop.as_ref()),
+            };
+            if stop.is_some_and(StopToken::is_stopped) {
+                break;
             }
+            attempted = true;
+            if lock_timeout.is_zero() {
+                self.report_usage_write_error("timed out during shutdown");
+                break;
+            }
+            let delta_usd = delta_micros as f64 / 1_000_000.0;
+            match store.add_day_cost_within(&day, delta_usd, lock_timeout, stop) {
+                Ok(updated) => {
+                    self.cost_meter.mark_day_saved(&day, delta_micros);
+                    if day == self.cost_meter.current_day() {
+                        self.cost_meter.sync_today_usd(updated);
+                    }
+                }
+                Err(StoreError::Io { source, .. }) if source.kind() == ErrorKind::Interrupted => {
+                    break;
+                }
+                Err(err) => self.report_usage_write_error(&err.to_string()),
+            }
+        }
+        attempted
+    }
+
+    fn report_usage_write_error(&mut self, reason: &str) {
+        log::warn!("failed to save usage.json: {reason}");
+        if !self.usage_write_error_notified {
+            self.usage_write_error_notified = true;
+            self.ui.send(UiUpdate::Notice(format!(
+                "Could not save usage file: {reason}"
+            )));
         }
     }
 }
