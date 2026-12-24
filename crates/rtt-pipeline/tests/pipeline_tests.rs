@@ -2046,6 +2046,41 @@ fn stopping_shared_token_exits_despite_continuous_audio_billed() {
 }
 
 #[test]
+fn audio_billed_behind_many_queued_events_before_stop_is_saved() {
+    for direct_stop in [false, true] {
+        let rig = UsageRig::new("usage-many-queued");
+        let lock = File::create(rig.dir.path().join("usage.json.lock")).unwrap();
+        lock.lock().unwrap();
+
+        let deps = rig.deps();
+        let stop = deps.stop.clone();
+        let handle = spawn_pipeline(deps).expect("spawn pipeline");
+        handle.send_caption(billed(2_000));
+        rig.wait_for_session_usd(0.002);
+        rig.clock.advance_ms(15_000);
+        // Let the 50 ms tick enter the 200 ms lock wait so queued events back up behind it.
+        thread::sleep(Duration::from_millis(80));
+
+        for _ in 0..100 {
+            handle.send_caption(CaptionEvent::Status(SourceStatus::Ready));
+        }
+        handle.send_caption(billed(1_500));
+        if direct_stop {
+            stop.stop();
+        } else {
+            handle.stop();
+        }
+        drop(lock);
+        handle.join();
+        assert_eq!(
+            rig.saved(USAGE_DAY_1),
+            Some(0.0035),
+            "direct_stop={direct_stop}"
+        );
+    }
+}
+
+#[test]
 fn quit_command_before_join_cancels_inflight_usage_flush() {
     let rig = UsageRig::new("usage-quit-order");
     let lock = File::create(rig.dir.path().join("usage.json.lock")).unwrap();

@@ -818,14 +818,15 @@ pub fn spawn_pipeline_with_prices(
                     break;
                 }
             }
-            // Credit billed audio already queued before stop without letting a live producer stall exit.
-            for _ in 0..64 {
-                match rx.try_recv() {
-                    Ok(ev @ PipelineInput::Caption(CaptionEvent::AudioBilled { .. })) => {
+            // Mark the tail of events already queued when stop took effect, then credit billed audio up to it.
+            let _ = loop_tx.send(PipelineInput::Tick);
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    PipelineInput::Tick => break,
+                    PipelineInput::Caption(CaptionEvent::AudioBilled { .. }) => {
                         let _ = engine.handle(ev);
                     }
-                    Ok(_) => {}
-                    Err(_) => break,
+                    _ => {}
                 }
             }
             engine.shutdown();
