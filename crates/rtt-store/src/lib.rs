@@ -14,8 +14,9 @@ pub mod speakers;
 pub mod usage;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use rtt_core::{Lang, LogEntry, SaveOutcome, SentenceId, Speaker, Timestamp};
+use rtt_core::{Lang, LogEntry, SaveOutcome, SentenceId, Speaker, StopToken, Timestamp};
 use thiserror::Error;
 use time::format_description::well_known::Rfc3339;
 use time::{Date, OffsetDateTime, Time};
@@ -35,7 +36,11 @@ pub use saved::{
 };
 pub use speakers::{FileSpeakerStore, SPEAKERS_FILE_NAME};
 pub use time::UtcOffset;
-pub use usage::{load_usage, round_usd_6, save_day_cost, save_usage_map, UsageLoadResult};
+pub use usage::{
+    add_day_cost, add_day_cost_within, load_day_cost_strict, load_day_cost_strict_within,
+    load_usage, load_usage_strict, round_usd_6, save_day_cost, save_usage_map, UsageLoadResult,
+    DEFAULT_USAGE_LOCK_TIMEOUT,
+};
 
 /// Errors returned by disk persistence operations in `rtt-store`.
 #[derive(Debug, Error)]
@@ -222,6 +227,23 @@ impl DataStore {
     /// Persists the accumulated cost for `day` (`YYYY-MM-DD`) into `usage.json` atomically.
     pub fn save_day_cost(&self, day: &str, usd: f64) -> Result<(), StoreError> {
         save_day_cost(&self.data_dir, day, usd)
+    }
+
+    /// Adds `delta_usd` to `day` in `usage.json` and returns the day's new total
+    /// (see [`add_day_cost`]).
+    pub fn add_day_cost(&self, day: &str, delta_usd: f64) -> Result<f64, StoreError> {
+        add_day_cost(&self.data_dir, day, delta_usd)
+    }
+
+    /// Adds `delta_usd` to `day` with an explicit lock wait bound (see [`add_day_cost_within`]).
+    pub fn add_day_cost_within(
+        &self,
+        day: &str,
+        delta_usd: f64,
+        lock_timeout: Duration,
+        stop: Option<&StopToken>,
+    ) -> Result<f64, StoreError> {
+        add_day_cost_within(&self.data_dir, day, delta_usd, lock_timeout, stop)
     }
 
     /// Appends one closed sentence record to `history/YYYY-MM-DD.jsonl` without speaker attribution.

@@ -1,6 +1,6 @@
 //! Session, daily, and 5-minute rolling hourly USD cost metering (T4.5, A4.5).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use rtt_core::{PriceTable, SharedPriceTable, StatsSnapshot, Timestamp, Usage};
 use rtt_store::{local_date_string, UtcOffset};
@@ -8,6 +8,23 @@ use rtt_store::{local_date_string, UtcOffset};
 const HOURLY_WINDOW_MAX_MS: u64 = 300_000;
 const HOURLY_WINDOW_MIN_SECS: f64 = 30.0;
 const HOURLY_WINDOW_MAX_SECS: f64 = 300.0;
+
+/// One local day's spend by this process, kept apart from spend other processes add on disk.
+#[derive(Debug, Clone, Default)]
+struct DayLedger {
+    own_usd: f64,
+    persisted_micros: u64,
+}
+
+impl DayLedger {
+    fn unsaved_micros(&self) -> u64 {
+        usd_to_micros(self.own_usd).saturating_sub(self.persisted_micros)
+    }
+}
+
+fn usd_to_micros(usd: f64) -> u64 {
+    (usd * 1_000_000.0).round() as u64
+}
 
 /// Tracks session cost, local-day cost (with midnight rollover), 5-minute extrapolated
 /// hourly spend rate, and token/call/error counters.
@@ -26,6 +43,7 @@ pub struct CostMeter {
     output_tokens: u64,
     errors: u64,
     dirty: bool,
+    pending_days: BTreeMap<String, DayLedger>,
 }
 
 impl CostMeter {
@@ -72,6 +90,7 @@ impl CostMeter {
             output_tokens: 0,
             errors: 0,
             dirty: false,
+            pending_days: BTreeMap::new(),
         }
     }
 
@@ -93,6 +112,7 @@ impl CostMeter {
         self.current_day = new_day;
         self.today_usd = 0.0;
         self.dirty = false;
+        self.pending_days.retain(|_, l| l.unsaved_micros() > 0);
         prev
     }
 
@@ -140,6 +160,10 @@ impl CostMeter {
     fn add_cost(&mut self, usd: f64, now: Timestamp) {
         self.session_usd += usd;
         self.today_usd += usd;
+        self.pending_days
+            .entry(self.current_day.clone())
+            .or_default()
+            .own_usd += usd;
         self.recent.push_back((now, usd));
         self.prune_recent(now);
         self.dirty = true;
@@ -210,6 +234,38 @@ impl CostMeter {
         self.dirty = false;
     }
 
+    /// Returns `(day, unsaved micro-USD)` for each day with unsaved spend, oldest first.
+    pub(crate) fn pending_flushes(&self, past_only: bool) -> Vec<(String, u64)> {
+        self.pending_days
+            .iter()
+            .filter(|(day, _)| !past_only || **day != self.current_day)
+            .map(|(day, ledger)| (day.clone(), ledger.unsaved_micros()))
+            .filter(|(_, micros)| *micros > 0)
+            .collect()
+    }
+
+    /// Records that `flushed_micros` of `day`'s spend reached disk.
+    pub(crate) fn mark_day_saved(&mut self, day: &str, flushed_micros: u64) {
+        let Some(ledger) = self.pending_days.get_mut(day) else {
+            return;
+        };
+        ledger.persisted_micros += flushed_micros;
+        if ledger.unsaved_micros() == 0 {
+            if day == self.current_day {
+                self.dirty = false;
+            } else {
+                self.pending_days.remove(day);
+            }
+        }
+    }
+
+    /// Raises today's total to the on-disk total, which includes other processes' spend.
+    pub(crate) fn sync_today_usd(&mut self, disk_today_usd: f64) {
+        if disk_today_usd.is_finite() && disk_today_usd > self.today_usd {
+            self.today_usd = disk_today_usd;
+        }
+    }
+
     fn prune_recent(&mut self, now: Timestamp) {
         while let Some(&(ts, _)) = self.recent.front() {
             if now.saturating_elapsed_ms(ts) > HOURLY_WINDOW_MAX_MS {
@@ -218,5 +274,59 @@ impl CostMeter {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DAY_MS: i64 = 86_400_000;
+
+    fn meter() -> CostMeter {
+        CostMeter::new(PriceTable::default(), UtcOffset::UTC, Timestamp(0), 0.5)
+    }
+
+    #[test]
+    fn rollover_prunes_settled_days_and_keeps_unsaved_ones() {
+        let mut m = meter();
+        m.record_direct_usd(0.001, Timestamp(0));
+        assert_eq!(
+            m.pending_flushes(false),
+            [("1970-01-01".to_string(), 1_000)]
+        );
+        assert!(m.pending_flushes(true).is_empty());
+        m.mark_day_saved("1970-01-01", 1_000);
+        assert!(!m.is_dirty());
+        assert_eq!(m.pending_days.len(), 1);
+
+        // Day 1 is settled, so the rollover drops it; day 2 is not, so the next one keeps it.
+        m.record_direct_usd(0.002, Timestamp(DAY_MS));
+        assert!(!m.pending_days.contains_key("1970-01-01"));
+        assert_eq!(
+            m.check_rollover(Timestamp(2 * DAY_MS)),
+            Some(("1970-01-02".to_string(), 0.002))
+        );
+        assert!(!m.is_dirty());
+        assert_eq!(m.pending_flushes(true), [("1970-01-02".to_string(), 2_000)]);
+        m.mark_day_saved("1970-01-02", 2_000);
+        assert!(m.pending_days.is_empty());
+    }
+
+    #[test]
+    fn sync_today_only_raises_the_total_and_leaves_the_ledger_alone() {
+        let mut m = meter();
+        m.record_direct_usd(0.001, Timestamp(0));
+        for disk in [0.1, f64::NAN, f64::INFINITY] {
+            m.sync_today_usd(disk);
+            assert_eq!(m.today_usd(), 0.501);
+        }
+        m.sync_today_usd(0.75);
+        assert_eq!(m.today_usd(), 0.75);
+        assert_eq!(m.session_usd(), 0.001);
+        assert_eq!(
+            m.pending_flushes(false),
+            [("1970-01-01".to_string(), 1_000)]
+        );
     }
 }

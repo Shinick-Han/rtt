@@ -10,9 +10,12 @@ pub mod dictate;
 pub mod gate;
 pub mod logging;
 pub mod panic_guard;
+/// Loopback server and `tailcat` sidecar for `rtt dictate --remote`.
+pub mod remote;
 pub mod runtime;
 pub mod single_instance;
 pub mod startup;
+pub mod usage;
 
 pub use credential::{
     resolve_soniox_key, CredentialKeyStore, SonioxCredentialStore, SONIOX_CREDENTIAL_TARGET,

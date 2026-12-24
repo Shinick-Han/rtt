@@ -1,15 +1,21 @@
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rtt_core::{
-    Config, EntryState, GlossaryEntry, NotesExport, Price, Provider, SentenceId, Timestamp,
+    Config, EntryState, GlossaryEntry, NotesExport, Price, Provider, SentenceId, StopToken,
+    Timestamp,
 };
 use rtt_store::{
-    format_rfc3339_millis, load_config, load_glossary, load_recent_history, load_usage,
+    add_day_cost, add_day_cost_within, format_rfc3339_millis, load_config, load_day_cost_strict,
+    load_day_cost_strict_within, load_glossary, load_recent_history, load_usage, load_usage_strict,
     parse_config_str, parse_glossary_str, parse_rfc3339_timestamp, prune_history, round_usd_6,
-    save_day_cost, update_config_keys, DataStore, GLOSSARY_FILE_NAME, HISTORY_ID_BASE,
+    save_day_cost, update_config_keys, DataStore, StoreError, DEFAULT_USAGE_LOCK_TIMEOUT,
+    GLOSSARY_FILE_NAME, HISTORY_ID_BASE,
 };
 use time::UtcOffset;
 
@@ -1021,4 +1027,218 @@ fn m1_t2_glossary_skips_invalid_entries_and_fields_with_indexed_notices() {
             "Skipped glossary.json entry #8 (expected a term string or an object with a non-empty \"term\").".to_string(),
         ]
     );
+}
+
+fn io_kind<T: std::fmt::Debug>(res: Result<T, StoreError>) -> ErrorKind {
+    match res {
+        Err(StoreError::Io { source, .. }) => source.kind(),
+        other => panic!("expected an I/O error, got {other:?}"),
+    }
+}
+
+fn hold_usage_lock(dir: &Path) -> File {
+    let file = File::create(dir.join("usage.json.lock")).expect("create lock file");
+    file.lock().expect("hold lock");
+    file
+}
+
+#[test]
+fn add_day_cost_accumulates_and_preserves_other_days() {
+    let dir = TempDir::new("usage-add");
+    let data_dir = dir.path().join("nested");
+    assert_eq!(load_day_cost_strict(&data_dir, "2026-12-24").unwrap(), 0.0);
+
+    assert_eq!(add_day_cost(&data_dir, "2026-12-23", 0.5).unwrap(), 0.5);
+    let store = DataStore::with_offset(&data_dir, "s", kst());
+    assert_eq!(store.add_day_cost("2026-12-24", 0.01).unwrap(), 0.01);
+    assert_eq!(
+        store
+            .add_day_cost_within("2026-12-24", 0.0200004, Duration::ZERO, None)
+            .unwrap(),
+        0.03
+    );
+
+    assert_eq!(load_day_cost_strict(&data_dir, "2026-12-24").unwrap(), 0.03);
+    assert_eq!(load_day_cost_strict(&data_dir, "2026-12-25").unwrap(), 0.0);
+    let days = load_usage_strict(&data_dir).unwrap().days;
+    assert_eq!(
+        days.into_iter().collect::<Vec<_>>(),
+        [
+            ("2026-12-23".to_string(), 0.5),
+            ("2026-12-24".to_string(), 0.03)
+        ]
+    );
+    let mut names: Vec<_> = fs::read_dir(&data_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["usage.json", "usage.json.lock"]);
+}
+
+#[test]
+fn strict_reads_and_non_positive_deltas_create_nothing() {
+    let dir = TempDir::new("usage-no-write");
+    let missing = dir.path().join("missing");
+    for delta in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(add_day_cost(&missing, "2026-12-24", delta).unwrap(), 0.0);
+    }
+    assert_eq!(load_usage_strict(&missing).unwrap(), Default::default());
+    assert!(!missing.exists());
+
+    save_day_cost(dir.path(), "2026-12-24", 0.25).unwrap();
+    assert_eq!(add_day_cost(dir.path(), "2026-12-24", 0.0).unwrap(), 0.25);
+    assert_eq!(load_usage_strict(dir.path()).unwrap().days.len(), 1);
+    assert!(!dir.path().join("usage.json.lock").exists());
+}
+
+#[test]
+fn strict_usage_errors_leave_the_file_untouched() {
+    const DAY: &str = "2026-12-24";
+    let dir = TempDir::new("usage-strict-err");
+    let path = dir.path().join("usage.json");
+
+    for raw in ["", "{ broken", "[1, 2]"] {
+        fs::write(&path, raw).unwrap();
+        let errors = [
+            load_usage_strict(dir.path()).unwrap_err(),
+            load_day_cost_strict(dir.path(), DAY).unwrap_err(),
+            add_day_cost(dir.path(), DAY, 0.0).unwrap_err(),
+            add_day_cost(dir.path(), DAY, 0.1).unwrap_err(),
+        ];
+        for err in errors {
+            match err {
+                StoreError::Serialize(_) => assert_ne!(raw, "[1, 2]"),
+                StoreError::Io { source, .. } => {
+                    assert_eq!((raw, source.kind()), ("[1, 2]", ErrorKind::InvalidData));
+                }
+            }
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    for bad in ["\"0.5\"", "-0.5", "null"] {
+        let raw = format!("{{\"{DAY}\": {bad}}}");
+        fs::write(&path, &raw).unwrap();
+        assert_eq!(
+            io_kind(load_day_cost_strict(dir.path(), DAY)),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            io_kind(add_day_cost(dir.path(), DAY, 0.1)),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        let loaded = load_usage_strict(dir.path()).unwrap();
+        assert!(loaded.days.is_empty());
+        assert_eq!(loaded.notices.len(), 1);
+    }
+
+    // A directory in place of the file is a read error, not a missing file.
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(load_usage_strict(dir.path()).is_err());
+    assert!(add_day_cost(dir.path(), DAY, 0.1).is_err());
+}
+
+#[test]
+fn add_day_cost_keeps_other_invalid_entries_verbatim() {
+    let dir = TempDir::new("usage-verbatim");
+    let path = dir.path().join("usage.json");
+    fs::write(
+        &path,
+        r#"{"2026-12-22": "typo", "2026-12-23": -1, "note": {"a": [null, 0.12345678]}, "2026-12-24": 0.1}"#,
+    )
+    .unwrap();
+
+    assert_eq!(add_day_cost(dir.path(), "2026-12-24", 0.2).unwrap(), 0.3);
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({
+            "2026-12-22": "typo",
+            "2026-12-23": -1,
+            "note": {"a": [null, 0.12345678]},
+            "2026-12-24": 0.3
+        })
+    );
+    let loaded = load_usage_strict(dir.path()).unwrap();
+    assert_eq!(loaded.days.len(), 1);
+    assert_eq!(loaded.notices.len(), 1);
+}
+
+#[test]
+fn usage_lock_wait_times_out_and_honors_the_stop_token() {
+    const DAY: &str = "2026-12-24";
+    let dir = TempDir::new("usage-lock");
+    save_day_cost(dir.path(), DAY, 0.5).unwrap();
+    let held = hold_usage_lock(dir.path());
+
+    let started = Instant::now();
+    assert_eq!(
+        io_kind(add_day_cost_within(
+            dir.path(),
+            DAY,
+            0.1,
+            DEFAULT_USAGE_LOCK_TIMEOUT,
+            None
+        )),
+        ErrorKind::TimedOut
+    );
+    assert!(started.elapsed() >= DEFAULT_USAGE_LOCK_TIMEOUT);
+    assert_eq!(io_kind(load_usage_strict(dir.path())), ErrorKind::TimedOut);
+
+    // A stop signalled mid-wait ends both kinds of wait long before the timeout.
+    let long = Duration::from_secs(30);
+    for write in [true, false] {
+        let stop = StopToken::new();
+        let stopper = stop.clone();
+        let signal = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            stopper.stop();
+        });
+        let started = Instant::now();
+        let res = if write {
+            add_day_cost_within(dir.path(), DAY, 0.1, long, Some(&stop))
+        } else {
+            load_day_cost_strict_within(dir.path(), DAY, long, Some(&stop))
+        };
+        assert_eq!(io_kind(res), ErrorKind::Interrupted);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        signal.join().unwrap();
+    }
+
+    drop(held);
+    assert_eq!(add_day_cost(dir.path(), DAY, 0.1).unwrap(), 0.6);
+}
+
+#[test]
+fn concurrent_add_day_cost_loses_nothing() {
+    const THREADS: usize = 6;
+    const ROUNDS: usize = 15;
+    let dir = TempDir::new("usage-stress");
+    thread::scope(|scope| {
+        for t in 0..THREADS {
+            let data_dir = dir.path();
+            scope.spawn(move || {
+                let own_day = format!("2026-11-{:02}", t + 1);
+                // The wait covers every other thread's disk syncs, however slow the disk is.
+                let wait = Duration::from_secs(60);
+                for _ in 0..ROUNDS {
+                    add_day_cost_within(data_dir, "2026-12-24", 0.000_001, wait, None).unwrap();
+                    add_day_cost_within(data_dir, &own_day, 0.001, wait, None).unwrap();
+                }
+            });
+        }
+    });
+
+    let loaded = load_usage_strict(dir.path()).unwrap();
+    assert!(loaded.notices.is_empty());
+    assert_eq!(loaded.days.len(), THREADS + 1);
+    assert_eq!(loaded.days["2026-12-24"], 0.000_09);
+    for t in 0..THREADS {
+        assert_eq!(loaded.days[&format!("2026-11-{:02}", t + 1)], 0.015);
+    }
 }

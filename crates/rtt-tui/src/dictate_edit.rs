@@ -22,8 +22,8 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use rtt_core::{SecretText, StopToken};
 use rtt_runtime::dictate::{
-    ActiveUtterance, DictationError, DictationOptions, DictationResult, DictationUpdate,
-    PendingUtterance,
+    current_local_date, ActiveUtterance, DictateCostRecorder, DictationError, DictationOptions,
+    DictationResult, DictationUpdate, PendingUtterance, TodayCost,
 };
 use rtt_uicommon::clipboard::{copy_text_to_clipboard, read_text_from_clipboard};
 use rtt_uicommon::hotkey::{HoldEvent, HotkeyHandle};
@@ -34,7 +34,7 @@ use rtt_uicommon::inject::{
 use unicode_width::UnicodeWidthChar;
 
 use crate::cli::DictateCliArgs;
-use crate::dictate::{init_dictate_session, DictateSessionInit};
+use crate::dictate::{finish_usage, init_dictate_session, DictateSessionInit, USAGE_SAVE_BUDGET};
 use crate::key_config::korean_jamo_for_ascii_letter;
 use crate::terminal::{is_stdout_terminal, LiveTerminal};
 
@@ -347,6 +347,32 @@ struct EditHost<A, P> {
     copy: Box<dyn Fn(&str) -> bool>,
     read_clipboard: Box<dyn Fn() -> Option<String>>,
     send: Arc<SendFn>,
+    /// `None` leaves costs out of the screen.
+    cost: Option<EditCostHooks>,
+}
+
+/// Where the header gets today's cost from.
+struct EditCostHooks {
+    current_day: Box<dyn Fn() -> String>,
+    seed_day_if_missing: Box<dyn Fn(&str)>,
+    today_cost: Box<dyn Fn(&str) -> TodayCost>,
+    take_unreported_error: Box<dyn Fn() -> Option<String>>,
+}
+
+impl EditCostHooks {
+    fn new(cost_recorder: &Arc<DictateCostRecorder>) -> Self {
+        let (seed, today, errors) = (
+            Arc::clone(cost_recorder),
+            Arc::clone(cost_recorder),
+            Arc::clone(cost_recorder),
+        );
+        Self {
+            current_day: Box::new(current_local_date),
+            seed_day_if_missing: Box::new(move |day| seed.seed_day_if_missing(day)),
+            today_cost: Box::new(move |day| today.today_cost(day)),
+            take_unreported_error: Box::new(move || errors.take_unreported_error()),
+        }
+    }
 }
 
 fn live_host(
@@ -355,11 +381,17 @@ fn live_host(
     app_stop: StopToken,
     submit: bool,
     trigger_held: Arc<AtomicBool>,
+    cost_recorder: Arc<DictateCostRecorder>,
 ) -> EditHost<ActiveUtterance, PendingUtterance> {
     let stt_stop = app_stop.clone();
+    let cost = Some(EditCostHooks::new(&cost_recorder));
     EditHost {
         start: Box::new(move || {
-            ActiveUtterance::start_streaming(api_key.clone(), options.clone(), stt_stop.clone())
+            cost_recorder.start_streaming_utterance(
+                api_key.clone(),
+                options.clone(),
+                stt_stop.clone(),
+            )
         }),
         has_early_failure: ActiveUtterance::has_early_failure,
         stop_capture: ActiveUtterance::stop_capture,
@@ -383,6 +415,7 @@ fn live_host(
             let opts = InjectOptions { submit };
             inject_text_guarded_detailed(text, target, opts, &app_stop, &trigger_held)
         }),
+        cost,
     }
 }
 
@@ -504,10 +537,20 @@ struct Editor<A, P> {
     paste: PasteFilter,
     status: String,
     body_width: usize,
+    /// Local date that `today_usd` belongs to.
+    today_day: String,
+    today_usd: Option<f64>,
 }
 
 impl<A, P> Editor<A, P> {
     fn new(host: EditHost<A, P>, app_stop: StopToken, hotkey: String) -> Self {
+        let (mut today_day, mut today_usd) = (String::new(), None);
+        if let Some(hooks) = &host.cost {
+            today_day = (hooks.current_day)();
+            if let TodayCost::Amount(usd) = (hooks.today_cost)(&today_day) {
+                today_usd = Some(usd);
+            }
+        }
         Self {
             host,
             app_stop,
@@ -521,6 +564,8 @@ impl<A, P> Editor<A, P> {
             send_latches: SendKeyLatches::default(),
             paste: PasteFilter::default(),
             body_width: 80,
+            today_day,
+            today_usd,
         }
     }
 
@@ -626,6 +671,38 @@ impl<A, P> Editor<A, P> {
         }
         if let Some((_, transcript)) = &mut self.active {
             transcript.drain_into(&mut self.draft);
+        }
+    }
+
+    /// Updates the header's cost, reading the new day once after midnight, and adds a usage save
+    /// error to the status. Runs right before drawing, so a taken error is always shown; an
+    /// `[error]` status is more important and keeps it waiting.
+    fn sync_cost_display(&mut self) {
+        let Some(hooks) = &self.host.cost else {
+            return;
+        };
+        let day = (hooks.current_day)();
+        if day != self.today_day {
+            self.today_day = day;
+            self.today_usd = None;
+            (hooks.seed_day_if_missing)(&self.today_day);
+        }
+        match (hooks.today_cost)(&self.today_day) {
+            TodayCost::Amount(usd) => self.today_usd = Some(usd),
+            TodayCost::Failed => self.today_usd = None,
+            TodayCost::Unchanged => {}
+        }
+        if !self.status.starts_with("[error]") {
+            if let Some(err) = (hooks.take_unreported_error)() {
+                let suffix = format!(" (usage save failed: {err})");
+                if self.status.is_empty() {
+                    self.status = format!("[warn] usage save failed: {err}");
+                } else if columns(&self.status) + columns(&suffix) <= self.body_width {
+                    self.status.push_str(&suffix);
+                } else {
+                    self.status = format!("[warn] usage save failed: {err} | {}", self.status);
+                }
+            }
         }
     }
 
@@ -838,12 +915,22 @@ impl<A, P> Editor<A, P> {
         .areas(frame.area());
 
         let target = self.targets.target_candidates.first();
-        let header_text = format!(
-            "rtt dictate --edit | {} | Hotkey: {} | Target: {}",
-            self.state_label(),
-            self.hotkey,
-            target.map_or("clipboard (Ctrl+Y)", |(_, title)| title.as_str()),
-        );
+        let target = target.map_or("clipboard (Ctrl+Y)", |(_, title)| title.as_str());
+        let (state, hotkey) = (self.state_label(), &self.hotkey);
+        let header_text = match self.today_usd {
+            None => format!("rtt dictate --edit | {state} | Hotkey: {hotkey} | Target: {target}"),
+            Some(usd) => {
+                let full_prefix = format!(
+                    "rtt dictate --edit | {state} | Hotkey: {hotkey} | Today ${usd:.4} | Target: "
+                );
+                // Keep at least 16 columns for the target.
+                if full_prefix.len() + 16 <= usize::from(header.width) {
+                    full_prefix + target
+                } else {
+                    format!("dictate --edit | {state} | {hotkey} | ${usd:.4} | {target}")
+                }
+            }
+        };
         frame.render_widget(Paragraph::new(header_text).style(dim), header);
 
         self.body_width = usize::from(body.width);
@@ -895,6 +982,7 @@ pub fn run_dictate_edit_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<()
         _instance_guard,
         api_key,
         stt_options: options,
+        cost_recorder,
     } = init_dictate_session(data_dir, args.to)?;
     let app_stop = StopToken::new();
 
@@ -915,14 +1003,19 @@ pub fn run_dictate_edit_cli(data_dir: &Path, args: &DictateCliArgs) -> Result<()
         app_stop.clone(),
         args.submit,
         hotkey_handle.trigger_held(),
+        Arc::clone(&cost_recorder),
     );
     let mut editor = Editor::new(host, app_stop, args.hotkey.clone());
 
     let result = run_loop(&mut terminal, &mut editor, &hotkey_rx);
+    let shutdown_deadline = Instant::now() + USAGE_SAVE_BUDGET;
     editor.shutdown();
     hotkey_handle.stop_and_join();
+    let restored = terminal.restore();
+    // A warning printed before the restore would vanish with the alternate screen.
+    finish_usage(&cost_recorder, shutdown_deadline);
     result
-        .and(terminal.restore())
+        .and(restored)
         .map_err(|err| format!("Draft editor terminal error: {err}"))
 }
 
@@ -944,6 +1037,7 @@ fn run_loop<A, P>(
         }
         editor.drain_utterances();
         editor.poll_send();
+        editor.sync_cost_display();
         terminal.terminal_mut().draw(|frame| editor.render(frame))?;
 
         let mut wait = EVENT_POLL;
@@ -1044,6 +1138,10 @@ mod tests {
     }
 
     fn rig() -> Rig {
+        rig_with_cost(None)
+    }
+
+    fn rig_with_cost(cost: Option<EditCostHooks>) -> Rig {
         let world = Rc::new(World::default());
         world.foreground.set(Some(EDITOR));
         let sent = Sent::default();
@@ -1118,6 +1216,7 @@ mod tests {
                 }
                 result.lock().unwrap().clone()
             }),
+            cost,
         };
         Rig {
             ed: Editor::new(host, app_stop, "rctrl".to_string()),
@@ -1834,5 +1933,178 @@ mod tests {
         for (width, height) in [(1, 1), (1, 3), (2, 2)] {
             screen(&mut r.ed, width, height);
         }
+    }
+
+    // Usage cost
+
+    struct FakeCost {
+        day: RefCell<&'static str>,
+        cost: Cell<TodayCost>,
+        /// What reading a new day yields; `None` if the read fails.
+        on_seed: Cell<Option<TodayCost>>,
+        seeded: RefCell<Vec<String>>,
+        error: RefCell<Option<String>>,
+    }
+
+    impl FakeCost {
+        fn new(cost: TodayCost) -> Rc<Self> {
+            Rc::new(Self {
+                day: RefCell::new("2026-12-24"),
+                cost: Cell::new(cost),
+                on_seed: Cell::new(None),
+                seeded: RefCell::default(),
+                error: RefCell::default(),
+            })
+        }
+
+        fn hooks(self: &Rc<Self>) -> EditCostHooks {
+            let (c1, c2, c3, c4) = (
+                Rc::clone(self),
+                Rc::clone(self),
+                Rc::clone(self),
+                Rc::clone(self),
+            );
+            EditCostHooks {
+                current_day: Box::new(move || c1.day.borrow().to_string()),
+                seed_day_if_missing: Box::new(move |day| {
+                    c2.seeded.borrow_mut().push(day.to_string());
+                    c2.cost
+                        .set(c2.on_seed.get().unwrap_or(TodayCost::Unchanged));
+                }),
+                today_cost: Box::new(move |_| c3.cost.get()),
+                take_unreported_error: Box::new(move || c4.error.borrow_mut().take()),
+            }
+        }
+    }
+
+    fn header(ed: &mut TestEditor, width: u16) -> String {
+        screen(ed, width, 8).0[0].trim_end().to_string()
+    }
+
+    #[test]
+    fn header_shows_today_from_the_start_and_keeps_the_target_at_80_columns() {
+        let cost = FakeCost::new(TodayCost::Amount(0.0142));
+        let mut r = rig_with_cost(Some(cost.hooks()));
+        r.target(A);
+        assert_eq!(
+            header(&mut r.ed, 130),
+            "rtt dictate --edit | idle | Hotkey: rctrl | Today $0.0142 | Target: window 1"
+        );
+        // The full prefix is 68 columns, so it needs 84 to leave 16 for the target.
+        assert!(header(&mut r.ed, 84).starts_with("rtt dictate --edit"));
+        for width in [80, 83] {
+            assert_eq!(
+                header(&mut r.ed, width),
+                "dictate --edit | idle | rctrl | $0.0142 | window 1"
+            );
+        }
+        r.ed.hotkey = "ctrl+shift+f9".to_string();
+        assert_eq!(
+            header(&mut r.ed, 80),
+            "dictate --edit | idle | ctrl+shift+f9 | $0.0142 | window 1"
+        );
+    }
+
+    #[test]
+    fn header_hides_a_failed_amount_and_keeps_it_while_unchanged() {
+        const WITHOUT_COST: &str =
+            "rtt dictate --edit | idle | Hotkey: rctrl | Target: clipboard (Ctrl+Y)";
+        let cost = FakeCost::new(TodayCost::Failed);
+        let mut r = rig_with_cost(Some(cost.hooks()));
+        assert_eq!(header(&mut r.ed, 130), WITHOUT_COST);
+
+        cost.cost.set(TodayCost::Amount(0.5));
+        r.ed.sync_cost_display();
+        assert!(header(&mut r.ed, 130).contains("| Today $0.5000 |"));
+        cost.cost.set(TodayCost::Unchanged);
+        r.ed.sync_cost_display();
+        assert!(header(&mut r.ed, 130).contains("| Today $0.5000 |"));
+        cost.cost.set(TodayCost::Failed);
+        r.ed.sync_cost_display();
+        assert_eq!(header(&mut r.ed, 130), WITHOUT_COST);
+        assert!(cost.seeded.borrow().is_empty());
+    }
+
+    #[test]
+    fn midnight_reads_the_new_day_once_and_never_shows_the_old_amount() {
+        let cost = FakeCost::new(TodayCost::Amount(0.5));
+        let mut r = rig_with_cost(Some(cost.hooks()));
+        *cost.day.borrow_mut() = "2026-12-25";
+        cost.on_seed.set(Some(TodayCost::Amount(0.0)));
+        r.ed.sync_cost_display();
+        r.ed.sync_cost_display();
+        assert_eq!(*cost.seeded.borrow(), ["2026-12-25"]);
+        assert!(header(&mut r.ed, 130).contains("| Today $0.0000 |"));
+
+        // The new day cannot be read: no amount rather than yesterday's.
+        *cost.day.borrow_mut() = "2026-12-26";
+        cost.on_seed.set(None);
+        r.ed.sync_cost_display();
+        assert!(!header(&mut r.ed, 130).contains("Today"));
+    }
+
+    #[test]
+    fn save_error_joins_the_status_but_waits_behind_an_error() {
+        let cost = FakeCost::new(TodayCost::Failed);
+        let mut r = rig_with_cost(Some(cost.hooks()));
+        *cost.error.borrow_mut() = Some("disk full".to_string());
+        r.ed.status = "[error] mic lost".to_string();
+        r.ed.check_health();
+        r.ed.drain_utterances();
+        r.ed.sync_cost_display();
+        assert_eq!(r.ed.status, "[error] mic lost");
+        assert!(cost.error.borrow().is_some());
+
+        r.ed.status = "Listening".to_string();
+        r.ed.sync_cost_display();
+        r.ed.sync_cost_display();
+        assert_eq!(r.ed.status, "Listening (usage save failed: disk full)");
+    }
+
+    #[test]
+    fn header_adds_an_utterance_at_once_while_the_usage_lock_is_taken() {
+        let name = format!("rtt_tui_edit_cost_{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let today = current_local_date();
+        let usage_json = format!("{{\"{today}\": 0.01}}");
+        std::fs::write(dir.join("usage.json"), usage_json).unwrap();
+        let recorder = DictateCostRecorder::new(dir.clone());
+        let mut r = rig_with_cost(Some(EditCostHooks::new(&recorder)));
+        assert!(header(&mut r.ed, 130).contains("| Today $0.0100 |"));
+
+        let lock = std::fs::File::create(dir.join("usage.json.lock")).unwrap();
+        lock.lock().unwrap();
+        recorder.enqueue_for_test(today, 1_000);
+        r.ed.sync_cost_display();
+        assert!(header(&mut r.ed, 130).contains("| Today $0.0110 |"));
+        drop(lock);
+
+        // Still right once the saved cost has left the unsaved ledger.
+        let saved = recorder.finish_by(Instant::now() + Duration::from_secs(5));
+        assert_eq!(saved, None);
+        r.ed.sync_cost_display();
+        assert!(header(&mut r.ed, 130).contains("| Today $0.0110 |"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_error_remains_visible_at_80_columns_over_a_full_width_status() {
+        let cost = FakeCost::new(TodayCost::Failed);
+        let mut r = rig_with_cost(Some(cost.hooks()));
+        *cost.error.borrow_mut() = Some("disk full".to_string());
+        r.ed.status =
+            "Editor window is not focused (draft kept; focus it and retry, or Ctrl+Y to copy)"
+                .to_string();
+        r.ed.sync_cost_display();
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        terminal.draw(|frame| r.ed.render(frame)).unwrap();
+        let buf = terminal.backend().buffer();
+        let row: String = (0..80).map(|x| buf[(x, 6)].symbol()).collect();
+        assert!(
+            row.contains("usage save failed: disk full"),
+            "status row clipped save warning: {row:?}"
+        );
     }
 }

@@ -620,6 +620,7 @@ impl PipelineDeps {
 pub struct PipelineHandle {
     tx: Sender<PipelineInput>,
     stop: StopToken,
+    flush_stop: StopToken,
     spawner: Arc<ThreadSpawner>,
     thread: Option<JoinHandle<()>>,
 }
@@ -636,7 +637,11 @@ impl PipelineHandle {
     /// Creates a non-blocking [`UiCommandSink`] wired to this pipeline's input queue.
     pub fn ui_command_sink(&self) -> UiCommandSink {
         let tx = self.tx.clone();
+        let flush_stop = self.flush_stop.clone();
         Box::new(move |cmd| {
+            if cmd == UiCommand::Quit {
+                flush_stop.stop();
+            }
             let _ = tx.send(PipelineInput::Ui(cmd));
         })
     }
@@ -648,11 +653,15 @@ impl PipelineHandle {
 
     /// Pushes a [`UiCommand`] directly into the pipeline queue without blocking.
     pub fn send_command(&self, cmd: UiCommand) {
+        if cmd == UiCommand::Quit {
+            self.flush_stop.stop();
+        }
         let _ = self.tx.send(PipelineInput::Ui(cmd));
     }
 
     /// Requests graceful shutdown of the pipeline loop.
     pub fn stop(&self) {
+        self.flush_stop.stop();
         self.stop.stop();
         let _ = self.tx.send(PipelineInput::Tick);
     }
@@ -706,6 +715,7 @@ fn build_engine(
     translation_switch: TranslationSwitch,
     speaker_attribution: Option<SpeakerAttribution>,
     shared_prices: SharedPriceTable,
+    flush_stop: StopToken,
 ) -> PipelineEngine {
     let mut engine = PipelineEngine::new(
         deps.config,
@@ -716,6 +726,7 @@ fn build_engine(
         deps.llm_available.available(),
         deps.startup_notices,
     )
+    .with_stop_tokens(deps.stop, flush_stop)
     .with_llm_available(deps.llm_available)
     .with_history_load_limit(deps.history_load_limit)
     .with_translation_switch(translation_switch)
@@ -750,6 +761,7 @@ pub fn spawn_pipeline_with_prices(
     let (tx, rx) = mpsc::channel::<PipelineInput>();
     let spawner = Arc::new(ThreadSpawner::new());
     let stop = deps.stop.clone();
+    let flush_stop = StopToken::new();
 
     let loop_tx = tx.clone();
     let loop_stop = stop.clone();
@@ -760,7 +772,13 @@ pub fn spawn_pipeline_with_prices(
     let vault_context = deps.vault_context.clone();
     let diarizer = diarizer_of(&deps);
 
-    let mut engine = build_engine(deps, translation_switch, speaker_attribution, shared_prices);
+    let mut engine = build_engine(
+        deps,
+        translation_switch,
+        speaker_attribution,
+        shared_prices,
+        flush_stop.clone(),
+    );
 
     let handle = thread::Builder::new()
         .name("rtt-pipeline".to_string())
@@ -769,6 +787,11 @@ pub fn spawn_pipeline_with_prices(
             // Emit initial stats right away once started if needed, or on first tick.
             while !loop_stop.is_stopped() {
                 let input = match rx.recv_timeout(LOOP_TICK_SLICE) {
+                    Ok(PipelineInput::Tick) | Err(RecvTimeoutError::Timeout)
+                        if loop_stop.is_stopped() =>
+                    {
+                        break
+                    }
                     Ok(ev) => ev,
                     Err(RecvTimeoutError::Timeout) => PipelineInput::Tick,
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -795,12 +818,24 @@ pub fn spawn_pipeline_with_prices(
                     break;
                 }
             }
+            // Mark the tail of events already queued when stop took effect, then credit billed audio up to it.
+            let _ = loop_tx.send(PipelineInput::Tick);
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    PipelineInput::Tick => break,
+                    PipelineInput::Caption(CaptionEvent::AudioBilled { .. }) => {
+                        let _ = engine.handle(ev);
+                    }
+                    _ => {}
+                }
+            }
             engine.shutdown();
         })?;
 
     Ok(PipelineHandle {
         tx,
         stop,
+        flush_stop,
         spawner,
         thread: Some(handle),
     })
@@ -872,7 +907,13 @@ impl<S: WorkerSpawner> PipelineDriver<S> {
         let note_taker = Arc::clone(&deps.note_taker);
         let vault_context = deps.vault_context.clone();
         let diarizer = diarizer_of(&deps);
-        let mut engine = build_engine(deps, translation_switch, speaker_attribution, shared_prices);
+        let mut engine = build_engine(
+            deps,
+            translation_switch,
+            speaker_attribution,
+            shared_prices,
+            StopToken::new(),
+        );
         engine.start();
 
         Self {

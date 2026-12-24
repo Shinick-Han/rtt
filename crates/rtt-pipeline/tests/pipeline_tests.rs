@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use rtt_core::{
@@ -16,7 +17,8 @@ use rtt_pipeline::{
     NO_CAPTIONS_MESSAGE,
 };
 use rtt_store::{
-    load_config, load_recent_history, load_usage, parse_rfc3339_timestamp, DataStore, UtcOffset,
+    add_day_cost, load_config, load_recent_history, load_usage, parse_rfc3339_timestamp, DataStore,
+    UtcOffset,
 };
 use rtt_testkit::{
     FakeReplyAction, FakeReplySuggester, FakeTranslateAction, FakeTranslator, ManualClock,
@@ -1773,4 +1775,349 @@ fn pt7_live_price_update_transitions_unpriced_to_priced_without_restart() {
     assert!(!stats_2.unpriced_model_seen);
     assert!((stats_2.session_usd - 0.75).abs() < 1e-9);
     assert!((stats_2.today_usd - 0.75).abs() < 1e-9);
+}
+
+const USAGE_DAY_1: &str = "2026-12-23";
+const USAGE_DAY_2: &str = "2026-12-24";
+
+struct UsageRig {
+    dir: TempDir,
+    clock: ManualClock,
+    ui: Arc<RecordingUiSink>,
+    translator: Arc<FakeTranslator>,
+}
+
+impl UsageRig {
+    /// Starts at noon local time on [`USAGE_DAY_1`].
+    fn new(prefix: &str) -> Self {
+        let base = parse_rfc3339_timestamp("2026-12-23T12:00:00.000+09:00").expect("ts");
+        Self {
+            dir: TempDir::new(prefix),
+            clock: ManualClock::new(base),
+            ui: Arc::new(RecordingUiSink::new()),
+            translator: Arc::new(FakeTranslator::new()),
+        }
+    }
+
+    fn deps(&self) -> PipelineDeps {
+        make_deps(
+            Config::default(),
+            self.clock.clone(),
+            Arc::clone(&self.translator),
+            Arc::new(FakeReplySuggester::new()),
+            Arc::clone(&self.ui),
+            Some(DataStore::with_offset(self.dir.path(), "usage", kst())),
+        )
+    }
+
+    fn driver(&self) -> PipelineDriver<InlineSpawner> {
+        PipelineDriver::new(self.deps(), Arc::new(InlineSpawner))
+    }
+
+    fn next_day(&self) {
+        self.clock.advance_ms(86_400_000);
+    }
+
+    fn saved(&self, day: &str) -> Option<f64> {
+        load_usage(self.dir.path()).days.get(day).copied()
+    }
+
+    fn save_failures(&self) -> usize {
+        self.ui
+            .updates()
+            .iter()
+            .filter(|u| matches!(u, UiUpdate::Notice(n) if n.starts_with("Could not save usage")))
+            .count()
+    }
+
+    fn wait_for_session_usd(&self, usd: f64) {
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while !self
+            .ui
+            .updates()
+            .iter()
+            .any(|u| matches!(u, UiUpdate::Stats(s) if (s.session_usd - usd).abs() < 1e-9))
+        {
+            assert!(Instant::now() < give_up, "session cost never reached {usd}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+fn billed(usd_micros: u64) -> CaptionEvent {
+    CaptionEvent::AudioBilled {
+        audio_ms: 1_000,
+        usd_micros,
+    }
+}
+
+#[test]
+fn usage_flushes_match_whole_day_rounding_despite_external_spend() {
+    for external in [0.0, 0.01] {
+        let rig = UsageRig::new("usage-rounding");
+        let mut driver = rig.driver();
+        for id in 1..=2 {
+            rig.translator
+                .push_action(FakeTranslateAction::ok_with_output(TranslateOutput {
+                    text: "ok".to_string(),
+                    usage: Usage {
+                        model: "gpt-5.4-mini".to_string(),
+                        input_tokens: 51,
+                        cached_input_tokens: 0,
+                        output_tokens: 20,
+                    },
+                    latency_ms: 1,
+                }));
+            let at = rtt_core::Clock::now(&rig.clock);
+            driver.send_caption(sentence_rec(0, at, id, "Hello there.", Phase::Closed).event);
+            rig.clock.advance_ms(15_000);
+            driver.tick();
+            if id == 1 {
+                assert_eq!(rig.saved(USAGE_DAY_1), Some(0.000128));
+                add_day_cost(rig.dir.path(), USAGE_DAY_1, external).unwrap();
+            }
+        }
+        let expected = rtt_store::round_usd_6(external + 0.000257);
+        assert_eq!(rig.saved(USAGE_DAY_1), Some(expected));
+        driver.shutdown();
+        assert_eq!(rig.saved(USAGE_DAY_1), Some(expected));
+    }
+}
+
+#[test]
+fn failed_rollover_save_retries_on_the_15s_tick_or_shutdown() {
+    for at_shutdown in [false, true] {
+        let rig = UsageRig::new("usage-rollover-retry");
+        let usage_path = rig.dir.path().join("usage.json");
+        let mut driver = rig.driver();
+        driver.send_caption(billed(1_500));
+        fs::write(&usage_path, "").unwrap();
+        rig.next_day();
+        driver.tick();
+        assert_eq!(fs::read_to_string(&usage_path).unwrap(), "");
+        assert_eq!(rig.save_failures(), 1);
+
+        // The file recovers; nothing is spent on the new day.
+        fs::remove_file(&usage_path).unwrap();
+        if at_shutdown {
+            driver.shutdown();
+        } else {
+            // A failed save waits for the next interval instead of retrying every tick.
+            rig.clock.advance_ms(14_000);
+            driver.tick();
+            assert!(!usage_path.exists());
+            rig.clock.advance_ms(1_000);
+            driver.tick();
+        }
+        assert_eq!(rig.saved(USAGE_DAY_1), Some(0.0015));
+        assert_eq!(rig.saved(USAGE_DAY_2), None);
+        driver.shutdown();
+        assert_eq!(rig.saved(USAGE_DAY_1), Some(0.0015));
+        assert_eq!(rig.save_failures(), 1);
+    }
+}
+
+#[test]
+fn stopped_engine_leaves_unsaved_spend_to_shutdown_without_a_notice() {
+    let rig = UsageRig::new("usage-stopped");
+    let deps = rig.deps();
+    let stop = deps.stop.clone();
+    let mut driver = PipelineDriver::new(deps, Arc::new(InlineSpawner));
+    driver.send_caption(billed(1_500));
+    stop.stop();
+    rig.clock.advance_ms(15_000);
+    driver.tick();
+    assert_eq!(rig.saved(USAGE_DAY_1), None);
+    driver.shutdown();
+    assert_eq!(rig.saved(USAGE_DAY_1), Some(0.0015));
+    assert_eq!(rig.save_failures(), 0);
+}
+
+#[test]
+fn engine_and_external_spend_combine_across_flush_rollover_and_shutdown() {
+    let rig = UsageRig::new("usage-external");
+    add_day_cost(rig.dir.path(), USAGE_DAY_1, 0.1).unwrap();
+    let mut driver = rig.driver();
+
+    driver.send_caption(billed(10_000));
+    add_day_cost(rig.dir.path(), USAGE_DAY_1, 0.2).unwrap();
+    rig.clock.advance_ms(15_000);
+    driver.tick();
+    assert_eq!(rig.saved(USAGE_DAY_1), Some(0.31));
+    assert_eq!(driver.engine().cost_meter().today_usd(), 0.31);
+
+    driver.send_caption(billed(10_000));
+    add_day_cost(rig.dir.path(), USAGE_DAY_1, 0.2).unwrap();
+    rig.next_day();
+    driver.tick();
+    assert_eq!(rig.saved(USAGE_DAY_1), Some(0.52));
+    assert_eq!(driver.engine().cost_meter().today_usd(), 0.0);
+
+    driver.send_caption(billed(10_000));
+    add_day_cost(rig.dir.path(), USAGE_DAY_2, 0.3).unwrap();
+    driver.shutdown();
+    assert_eq!(rig.saved(USAGE_DAY_1), Some(0.52));
+    assert_eq!(rig.saved(USAGE_DAY_2), Some(0.31));
+    assert_eq!(driver.engine().cost_meter().today_usd(), 0.31);
+    assert!((driver.engine().cost_meter().session_usd() - 0.03).abs() < 1e-9);
+}
+
+#[test]
+fn join_under_a_held_usage_lock_spends_one_shutdown_budget() {
+    for quit in [false, true] {
+        let rig = UsageRig::new("usage-join-locked");
+        let lock = File::create(rig.dir.path().join("usage.json.lock")).unwrap();
+        lock.lock().unwrap();
+
+        let handle = spawn_pipeline(rig.deps()).expect("spawn pipeline");
+        handle.send_caption(billed(1_000));
+        rig.wait_for_session_usd(0.001);
+        rig.next_day();
+        handle.send_caption(billed(2_000));
+        rig.wait_for_session_usd(0.003);
+        // The overdue periodic save starts within one 50 ms tick and waits 200 ms for each of the
+        // two unsaved days, so this lands in the middle of it.
+        thread::sleep(Duration::from_millis(120));
+
+        if quit {
+            handle.send_command(UiCommand::Quit);
+        }
+        let started = Instant::now();
+        handle.join();
+        let elapsed = started.elapsed();
+        assert!(
+            (Duration::from_millis(240)..Duration::from_millis(500)).contains(&elapsed),
+            "quit={quit} join took {elapsed:?}"
+        );
+        assert!(!rig.dir.path().join("usage.json").exists());
+        assert_eq!(rig.save_failures(), 1);
+    }
+}
+
+#[test]
+fn audio_billed_right_before_stop_is_saved() {
+    for _ in 0..10 {
+        let rig = UsageRig::new("usage-billed-stop");
+        let handle = spawn_pipeline(rig.deps()).expect("spawn pipeline");
+        handle.send_caption(billed(1_500));
+        handle.join();
+        assert_eq!(rig.saved(USAGE_DAY_1), Some(0.0015));
+    }
+}
+
+#[test]
+fn stopping_shared_token_exits_despite_continuous_audio_billed() {
+    let rig = UsageRig::new("usage-stop-token");
+    let deps = rig.deps();
+    let stop = deps.stop.clone();
+    let handle = spawn_pipeline(deps).expect("spawn pipeline");
+    let sink = handle.caption_sink();
+    let producer_stop = StopToken::new();
+    let ps = producer_stop.clone();
+    let producer = thread::spawn(move || {
+        while !ps.is_stopped() {
+            sink(billed(100));
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let wait_start = Instant::now();
+    while !rig
+        .ui
+        .updates()
+        .iter()
+        .any(|u| matches!(u, UiUpdate::Stats(s) if s.session_usd > 0.0))
+    {
+        assert!(wait_start.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let stopped_at = Instant::now();
+    stop.stop();
+    while rig.saved(USAGE_DAY_1).is_none() {
+        assert!(
+            stopped_at.elapsed() < Duration::from_millis(500),
+            "pipeline failed to exit within 500ms while AudioBilled kept arriving"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    producer_stop.stop();
+    let _ = producer.join();
+    handle.join();
+}
+
+#[test]
+fn audio_billed_behind_many_queued_events_before_stop_is_saved() {
+    for direct_stop in [false, true] {
+        let rig = UsageRig::new("usage-many-queued");
+        let lock = File::create(rig.dir.path().join("usage.json.lock")).unwrap();
+        lock.lock().unwrap();
+
+        let deps = rig.deps();
+        let stop = deps.stop.clone();
+        let handle = spawn_pipeline(deps).expect("spawn pipeline");
+        handle.send_caption(billed(2_000));
+        rig.wait_for_session_usd(0.002);
+        rig.clock.advance_ms(15_000);
+        // Let the 50 ms tick enter the 200 ms lock wait so queued events back up behind it.
+        thread::sleep(Duration::from_millis(80));
+
+        for _ in 0..100 {
+            handle.send_caption(CaptionEvent::Status(SourceStatus::Ready));
+        }
+        handle.send_caption(billed(1_500));
+        if direct_stop {
+            stop.stop();
+        } else {
+            handle.stop();
+        }
+        drop(lock);
+        handle.join();
+        assert_eq!(
+            rig.saved(USAGE_DAY_1),
+            Some(0.0035),
+            "direct_stop={direct_stop}"
+        );
+    }
+}
+
+#[test]
+fn quit_command_before_join_cancels_inflight_usage_flush() {
+    let rig = UsageRig::new("usage-quit-order");
+    let lock = File::create(rig.dir.path().join("usage.json.lock")).unwrap();
+    lock.lock().unwrap();
+
+    let deps = rig.deps();
+    let stop = deps.stop.clone();
+    let handle = spawn_pipeline(deps).expect("spawn pipeline");
+    handle.send_caption(billed(1_000));
+    rig.wait_for_session_usd(0.001);
+    rig.next_day();
+    handle.send_caption(billed(2_000));
+    rig.wait_for_session_usd(0.003);
+    // Let the 50 ms tick enter the 2-day (400 ms) periodic flush under the held lock.
+    thread::sleep(Duration::from_millis(100));
+
+    // Reproduce AssembledRuntime::shutdown(): queue trailing AudioBilled + Quit via ui_command_sink,
+    // wait for pipeline_stop before calling join().
+    handle.send_caption(billed(1));
+    let quit_sink = handle.ui_command_sink();
+    let started = Instant::now();
+    quit_sink(UiCommand::Quit);
+    while !stop.is_stopped() {
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "Quit did not finish within one shutdown budget ({:?})",
+            started.elapsed()
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    handle.join();
+    let elapsed = started.elapsed();
+    assert!(
+        (Duration::from_millis(240)..Duration::from_millis(500)).contains(&elapsed),
+        "Quit-before-join took {elapsed:?}"
+    );
+    rig.wait_for_session_usd(0.003001);
+    assert!(!rig.dir.path().join("usage.json").exists());
+    assert_eq!(rig.save_failures(), 1);
 }
