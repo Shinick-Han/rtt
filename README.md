@@ -86,7 +86,7 @@ override its model, or leave it empty to use the engine default.
 
 ## Dictate
 
-`rtt dictate` runs a lightweight standalone voice-typing CLI (separate from the `rtt` meeting TUI, so both can run side by side). It captures your microphone on a global Windows hotkey, streams audio to Soniox real-time STT (`stt-rt-v6`, reusing your saved Soniox key from `F1 Settings` or `SONIOX_API_KEY`, plus `glossary.json` terms), and injects the finalized text into the focused window via chunked `SendInput(KEYEVENTF_UNICODE)` without touching the Windows clipboard.
+`rtt dictate` runs a lightweight standalone voice-typing app (separate from the `rtt` meeting TUI, so both can run side by side). It captures your microphone on a global Windows hotkey, or a phone's microphone with [`--remote`](#mobile-web-remote---remote), streams audio to Soniox real-time STT (`stt-rt-v6`, reusing your saved Soniox key from `F1 Settings` or `SONIOX_API_KEY`, plus `glossary.json` terms), and injects the finalized text into the focused window via chunked `SendInput(KEYEVENTF_UNICODE)` without touching the Windows clipboard.
 
 ```powershell
 # Default: toggle with Right Ctrl (rctrl), mixed ko+en raw transcription, manual Enter
@@ -106,12 +106,34 @@ rtt dictate --edit
 
 # Remote: speak from a phone or tablet browser, typing live on this PC
 rtt dictate --live --remote
+
+# Both: hold Right Ctrl to use the PC microphone, or speak from the phone
+rtt dictate --live --hold --remote
 ```
 
 - **Right Ctrl (`rctrl`)**: works natively across US/103 (`VK_RCONTROL`) and Korean 101-key (`kbd101a`, `VK_HANJA`) layouts via a low-level keyboard hook that suppresses stray `Ctrl`/Hanja side effects; while active, Right `Ctrl` chords are unavailable (use Left `Ctrl+C` to quit). If Windows restricts low-level hooks on elevated or secure-desktop windows, use `--hotkey ctrl+shift+f9` instead.
 - **Target safety**: locks the foreground window (`HWND`, PID, and focused control) when recording stops, waits for held modifiers and `rctrl` to release, verifies focus before each chunk, rejects raw line breaks (`CR`/`LF`), and stops immediately on partial delivery without pressing `Enter`.
 - **Consecutive utterances**: delivers overlapping utterances in strict FIFO order and exits cleanly on `Ctrl+C`.
 - **Estimated cost**: the estimated cost of each completed utterance is added to `usage.json`, and today's total appears on the `[sent ...]` line or in the `--edit` header (see [Usage](#usage)).
+
+### Control TUI
+
+Except with `--edit`, `rtt dictate` stays open as a small control screen. Change settings with one key, without restarting:
+
+| Key | Action |
+|---|---|
+| `m` | Switch between `Live` (type while you speak) and `Batch` (type after you finish) |
+| `h` | Switch between `Hold` and `Toggle` for the hotkey |
+| `r` | Turn the phone remote on or off |
+| `p` | Show or hide the pairing QR code |
+| `t` | Choose the translation language, or turn translation off |
+| `s` | Switch `Enter` between manual and automatic |
+| `q` / `Ctrl+C` | Quit |
+
+- **Saved settings**: changes made with `m`, `h`, `r`, `t`, and `s` are saved to `%LOCALAPPDATA%\RTT\dictate.json` (or the `RTT_DATA_DIR` folder) and used the next time you run `rtt dictate`. Command-line flags override them for one run and are not saved. Flags only turn options on; to turn off a saved option, press its key.
+- **Command line only**: `--hotkey` is never saved, and `--edit` does not read or change `dictate.json`.
+- **Reserved keys**: `m`, `h`, `r`, `p`, `t`, `s`, and `q` cannot be used alone as `--hotkey`; combinations such as `ctrl+m` can.
+- **Use a separate window**: run `rtt dictate` in its own terminal window, not in a tab or split pane of the terminal you dictate into. Tabs and panes share one window (`HWND`), so `rtt` cannot tell them apart and refuses to type into its own window.
 
 ### Live typing (`--live`)
 
@@ -154,9 +176,10 @@ The draft is a single line, and tabs or panes in the editor's own terminal windo
 | `Send` | Press `Enter` once in the window that received the last utterance |
 | `Cancel` | Stop the current utterance; text already typed stays |
 
-- **Options**: works with `--live`, `--to`, and `--submit` (which presses `Enter` automatically, so `Send` is not used). It cannot be combined with `--edit`, `--hold`, or `--hotkey`.
+- **Options**: works with `--live`, `--to`, and `--submit` (which presses `Enter` automatically, so `Send` is not used). It cannot be combined with `--edit`.
+- **Phone and PC together**: the PC hotkey keeps working while the remote is on, including with `--hold` and `--hotkey`. Only one microphone records at a time; text from both is typed in the order you spoke.
 - **Network and encryption**: audio and control messages between the device and the PC are end-to-end encrypted with WireGuard and pass through Tailscale's public DERP relays, so speed depends on those relays. The PC then sends the audio to Soniox, as in the other dictate modes. Your Soniox key stays on the PC.
-- **Keep the QR code private**: each run creates a new address and token. While `rtt dictate --remote` is running, anyone with that QR code or its link can type into your PC. Press `Ctrl+C` to end the session.
+- **Keep the QR code private**: each run creates a new address and token. While `rtt dictate --remote` is running, anyone with that QR code or its link can type into your PC. Press `r` to turn the remote off, or `Ctrl+C` to quit.
 
 ## Usage
 
@@ -410,7 +433,7 @@ Entries that are not integers in `10`–`90` are ignored individually with a sta
 
 ## Data locations
 
-- Settings, daily usage, caption history, notes, speaker profiles, and logs: `%LOCALAPPDATA%\RTT` (`config.json`, `tui.json`, `glossary.json`, `speakers.json`, `usage.json`, `history\`, `notes\`, `models\`, `rtt.log`)
+- Settings, daily usage, caption history, notes, speaker profiles, and logs: `%LOCALAPPDATA%\RTT` (`config.json`, `tui.json`, `dictate.json`, `glossary.json`, `speakers.json`, `usage.json`, `history\`, `notes\`, `models\`, `rtt.log`)
 - Recorded sessions, audio files, transcripts, and saved `Live` Markdown exports: `Documents\RTT` (`Documents\RTT\Saved` for `Ctrl+S` exports; base folder configurable in `tui.json`)
 - API key: Windows Credential Manager generic credential `RTT/api-key` (never saved in `config.json` or logs)
 
