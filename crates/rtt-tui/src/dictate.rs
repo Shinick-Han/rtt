@@ -2838,8 +2838,8 @@ mod tests {
         submit_remote.msg(1, RemoteClientMsg::Stop { uid: 1 });
         submit_remote.expect("1> finalizing 1");
         speech.finish("deploy");
-        // Closing revision needs 0 keys, so delivery immediately waits inside auto-Enter.
-        thread::sleep(Duration::from_millis(20));
+        // Closing revision needs 0 keys and emits the final draft right before entering auto-Enter.
+        submit_remote.expect("1> draft 1 \"deploy\" \"\"");
         submit_remote.msg(1, RemoteClientMsg::Cancel { uid: 1 });
         submit_remote
             .expect("1> info 1 [cancelled] (text remains in target; Enter paused for this target)");
@@ -2876,7 +2876,11 @@ mod tests {
         remote.msg(1, RemoteClientMsg::Stop { uid: 1 });
         remote.expect("1> finalizing 1");
         remote.msg(1, RemoteClientMsg::Cancel { uid: 1 });
-        speech.finish("hi");
+        // The worker may already have noticed Cancel and dropped the receiver; either path cancels.
+        let _ = speech.result_tx.send(Ok(DictationResult {
+            text: "hi".to_string(),
+            audio_ms: 1500,
+        }));
         remote
             .expect("1> info 1 [cancelled] (text remains in target; Enter paused for this target)");
         remote.expect("1> idle 1");

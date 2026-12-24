@@ -249,6 +249,7 @@ test("app keeps utterance order, isolates canceled audio and gates Send", async 
   await fromPc({ t: "sent_enter", uid: 5 });
   assert.deepEqual([hold.disabled, send.disabled], [false, true]);
   assert.deepEqual(sent.splice(0), ["start 5", "stop 5", "send_enter 5"]);
+  assert.deepEqual(toWorklet, ["start 1", "flush 1", "start 2", "cancel 2", "start 4", "cancel 4", "start 6", "cancel 6", "start 8", "flush 8"]);
 
   // B2: Cancel during finalizing rejects a late done(can_send=true) for that utterance.
   await hold.fire("pointerdown", { pointerId: 8 });
@@ -296,5 +297,4 @@ test("app keeps utterance order, isolates canceled audio and gates Send", async 
   assert.match(elements.status.textContent, /too slow/);
   open();
   await tick();
-  assert.equal(toWorklet[0], "start 1");
 });
