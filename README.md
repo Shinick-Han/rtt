@@ -97,7 +97,7 @@ rtt dictate --hold
 # Custom hotkey chord + one-way English translation + auto-press Enter
 rtt dictate --hold --hotkey ctrl+shift+f9 --to en --submit
 
-# Live: type finalized words into the target while you speak
+# Live: type at the cursor while you speak, correcting words as they are finalized
 rtt dictate --live
 
 # Edit: review and fix a draft, then send or copy it
@@ -110,8 +110,11 @@ rtt dictate --edit
 
 ### Live typing (`--live`)
 
-`rtt dictate --live` locks the focused window when recording starts and types each finalized word there as you speak. The `rtt dictate` console previews words that are not final yet. Changing focus stops the utterance.
+`rtt dictate --live` locks the focused window when recording starts and types your words at the cursor as you speak, before they are final. When Soniox revises them, only the changed ending is erased with `Backspace` and retyped. Changing focus stops the utterance and leaves the text typed so far.
 
+- **Timing**: `--live` asks Soniox to finalize speech sooner after a pause (`max_endpoint_delay_ms: 500`). ASCII, complete Hangul syllables, kana, and common Han characters are typed right away. At any other character, such as an emoji or accented letter, typing waits until the text is final.
+- **`--live --to`**: types only the translation. The original speech appears in the `rtt dictate` console preview.
+- **Keep the cursor still**: while speaking, do not move the cursor or switch tabs or split panes inside the same terminal window; `rtt` cannot detect this. In inputs with a length limit, autocomplete, or auto-closing brackets, `Backspace` can delete the wrong number of characters. Use `rtt dictate --hold` or `--edit` there.
 - **`--live --hold`**: use `rctrl` or a key without modifiers (such as `pause` or `f13`). Chords like `ctrl+shift+f9` are rejected because their held modifiers would turn typed text into shortcuts.
 - **`--live --submit`**: presses `Enter` once the whole utterance is final. If an utterance leaves partial text in a window, automatic `Enter` stays off for that window until you restart `rtt dictate`.
 - **Back-to-back utterances**: with `--hold --submit`, the first `Enter` waits until you release the hotkey, and the second utterance is typed after it.
