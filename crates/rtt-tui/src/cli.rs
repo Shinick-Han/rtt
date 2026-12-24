@@ -44,6 +44,8 @@ pub struct DictateCliArgs {
     pub to: Option<Lang>,
     /// When `true`, sends `Enter` strictly after text delivery (`--submit`).
     pub submit: bool,
+    /// When `true`, a paired phone or tablet browser supplies the microphone (`--remote`).
+    pub remote: bool,
     /// Whether `-h` or `--help` was requested for `rtt dictate`.
     pub help: bool,
 }
@@ -56,6 +58,7 @@ impl Default for DictateCliArgs {
             mode: DictateMode::Batch,
             to: None,
             submit: false,
+            remote: false,
             help: false,
         }
     }
@@ -104,7 +107,7 @@ pub struct CliArgs {
 
 const USAGE: &str = "Usage: rtt [--help] [--version] [--keys] [--merge-reviews] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe|room] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [--stt <backend>] [--no-diarize] [play <file>] | rtt dictate [options]";
 const DICTATE_USAGE: &str =
-    "Usage: rtt dictate [--hotkey <chord>] [--hold] [--live | --edit] [--to <code>] [--submit] [--help]";
+    "Usage: rtt dictate [--hotkey <chord>] [--hold] [--live | --edit] [--to <code>] [--submit] [--remote] [--help]";
 
 /// Returns the formatted `--help` text for `rtt` (`en-plan` 11.3 H-3, H-4).
 #[must_use]
@@ -198,6 +201,7 @@ pub fn dictate_help_text() -> String {
          \x20\x20--edit            Edit a draft first; F2/Ctrl+S sends, Ctrl+Y copies\n\
          \x20\x20--to <code>       Translate speech into target language before typing\n\
          \x20\x20--submit          Press Enter automatically after typing text\n\
+         \x20\x20--remote          Speak from a phone or tablet browser (scan a QR code)\n\
          \x20\x20-h, --help        Print this help\n\
          \n\
          Target languages (--to):\n\
@@ -207,6 +211,8 @@ pub fn dictate_help_text() -> String {
          Ctrl+C to quit, and Ctrl+S/Y/V/W/U in --edit.\n\
          --live --hold needs rctrl or a key without modifiers (e.g. pause, f13).\n\
          --live and --edit cannot be used together.\n\
+         --remote needs tailcat 0.8.0 or later (scoop install tailcat) and cannot be\n\
+         used with --edit, --hold, or --hotkey.\n\
          Do not switch tabs in the same terminal window while using --live or --submit.\n\
          Requires SONIOX_API_KEY (saved in rtt F1 Settings or environment).\n"
     )
@@ -344,6 +350,7 @@ fn parse_dictate_args<S: AsRef<str>>(args: &[S]) -> Result<DictateCliArgs, Strin
     }
 
     let mut out = DictateCliArgs::default();
+    let mut hotkey_explicit = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let s = arg.as_ref();
@@ -351,6 +358,8 @@ fn parse_dictate_args<S: AsRef<str>>(args: &[S]) -> Result<DictateCliArgs, Strin
             out.hold = true;
         } else if s == "--submit" {
             out.submit = true;
+        } else if s == "--remote" {
+            out.remote = true;
         } else if s == "--live" || s == "--edit" {
             let mode = if s == "--live" {
                 DictateMode::Live
@@ -366,8 +375,10 @@ fn parse_dictate_args<S: AsRef<str>>(args: &[S]) -> Result<DictateCliArgs, Strin
                 .next()
                 .ok_or("Missing value for --hotkey (e.g. rctrl or ctrl+shift+f9)")?;
             out.hotkey = parse_dictate_hotkey(val.as_ref())?;
+            hotkey_explicit = true;
         } else if let Some(val) = s.strip_prefix("--hotkey=") {
             out.hotkey = parse_dictate_hotkey(val)?;
+            hotkey_explicit = true;
         } else if s == "--to" {
             let val = it.next().ok_or_else(|| {
                 format!("Missing value for --to (allowed: {})", allowed_lang_codes())
@@ -380,13 +391,23 @@ fn parse_dictate_args<S: AsRef<str>>(args: &[S]) -> Result<DictateCliArgs, Strin
         }
     }
 
-    validate_dictate_mode_hotkey(&out)?;
+    validate_dictate_mode_hotkey(&out, hotkey_explicit)?;
     Ok(out)
 }
 
-/// Rejects hotkeys that cannot work with the selected mode, regardless of flag order.
-fn validate_dictate_mode_hotkey(args: &DictateCliArgs) -> Result<(), String> {
+/// Rejects flags and hotkeys that cannot work with the selected mode, regardless of flag order.
+fn validate_dictate_mode_hotkey(
+    args: &DictateCliArgs,
+    hotkey_explicit: bool,
+) -> Result<(), String> {
     use rtt_uicommon::hotkey::{parse_hotkey, parse_hotkey_trigger, HotkeyTrigger};
+
+    if args.remote && args.mode == DictateMode::Edit {
+        return Err("--remote cannot be used with --edit".to_string());
+    }
+    if args.remote && (args.hold || hotkey_explicit) {
+        return Err("--remote does not use a local hotkey or --hold".to_string());
+    }
 
     let hotkey = &args.hotkey;
     let Some(HotkeyTrigger::Chord(chord)) = parse_hotkey_trigger(hotkey) else {
@@ -888,6 +909,7 @@ mod tests {
                 mode: DictateMode::Batch,
                 to: Some(Lang::En),
                 submit: true,
+                remote: false,
                 help: false,
             })
         );
@@ -1003,19 +1025,64 @@ mod tests {
     }
 
     #[test]
+    fn dictate_remote_accepts_live_to_and_submit() {
+        assert!(!dictate_args(&[]).unwrap().remote);
+        let batch = DictateCliArgs {
+            remote: true,
+            ..DictateCliArgs::default()
+        };
+        assert_eq!(dictate_args(&["--remote"]).unwrap(), batch);
+        assert_eq!(
+            dictate_args(&["--remote", "--live"]).unwrap(),
+            DictateCliArgs {
+                mode: DictateMode::Live,
+                ..batch.clone()
+            }
+        );
+        assert_eq!(
+            dictate_args(&["--remote", "--to", "en", "--submit"]).unwrap(),
+            DictateCliArgs {
+                to: Some(Lang::En),
+                submit: true,
+                ..batch
+            }
+        );
+    }
+
+    #[test]
+    fn dictate_remote_rejects_edit_hold_and_explicit_hotkey_in_any_flag_order() {
+        const EDIT: &str = "--remote cannot be used with --edit";
+        const LOCAL: &str = "--remote does not use a local hotkey or --hold";
+        for (flags, expected) in [
+            (&["--remote", "--edit"][..], EDIT),
+            (&["--edit", "--remote"], EDIT),
+            (&["--remote", "--hold"], LOCAL),
+            (&["--hold", "--remote"], LOCAL),
+            (&["--remote", "--hotkey", "rctrl"], LOCAL),
+            (&["--hotkey", "rctrl", "--remote"], LOCAL),
+            (&["--remote", "--hotkey=rctrl"], LOCAL),
+            (&["--remote", "--hotkey", "f24"], LOCAL),
+        ] {
+            assert_eq!(dictate_args(flags).unwrap_err(), expected, "{flags:?}");
+        }
+    }
+
+    #[test]
     fn dictate_help_lists_modes_within_80_columns_and_english_only() {
         let text = dictate_help_text();
         for needle in [
             "  --live            Type live speech at the cursor while you speak\n",
             "Do not switch tabs in the same terminal window while using --live or --submit.\n",
             "--edit",
+            "  --remote          Speak from a phone or tablet browser (scan a QR code)\n",
+            "scoop install tailcat",
             "Left Ctrl",
             "Ctrl+C",
             "Ctrl+S/Y/V/W/U",
         ] {
             assert!(text.contains(needle), "help missing {needle}");
         }
-        for flag in ["--live", "--edit"] {
+        for flag in ["--live", "--edit", "--remote"] {
             assert!(DICTATE_USAGE.contains(flag), "usage missing {flag}");
         }
         for line in text.lines() {

@@ -102,6 +102,9 @@ rtt dictate --live
 
 # Edit: review and fix a draft, then send or copy it
 rtt dictate --edit
+
+# Remote: speak from a phone or tablet browser, typing live on this PC
+rtt dictate --live --remote
 ```
 
 - **Right Ctrl (`rctrl`)**: works natively across US/103 (`VK_RCONTROL`) and Korean 101-key (`kbd101a`, `VK_HANJA`) layouts via a low-level keyboard hook that suppresses stray `Ctrl`/Hanja side effects; while active, Right `Ctrl` chords are unavailable (use Left `Ctrl+C` to quit). If Windows restricts low-level hooks on elevated or secure-desktop windows, use `--hotkey ctrl+shift+f9` instead.
@@ -134,6 +137,24 @@ rtt dictate --edit
 `Enter` never sends. With the default `rctrl` hotkey, use Left `Ctrl` for these shortcuts. If you have not typed in the editor yet, it may ask you to press the send key again while it identifies its own window. A failed send keeps the draft.
 
 The draft is a single line, and tabs or panes in the editor's own terminal window cannot be targets: run `--edit` in a separate window, or copy with `Ctrl+Y`.
+
+### Mobile web remote (`--remote`)
+
+`rtt dictate --live --remote` uses a phone or tablet as the microphone and types into the focused window on your PC. Without `--live`, the text is typed after you finish speaking. The phone needs only a browser on Android, iOS, or iPadOS: no app and no Tailscale account.
+
+1. Install [tailcat](https://github.com/tailscale/tailcat) 0.8.0 or later on the PC, on your `PATH`: `scoop install tailcat`.
+2. Run `rtt dictate --live --remote` in a terminal and scan the QR code with the device's camera.
+3. Tap `Tap to Enable Microphone` and allow access, then focus the window you want to type into on the PC.
+
+| Button | Action |
+|---|---|
+| `Hold to Speak` | Record while held; release to finish the utterance |
+| `Send` | Press `Enter` once in the window that received the last utterance |
+| `Cancel` | Stop the current utterance; text already typed stays |
+
+- **Options**: works with `--live`, `--to`, and `--submit` (which presses `Enter` automatically, so `Send` is not used). It cannot be combined with `--edit`, `--hold`, or `--hotkey`.
+- **Network and encryption**: audio and control messages between the device and the PC are end-to-end encrypted with WireGuard and pass through Tailscale's public DERP relays, so speed depends on those relays. The PC then sends the audio to Soniox, as in the other dictate modes. Your Soniox key stays on the PC.
+- **Keep the QR code private**: each run creates a new address and token. While `rtt dictate --remote` is running, anyone with that QR code or its link can type into your PC. Press `Ctrl+C` to end the session.
 
 ## Say
 
