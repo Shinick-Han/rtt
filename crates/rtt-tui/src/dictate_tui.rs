@@ -1,7 +1,4 @@
 //! Resident Control TUI of `rtt dictate` (`docs/dictate-control-tui-plan.md` v4, section 6).
-//!
-//! Waits for the PC hotkey and the phone at the same time and switches dictation settings with one
-//! key, saving them to `dictate.json`.
 
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, Write};
@@ -25,10 +22,10 @@ use rtt_runtime::dictate::{
     PendingUtterance, TodayCost,
 };
 use rtt_runtime::remote::{RemoteBridge, RemoteEvent};
-use rtt_uicommon::hotkey::{parse_hotkey, HoldEvent, HotkeyHandle};
+use rtt_uicommon::hotkey::{parse_hotkey, HotkeyHandle};
 use rtt_uicommon::inject::{foreground_top_hwnd, is_shutdown_requested, ConsoleCtrlGuard};
 
-use crate::cli::{DictateCliArgs, DictateMode, DEFAULT_DICTATE_HOTKEY};
+use crate::cli::{DictateCliArgs, DictateMode, CONTROL_SHORTCUTS, DEFAULT_DICTATE_HOTKEY};
 use crate::dictate::{
     finish_usage, inject_op, mode_label, preview_tail, render_qr, usage_warning, DeliveryWorker,
     DictateControl, DictateHost, DictateSessionInit, SonioxHost, WorkerUiEvent, REMOTE_WEB_URL,
@@ -41,15 +38,11 @@ use crate::wrap::{display_width, wrap_text};
 const EVENT_POLL: Duration = Duration::from_millis(20);
 const HEALTH_POLL: Duration = Duration::from_millis(50);
 const MAX_LOG_LINES: usize = 200;
-
 const HELP: &str = "m:Mode  h:Hold/Toggle  r:Remote  p:QR  t:Translate  s:Auto-Enter  q/^C:Quit";
 const HELP_NARROW: &str = "m:Mode h:Hold r:Rem p:QR t:Lang s:Enter q:Quit";
 const PICKER_HELP: &str = "Up/Down:Move  Enter:Select  Backspace/0:Off  Esc/t:Cancel";
 
-/// Recognizes the Control TUI's own window, which must never be typed into.
-///
-/// It is locked once, after observations in two different event-loop ticks saw the same foreground
-/// window. Until then the latest observed window is treated as the own one.
+/// Recognizes the Control TUI's own window so dictation never types into it.
 #[derive(Debug, Default)]
 pub(crate) struct SelfWindowTracker {
     self_top_hwnd: Option<NonZeroIsize>,
@@ -57,7 +50,6 @@ pub(crate) struct SelfWindowTracker {
 }
 
 impl SelfWindowTracker {
-    /// Records the foreground window at startup (tick 0) or while the Control TUI receives a key.
     pub(crate) fn observe(&mut self, foreground: Option<NonZeroIsize>, tick: u64) {
         if self.self_top_hwnd.is_some() {
             return;
@@ -71,25 +63,20 @@ impl SelfWindowTracker {
     }
 
     pub(crate) fn is_self_window(&self, top_hwnd: NonZeroIsize) -> bool {
-        let pending = self.pending.map(|(hwnd, _)| hwnd);
-        self.self_top_hwnd.or(pending) == Some(top_hwnd)
+        self.self_top_hwnd.or(self.pending.map(|(h, _)| h)) == Some(top_hwnd)
     }
 }
 
 struct ResolvedStartupPrefs {
-    /// Settings of this run: the saved ones plus command-line overrides.
     active: DictatePrefs,
-    /// What `dictate.json` holds.
     persisted: DictatePrefs,
     notice: Option<String>,
 }
 
-/// Held modifiers would turn text typed during a `Live` + `Hold` utterance into shortcuts.
 fn has_modifiers(hotkey: &str) -> bool {
     parse_hotkey(hotkey).is_some_and(|chord| chord.chord_modifiers() != 0)
 }
 
-/// Applies command-line flags to the saved settings for this run only.
 fn resolve_startup_prefs(loaded: &DictatePrefs, args: &DictateCliArgs) -> ResolvedStartupPrefs {
     let mut active = DictatePrefs {
         live: loaded.live || args.mode == DictateMode::Live,
@@ -98,8 +85,7 @@ fn resolve_startup_prefs(loaded: &DictatePrefs, args: &DictateCliArgs) -> Resolv
         to: args.to.or(loaded.to),
         submit: loaded.submit || args.submit,
     };
-    let mut notice = None;
-    if active.live && active.hold && has_modifiers(&args.hotkey) {
+    let notice = (active.live && active.hold && has_modifiers(&args.hotkey)).then(|| {
         let used = if args.hold {
             active.live = false;
             "Batch"
@@ -107,11 +93,11 @@ fn resolve_startup_prefs(loaded: &DictatePrefs, args: &DictateCliArgs) -> Resolv
             active.hold = false;
             "Toggle"
         };
-        notice = Some(format!(
+        format!(
             "[warn] Live + Hold does not work with {}; using {used} for this run",
             args.hotkey
-        ));
-    }
+        )
+    });
     ResolvedStartupPrefs {
         active,
         persisted: loaded.clone(),
@@ -119,12 +105,10 @@ fn resolve_startup_prefs(loaded: &DictatePrefs, args: &DictateCliArgs) -> Resolv
     }
 }
 
-/// Whether dictation may go on with only the phone when the hotkey cannot be registered.
 fn allows_remote_only(active: &DictatePrefs, args: &DictateCliArgs) -> bool {
     active.remote && !args.hold && args.hotkey == DEFAULT_DICTATE_HOTKEY
 }
 
-/// Connection to the phone; tests supply a fake.
 trait RemoteLink: Send + 'static {
     fn pairing_url(&self) -> String;
     fn try_event(&self) -> Option<RemoteEvent>;
@@ -135,17 +119,14 @@ impl RemoteLink for RemoteBridge {
     fn pairing_url(&self) -> String {
         self.pairing_url(REMOTE_WEB_URL)
     }
-
     fn try_event(&self) -> Option<RemoteEvent> {
         self.events_rx().try_recv().ok()
     }
-
     fn stop_active_connection(&self) {
         self.stop_active_connection();
     }
 }
 
-/// Result of one start request, shared only with the thread that serves it.
 enum StartSlot<B> {
     Pending,
     Cancelled,
@@ -166,9 +147,7 @@ enum RemoteState<B> {
     },
     Active {
         bridge: B,
-        /// Secret: only ever drawn on the interactive screen.
         pairing_url: String,
-        /// QR code for an area of the given columns and rows, or `None` if it does not fit.
         cached_qr: Option<(u16, u16, Option<String>)>,
         connected: bool,
     },
@@ -176,8 +155,7 @@ enum RemoteState<B> {
 
 type StartLinkFn<B> = dyn Fn(&str, &StopToken) -> Result<B, String> + Send + Sync;
 
-/// Starts and stops the phone connection without ever blocking the TUI thread: starting it waits
-/// for the network, and dropping it waits for its threads.
+/// Manages the phone bridge asynchronously so starting or stopping never blocks the TUI thread.
 struct RemoteManager<B> {
     start_link: Arc<StartLinkFn<B>>,
     state: RemoteState<B>,
@@ -185,31 +163,22 @@ struct RemoteManager<B> {
 }
 
 impl<B: RemoteLink> RemoteManager<B> {
-    fn new(
-        start_link: impl Fn(&str, &StopToken) -> Result<B, String> + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            start_link: Arc::new(start_link),
-            state: RemoteState::Off,
-            draining_threads: Vec::new(),
-        }
-    }
-
     fn start(&mut self, mode_label: String, save_on_ready: bool) -> Result<(), String> {
-        let stop = StopToken::new();
-        let slot = Arc::new(Mutex::new(StartSlot::Pending));
-        let start_link = Arc::clone(&self.start_link);
-        let (start_stop, start_slot) = (stop.clone(), Arc::clone(&slot));
+        let (stop, slot) = (StopToken::new(), Arc::new(Mutex::new(StartSlot::Pending)));
+        let (link, s_stop, s_slot) = (
+            Arc::clone(&self.start_link),
+            stop.clone(),
+            Arc::clone(&slot),
+        );
         let thread = thread::Builder::new()
             .name("rtt-remote-start".to_string())
             .spawn(move || {
-                let started = start_link(&mode_label, &start_stop);
-                let mut slot = lock_slot(&start_slot);
-                if matches!(*slot, StartSlot::Pending) {
-                    *slot = StartSlot::Ready(started);
+                let started = link(&mode_label, &s_stop);
+                let mut guard = lock_slot(&s_slot);
+                if matches!(*guard, StartSlot::Pending) {
+                    *guard = StartSlot::Ready(started);
                 } else {
-                    // Cancelled: a bridge that started anyway shuts down here, outside the lock.
-                    drop(slot);
+                    drop(guard);
                     drop(started);
                 }
             })
@@ -223,74 +192,65 @@ impl<B: RemoteLink> RemoteManager<B> {
         Ok(())
     }
 
-    /// Takes the result of a finished start; `Ok` holds its `save_on_ready`.
     fn poll_start(&mut self) -> Option<Result<bool, String>> {
+        let started = match &self.state {
+            RemoteState::Starting { slot, thread, .. } => {
+                let mut g = lock_slot(slot);
+                match mem::replace(&mut *g, StartSlot::Cancelled) {
+                    StartSlot::Ready(res) => res,
+                    StartSlot::Pending if thread.is_finished() => {
+                        Err("Remote startup thread ended unexpectedly".to_string())
+                    }
+                    prev => {
+                        *g = prev;
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
+        };
         let RemoteState::Starting {
             save_on_ready,
-            slot,
+            thread,
             ..
-        } = &self.state
+        } = mem::replace(&mut self.state, RemoteState::Off)
         else {
-            return None;
+            unreachable!();
         };
-        let save_on_ready = *save_on_ready;
-        let ready = {
-            let mut slot = lock_slot(slot);
-            if matches!(*slot, StartSlot::Pending) {
-                return None;
-            }
-            mem::replace(&mut *slot, StartSlot::Cancelled)
-        };
-        let StartSlot::Ready(started) = ready else {
-            return None;
-        };
-        let (state, outcome) = match started {
-            Ok(bridge) => {
-                let active = RemoteState::Active {
-                    pairing_url: bridge.pairing_url(),
-                    bridge,
-                    cached_qr: None,
-                    connected: false,
-                };
-                (active, Ok(save_on_ready))
-            }
-            Err(err) => (RemoteState::Off, Err(err)),
-        };
-        if let RemoteState::Starting { thread, .. } = mem::replace(&mut self.state, state) {
-            self.draining_threads.push(thread);
-        }
-        Some(outcome)
+        self.draining_threads.push(thread);
+        Some(started.map(|bridge| {
+            let pairing_url = bridge.pairing_url();
+            self.state = RemoteState::Active {
+                bridge,
+                pairing_url,
+                cached_qr: None,
+                connected: false,
+            };
+            save_on_ready
+        }))
     }
 
     fn stop(&mut self) {
-        match mem::replace(&mut self.state, RemoteState::Off) {
-            RemoteState::Off => {}
+        let drain = match mem::replace(&mut self.state, RemoteState::Off) {
+            RemoteState::Off => return,
             RemoteState::Starting {
                 stop, slot, thread, ..
             } => {
                 stop.stop();
-                let abandoned = mem::replace(&mut *lock_slot(&slot), StartSlot::Cancelled);
-                if let StartSlot::Ready(Ok(bridge)) = abandoned {
-                    self.drain(bridge);
-                }
                 self.draining_threads.push(thread);
+                match mem::replace(&mut *lock_slot(&slot), StartSlot::Cancelled) {
+                    StartSlot::Ready(Ok(bridge)) => Some(bridge),
+                    _ => None,
+                }
             }
             RemoteState::Active { bridge, .. } => {
                 bridge.stop_active_connection();
-                self.drain(bridge);
+                Some(bridge)
             }
-        }
-    }
-
-    fn drain(&mut self, bridge: B) {
-        self.draining_threads
-            .push(thread::spawn(move || drop(bridge)));
-    }
-
-    fn try_event(&self) -> Option<RemoteEvent> {
-        match &self.state {
-            RemoteState::Active { bridge, .. } => bridge.try_event(),
-            _ => None,
+        };
+        if let Some(bridge) = drain {
+            self.draining_threads
+                .push(thread::spawn(move || drop(bridge)));
         }
     }
 
@@ -300,75 +260,29 @@ impl<B: RemoteLink> RemoteManager<B> {
         }
     }
 
-    /// State names for the wide and the narrow header.
     fn labels(&self) -> (&'static str, &'static str) {
         match self.state {
             RemoteState::Off => ("off", "off"),
             RemoteState::Starting { .. } => ("starting...", "..."),
-            RemoteState::Active {
-                connected: false, ..
-            } => ("ready", "on"),
-            RemoteState::Active {
-                connected: true, ..
-            } => ("connected", "on"),
+            RemoteState::Active { connected, .. } => {
+                (["ready", "connected"][usize::from(connected)], "on")
+            }
         }
     }
-
-    /// Pairing URL and its QR code if it fits in `area`; `None` unless the remote is active.
-    fn pairing(&mut self, area: Rect) -> Option<(&str, Option<&str>)> {
-        let RemoteState::Active {
-            pairing_url,
-            cached_qr,
-            ..
-        } = &mut self.state
-        else {
-            return None;
-        };
-        let size = (area.width, area.height);
-        let cached = cached_qr.as_ref().map(|(cols, rows, _)| (*cols, *rows));
-        if cached != Some(size) {
-            *cached_qr = Some((size.0, size.1, render_qr(pairing_url, size)));
-        }
-        let qr = cached_qr.as_ref().and_then(|(_, _, qr)| qr.as_deref());
-        Some((pairing_url.as_str(), qr))
-    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ControlKey {
-    Mode,
-    Hold,
-    Remote,
-    Qr,
-    Translate,
-    Submit,
-    Quit,
-}
-
-impl ControlKey {
-    const ALL: [(Self, char); 7] = [
-        (Self::Mode, 'm'),
-        (Self::Hold, 'h'),
-        (Self::Remote, 'r'),
-        (Self::Qr, 'p'),
-        (Self::Translate, 't'),
-        (Self::Submit, 's'),
-        (Self::Quit, 'q'),
-    ];
-
-    fn from_code(code: KeyCode) -> Option<Self> {
-        let KeyCode::Char(ch) = code else {
-            return None;
-        };
-        let mut keys = Self::ALL.into_iter();
-        keys.find(|(_, letter)| is_letter(ch, *letter))
-            .map(|(key, _)| key)
-    }
-}
-
-/// Matches `letter` in either case, or the Korean jamo typed by the same key.
 fn is_letter(ch: char, letter: char) -> bool {
     ch.eq_ignore_ascii_case(&letter) || korean_jamo_for_ascii_letter(letter) == Some(ch)
+}
+
+fn control_key(code: KeyCode) -> Option<char> {
+    let KeyCode::Char(ch) = code else {
+        return None;
+    };
+    CONTROL_SHORTCUTS
+        .into_iter()
+        .map(|s| s.as_bytes()[0] as char)
+        .find(|&letter| is_letter(ch, letter))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,11 +292,9 @@ enum View {
     Picker,
 }
 
-/// Where settings are saved, and how the hotkey works in this run.
 struct ControlConfig {
     data_dir: PathBuf,
     persisted: DictatePrefs,
-    /// An unreadable `dictate.json` is never overwritten.
     corrupt: bool,
     hotkey: String,
     local_available: bool,
@@ -392,19 +304,19 @@ struct ControlApp<H: DictateHost, B> {
     control: DictateControl<H>,
     remote: RemoteManager<B>,
     ui_rx: mpsc::Receiver<WorkerUiEvent>,
-    /// `None` leaves costs out of the screen.
     cost: Option<Arc<DictateCostRecorder>>,
     app_stop: StopToken,
     config: ControlConfig,
-    /// Keys that are still down; Windows repeats their `Press`.
-    held_keys: HashSet<ControlKey>,
+    /// Keys still down; Windows repeats their `Press`.
+    held_keys: HashSet<char>,
     /// Selected row of the open language picker: 0 is off, then [`Lang::ALL`].
     picker: Option<usize>,
     show_qr: bool,
     preview: String,
-    log: VecDeque<String>,
-    /// Save warning that no drawn log has shown yet.
-    pending_usage_warning: Option<String>,
+    log: VecDeque<(u64, String)>,
+    next_log_id: u64,
+    pending_usage_warning: Option<(u64, String)>,
+    warning_drawn: bool,
     last_day: String,
     today_usd: Option<f64>,
 }
@@ -430,28 +342,23 @@ impl<H: DictateHost, B: RemoteLink> ControlApp<H, B> {
             show_qr: false,
             preview: String::new(),
             log: VecDeque::new(),
+            next_log_id: 0,
             pending_usage_warning: None,
+            warning_drawn: false,
             last_day: current_local_date(),
             today_usd: None,
         }
     }
 
-    fn active(&self) -> DictatePrefs {
-        self.control.starter.active.borrow().clone()
-    }
-
-    fn set_active(&self, change: impl FnOnce(&mut DictatePrefs)) {
-        change(&mut self.control.starter.active.borrow_mut());
-    }
-
     fn push_log(&mut self, line: impl Into<String>) {
+        let id = self.next_log_id;
+        self.next_log_id += 1;
         if self.log.len() == MAX_LOG_LINES {
             self.log.pop_front();
         }
-        self.log.push_back(line.into());
+        self.log.push_back((id, line.into()));
     }
 
-    /// Saves one changed setting, leaving command-line overrides of the others out of the file.
     fn save(&mut self, change: impl FnOnce(&mut DictatePrefs)) {
         if self.config.corrupt {
             return;
@@ -464,13 +371,23 @@ impl<H: DictateHost, B: RemoteLink> ControlApp<H, B> {
         }
     }
 
-    /// Takes in everything that happened since the last tick.
     fn tick(&mut self) {
-        self.remote
-            .draining_threads
-            .retain(|thread| !thread.is_finished());
-        self.poll_remote_start();
-        while let Some(event) = self.remote.try_event() {
+        self.remote.draining_threads.retain(|t| !t.is_finished());
+        match self.remote.poll_start() {
+            Some(Ok(save)) => {
+                self.show_qr = true;
+                self.push_log("[remote] Ready \u{2014} scan QR (press p to hide)");
+                if save {
+                    self.save(|p| p.remote = true);
+                }
+            }
+            Some(Err(err)) => self.on_remote_failed(&err),
+            None => {}
+        }
+        while let RemoteState::Active { bridge, .. } = &self.remote.state {
+            let Some(event) = bridge.try_event() else {
+                break;
+            };
             self.on_remote_event(event);
         }
         while let Ok(event) = self.ui_rx.try_recv() {
@@ -480,37 +397,31 @@ impl<H: DictateHost, B: RemoteLink> ControlApp<H, B> {
                 WorkerUiEvent::UsageWarn(line) => self.on_usage_warning(line),
             }
         }
-        self.sync_cost();
-    }
-
-    fn sync_cost(&mut self) {
-        let Some(cost) = self.cost.clone() else {
-            return;
-        };
-        let shown_day = self.last_day.clone();
-        cost.check_day_rollover(&mut self.last_day);
-        if self.last_day != shown_day {
-            self.today_usd = None;
-        }
-        match cost.today_cost(&self.last_day) {
-            TodayCost::Amount(usd) => self.today_usd = Some(usd),
-            TodayCost::Failed => self.today_usd = None,
-            TodayCost::Unchanged => {}
-        }
-        if let Some(err) = cost.take_unreported_error() {
-            self.on_usage_warning(usage_warning(&err));
+        if let Some(cost) = self.cost.clone() {
+            let shown_day = self.last_day.clone();
+            cost.check_day_rollover(&mut self.last_day);
+            if self.last_day != shown_day {
+                self.today_usd = None;
+            }
+            match cost.today_cost(&self.last_day) {
+                TodayCost::Amount(usd) => self.today_usd = Some(usd),
+                TodayCost::Failed => self.today_usd = None,
+                TodayCost::Unchanged => {}
+            }
+            if let Some(err) = cost.take_unreported_error() {
+                self.on_usage_warning(usage_warning(&err));
+            }
         }
     }
 
     fn on_usage_warning(&mut self, line: String) {
+        let id = self.next_log_id;
         self.push_log(line.clone());
-        self.pending_usage_warning = Some(line);
+        self.pending_usage_warning = Some((id, line));
     }
 
-    // Remote
-
     fn start_remote(&mut self, save_on_ready: bool) {
-        let label = mode_label(self.active().to);
+        let label = mode_label(self.control.active.to);
         match self.remote.start(label, save_on_ready) {
             Ok(()) => self.push_log("[remote] Starting..."),
             Err(err) => self.on_remote_failed(&err),
@@ -518,22 +429,8 @@ impl<H: DictateHost, B: RemoteLink> ControlApp<H, B> {
     }
 
     fn on_remote_failed(&mut self, err: &str) {
-        self.set_active(|active| active.remote = false);
+        self.control.active.remote = false;
         self.push_log(format!("[error] {err}"));
-    }
-
-    fn poll_remote_start(&mut self) {
-        match self.remote.poll_start() {
-            None => {}
-            Some(Ok(save_on_ready)) => {
-                self.show_qr = true;
-                self.push_log("[remote] Ready \u{2014} scan QR (press p to hide)");
-                if save_on_ready {
-                    self.save(|prefs| prefs.remote = true);
-                }
-            }
-            Some(Err(err)) => self.on_remote_failed(&err),
-        }
     }
 
     fn stop_remote(&mut self, persist_off: bool) {
@@ -541,21 +438,18 @@ impl<H: DictateHost, B: RemoteLink> ControlApp<H, B> {
         self.remote.stop();
         self.show_qr = false;
         if persist_off {
-            self.set_active(|active| active.remote = false);
+            self.control.active.remote = false;
             self.push_log("[remote] Off");
-            self.save(|prefs| prefs.remote = false);
+            self.save(|p| p.remote = false);
         }
     }
 
     fn on_remote_event(&mut self, event: RemoteEvent) {
         let connected = matches!(event, RemoteEvent::Connected { .. });
-        // Handling the event forgets the connection, so compare its number first.
-        let disconnected = match &event {
-            RemoteEvent::Disconnected { conn_gen } => {
-                self.control.remote_conn_gen() == Some(*conn_gen)
-            }
-            _ => false,
-        };
+        let disconnected = matches!(
+            &event,
+            RemoteEvent::Disconnected { conn_gen } if self.control.remote_conn_gen() == Some(*conn_gen)
+        );
         self.control.on_remote_event(event);
         if connected {
             self.remote.set_connected(true);
@@ -567,133 +461,105 @@ impl<H: DictateHost, B: RemoteLink> ControlApp<H, B> {
         }
     }
 
-    // Keys
-
-    /// Handles a key while `foreground` has the focus. `Break` quits.
     fn on_key(
         &mut self,
         key: KeyEvent,
         foreground: Option<NonZeroIsize>,
         tick: u64,
     ) -> ControlFlow<()> {
-        let control_key = ControlKey::from_code(key.code);
+        let ck = control_key(key.code);
         if key.kind == KeyEventKind::Release {
-            if let Some(control_key) = control_key {
-                self.held_keys.remove(&control_key);
+            if let Some(ch) = ck {
+                self.held_keys.remove(&ch);
             }
             return ControlFlow::Continue(());
         }
         if key.kind == KeyEventKind::Press {
-            let mut self_window = self.control.starter.self_window.borrow_mut();
-            self_window.observe(foreground, tick);
+            self.control.self_window.observe(foreground, tick);
         }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        if ctrl && !alt && matches!(key.code, KeyCode::Char(ch) if is_letter(ch, 'c')) {
+        let mods = key.modifiers;
+        if mods.contains(KeyModifiers::CONTROL)
+            && !mods.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char(ch) if is_letter(ch, 'c'))
+        {
             return ControlFlow::Break(());
         }
-        if ctrl || alt {
+        if mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return ControlFlow::Continue(());
         }
-        if let Some(control_key) = control_key {
-            if key.kind != KeyEventKind::Press || !self.held_keys.insert(control_key) {
+        if let Some(ch) = ck {
+            if key.kind != KeyEventKind::Press || !self.held_keys.insert(ch) {
                 return ControlFlow::Continue(());
             }
         }
         if let Some(selected) = self.picker {
-            self.on_picker_key(key.code, control_key, selected);
+            match key.code {
+                KeyCode::Up => self.picker = Some(selected.saturating_sub(1)),
+                KeyCode::Down => self.picker = Some((selected + 1).min(Lang::ALL.len())),
+                KeyCode::Enter => {
+                    self.choose_language(selected.checked_sub(1).map(|i| Lang::ALL[i]))
+                }
+                KeyCode::Backspace | KeyCode::Char('0') => self.choose_language(None),
+                c if c == KeyCode::Esc || ck == Some('t') => self.picker = None,
+                _ => {}
+            }
             return ControlFlow::Continue(());
         }
-        match control_key {
-            Some(ControlKey::Quit) => return ControlFlow::Break(()),
-            Some(control_key) => self.on_control_key(control_key),
-            None => {}
+        let hk = &self.config.hotkey;
+        let chord = has_modifiers(hk);
+        let a = &mut self.control.active;
+        match ck {
+            Some('q') => return ControlFlow::Break(()),
+            Some('m') => {
+                a.live = !a.live;
+                let live = a.live;
+                if live && a.hold && chord {
+                    a.hold = false;
+                    let msg = format!("[info] Live + Hold does not work with {hk}; using Toggle");
+                    self.push_log(msg);
+                }
+                self.save(|p| p.live = live);
+            }
+            Some('h') => {
+                let hold = !a.hold;
+                if hold && a.live && chord {
+                    let msg = format!(
+                        "[info] Hold does not work with {hk} in Live; press m for Batch first"
+                    );
+                    self.push_log(msg);
+                } else {
+                    a.hold = hold;
+                    self.save(|p| p.hold = hold);
+                }
+            }
+            Some('r') if matches!(self.remote.state, RemoteState::Off) => {
+                a.remote = true;
+                self.start_remote(true);
+            }
+            Some('r') => self.stop_remote(true),
+            Some('p') if matches!(self.remote.state, RemoteState::Active { .. }) => {
+                self.show_qr = !self.show_qr;
+            }
+            Some('p') => self.push_log("[info] The QR code appears once the remote is ready (r)"),
+            Some('t') => {
+                let pos = Lang::ALL.iter().position(|l| Some(*l) == a.to);
+                self.picker = Some(pos.map_or(0, |i| i + 1));
+            }
+            Some('s') => {
+                a.submit = !a.submit;
+                let submit = a.submit;
+                self.save(|p| p.submit = submit);
+            }
+            _ => {}
         }
         ControlFlow::Continue(())
     }
 
-    fn on_control_key(&mut self, key: ControlKey) {
-        let active = self.active();
-        let chord = has_modifiers(&self.config.hotkey);
-        match key {
-            ControlKey::Mode => {
-                let live = !active.live;
-                if live && active.hold && chord {
-                    self.set_active(|active| active.hold = false);
-                    self.push_log(format!(
-                        "[info] Live + Hold does not work with {}; using Toggle",
-                        self.config.hotkey
-                    ));
-                }
-                self.set_active(|active| active.live = live);
-                self.save(|prefs| prefs.live = live);
-            }
-            ControlKey::Hold => {
-                let hold = !active.hold;
-                if hold && active.live && chord {
-                    self.push_log(format!(
-                        "[info] Hold does not work with {} in Live; press m for Batch first",
-                        self.config.hotkey
-                    ));
-                    return;
-                }
-                self.set_active(|active| active.hold = hold);
-                self.save(|prefs| prefs.hold = hold);
-            }
-            ControlKey::Remote => {
-                if matches!(self.remote.state, RemoteState::Off) {
-                    self.set_active(|active| active.remote = true);
-                    self.start_remote(true);
-                } else {
-                    self.stop_remote(true);
-                }
-            }
-            ControlKey::Qr => {
-                if matches!(self.remote.state, RemoteState::Active { .. }) {
-                    self.show_qr = !self.show_qr;
-                } else {
-                    self.push_log("[info] The QR code appears once the remote is ready (r)");
-                }
-            }
-            ControlKey::Translate => {
-                let row = Lang::ALL
-                    .iter()
-                    .position(|lang| Some(*lang) == active.to)
-                    .map_or(0, |index| index + 1);
-                self.picker = Some(row);
-            }
-            ControlKey::Submit => {
-                let submit = !active.submit;
-                self.set_active(|active| active.submit = submit);
-                self.save(|prefs| prefs.submit = submit);
-            }
-            // Handled by `on_key`.
-            ControlKey::Quit => {}
-        }
-    }
-
-    fn on_picker_key(&mut self, code: KeyCode, control_key: Option<ControlKey>, selected: usize) {
-        match code {
-            KeyCode::Up => self.picker = Some(selected.saturating_sub(1)),
-            KeyCode::Down => self.picker = Some((selected + 1).min(Lang::ALL.len())),
-            KeyCode::Enter => {
-                let to = selected.checked_sub(1).map(|index| Lang::ALL[index]);
-                self.choose_language(to);
-            }
-            KeyCode::Backspace | KeyCode::Char('0') => self.choose_language(None),
-            KeyCode::Esc => self.picker = None,
-            _ if control_key == Some(ControlKey::Translate) => self.picker = None,
-            _ => {}
-        }
-    }
-
     fn choose_language(&mut self, to: Option<Lang>) {
         self.picker = None;
-        self.set_active(|active| active.to = to);
-        self.save(|prefs| prefs.to = to);
+        self.control.active.to = to;
+        self.save(|p| p.to = to);
     }
-
-    // Screen
 
     fn view(&self) -> View {
         if self.picker.is_some() {
@@ -705,74 +571,42 @@ impl<H: DictateHost, B: RemoteLink> ControlApp<H, B> {
         }
     }
 
-    /// Call after a frame reached the screen.
     fn on_drawn(&mut self) {
-        if self.view() == View::Log {
+        if self.warning_drawn {
             self.pending_usage_warning = None;
+            self.warning_drawn = false;
         }
     }
 
     fn header_text(&self, width: u16) -> String {
-        let active = self.active();
-        let hotkey = &self.config.hotkey;
-        let mode = if active.live { "Live" } else { "Batch" };
-        let to = active.to.map_or("Off", Lang::code);
-        let (remote, remote_narrow) = self.remote.labels();
-        let (hold, hold_narrow) = if active.hold {
-            ("Hold", "Hold")
-        } else {
-            ("Toggle", "Tgl")
-        };
-        let (enter, enter_narrow) = if active.submit {
-            ("auto", "auto")
-        } else {
-            ("manual", "man")
-        };
-        let cost = |label: &str| {
-            let usd = self.today_usd;
-            usd.map_or_else(String::new, |usd| format!(" | {label}${usd:.4}"))
+        let a = &self.control.active;
+        let hk = &self.config.hotkey;
+        let mode = ["Batch", "Live"][usize::from(a.live)];
+        let to = a.to.map_or("Off", Lang::code);
+        let (rem, rn) = self.remote.labels();
+        let (hold, hn) = [("Toggle", "Tgl"), ("Hold", "Hold")][usize::from(a.hold)];
+        let (ent, en) = [("manual", "man"), ("auto", "auto")][usize::from(a.submit)];
+        let cost = |lbl| {
+            self.today_usd
+                .map_or_else(String::new, |u| format!(" | {lbl}${u:.4}"))
         };
         let wide = format!(
-            "rtt dictate | {mode} | {hold} ({hotkey}) | Remote: {remote} | To: {to} | Enter: {enter}{}",
+            "rtt dictate | {mode} | {hold} ({hk}) | Remote: {rem} | To: {to} | Enter: {ent}{}",
             cost("Today ")
         );
         if display_width(&wide) <= usize::from(width) {
             return wide;
         }
-        format!(
-            "dictate | {mode} | {hold_narrow}({hotkey}) | Rem:{remote_narrow} | To:{to} | Ent:{enter_narrow}{}",
-            cost("")
-        )
-    }
-
-    fn footer_text(&self, width: u16) -> &'static str {
-        if self.picker.is_some() {
-            PICKER_HELP
-        } else if HELP.len() <= usize::from(width) {
-            HELP
-        } else {
-            HELP_NARROW
+        let cn = cost("");
+        let narrow = format!("rtt | {mode} | {hn}({hk}) | Rem:{rn} | To:{to} | Ent:{en}{cn}");
+        if display_width(&narrow) <= usize::from(width) {
+            return narrow;
         }
-    }
-
-    fn status_text(&self, width: u16) -> String {
-        if !self.preview.is_empty() {
-            // Leave room for "> ".
-            let tail = preview_tail(&self.preview, usize::from(width).saturating_sub(2));
-            return format!("> {tail}");
-        }
-        if let Some(source) = self.control.recording_source() {
-            return format!("Listening ({source})...");
-        }
-        if !self.config.local_available {
-            return "Local: unavailable | Speak from the phone".to_string();
-        }
-        let press = if self.active().hold { "hold" } else { "press" };
-        let hotkey = &self.config.hotkey;
-        format!("Ready: focus another window and {press} {hotkey} to speak")
+        format!("rtt | {mode} | {hn} | Rem:{rn} | To:{to} | Ent:{en}{cn}")
     }
 
     fn render(&mut self, frame: &mut Frame<'_>) {
+        self.warning_drawn = false;
         let dim = Style::default().fg(Color::DarkGray);
         let [header, body, footer] = Layout::vertical([
             Constraint::Length(1),
@@ -780,104 +614,115 @@ impl<H: DictateHost, B: RemoteLink> ControlApp<H, B> {
             Constraint::Length(1),
         ])
         .areas(frame.area());
-        let header_line = Paragraph::new(self.header_text(header.width)).style(dim);
-        frame.render_widget(header_line, header);
+        frame.render_widget(
+            Paragraph::new(self.header_text(header.width)).style(dim),
+            header,
+        );
         match self.view() {
-            View::Log => self.render_log(frame, body),
-            View::Qr => self.render_pairing(frame, body),
-            View::Picker => self.render_picker(frame, body),
-        }
-        let footer_line = Paragraph::new(self.footer_text(footer.width)).style(dim);
-        frame.render_widget(footer_line, footer);
-    }
-
-    /// Draws the status line and as many of the newest log lines as fit.
-    fn render_log(&self, frame: &mut Frame<'_>, area: Rect) {
-        let [status, log] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
-        frame.render_widget(Paragraph::new(self.status_text(status.width)), status);
-
-        let height = usize::from(log.height);
-        let mut rows = VecDeque::new();
-        for line in self.log.iter().rev() {
-            if rows.len() >= height {
-                break;
-            }
-            for row in wrap_text(line, usize::from(log.width)).into_iter().rev() {
-                rows.push_front(Line::raw(row));
-            }
-        }
-        let hidden = rows.len().saturating_sub(height);
-        let lines: Vec<Line<'_>> = rows.into_iter().skip(hidden).collect();
-        frame.render_widget(Paragraph::new(lines), log);
-    }
-
-    fn render_pairing(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        let Some((url, qr)) = self.remote.pairing(area) else {
-            return;
-        };
-        let width = usize::from(area.width);
-        let Some(qr) = qr else {
-            let mut rows =
-                vec!["Enlarge terminal to show QR, or open URL on your phone:".to_string()];
-            rows.extend(wrap_text(url, width));
-            rows.push("Do not share or screenshot this QR/URL.".to_string());
-            let lines: Vec<Line<'_>> = rows.into_iter().map(Line::raw).collect();
-            frame.render_widget(Paragraph::new(lines), area);
-            return;
-        };
-
-        let lines: Vec<Line<'_>> = qr.lines().map(Line::raw).collect();
-        // `render_qr` returned a code that fits in `area`.
-        let qr_area = Rect {
-            width: lines.first().map_or(0, Line::width) as u16,
-            height: lines.len() as u16,
-            ..area
-        }
-        .intersection(area);
-        // Black on white whatever the terminal theme: some cameras reject inverted codes.
-        let black_on_white = Style::default()
-            .fg(Color::Rgb(0, 0, 0))
-            .bg(Color::Rgb(255, 255, 255));
-        frame.render_widget(Paragraph::new(lines).style(black_on_white), qr_area);
-
-        let rest = Rect {
-            y: area.y + qr_area.height,
-            height: area.height - qr_area.height,
-            ..area
-        };
-        let rows = wrap_text(&format!("Pairing URL (do not share): {url}"), width);
-        // Part of a URL would only mislead.
-        if rows.len() <= usize::from(rest.height) {
-            let lines: Vec<Line<'_>> = rows.into_iter().map(Line::raw).collect();
-            frame.render_widget(Paragraph::new(lines), rest);
-        }
-    }
-
-    fn render_picker(&self, frame: &mut Frame<'_>, area: Rect) {
-        let selected = self.picker.unwrap_or(0);
-        let languages = Lang::ALL.iter();
-        let languages = languages.map(|lang| format!("{} ({})", lang.label(), lang.code()));
-        let height = usize::from(area.height);
-        let lines: Vec<Line<'_>> = std::iter::once("Off (ko+en)".to_string())
-            .chain(languages)
-            .enumerate()
-            .map(|(row, label)| {
-                if row == selected {
-                    let highlight = Style::default().add_modifier(Modifier::REVERSED);
-                    Line::styled(format!("> {label}"), highlight)
+            View::Log => {
+                let [status, log] =
+                    Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(body);
+                let status_text = if !self.preview.is_empty() {
+                    let tail =
+                        preview_tail(&self.preview, usize::from(status.width).saturating_sub(2));
+                    format!("> {tail}")
+                } else if let Some(src) = self.control.recording_source() {
+                    format!("Listening ({src})...")
+                } else if !self.config.local_available {
+                    "Local: unavailable | Speak from the phone".to_string()
                 } else {
-                    Line::raw(format!("  {label}"))
+                    let act = ["press", "hold"][usize::from(self.control.active.hold)];
+                    format!(
+                        "Ready: focus another window and {act} {} to speak",
+                        self.config.hotkey
+                    )
+                };
+                frame.render_widget(Paragraph::new(status_text), status);
+
+                let height = usize::from(log.height);
+                let mut rows = VecDeque::new();
+                for (id, line) in self.log.iter().rev() {
+                    if rows.len() >= height {
+                        break;
+                    }
+                    for row in wrap_text(line, usize::from(log.width)).into_iter().rev() {
+                        rows.push_front((*id, Line::raw(row)));
+                    }
                 }
-            })
-            .skip((selected + 1).saturating_sub(height))
-            .take(height)
-            .collect();
-        frame.render_widget(Paragraph::new(lines), area);
+                let hidden = rows.len().saturating_sub(height);
+                if let Some((wid, _)) = self.pending_usage_warning {
+                    self.warning_drawn = rows.iter().take(hidden).all(|(id, _)| *id != wid)
+                        && rows.iter().skip(hidden).any(|(id, _)| *id == wid);
+                }
+                let lines: Vec<Line<'_>> = rows.into_iter().skip(hidden).map(|(_, l)| l).collect();
+                frame.render_widget(Paragraph::new(lines), log);
+            }
+            View::Qr => {
+                if let RemoteState::Active {
+                    pairing_url,
+                    cached_qr,
+                    ..
+                } = &mut self.remote.state
+                {
+                    let size = (body.width, body.height);
+                    if cached_qr.as_ref().map(|(c, r, _)| (*c, *r)) != Some(size) {
+                        *cached_qr = Some((size.0, size.1, render_qr(pairing_url, size)));
+                    }
+                    let (url, width) = (pairing_url.as_str(), usize::from(body.width));
+                    let para = |rows: Vec<String>| {
+                        Paragraph::new(rows.into_iter().map(Line::raw).collect::<Vec<_>>())
+                    };
+                    if let Some(qr) = cached_qr.as_ref().and_then(|(_, _, q)| q.as_deref()) {
+                        let (x, y, w, h) = (body.x, body.y, body.width, body.height);
+                        let lines: Vec<Line<'_>> = qr.lines().map(Line::raw).collect();
+                        let qr_w = lines.first().map_or(0, Line::width) as u16;
+                        let qr_area = Rect::new(x, y, qr_w, lines.len() as u16).intersection(body);
+                        let bw = Style::new()
+                            .fg(Color::Rgb(0, 0, 0))
+                            .bg(Color::Rgb(255, 255, 255));
+                        frame.render_widget(Paragraph::new(lines).style(bw), qr_area);
+                        let rest = Rect::new(x, y + qr_area.height, w, h - qr_area.height);
+                        let rows = wrap_text(&format!("Pairing URL (do not share): {url}"), width);
+                        if rows.len() <= usize::from(rest.height) {
+                            frame.render_widget(para(rows), rest);
+                        }
+                    } else {
+                        let mut rows =
+                            vec!["Enlarge terminal to show QR, or open URL on your phone:".into()];
+                        rows.extend(wrap_text(url, width));
+                        rows.push("Do not share or screenshot this QR/URL.".into());
+                        frame.render_widget(para(rows), body);
+                    }
+                }
+            }
+            View::Picker => {
+                let (sel, height) = (self.picker.unwrap_or(0), usize::from(body.height));
+                let rev = Style::new().add_modifier(Modifier::REVERSED);
+                let langs = Lang::ALL
+                    .iter()
+                    .map(|l| format!("{} ({})", l.label(), l.code()));
+                let lines: Vec<Line<'_>> = std::iter::once("Off (ko+en)".to_string())
+                    .chain(langs)
+                    .enumerate()
+                    .map(|(r, l)| {
+                        let prefix = ["  ", "> "][usize::from(r == sel)];
+                        let style = if r == sel { rev } else { Style::default() };
+                        Line::styled(format!("{prefix}{l}"), style)
+                    })
+                    .skip((sel + 1).saturating_sub(height))
+                    .take(height)
+                    .collect();
+                frame.render_widget(Paragraph::new(lines), body);
+            }
+        }
+        let foot = if self.picker.is_some() {
+            PICKER_HELP
+        } else {
+            [HELP_NARROW, HELP][usize::from(HELP.len() <= usize::from(footer.width))]
+        };
+        frame.render_widget(Paragraph::new(foot).style(dim), footer);
     }
 
-    /// Stops recording, typing and the phone connection, and waits for their threads. Returns a
-    /// save warning that was never drawn, to print once the terminal is restored.
     fn shutdown(
         mut self,
         delivery_thread: JoinHandle<()>,
@@ -886,167 +731,136 @@ impl<H: DictateHost, B: RemoteLink> ControlApp<H, B> {
         self.app_stop.stop();
         self.control.cancel_local();
         self.stop_remote(false);
-        let Self {
-            control,
-            remote,
-            ui_rx,
-            mut pending_usage_warning,
-            ..
-        } = self;
-        // Closes the delivery queue, so utterances that were not typed yet are discarded.
-        drop(control);
+        drop(self.control);
         let _ = delivery_thread.join();
-        for event in ui_rx.try_iter() {
+        let mut pending = self.pending_usage_warning.map(|(_, line)| line);
+        for event in self.ui_rx.try_iter() {
             if let WorkerUiEvent::UsageWarn(line) = event {
-                pending_usage_warning = Some(line);
+                pending = Some(line);
             }
         }
         if let Some(handle) = hotkey_handle {
             handle.stop_and_join();
         }
-        for thread in remote.draining_threads {
+        for thread in self.remote.draining_threads {
             let _ = thread.join();
         }
-        pending_usage_warning
+        pending
     }
 }
 
-/// Runs the Control TUI until `q` or `Ctrl+C`.
 pub(crate) fn run_control_tui(
     data_dir: &Path,
     args: &DictateCliArgs,
     session: DictateSessionInit,
 ) -> Result<(), String> {
-    let DictateSessionInit {
-        _instance_guard,
-        api_key,
-        stt_options,
-        cost_recorder,
-    } = session;
+    let _instance_guard = session._instance_guard;
+    let cost = session.cost_recorder;
     let _ctrl_guard = ConsoleCtrlGuard::install()?;
     let app_stop = StopToken::new();
 
     let loaded = load_dictate_prefs(data_dir);
-    let ResolvedStartupPrefs {
-        active,
-        persisted,
-        notice,
-    } = resolve_startup_prefs(&loaded.prefs, args);
+    let startup = resolve_startup_prefs(&loaded.prefs, args);
     let mut notices = loaded.notices;
-    notices.extend(notice);
+    notices.extend(startup.notice);
 
-    let (hold_tx, hold_rx) = mpsc::channel::<HoldEvent>();
-    let on_event = move |event| {
-        let _ = hold_tx.send(event);
-    };
-    let hotkey = args.hotkey.clone();
-    let started =
-        HotkeyHandle::start_hold_checked(hotkey.clone(), app_stop.clone(), Box::new(on_event));
-    let hotkey_handle = match started {
-        Ok(handle) => Some(handle),
-        Err(err) if allows_remote_only(&active, args) => {
+    let (hold_tx, hold_rx) = mpsc::channel();
+    let hotkey_handle = match HotkeyHandle::start_hold_checked(
+        args.hotkey.clone(),
+        app_stop.clone(),
+        Box::new(move |ev| {
+            let _ = hold_tx.send(ev);
+        }),
+    ) {
+        Ok(h) => Some(h),
+        Err(err) if allows_remote_only(&startup.active, args) => {
             notices.push(format!("[warn] Local: unavailable: {err}"));
             None
         }
         Err(err) => return Err(err),
     };
-    // Shared by every `Enter`, so one for the phone never lands while the PC hotkey is held.
     let trigger_held = hotkey_handle
         .as_ref()
-        .map(HotkeyHandle::trigger_held)
-        .unwrap_or_default();
+        .map_or_else(Default::default, HotkeyHandle::trigger_held);
 
     let mut terminal =
         LiveTerminal::enter().map_err(|err| format!("Could not open the dictate screen: {err}"))?;
-    let startup_foreground = foreground_top_hwnd();
-
-    let cost = Some(Arc::clone(&cost_recorder));
-    let host = SonioxHost {
-        api_key,
-        cost_recorder: Arc::clone(&cost_recorder),
-        app_stop: app_stop.clone(),
-    };
-    let remote_at_startup = active.remote;
-    let (control, worker) = DictateControl::spawn(
-        host,
-        stt_options,
-        active,
-        &app_stop,
-        cost.clone(),
-        PendingUtterance::wait,
-        move |op, target, primary_stop, secondary_stop| {
-            inject_op(op, target, primary_stop, secondary_stop, &trigger_held)
+    let startup_fg = foreground_top_hwnd();
+    let (mut control, DeliveryWorker { thread, ui_rx }) = DictateControl::spawn(
+        SonioxHost {
+            api_key: session.api_key,
+            cost_recorder: Arc::clone(&cost),
+            app_stop: app_stop.clone(),
         },
+        session.stt_options,
+        startup.active,
+        &app_stop,
+        Some(Arc::clone(&cost)),
+        PendingUtterance::wait,
+        move |op, t, s1, s2| inject_op(op, t, s1, s2, &trigger_held),
     )?;
-    let DeliveryWorker { thread, ui_rx } = worker;
-    (control.starter.self_window.borrow_mut()).observe(startup_foreground, 0);
+    control.self_window.observe(startup_fg, 0);
 
     let link_stop = app_stop.clone();
-    let remote = RemoteManager::new(move |mode_label: &str, stop: &StopToken| {
-        let stop = stop.clone();
-        RemoteBridge::start(mode_label, link_stop.clone(), move || stop.is_stopped())
-    });
+    let remote = RemoteManager {
+        start_link: Arc::new(move |label: &str, stop: &StopToken| {
+            let stop = stop.clone();
+            RemoteBridge::start(label, link_stop.clone(), move || stop.is_stopped())
+        }),
+        state: RemoteState::Off,
+        draining_threads: Vec::new(),
+    };
     let config = ControlConfig {
         data_dir: data_dir.to_path_buf(),
-        persisted,
+        persisted: startup.persisted,
         corrupt: loaded.corrupt,
-        hotkey,
+        hotkey: args.hotkey.clone(),
         local_available: hotkey_handle.is_some(),
     };
-    let mut app = ControlApp::new(control, remote, ui_rx, cost, app_stop, config);
-    for notice in notices {
-        app.push_log(notice);
-    }
-    if remote_at_startup {
+    let cost_opt = Some(Arc::clone(&cost));
+    let mut app = ControlApp::new(control, remote, ui_rx, cost_opt, app_stop, config);
+    notices.into_iter().for_each(|n| app.push_log(n));
+    if app.control.active.remote {
         app.start_remote(false);
     }
 
-    let result = run_loop(&mut terminal, &mut app, &hold_rx);
-    let shutdown_deadline = Instant::now() + USAGE_SAVE_BUDGET;
-    let undrawn_warning = app.shutdown(thread, hotkey_handle);
+    let result = (|| -> io::Result<()> {
+        let (mut last_health, mut tick) = (Instant::now(), 0u64);
+        while !is_shutdown_requested(&app.app_stop) {
+            tick += 1;
+            if last_health.elapsed() >= HEALTH_POLL {
+                last_health = Instant::now();
+                app.control.check_early_failure();
+            }
+            hold_rx
+                .try_iter()
+                .for_each(|e| app.control.on_hold_event(e));
+            app.tick();
+            terminal.terminal_mut().draw(|frame| app.render(frame))?;
+            app.on_drawn();
+            let mut wait = EVENT_POLL;
+            while event::poll(wait)? {
+                if let Event::Key(key) = event::read()? {
+                    if app.on_key(key, foreground_top_hwnd(), tick).is_break() {
+                        return Ok(());
+                    }
+                }
+                wait = Duration::ZERO;
+            }
+        }
+        Ok(())
+    })();
+    let deadline = Instant::now() + USAGE_SAVE_BUDGET;
+    let undrawn = app.shutdown(thread, hotkey_handle);
     let restored = terminal.restore();
-    // Anything printed before the restore would vanish with the alternate screen.
-    if let Some(warning) = undrawn_warning {
+    if let Some(warning) = undrawn {
         eprintln!("{warning}");
     }
-    finish_usage(&cost_recorder, shutdown_deadline);
+    finish_usage(&cost, deadline);
     let _ = writeln!(io::stderr(), "rtt dictate stopped.");
     result
         .and(restored)
         .map_err(|err| format!("Dictate screen terminal error: {err}"))
-}
-
-fn run_loop<H: DictateHost, B: RemoteLink>(
-    terminal: &mut LiveTerminal,
-    app: &mut ControlApp<H, B>,
-    hold_rx: &mpsc::Receiver<HoldEvent>,
-) -> io::Result<()> {
-    let mut last_health_check = Instant::now();
-    let mut tick = 0;
-    while !is_shutdown_requested(&app.app_stop) {
-        tick += 1;
-        if last_health_check.elapsed() >= HEALTH_POLL {
-            last_health_check = Instant::now();
-            app.control.check_early_failure();
-        }
-        for event in hold_rx.try_iter() {
-            app.control.on_hold_event(event);
-        }
-        app.tick();
-        terminal.terminal_mut().draw(|frame| app.render(frame))?;
-        app.on_drawn();
-
-        let mut wait = EVENT_POLL;
-        while event::poll(wait)? {
-            if let Event::Key(key) = event::read()? {
-                if app.on_key(key, foreground_top_hwnd(), tick).is_break() {
-                    return Ok(());
-                }
-            }
-            wait = Duration::ZERO;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1060,6 +874,7 @@ mod tests {
     use ratatui::buffer::Buffer;
     use ratatui::Terminal;
     use rtt_runtime::remote::RemoteClientMsg;
+    use rtt_uicommon::hotkey::HoldEvent;
 
     use crate::dictate::tests::{
         failed_recorder, fake_phone, seeded_recorder, spawn_control, World,
@@ -1068,6 +883,12 @@ mod tests {
     const NONE: KeyModifiers = KeyModifiers::NONE;
     /// The Control TUI's own window; the fake world starts with window 1 focused.
     const OWN: isize = 9;
+
+    impl<H: DictateHost, B> ControlApp<H, B> {
+        fn active(&self) -> DictatePrefs {
+            self.control.active.clone()
+        }
+    }
 
     fn hwnd(id: isize) -> NonZeroIsize {
         NonZeroIsize::new(id).unwrap()
@@ -1084,6 +905,7 @@ mod tests {
     struct Network {
         online: Arc<AtomicBool>,
         fails: Arc<AtomicBool>,
+        panics: Arc<AtomicBool>,
         /// Starts even if it was cancelled meanwhile.
         ignores_stop: Arc<AtomicBool>,
         drop_delay: Duration,
@@ -1099,6 +921,9 @@ mod tests {
                     return Err("Cancelled while starting tailcat".to_string());
                 }
                 thread::sleep(Duration::from_millis(1));
+            }
+            if self.panics.load(Ordering::Acquire) {
+                panic!("simulated start_link panic");
             }
             if self.fails.load(Ordering::Acquire) {
                 return Err("Install tailcat".to_string());
@@ -1170,7 +995,11 @@ mod tests {
         let app_stop = StopToken::new();
         let (world, control, worker) = spawn_control(startup.active, &app_stop, None);
         let link_net = net.clone();
-        let remote = RemoteManager::new(move |_: &str, stop: &StopToken| link_net.start(stop));
+        let remote = RemoteManager {
+            start_link: Arc::new(move |_: &str, stop: &StopToken| link_net.start(stop)),
+            state: RemoteState::Off,
+            draining_threads: Vec::new(),
+        };
         let config = ControlConfig {
             data_dir: dir.clone(),
             persisted: startup.persisted,
@@ -1215,8 +1044,11 @@ mod tests {
         }
 
         fn logged(&self, text: &str) -> usize {
-            let lines = self.app.log.iter();
-            lines.filter(|line| line.contains(text)).count()
+            self.app
+                .log
+                .iter()
+                .filter(|(_, line)| line.contains(text))
+                .count()
         }
 
         fn remote_label(&self) -> &'static str {
@@ -1580,7 +1412,7 @@ mod tests {
     #[test]
     fn command_line_overrides_are_not_saved_with_another_setting() {
         let mut r = rig("override", "", "rctrl");
-        r.app.set_active(|active| active.live = true);
+        r.app.control.active.live = true;
         r.tap('s');
         assert!(r.app.active().live);
         let only_submit = DictatePrefs {
@@ -1617,7 +1449,7 @@ mod tests {
         let narrow = r.screen(80, 24);
         assert_eq!(
             narrow[0],
-            "dictate | Live | Hold(rctrl) | Rem:off | To:zh-Hans | Ent:auto | $0.0142"
+            "rtt | Live | Hold(rctrl) | Rem:off | To:zh-Hans | Ent:auto | $0.0142"
         );
         assert_eq!(narrow[23], HELP);
         assert_eq!(r.screen(70, 24)[23], HELP_NARROW);
@@ -1633,6 +1465,29 @@ mod tests {
             assert!(display_width(&r.app.header_text(80)) <= 80);
         }
         r.close();
+
+        // Chord hotkey + Batch + Hold + zh-Hans + Auto + cost must keep all values intact at 80 cols.
+        let batch_hold = r#"{"live":false,"hold":true,"to":"zh-Hans","submit":true}"#;
+        let mut chord = rig("header_chord", batch_hold, "ctrl+shift+f9");
+        chord.app.today_usd = Some(0.0142);
+        let row = chord.screen(80, 24)[0].clone();
+        assert_eq!(
+            row,
+            "rtt | Batch | Hold(ctrl+shift+f9) | Rem:off | To:zh-Hans | Ent:auto | $0.0142"
+        );
+        assert!(display_width(&row) <= 80);
+        chord.close();
+
+        // Very long chord falls back to omitting the hotkey from the header rather than clipping cost.
+        let mut long_chord = rig("header_long_chord", batch_hold, "ctrl+alt+shift+f12");
+        long_chord.app.today_usd = Some(0.0142);
+        let row = long_chord.screen(80, 24)[0].clone();
+        assert_eq!(
+            row,
+            "rtt | Batch | Hold | Rem:off | To:zh-Hans | Ent:auto | $0.0142"
+        );
+        assert!(display_width(&row) <= 80);
+        long_chord.close();
     }
 
     #[test]
@@ -1766,6 +1621,32 @@ mod tests {
         let rows = r.screen(80, 24);
         assert_eq!(rows[2], "[warn] save failed");
         assert_eq!(r.close(), None);
+    }
+
+    #[test]
+    fn a_save_warning_scrolled_off_the_log_while_hidden_is_still_printed_on_quit() {
+        let mut r = rig("scrolled_warning", "", "rctrl");
+        r.tap('t');
+        r.app.on_usage_warning("[warn] save failed".to_string());
+        for n in 0..25 {
+            r.app.push_log(format!("entry {n}"));
+        }
+        r.press(KeyCode::Esc);
+        let rows = r.screen(80, 24);
+        assert!(!rows.iter().any(|row| row.contains("[warn] save failed")));
+        assert_eq!(r.close().as_deref(), Some("[warn] save failed"));
+
+        // A wrapped warning whose first row is clipped above the viewport is also preserved.
+        let mut wrapped = rig("clipped_warning", "", "rctrl");
+        wrapped.tap('t');
+        let long_warn = format!("[warn] {}", "detail ".repeat(15));
+        wrapped.app.on_usage_warning(long_warn.clone());
+        for n in 0..20 {
+            wrapped.app.push_log(format!("entry {n}"));
+        }
+        wrapped.press(KeyCode::Esc);
+        wrapped.draw(80, 24);
+        assert_eq!(wrapped.close().as_deref(), Some(long_warn.as_str()));
     }
 
     #[test]
@@ -1905,6 +1786,22 @@ mod tests {
             assert_eq!(raw, saved);
             r.close();
         }
+    }
+
+    #[test]
+    fn a_panicking_remote_start_returns_to_off_with_an_error() {
+        let mut r = rig("start_panics", "", "rctrl");
+        r.net.online.store(true, Ordering::Release);
+        r.net.panics.store(true, Ordering::Release);
+        r.tap('r');
+        r.wait_for_remote("off");
+        assert!(!r.app.active().remote);
+        assert_eq!(
+            r.logged("[error] Remote startup thread ended unexpectedly"),
+            1
+        );
+        assert!(!r.dir.join("dictate.json").exists());
+        r.close();
     }
 
     #[test]

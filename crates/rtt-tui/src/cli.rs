@@ -20,7 +20,7 @@ pub const DEFAULT_DICTATE_HOTKEY: &str = "rctrl";
 const EDIT_SHORTCUTS: [&str; 6] = ["f2", "ctrl+s", "ctrl+y", "ctrl+v", "ctrl+w", "ctrl+u"];
 
 /// Bare keys owned by the `rtt dictate` Control TUI; a global hotkey would swallow them.
-const CONTROL_SHORTCUTS: [&str; 7] = ["m", "h", "r", "p", "t", "s", "q"];
+pub(crate) const CONTROL_SHORTCUTS: [&str; 7] = ["m", "h", "r", "p", "t", "s", "q"];
 
 /// Delivery mode for standalone voice dictation (`rtt dictate`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -8,10 +8,8 @@
 //! With live dictation (`docs/dictate-live-interim-plan.md` v3), speech is typed at the cursor before
 //! it is confirmed and revised in place with `Backspace`.
 
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -598,22 +596,17 @@ struct ActiveRemote<C: RemoteCapture> {
 }
 
 /// Turns phone events into utterances and delivery commands.
-struct RemoteControl<C: RemoteCapture, F> {
+struct RemoteControl<C: RemoteCapture> {
     state: SharedSendState,
     cmd_tx: mpsc::Sender<DictateWork<C::Pending>>,
     ui_tx: mpsc::Sender<WorkerUiEvent>,
-    start_fn: F,
     conn: Option<RemoteConn>,
     active: Option<ActiveRemote<C>>,
     /// Lets `Cancel` still reach the utterance that is finalizing.
     last_stopped: Option<(u64, StopToken)>,
 }
 
-impl<C, F> RemoteControl<C, F>
-where
-    C: RemoteCapture,
-    F: FnMut(mpsc::Receiver<SttAudioFrame>, StopToken) -> Result<RemoteStart<C>, String>,
-{
+impl<C: RemoteCapture> RemoteControl<C> {
     fn is_recording(&self) -> bool {
         self.active.is_some()
     }
@@ -622,7 +615,15 @@ where
         self.conn.as_ref().map(|conn| conn.conn_gen)
     }
 
-    fn handle(&mut self, event: RemoteEvent) {
+    fn handle(
+        &mut self,
+        event: RemoteEvent,
+        local_busy: bool,
+        start_fn: impl FnOnce(
+            mpsc::Receiver<SttAudioFrame>,
+            StopToken,
+        ) -> Result<RemoteStart<C>, String>,
+    ) {
         let conn = self.conn.clone();
         // A replaced connection's events can still arrive after the new `Connected`.
         let current = |conn_gen| conn.filter(|conn| conn.conn_gen == conn_gen);
@@ -648,7 +649,9 @@ where
                 }
             }
             RemoteEvent::Message { conn_gen, msg } => match (current(conn_gen), msg) {
-                (Some(conn), RemoteClientMsg::Start { uid }) => self.start(conn, uid),
+                (Some(conn), RemoteClientMsg::Start { uid }) => {
+                    self.start(conn, uid, local_busy, start_fn)
+                }
                 (Some(conn), RemoteClientMsg::Stop { uid }) => self.stop(&conn, uid),
                 (Some(_), RemoteClientMsg::Cancel { uid }) => self.cancel(uid),
                 (Some(conn), RemoteClientMsg::SendEnter { uid }) => self.send_enter(conn, uid),
@@ -664,10 +667,20 @@ where
         self.conn = conn;
     }
 
-    fn start(&mut self, conn: RemoteConn, uid: u64) {
+    fn start(
+        &mut self,
+        conn: RemoteConn,
+        uid: u64,
+        local_busy: bool,
+        start_fn: impl FnOnce(
+            mpsc::Receiver<SttAudioFrame>,
+            StopToken,
+        ) -> Result<RemoteStart<C>, String>,
+    ) {
         let refusal = match &*lock_state(&self.state) {
             state if state.recording => Some("Already recording"),
             state if state.enter_pending => Some("Sending Enter; wait a moment"),
+            _ if local_busy => Some("PC microphone is active"),
             _ => None,
         };
         if let Some(refusal) = refusal {
@@ -676,13 +689,12 @@ where
         }
 
         let (audio_tx, audio_rx) = mpsc::sync_channel(REMOTE_AUDIO_FRAMES);
-        let started = (self.start_fn)(audio_rx, conn.stop.clone());
         let RemoteStart {
             target,
             capture,
             updates_rx,
             submit,
-        } = match started {
+        } = match start_fn(audio_rx, conn.stop.clone()) {
             Ok(started) => started,
             Err(err) => {
                 conn.notice(uid, "error", &err);
@@ -839,17 +851,13 @@ fn notify(ui_tx: &mpsc::Sender<WorkerUiEvent>, line: impl Into<String>) {
     let _ = ui_tx.send(WorkerUiEvent::Notice(line.into()));
 }
 
-/// Where an utterance's audio comes from.
 pub(crate) enum UtteranceAudio {
     Microphone,
-    /// Audio of one phone utterance, and the token that stops when its connection ends.
     Phone(mpsc::Receiver<SttAudioFrame>, StopToken),
 }
 
-/// A started recording and, for live dictation, its transcript updates.
 pub(crate) type StartedCapture<C> = Result<(C, Option<mpsc::Receiver<DictationUpdate>>), String>;
 
-/// What dictation needs from Windows and Soniox; tests supply a fake.
 pub(crate) trait DictateHost: 'static {
     type Capture: RemoteCapture;
     fn capture_target(&self) -> Result<TargetIdentity, String>;
@@ -861,7 +869,6 @@ pub(crate) trait DictateHost: 'static {
     ) -> StartedCapture<Self::Capture>;
 }
 
-/// Recording of `H` that waits for its final result.
 pub(crate) type PendingOf<H> = <<H as DictateHost>::Capture as RemoteCapture>::Pending;
 
 pub(crate) struct SonioxHost {
@@ -883,48 +890,21 @@ impl DictateHost for SonioxHost {
         options: DictationOptions,
         live: bool,
     ) -> StartedCapture<ActiveUtterance> {
-        let (cost, key) = (&self.cost_recorder, self.api_key.clone());
+        let (cost, key, stop) = (&self.cost_recorder, self.api_key.clone(), &self.app_stop);
         match (audio, live) {
             (UtteranceAudio::Microphone, true) => cost
-                .start_streaming_utterance(key, options, self.app_stop.clone())
-                .map(|(utterance, updates_rx)| (utterance, Some(updates_rx))),
+                .start_streaming_utterance(key, options, stop.clone())
+                .map(|(u, rx)| (u, Some(rx))),
             (UtteranceAudio::Microphone, false) => cost
-                .start_utterance(key, options, self.app_stop.clone())
-                .map(|utterance| (utterance, None)),
-            (UtteranceAudio::Phone(audio_rx, conn_stop), true) => cost
-                .start_external_streaming_utterance(key, options, audio_rx, conn_stop)
-                .map(|(utterance, updates_rx)| (utterance, Some(updates_rx))),
-            (UtteranceAudio::Phone(audio_rx, conn_stop), false) => cost
-                .start_external_utterance(key, options, audio_rx, conn_stop)
-                .map(|utterance| (utterance, None)),
+                .start_utterance(key, options, stop.clone())
+                .map(|u| (u, None)),
+            (UtteranceAudio::Phone(rx, cstop), true) => cost
+                .start_external_streaming_utterance(key, options, rx, cstop)
+                .map(|(u, urx)| (u, Some(urx))),
+            (UtteranceAudio::Phone(rx, cstop), false) => cost
+                .start_external_utterance(key, options, rx, cstop)
+                .map(|u| (u, None)),
         }
-    }
-}
-
-/// Starts utterances from both sources with the settings active at that moment. Changing a setting
-/// never affects an utterance that already started.
-pub(crate) struct UtteranceStarter<H> {
-    host: H,
-    base_stt_options: DictationOptions,
-    pub(crate) active: RefCell<DictatePrefs>,
-    pub(crate) self_window: RefCell<SelfWindowTracker>,
-}
-
-impl<H: DictateHost> UtteranceStarter<H> {
-    /// Captures the focused window, or fails with `refusal` if it is the Control TUI's own.
-    fn external_target(&self, refusal: &str) -> Result<TargetIdentity, String> {
-        let target = self.host.capture_target()?;
-        if self.self_window.borrow().is_self_window(target.top_hwnd) {
-            return Err(refusal.to_string());
-        }
-        Ok(target)
-    }
-
-    fn start(&self, audio: UtteranceAudio) -> StartedCapture<H::Capture> {
-        let active = self.active.borrow();
-        let mut stt_options = self.base_stt_options.clone();
-        stt_options.translate_to = active.to.map(Lang::soniox_code);
-        self.host.start(audio, stt_options, active.live)
     }
 }
 
@@ -932,37 +912,56 @@ const LOCAL_SELF_WINDOW: &str =
     "Focus another window before speaking (cannot type into the rtt dictate window)";
 const REMOTE_SELF_WINDOW: &str = "Focus another window on the PC before speaking";
 
-/// Utterance being recorded from the PC microphone.
+fn external_target<H: DictateHost>(
+    host: &H,
+    win: &SelfWindowTracker,
+    refusal: &str,
+) -> Result<TargetIdentity, String> {
+    let target = host.capture_target()?;
+    if win.is_self_window(target.top_hwnd) {
+        return Err(refusal.to_string());
+    }
+    Ok(target)
+}
+
+fn start_capture<H: DictateHost>(
+    host: &H,
+    base: &DictationOptions,
+    active: &DictatePrefs,
+    audio: UtteranceAudio,
+) -> StartedCapture<H::Capture> {
+    let mut opts = base.clone();
+    opts.translate_to = active.to.map(Lang::soniox_code);
+    host.start(audio, opts, active.live)
+}
+
 struct ActiveLocal<C: RemoteCapture> {
     utterance: C,
     started_as_hold: bool,
-    is_batch: bool,
     submit: bool,
-    /// Set for live dictation, whose job is queued when recording starts.
+    /// `Some` for live dictation, `None` for batch.
     live_end_tx: Option<mpsc::Sender<LiveUtteranceEnd<DictatePending<C::Pending>>>>,
 }
 
-type RemoteStartFn<C> =
-    Box<dyn FnMut(mpsc::Receiver<SttAudioFrame>, StopToken) -> Result<RemoteStart<C>, String>>;
-
 /// Records from the PC hotkey or the phone, one at a time, and queues both for one worker.
 pub(crate) struct DictateControl<H: DictateHost> {
-    pub(crate) starter: Rc<UtteranceStarter<H>>,
+    host: H,
+    base_stt: DictationOptions,
+    pub(crate) active: DictatePrefs,
+    pub(crate) self_window: SelfWindowTracker,
     active_local: Option<ActiveLocal<H::Capture>>,
-    remote: RemoteControl<H::Capture, RemoteStartFn<H::Capture>>,
+    remote: RemoteControl<H::Capture>,
 }
 
-/// Delivery thread, which ends once its [`DictateControl`] is dropped, and what it reports.
 pub(crate) struct DeliveryWorker {
     pub(crate) thread: JoinHandle<()>,
     pub(crate) ui_rx: mpsc::Receiver<WorkerUiEvent>,
 }
 
 impl<H: DictateHost> DictateControl<H> {
-    /// Starts the delivery worker, which runs `wait_fn` and `inject_fn`.
     pub(crate) fn spawn(
         host: H,
-        base_stt_options: DictationOptions,
+        base_stt: DictationOptions,
         active: DictatePrefs,
         app_stop: &StopToken,
         cost: Option<Arc<DictateCostRecorder>>,
@@ -979,67 +978,45 @@ impl<H: DictateHost> DictateControl<H> {
         let state = SharedSendState::default();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ui_tx, ui_rx) = mpsc::channel();
-        let (worker_stop, worker_state) = (app_stop.clone(), state.clone());
-        let worker_ui = ui_tx.clone();
+        let (w_stop, w_state, w_ui) = (app_stop.clone(), state.clone(), ui_tx.clone());
         let thread = thread::Builder::new()
             .name("rtt-dictate-deliver".to_string())
             .spawn(move || {
                 run_unified_delivery_loop(
                     cmd_rx,
-                    &worker_stop,
-                    &worker_state,
+                    &w_stop,
+                    &w_state,
                     cost.as_deref(),
                     wait_fn,
                     inject_fn,
-                    |event| {
-                        let _ = worker_ui.send(event);
+                    |ev| {
+                        let _ = w_ui.send(ev);
                     },
                 );
             })
             .map_err(|err| format!("Could not spawn delivery worker: {err}"))?;
-
-        let starter = Rc::new(UtteranceStarter {
-            host,
-            base_stt_options,
-            active: RefCell::new(active),
-            self_window: RefCell::default(),
-        });
-        let remote_starter = Rc::clone(&starter);
-        let start_fn: RemoteStartFn<H::Capture> = Box::new(move |audio_rx, conn_stop| {
-            let target = remote_starter.external_target(REMOTE_SELF_WINDOW)?;
-            let audio = UtteranceAudio::Phone(audio_rx, conn_stop);
-            let (capture, updates_rx) = remote_starter.start(audio)?;
-            let submit = remote_starter.active.borrow().submit;
-            Ok(RemoteStart {
-                target,
-                capture,
-                updates_rx,
-                submit,
-            })
-        });
+        let remote = RemoteControl {
+            state,
+            cmd_tx,
+            ui_tx,
+            conn: None,
+            active: None,
+            last_stopped: None,
+        };
         let control = Self {
-            starter,
+            host,
+            base_stt,
+            active,
+            self_window: SelfWindowTracker::default(),
             active_local: None,
-            remote: RemoteControl {
-                state,
-                cmd_tx,
-                ui_tx,
-                start_fn,
-                conn: None,
-                active: None,
-                last_stopped: None,
-            },
+            remote,
         };
         Ok((control, DeliveryWorker { thread, ui_rx }))
     }
 
-    /// Applies a hotkey event; an utterance ends the way it was started, even if `hold` changed.
     pub(crate) fn on_hold_event(&mut self, event: HoldEvent) {
-        let started_as_hold = self
-            .active_local
-            .as_ref()
-            .map(|local| local.started_as_hold);
-        match (event, started_as_hold) {
+        let held = self.active_local.as_ref().map(|l| l.started_as_hold);
+        match (event, held) {
             (HoldEvent::Press, None) => {
                 if let Err(notice) = self.start_local() {
                     notify(&self.remote.ui_tx, notice);
@@ -1054,10 +1031,7 @@ impl<H: DictateHost> DictateControl<H> {
     }
 
     fn start_local(&mut self) -> Result<(), String> {
-        let (live, hold, submit) = {
-            let active = self.starter.active.borrow();
-            (active.live, active.hold, active.submit)
-        };
+        let (live, hold, submit) = (self.active.live, self.active.hold, self.active.submit);
         let live_target = {
             let mut state = lock_state(&self.remote.state);
             if self.remote.is_recording() {
@@ -1066,30 +1040,28 @@ impl<H: DictateHost> DictateControl<H> {
             if state.enter_pending {
                 return Err("[busy] Sending Enter; wait a moment".to_string());
             }
-            let target = live.then(|| self.starter.external_target(LOCAL_SELF_WINDOW));
-            let target = target.transpose().map_err(|err| format!("[error] {err}"))?;
+            let target = live
+                .then(|| external_target(&self.host, &self.self_window, LOCAL_SELF_WINDOW))
+                .transpose()
+                .map_err(|err| format!("[error] {err}"))?;
             // The phone's Send must never submit what is dictated on the PC from here on.
             state.latest_started = None;
             state.sendable = None;
             target
         };
-        let (utterance, updates_rx) = (self.starter.start(UtteranceAudio::Microphone))
-            .map_err(|err| format!("[error] {err}"))?;
-        let live_end_tx = live_target.zip(updates_rx).map(|(target, updates_rx)| {
-            let (end_tx, end_rx) = mpsc::channel();
-            let job = LiveDeliveryJob {
-                target,
-                updates_rx,
-                utterance_stop: utterance.cancel_token(),
-                end_rx,
-            };
-            self.send_local(job, false, submit);
-            end_tx
-        });
+        let (utterance, updates_rx) = start_capture(
+            &self.host,
+            &self.base_stt,
+            &self.active,
+            UtteranceAudio::Microphone,
+        )
+        .map_err(|err| format!("[error] {err}"))?;
+        let live_end_tx = live_target
+            .zip(updates_rx)
+            .map(|(t, rx)| self.queue_local(t, Some(rx), utterance.cancel_token(), submit));
         self.active_local = Some(ActiveLocal {
             utterance,
             started_as_hold: hold,
-            is_batch: !live,
             submit,
             live_end_tx,
         });
@@ -1097,18 +1069,28 @@ impl<H: DictateHost> DictateControl<H> {
         Ok(())
     }
 
-    fn send_local(
+    fn queue_local(
         &self,
-        job: LiveDeliveryJob<DictatePending<PendingOf<H>>>,
-        is_batch: bool,
+        target: TargetIdentity,
+        updates_rx: Option<mpsc::Receiver<DictationUpdate>>,
+        utterance_stop: StopToken,
         submit: bool,
-    ) {
+    ) -> mpsc::Sender<LiveUtteranceEnd<DictatePending<PendingOf<H>>>> {
+        let (end_tx, end_rx) = mpsc::channel();
+        let is_batch = updates_rx.is_none();
+        let job = LiveDeliveryJob {
+            target,
+            updates_rx: updates_rx.unwrap_or_else(|| mpsc::channel().1),
+            utterance_stop,
+            end_rx,
+        };
         let _ = self.remote.cmd_tx.send(DictateWork::Utterance {
             origin: UtteranceOrigin::Local,
             job,
             is_batch,
             submit,
         });
+        end_tx
     }
 
     fn stop_local(&mut self) {
@@ -1116,23 +1098,14 @@ impl<H: DictateHost> DictateControl<H> {
             return;
         };
         if let Some(end_tx) = local.live_end_tx {
-            // A failed send means the worker already reported this utterance.
             let _ = end_tx.send(LiveUtteranceEnd::Finished((local.utterance.finish(), None)));
             return;
         }
-        match self.starter.external_target(LOCAL_SELF_WINDOW) {
+        match external_target(&self.host, &self.self_window, LOCAL_SELF_WINDOW) {
             Ok(target) => {
-                let utterance_stop = local.utterance.cancel_token();
-                let (end_tx, end_rx) = mpsc::channel();
+                let stop = local.utterance.cancel_token();
+                let end_tx = self.queue_local(target, None, stop, local.submit);
                 let _ = end_tx.send(LiveUtteranceEnd::Finished((local.utterance.finish(), None)));
-                let job = LiveDeliveryJob {
-                    target,
-                    // A closed channel, so the worker goes straight to waiting for the result.
-                    updates_rx: mpsc::channel().1,
-                    utterance_stop,
-                    end_rx,
-                };
-                self.send_local(job, local.is_batch, local.submit);
             }
             Err(err) => {
                 let _ = local.utterance.abort();
@@ -1141,8 +1114,6 @@ impl<H: DictateHost> DictateControl<H> {
         }
     }
 
-    /// Discards the local recording. The worker reports a live one; `batch_notice` is shown for a
-    /// batch one, unless the capture has its own error.
     fn abort_local(
         &mut self,
         batch_notice: &str,
@@ -1161,51 +1132,51 @@ impl<H: DictateHost> DictateControl<H> {
         }
     }
 
-    /// Fails a recording whose microphone or STT stream ended early.
     pub(crate) fn check_early_failure(&mut self) {
-        let local = self.active_local.as_ref();
-        if local.is_some_and(|local| local.utterance.has_early_failure()) {
-            let notice = format!("[error] {STREAM_ENDED}");
-            self.abort_local(&notice, LiveUtteranceEnd::EarlyFailed);
+        let failed = self
+            .active_local
+            .as_ref()
+            .is_some_and(|l| l.utterance.has_early_failure());
+        if failed {
+            self.abort_local(
+                &format!("[error] {STREAM_ENDED}"),
+                LiveUtteranceEnd::EarlyFailed,
+            );
         }
         self.remote.check_early_failure();
     }
 
     pub(crate) fn on_remote_event(&mut self, event: RemoteEvent) {
-        if let RemoteEvent::Message {
-            conn_gen,
-            msg: RemoteClientMsg::Start { uid },
-        } = &event
-        {
-            if self.active_local.is_some() {
-                let conn = self.remote.conn.as_ref();
-                if let Some(conn) = conn.filter(|conn| conn.conn_gen == *conn_gen) {
-                    conn.notice(*uid, "error", "PC microphone is active");
-                }
-                return;
-            }
-        }
-        self.remote.handle(event);
+        let local_busy = self.active_local.is_some();
+        let (host, base, active, win) =
+            (&self.host, &self.base_stt, &self.active, &self.self_window);
+        self.remote.handle(event, local_busy, |rx, stop| {
+            let target = external_target(host, win, REMOTE_SELF_WINDOW)?;
+            let (capture, updates_rx) =
+                start_capture(host, base, active, UtteranceAudio::Phone(rx, stop))?;
+            Ok(RemoteStart {
+                target,
+                capture,
+                updates_rx,
+                submit: active.submit,
+            })
+        });
     }
 
-    /// Number of the phone connection in use, if any.
     pub(crate) fn remote_conn_gen(&self) -> Option<u64> {
         self.remote.conn_gen()
     }
 
-    /// Forgets the phone, discarding its recording and its right to press `Enter`.
     pub(crate) fn disconnect_remote(&mut self) {
         self.remote.set_connection(None);
     }
 
-    /// Discards the local recording at shutdown.
     pub(crate) fn cancel_local(&mut self) {
         if let Some(local) = self.active_local.take() {
             local.utterance.cancel();
         }
     }
 
-    /// Which microphone is recording now.
     pub(crate) fn recording_source(&self) -> Option<&'static str> {
         if self.active_local.is_some() {
             Some("PC microphone")
@@ -1389,16 +1360,10 @@ fn run_unified_delivery_loop<P>(
                         let mut notice = notice.unwrap_or_else(|| "[cancelled]".to_string());
                         if ever_typed {
                             dirty_submit_targets.insert(target);
-                            let left = if body_complete {
-                                "text"
-                            } else {
-                                "partial text"
-                            };
-                            notice.push_str(&format!(" ({left} remains in target"));
-                            if submit {
-                                notice.push_str("; auto-Enter paused for this target");
-                            }
-                            notice.push(')');
+                            let left = ["partial text", "text"][usize::from(body_complete)];
+                            let extra =
+                                ["", "; auto-Enter paused for this target"][usize::from(submit)];
+                            notice.push_str(&format!(" ({left} remains in target{extra})"));
                         }
                         show(WorkerUiEvent::Preview(String::new()));
                         show(WorkerUiEvent::Notice(notice));
@@ -1480,9 +1445,10 @@ fn report_remote_failure(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::num::{NonZeroIsize, NonZeroU32};
+    use std::rc::Rc;
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
 
@@ -2429,18 +2395,14 @@ pub(crate) mod tests {
         }
     }
 
-    type StartFake = Box<
-        dyn FnMut(
-            mpsc::Receiver<SttAudioFrame>,
-            StopToken,
-        ) -> Result<RemoteStart<FakeCapture>, String>,
-    >;
-
     /// Phone controls and delivery worker joined as in `DictateControl`, with a fake phone, STT and
     /// typing target. `log` holds phone messages as `<conn_gen>> ...` and typed input.
     struct Remote {
-        control: Option<RemoteControl<FakeCapture, StartFake>>,
+        control: Option<RemoteControl<FakeCapture>>,
+        speech_tx: mpsc::Sender<Speech>,
         speech_rx: mpsc::Receiver<Speech>,
+        live: bool,
+        submit: bool,
         worker: Option<thread::JoinHandle<()>>,
         log: Arc<Mutex<Vec<String>>>,
         /// `[...]` lines shown on the PC.
@@ -2488,16 +2450,6 @@ pub(crate) mod tests {
         ) -> Self {
             let (cmd_tx, cmd_rx) = mpsc::channel();
             let (speech_tx, speech_rx) = mpsc::channel();
-            let start_fn: StartFake = Box::new(move |audio_rx, conn_stop| {
-                let (speech, capture, updates_rx) = Speech::start(audio_rx, conn_stop);
-                speech_tx.send(speech).unwrap();
-                Ok(RemoteStart {
-                    target: target(1),
-                    capture,
-                    updates_rx: live.then_some(updates_rx),
-                    submit,
-                })
-            });
             let state = SharedSendState::default();
             let log = Arc::<Mutex<Vec<String>>>::default();
             let pc_lines = Arc::<Mutex<Vec<String>>>::default();
@@ -2552,19 +2504,38 @@ pub(crate) mod tests {
                 cmd_tx,
                 // Start notices are not checked here, so nothing receives them.
                 ui_tx: mpsc::channel().0,
-                start_fn,
                 conn: None,
                 active: None,
                 last_stopped: None,
             };
             Self {
                 control: Some(control),
+                speech_tx,
                 speech_rx,
+                live,
+                submit,
                 worker: Some(worker),
                 log,
                 pc_lines,
                 modifiers_held,
             }
+        }
+
+        fn handle(&mut self, event: RemoteEvent) {
+            let (speech_tx, live, submit) = (&self.speech_tx, self.live, self.submit);
+            self.control
+                .as_mut()
+                .unwrap()
+                .handle(event, false, |audio_rx, conn_stop| {
+                    let (speech, capture, updates_rx) = Speech::start(audio_rx, conn_stop);
+                    speech_tx.send(speech).unwrap();
+                    Ok(RemoteStart {
+                        target: target(1),
+                        capture,
+                        updates_rx: live.then_some(updates_rx),
+                        submit,
+                    })
+                });
         }
 
         /// Replaces the phone the way the bridge does: the old connection stops first.
@@ -2589,9 +2560,8 @@ pub(crate) mod tests {
         }
 
         fn msg(&mut self, conn_gen: u64, msg: RemoteClientMsg) {
-            let control = self.control.as_mut().unwrap();
-            control.check_early_failure();
-            control.handle(RemoteEvent::Message { conn_gen, msg });
+            self.control.as_mut().unwrap().check_early_failure();
+            self.handle(RemoteEvent::Message { conn_gen, msg });
         }
 
         fn start(&mut self, conn_gen: u64, uid: u64) -> Speech {
@@ -2781,9 +2751,8 @@ pub(crate) mod tests {
         // Late events of the replaced connection name the same `uid`.
         remote.msg(1, RemoteClientMsg::Stop { uid: 1 });
         remote.msg(1, RemoteClientMsg::SendEnter { uid: 1 });
-        let control = remote.control.as_mut().unwrap();
-        control.handle(RemoteEvent::Disconnected { conn_gen: 1 });
-        assert!(control.active.is_some());
+        remote.handle(RemoteEvent::Disconnected { conn_gen: 1 });
+        assert!(remote.control.as_ref().unwrap().active.is_some());
         new.updates_tx.send(final_packet("new")).unwrap();
         remote.msg(2, RemoteClientMsg::Stop { uid: 1 });
         new.finish("new");
@@ -2814,9 +2783,8 @@ pub(crate) mod tests {
         remote.expect("1> error 1 focus changed");
         remote.expect("1> idle 1");
         // Arrives before the control loop noticed the failure.
-        let control = remote.control.as_mut().unwrap();
         let msg = RemoteClientMsg::Stop { uid: 1 };
-        control.handle(RemoteEvent::Message { conn_gen: 1, msg });
+        remote.handle(RemoteEvent::Message { conn_gen: 1, msg });
         assert_eq!(remote.speak(1, 2, "ok"), "chars=2 can_send=true");
         assert!(!remote.close().contains(&"1> finalizing 1".to_string()));
     }
@@ -2880,7 +2848,7 @@ pub(crate) mod tests {
             pcm: [0x00, 0x40].repeat(samples),
         };
         let speech = remote.start(1, 1);
-        remote.control.as_mut().unwrap().handle(pcm(321));
+        remote.handle(pcm(321));
         remote.msg(1, RemoteClientMsg::Stop { uid: 1 });
         let frames: Vec<SttAudioFrame> = speech.audio_rx.iter().collect();
         assert_eq!(frames.len(), 2);
@@ -2889,11 +2857,7 @@ pub(crate) mod tests {
         assert_eq!(remote.expect("1> done 1 "), "chars=2 can_send=true");
 
         let speech = remote.start(1, 2);
-        remote
-            .control
-            .as_mut()
-            .unwrap()
-            .handle(pcm(320 * (REMOTE_AUDIO_FRAMES + 1)));
+        remote.handle(pcm(320 * (REMOTE_AUDIO_FRAMES + 1)));
         remote.expect("1> error 2 Remote audio backlog exceeded");
         remote.expect("1> idle 2");
         drop(speech);
@@ -3191,8 +3155,8 @@ pub(crate) mod tests {
             self.control.on_remote_event(event);
         }
 
-        fn set(&self, change: impl FnOnce(&mut DictatePrefs)) {
-            change(&mut self.control.starter.active.borrow_mut());
+        fn set(&mut self, change: impl FnOnce(&mut DictatePrefs)) {
+            change(&mut self.control.active);
         }
 
         /// Waits until a line starting with `prefix` is shown on the PC, and returns it.
@@ -3554,7 +3518,7 @@ pub(crate) mod tests {
     fn nothing_is_typed_into_the_control_tui_itself() {
         let mut both = Both::new(prefs(true, false));
         let own = NonZeroIsize::new(9);
-        (both.control.starter.self_window.borrow_mut()).observe(own, 0);
+        both.control.self_window.observe(own, 0);
         both.world.foreground.set(9);
         both.hotkey(HoldEvent::Press);
         both.expect_shown(&format!("[error] {LOCAL_SELF_WINDOW}"));
