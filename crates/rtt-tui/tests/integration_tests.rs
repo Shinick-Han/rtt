@@ -229,6 +229,48 @@ fn non_tty_stdout_exits_with_code_one_without_entering_tui() {
 }
 
 #[test]
+fn dictate_refuses_a_non_tty_stdout_with_or_without_remote() {
+    let data_dir = unique_temp_dir("dictate_non_tty");
+    for (flags, expected) in [
+        (
+            &["dictate"][..],
+            "rtt dictate requires an interactive terminal",
+        ),
+        (
+            &["dictate", "--remote"][..],
+            "rtt dictate --remote requires an interactive terminal",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rtt"))
+            .args(flags)
+            .env("RTT_DATA_DIR", &data_dir)
+            .output()
+            .expect("spawn rtt dictate with piped stdout");
+        assert_eq!(output.status.code(), Some(1), "{flags:?}");
+        assert!(output.stdout.is_empty(), "{flags:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.trim(), expected);
+    }
+    assert!(!data_dir.join("dictate.json").exists());
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn dictate_help_exits_zero_within_80_columns_without_tty() {
+    let output = Command::new(env!("CARGO_BIN_EXE_rtt"))
+        .args(["dictate", "--help"])
+        .output()
+        .expect("spawn rtt dictate --help");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("rtt dictate [options]"));
+    for line in stdout.lines() {
+        assert!(display_width(line) <= 80, "over 80 columns: {line}");
+    }
+}
+
+#[test]
 fn invalid_theme_flag_exits_with_code_one_and_error_line() {
     let bin = env!("CARGO_BIN_EXE_rtt");
     let output = Command::new(bin)
