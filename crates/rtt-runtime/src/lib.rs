@@ -10,6 +10,8 @@ pub mod dictate;
 pub mod gate;
 pub mod logging;
 pub mod panic_guard;
+/// Loopback server and `tailcat` sidecar for `rtt dictate --remote`.
+pub mod remote;
 pub mod runtime;
 pub mod single_instance;
 pub mod startup;
