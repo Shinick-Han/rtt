@@ -2004,3 +2004,85 @@ fn audio_billed_right_before_stop_is_saved() {
         assert_eq!(rig.saved(USAGE_DAY_1), Some(0.0015));
     }
 }
+
+#[test]
+fn stopping_shared_token_exits_despite_continuous_audio_billed() {
+    let rig = UsageRig::new("usage-stop-token");
+    let deps = rig.deps();
+    let stop = deps.stop.clone();
+    let handle = spawn_pipeline(deps).expect("spawn pipeline");
+    let sink = handle.caption_sink();
+    let producer_stop = StopToken::new();
+    let ps = producer_stop.clone();
+    let producer = thread::spawn(move || {
+        while !ps.is_stopped() {
+            sink(billed(100));
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let wait_start = Instant::now();
+    while !rig
+        .ui
+        .updates()
+        .iter()
+        .any(|u| matches!(u, UiUpdate::Stats(s) if s.session_usd > 0.0))
+    {
+        assert!(wait_start.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let stopped_at = Instant::now();
+    stop.stop();
+    while rig.saved(USAGE_DAY_1).is_none() {
+        assert!(
+            stopped_at.elapsed() < Duration::from_millis(500),
+            "pipeline failed to exit within 500ms while AudioBilled kept arriving"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    producer_stop.stop();
+    let _ = producer.join();
+    handle.join();
+}
+
+#[test]
+fn quit_command_before_join_cancels_inflight_usage_flush() {
+    let rig = UsageRig::new("usage-quit-order");
+    let lock = File::create(rig.dir.path().join("usage.json.lock")).unwrap();
+    lock.lock().unwrap();
+
+    let deps = rig.deps();
+    let stop = deps.stop.clone();
+    let handle = spawn_pipeline(deps).expect("spawn pipeline");
+    handle.send_caption(billed(1_000));
+    rig.wait_for_session_usd(0.001);
+    rig.next_day();
+    handle.send_caption(billed(2_000));
+    rig.wait_for_session_usd(0.003);
+    // Let the 50 ms tick enter the 2-day (400 ms) periodic flush under the held lock.
+    thread::sleep(Duration::from_millis(100));
+
+    // Reproduce AssembledRuntime::shutdown(): queue trailing AudioBilled + Quit via ui_command_sink,
+    // wait for pipeline_stop before calling join().
+    handle.send_caption(billed(1));
+    let quit_sink = handle.ui_command_sink();
+    let started = Instant::now();
+    quit_sink(UiCommand::Quit);
+    while !stop.is_stopped() {
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "Quit did not finish within one shutdown budget ({:?})",
+            started.elapsed()
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    handle.join();
+    let elapsed = started.elapsed();
+    assert!(
+        (Duration::from_millis(240)..Duration::from_millis(500)).contains(&elapsed),
+        "Quit-before-join took {elapsed:?}"
+    );
+    rig.wait_for_session_usd(0.003001);
+    assert!(!rig.dir.path().join("usage.json").exists());
+    assert_eq!(rig.save_failures(), 1);
+}

@@ -29,6 +29,7 @@ unicode-width.workspace = true
 [dev-dependencies]
 rtt-audio.workspace = true
 rtt-llm.workspace = true
+rtt-runtime = { path = "../rtt-runtime", features = ["testing"] }
 rtt-session = { path = "../rtt-session", features = ["testing"] }
 rtt-testkit.workspace = true
 rtt-tui = { path = ".", features = ["testing"] }

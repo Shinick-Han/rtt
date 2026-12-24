@@ -32,11 +32,7 @@ pub fn format_usage_report_for_data_dir(data_dir: &Path) -> Result<UsageReport, 
 }
 
 /// Formats `days` (`YYYY-MM-DD` to USD) as of `today`.
-///
-/// Keys that are not dates or lie after `today` are left out and counted in the notices, which
-/// follow the given `notices`.
-#[must_use]
-pub fn format_usage_report(
+fn format_usage_report(
     days: &BTreeMap<String, f64>,
     today: Date,
     mut notices: Vec<String>,

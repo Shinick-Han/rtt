@@ -9,9 +9,8 @@ use log::LevelFilter;
 use rtt_runtime::app::{live_captions_source, run_merge_reviews_cli, KeySource};
 use rtt_runtime::logging::init_file_logger;
 use rtt_runtime::single_instance::{InstanceAcquire, SingleInstanceGuard};
-use rtt_runtime::{
-    format_usage_report_for_data_dir, resolve_data_dir, CredentialKeyStore, APP_VERSION,
-};
+use rtt_runtime::usage::format_usage_report_for_data_dir;
+use rtt_runtime::{resolve_data_dir, CredentialKeyStore, APP_VERSION};
 use rtt_tui::{
     dictate_help_text, format_keys_for_data_dir, is_stdout_terminal, parse_cli_args, resolve_theme,
     run_dictate_cli, run_tui_app, usage_help_text, TuiLaunchConfig,

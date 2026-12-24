@@ -89,6 +89,12 @@ fn usage_warning(err: &str) -> String {
     format!("[warn] Could not save usage.json: {err}")
 }
 
+fn eprint_usage_warning(cost: Option<&DictateCostRecorder>) {
+    if let Some(err) = cost.and_then(DictateCostRecorder::take_unreported_error) {
+        eprintln!("{}", usage_warning(&err));
+    }
+}
+
 /// Shows a usage save error that was not shown yet.
 fn show_usage_warning(cost: Option<&DictateCostRecorder>, show: &mut impl FnMut(LiveLine<'_>)) {
     if let Some(err) = cost.and_then(DictateCostRecorder::take_unreported_error) {
@@ -369,16 +375,17 @@ fn run_delivery_loop_with<J, W, I>(
     while !is_shutdown_requested(&stop) {
         let job = match rx.recv_timeout(EVENT_POLL) {
             Ok(job) => job,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                eprint_usage_warning(cost);
+                continue;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         if is_shutdown_requested(&stop) {
             break;
         }
         let (target, outcome) = wait_fn(job);
-        if let Some(err) = cost.and_then(DictateCostRecorder::take_unreported_error) {
-            eprintln!("{}", usage_warning(&err));
-        }
+        eprint_usage_warning(cost);
         match outcome {
             Ok(res) if res.text.is_empty() => {
                 eprintln!("[empty]");
@@ -392,6 +399,7 @@ fn run_delivery_loop_with<J, W, I>(
                 match inject_fn(&res.text, target, &stop) {
                     Ok(()) => {
                         println!("{}", format_sent_line(chars, secs, cost, &stop));
+                        eprint_usage_warning(cost);
                     }
                     Err(InjectError::Cancelled) => break,
                     Err(InjectError::Failed(err)) => {
@@ -882,7 +890,10 @@ fn run_live_delivery_loop_with<P>(
     'jobs: while !is_shutdown_requested(&app_stop) {
         let job = match rx.recv_timeout(EVENT_POLL) {
             Ok(job) => job,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                show_usage_warning(cost.as_deref(), &mut show);
+                continue;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         let mut tracker = LiveDraftTracker::default();
@@ -930,6 +941,7 @@ fn run_live_delivery_loop_with<P>(
                 sent.push_str(" (auto-Enter paused for this target after prior partial failure; press Enter manually or restart rtt dictate)");
             }
             show(LiveLine::Sent(sent));
+            show_usage_warning(cost.as_deref(), &mut show);
             continue 'jobs;
         };
 
@@ -1454,7 +1466,10 @@ fn run_remote_delivery_loop<P>(
     while !is_shutdown_requested(&app_stop) {
         let RemoteDeliveryCmd { conn, uid, work } = match rx.recv_timeout(EVENT_POLL) {
             Ok(cmd) => cmd,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                show_usage_warning(cost.as_deref(), &mut show);
+                continue;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         let gone = || is_shutdown_requested(&app_stop) || conn.stop.is_stopped();
@@ -1561,6 +1576,7 @@ fn run_remote_delivery_loop<P>(
                         );
                     }
                     show(LiveLine::Sent(sent));
+                    show_usage_warning(cost.as_deref(), &mut show);
                 }
                 (conn.send)(RemoteServerMsg::Done {
                     uid,
@@ -3060,7 +3076,7 @@ mod tests {
     fn failed_recorder(tag: &str) -> (std::path::PathBuf, Arc<DictateCostRecorder>) {
         let (dir, recorder) = cost_recorder(tag, "{broken");
         let today = current_local_date();
-        recorder.enqueue(today.clone(), 100);
+        recorder.enqueue_for_test(today.clone(), 100);
         let wait_limit = Duration::from_secs(5);
         let cost = recorder.resolve_today_cost(&today, &StopToken::new(), wait_limit);
         assert_eq!(cost, TodayCost::Failed);
@@ -3079,7 +3095,7 @@ mod tests {
             format_sent_line(5, 1.5, Some(&recorder), &stop),
             "[sent 5 chars | 1.5s | today $0.0142]"
         );
-        recorder.enqueue(current_local_date(), 1_000);
+        recorder.enqueue_for_test(current_local_date(), 1_000);
         assert_eq!(
             format_sent_line(5, 1.5, Some(&recorder), &stop),
             "[sent 5 chars | 1.5s | today $0.0152]"
@@ -3191,5 +3207,124 @@ mod tests {
             assert_eq!(pc_lines[1], "[sent 3 chars | 1.5s]");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn delayed_save_failure_is_reported_while_idle_in_batch_live_and_remote() {
+        // Batch: lock delays save failure past `[sent ...]`; idle loop consumes it without a second job.
+        let (dir, recorder) = cost_recorder("delayed_batch", "{broken");
+        let lock = std::fs::File::create(dir.join("usage.json.lock")).unwrap();
+        lock.lock().unwrap();
+        let (tx, rx) = mpsc::channel::<FakePending>();
+        let (delivered_tx, delivered_rx) = mpsc::channel::<()>();
+        let stop = StopToken::new();
+        let worker_stop = stop.clone();
+        let worker_rec = Arc::clone(&recorder);
+        let worker = thread::spawn(move || {
+            run_delivery_loop_with(
+                rx,
+                worker_stop,
+                Some(&worker_rec),
+                |res| {
+                    worker_rec.enqueue_for_test(current_local_date(), 100);
+                    (target(1), res)
+                },
+                |_, _, _| {
+                    let _ = delivered_tx.send(());
+                    Ok(())
+                },
+            );
+        });
+        tx.send(Ok(DictationResult {
+            text: "hello".to_string(),
+            audio_ms: 1_500,
+        }))
+        .unwrap();
+        delivered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("batch utterance delivered");
+        thread::sleep(Duration::from_millis(150));
+        drop(lock);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while recorder.today_cost(&current_local_date()) != TodayCost::Failed {
+            assert!(Instant::now() < deadline, "save failure never occurred");
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            recorder.take_unreported_error(),
+            None,
+            "idle batch loop should have consumed the delayed save warning"
+        );
+        stop.stop();
+        drop(tx);
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Live: lock delays failure past `[sent ...]`; idle loop emits `[warn]` while tx stays open.
+        let (dir, recorder) = cost_recorder("delayed_live", "{broken");
+        let lock = std::fs::File::create(dir.join("usage.json.lock")).unwrap();
+        lock.lock().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let stop = StopToken::new();
+        let mut delivery = FakeDelivery {
+            cost: Some(Arc::clone(&recorder)),
+            ..FakeDelivery::default()
+        };
+        let LiveScript { job, feed } = live_job(1, &["Hello"], done());
+        delivery.feeds.push_back(feed);
+        let log = Arc::clone(&delivery.log);
+        let worker_stop = stop.clone();
+        let worker = thread::spawn(move || delivery.run(rx, false, worker_stop));
+        recorder.enqueue_for_test(current_local_date(), 100);
+        tx.send(job).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !log.lock().unwrap().iter().any(|l| l.starts_with("[sent ")) {
+            assert!(Instant::now() < deadline, "live sent line missing");
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(lock);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("[warn] Could not save usage.json: "))
+        {
+            assert!(Instant::now() < deadline, "live idle warning never emitted");
+            thread::sleep(Duration::from_millis(5));
+        }
+        stop.stop();
+        drop(tx);
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Remote: lock delays failure past `[sent ...]`; idle loop emits `[warn]` on PC only.
+        let (dir, recorder) = cost_recorder("delayed_remote", "{broken");
+        let lock = std::fs::File::create(dir.join("usage.json.lock")).unwrap();
+        lock.lock().unwrap();
+        let mut remote =
+            Remote::with_cost(true, false, vec![], vec![], Some(Arc::clone(&recorder)));
+        remote.connect(1);
+        recorder.enqueue_for_test(current_local_date(), 100);
+        assert_eq!(remote.speak(1, 1, "one"), "chars=3 can_send=true");
+        let pc_lines = remote.pc_lines.clone();
+        drop(lock);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !pc_lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("[warn] Could not save usage.json: "))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "remote idle warning never emitted"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let log = remote.close();
+        assert!(log.iter().all(|line| !line.contains("usage.json")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

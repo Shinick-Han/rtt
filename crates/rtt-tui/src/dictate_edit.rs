@@ -694,8 +694,14 @@ impl<A, P> Editor<A, P> {
         }
         if !self.status.starts_with("[error]") {
             if let Some(err) = (hooks.take_unreported_error)() {
-                self.status
-                    .push_str(&format!(" (usage save failed: {err})"));
+                let suffix = format!(" (usage save failed: {err})");
+                if self.status.is_empty() {
+                    self.status = format!("[warn] usage save failed: {err}");
+                } else if columns(&self.status) + columns(&suffix) <= self.body_width {
+                    self.status.push_str(&suffix);
+                } else {
+                    self.status = format!("[warn] usage save failed: {err} | {}", self.status);
+                }
             }
         }
     }
@@ -2070,7 +2076,7 @@ mod tests {
 
         let lock = std::fs::File::create(dir.join("usage.json.lock")).unwrap();
         lock.lock().unwrap();
-        recorder.enqueue(today, 1_000);
+        recorder.enqueue_for_test(today, 1_000);
         r.ed.sync_cost_display();
         assert!(header(&mut r.ed, 130).contains("| Today $0.0110 |"));
         drop(lock);
@@ -2081,5 +2087,24 @@ mod tests {
         r.ed.sync_cost_display();
         assert!(header(&mut r.ed, 130).contains("| Today $0.0110 |"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_error_remains_visible_at_80_columns_over_a_full_width_status() {
+        let cost = FakeCost::new(TodayCost::Failed);
+        let mut r = rig_with_cost(Some(cost.hooks()));
+        *cost.error.borrow_mut() = Some("disk full".to_string());
+        r.ed.status =
+            "Editor window is not focused (draft kept; focus it and retry, or Ctrl+Y to copy)"
+                .to_string();
+        r.ed.sync_cost_display();
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        terminal.draw(|frame| r.ed.render(frame)).unwrap();
+        let buf = terminal.backend().buffer();
+        let row: String = (0..80).map(|x| buf[(x, 6)].symbol()).collect();
+        assert!(
+            row.contains("usage save failed: disk full"),
+            "status row clipped save warning: {row:?}"
+        );
     }
 }

@@ -21,7 +21,6 @@ pub use credential::{
     resolve_soniox_key, CredentialKeyStore, SonioxCredentialStore, SONIOX_CREDENTIAL_TARGET,
 };
 pub use gate::{SharedEngineGate, CAPTION_GATE_DEBOUNCE};
-pub use usage::{format_usage_report, format_usage_report_for_data_dir, UsageReport};
 
 /// Workspace package version displayed in the Settings tab and `--version` output (`onboard-plan` 3.4).
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");

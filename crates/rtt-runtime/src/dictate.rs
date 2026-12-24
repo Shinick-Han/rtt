@@ -315,9 +315,7 @@ impl PendingUtterance {
     }
 }
 
-/// Wait before retrying a save that found `usage.json.lock` taken.
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(50);
-/// How often [`DictateCostRecorder::resolve_today_cost`] checks its stop token.
 const STOP_POLL: Duration = Duration::from_millis(10);
 const SAVE_TIMED_OUT: &str = "timed out waiting for usage.json save";
 
@@ -341,18 +339,15 @@ pub fn current_local_date() -> String {
 /// Accumulated cost of one local day, as shown next to a finished utterance.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TodayCost {
-    /// USD saved in `usage.json` plus what is still waiting to be saved.
+    /// Saved plus unsaved USD for the day.
     Amount(f64),
-    /// The day's cost could not be read or saved, so any amount shown earlier is stale.
+    /// The day's cost could not be read or saved.
     Failed,
-    /// Not known yet; keep showing what was shown before.
+    /// Not known yet; keep showing the previous value.
     Unchanged,
 }
 
-/// Adds the estimated cost of finished utterances to `<data_dir>/usage.json`.
-///
-/// STT workers only add to an in-memory ledger. One background thread saves it and retries, so
-/// delivering text never waits for the disk.
+/// Persists finished dictation utterance costs to `<data_dir>/usage.json` on a background thread.
 pub struct DictateCostRecorder {
     inner: Arc<RecorderInner>,
 }
@@ -365,20 +360,14 @@ struct RecorderInner {
 
 #[derive(Default)]
 struct RecorderState {
-    /// STT workers that may still add a cost.
     workers_alive: usize,
-    /// Day whose saved cost the writer should read while it is idle.
     seed_day: Option<String>,
-    /// Unsaved cost; an amount stays here while it is being saved.
     pending_micros_by_day: BTreeMap<String, u64>,
-    /// Days whose save failed, skipped until their next utterance or the final retry on exit.
     deferred_days: HashSet<String>,
-    /// Last known content of `usage.json`.
     saved_by_day: BTreeMap<String, f64>,
     failed_days: HashSet<String>,
     shutdown_deadline: Option<Instant>,
     closed: bool,
-    /// A save error was already handed out to be shown.
     warned: bool,
     unreported_error: Option<String>,
 }
@@ -388,7 +377,6 @@ impl RecorderState {
         self.pending_micros_by_day.get(day).copied().unwrap_or(0)
     }
 
-    /// Oldest unsaved day that is not deferred, with its cost.
     fn next_eligible(&self) -> Option<(String, u64)> {
         self.pending_micros_by_day
             .iter()
@@ -405,13 +393,13 @@ impl RecorderState {
             return TodayCost::Failed;
         }
         match self.saved_by_day.get(day) {
-            Some(saved) => TodayCost::Amount(saved + micros_to_usd(self.pending_micros(day))),
+            Some(saved) => TodayCost::Amount(rtt_store::round_usd_6(
+                saved + micros_to_usd(self.pending_micros(day)),
+            )),
             None => TodayCost::Unchanged,
         }
     }
 
-    /// Returns `true` if nothing is known about `day`. With an unsaved cost, a value read by
-    /// another thread than the writer may already include it.
     fn needs_seed(&self, day: &str) -> bool {
         self.known_cost(day) == TodayCost::Unchanged && self.pending_micros(day) == 0
     }
@@ -441,7 +429,6 @@ fn micros_to_usd(micros: u64) -> f64 {
     micros as f64 / 1_000_000.0
 }
 
-/// Returns `true` if `usage.json.lock` stayed taken or the wait for it was cancelled.
 fn is_lock_wait_error(err: &StoreError) -> bool {
     matches!(
         err,
@@ -455,13 +442,10 @@ impl RecorderInner {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Saves pending costs with `save` until the recorder is dropped or its shutdown deadline
-    /// passes.
     fn run_writer(&self, save: impl Fn(&Path, &str, f64, Duration) -> Result<f64, StoreError>) {
         let mut state = self.lock();
         while !state.closed {
-            let eligible = state.next_eligible();
-            if let Some((day, micros)) = eligible {
+            if let Some((day, micros)) = state.next_eligible() {
                 let started_in_shutdown = state.shutdown_deadline.is_some();
                 let lock_timeout = match state.shutdown_deadline {
                     Some(deadline) => deadline.saturating_duration_since(Instant::now()),
@@ -477,7 +461,6 @@ impl RecorderInner {
                 state = self.lock();
                 match saved {
                     Ok(updated) => {
-                        // The day may have gained another utterance during the save.
                         let left = state.pending_micros(&day).saturating_sub(micros);
                         if left == 0 {
                             state.pending_micros_by_day.remove(&day);
@@ -485,7 +468,6 @@ impl RecorderInner {
                             state.pending_micros_by_day.insert(day.clone(), left);
                         }
                         state.failed_days.remove(&day);
-                        state.deferred_days.remove(&day);
                         state.saved_by_day.insert(day, updated);
                         if state.failed_days.is_empty() && !state.warned {
                             state.unreported_error = None;
@@ -495,8 +477,8 @@ impl RecorderInner {
                     Err(err) if is_lock_wait_error(&err) => {
                         state = self
                             .cvar
-                            .wait_timeout_while(state, LOCK_RETRY_DELAY, |state| {
-                                state.shutdown_deadline.is_none() && !state.closed
+                            .wait_timeout_while(state, LOCK_RETRY_DELAY, |s| {
+                                s.shutdown_deadline.is_none() && !s.closed
                             })
                             .unwrap_or_else(PoisonError::into_inner)
                             .0;
@@ -505,7 +487,6 @@ impl RecorderInner {
                         state.note_error(err.to_string());
                         state.saved_by_day.remove(&day);
                         state.failed_days.insert(day.clone());
-                        // If shutdown began during this save, the day still gets its final retry.
                         if started_in_shutdown || state.shutdown_deadline.is_none() {
                             state.deferred_days.insert(day);
                             self.cvar.notify_all();
@@ -514,19 +495,15 @@ impl RecorderInner {
                 }
                 continue;
             }
-
-            let seed_day = state.take_seed_day();
-            if let Some(day) = seed_day {
+            if let Some(day) = state.take_seed_day() {
                 drop(state);
                 let loaded = rtt_store::load_day_cost_strict(&self.data_dir, &day);
                 state = self.lock();
-                // Only this thread saves, so a cost added meanwhile cannot be in `loaded`.
                 if let (Ok(usd), TodayCost::Unchanged) = (loaded, state.known_cost(&day)) {
                     state.saved_by_day.insert(day, usd);
                 }
                 continue;
             }
-
             state = self
                 .cvar
                 .wait(state)
@@ -543,7 +520,6 @@ impl DictateCostRecorder {
         })
     }
 
-    /// [`DictateCostRecorder::new`] with the disk write replaced; tests control its timing.
     fn with_save(
         data_dir: PathBuf,
         save: impl Fn(&Path, &str, f64, Duration) -> Result<f64, StoreError> + Send + 'static,
@@ -557,29 +533,29 @@ impl DictateCostRecorder {
         });
         recorder.seed_day_if_missing(&current_local_date());
         let inner = Arc::clone(&recorder.inner);
-        let spawned = thread::Builder::new()
+        if let Err(err) = thread::Builder::new()
             .name("rtt-dictate-usage".to_string())
-            .spawn(move || inner.run_writer(save));
-        if let Err(err) = spawned {
-            let err = format!("could not start the usage writer: {err}");
-            recorder.inner.lock().note_error(err);
+            .spawn(move || inner.run_writer(save))
+        {
+            recorder
+                .inner
+                .lock()
+                .note_error(format!("could not start the usage writer: {err}"));
         }
         recorder
     }
 
-    /// Same as [`ActiveUtterance::start`], recording the utterance's cost once it is finalized.
+    /// Same as [`ActiveUtterance::start`], recording finalized utterance cost.
     pub fn start_utterance(
         self: &Arc<Self>,
         api_key: SecretText,
         options: DictationOptions,
         app_stop: StopToken,
     ) -> Result<ActiveUtterance, String> {
-        let cost = Some(self.begin_worker());
-        ActiveUtterance::start_inner(api_key, options, app_stop, None, cost)
+        ActiveUtterance::start_inner(api_key, options, app_stop, None, Some(self.begin_worker()))
     }
 
-    /// Same as [`ActiveUtterance::start_streaming`], recording the utterance's cost once it is
-    /// finalized.
+    /// Same as [`ActiveUtterance::start_streaming`], recording finalized utterance cost.
     pub fn start_streaming_utterance(
         self: &Arc<Self>,
         api_key: SecretText,
@@ -587,13 +563,17 @@ impl DictateCostRecorder {
         app_stop: StopToken,
     ) -> Result<(ActiveUtterance, mpsc::Receiver<DictationUpdate>), String> {
         let (tx, rx) = mpsc::channel();
-        let cost = Some(self.begin_worker());
-        let utterance = ActiveUtterance::start_inner(api_key, options, app_stop, Some(tx), cost)?;
-        Ok((utterance, rx))
+        let u = ActiveUtterance::start_inner(
+            api_key,
+            options,
+            app_stop,
+            Some(tx),
+            Some(self.begin_worker()),
+        )?;
+        Ok((u, rx))
     }
 
-    /// Same as [`ActiveUtterance::start_external`], recording the utterance's cost once it is
-    /// finalized.
+    /// Same as [`ActiveUtterance::start_external`], recording finalized utterance cost.
     pub fn start_external_utterance(
         self: &Arc<Self>,
         api_key: SecretText,
@@ -601,12 +581,17 @@ impl DictateCostRecorder {
         audio_rx: mpsc::Receiver<SttAudioFrame>,
         conn_stop: StopToken,
     ) -> Result<ActiveUtterance, String> {
-        let cost = Some(self.begin_worker());
-        ActiveUtterance::start_external_inner(api_key, options, audio_rx, conn_stop, None, cost)
+        ActiveUtterance::start_external_inner(
+            api_key,
+            options,
+            audio_rx,
+            conn_stop,
+            None,
+            Some(self.begin_worker()),
+        )
     }
 
-    /// Same as [`ActiveUtterance::start_external_streaming`], recording the utterance's cost once
-    /// it is finalized.
+    /// Same as [`ActiveUtterance::start_external_streaming`], recording finalized utterance cost.
     pub fn start_external_streaming_utterance(
         self: &Arc<Self>,
         api_key: SecretText,
@@ -615,19 +600,17 @@ impl DictateCostRecorder {
         conn_stop: StopToken,
     ) -> Result<(ActiveUtterance, mpsc::Receiver<DictationUpdate>), String> {
         let (tx, rx) = mpsc::channel();
-        let cost = Some(self.begin_worker());
-        let utterance = ActiveUtterance::start_external_inner(
+        let u = ActiveUtterance::start_external_inner(
             api_key,
             options,
             audio_rx,
             conn_stop,
             Some(tx),
-            cost,
+            Some(self.begin_worker()),
         )?;
-        Ok((utterance, rx))
+        Ok((u, rx))
     }
 
-    /// Registers an STT worker about to be spawned and prepares today's saved cost.
     fn begin_worker(self: &Arc<Self>) -> WorkerGuard {
         self.request_seed_day(current_local_date());
         self.inner.lock().workers_alive += 1;
@@ -636,8 +619,7 @@ impl DictateCostRecorder {
         }
     }
 
-    /// Adds `micros` (millionths of a dollar) to `day` and returns without waiting for the save.
-    pub fn enqueue(&self, day: String, micros: u64) {
+    fn enqueue(&self, day: String, micros: u64) {
         if micros == 0 {
             return;
         }
@@ -645,6 +627,12 @@ impl DictateCostRecorder {
         state.deferred_days.remove(&day);
         *state.pending_micros_by_day.entry(day).or_default() += micros;
         self.inner.cvar.notify_all();
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn enqueue_for_test(&self, day: String, micros: u64) {
+        self.enqueue(day, micros);
     }
 
     /// Asks the background writer to read the saved cost of `day` unless it is already known.
@@ -656,8 +644,7 @@ impl DictateCostRecorder {
         }
     }
 
-    /// Requests the new day's saved cost when the local date differs from `last_day`, and updates
-    /// `last_day`. Control loops call this on every iteration.
+    /// Requests the new day's saved cost when the local date differs from `last_day`.
     pub fn check_day_rollover(&self, last_day: &mut String) {
         let today = current_local_date();
         if today != *last_day {
@@ -666,8 +653,7 @@ impl DictateCostRecorder {
         }
     }
 
-    /// Reads the saved cost of `day` now unless it is already known, waiting at most 200 ms for the
-    /// usage lock.
+    /// Reads the saved cost of `day` now unless it is already known.
     pub fn seed_day_if_missing(&self, day: &str) {
         if !self.inner.lock().needs_seed(day) {
             return;
@@ -685,8 +671,7 @@ impl DictateCostRecorder {
         self.inner.lock().known_cost(day)
     }
 
-    /// Returns the cost of `day`, waiting up to `wait_limit` for a save in progress or for the
-    /// usage lock. Stopping `stop` ends the wait early.
+    /// Returns the cost of `day`, waiting up to `wait_limit` for a save or the usage lock.
     #[must_use]
     pub fn resolve_today_cost(
         &self,
@@ -735,13 +720,12 @@ impl DictateCostRecorder {
         }
     }
 
-    /// Takes the first save error, once per run. Call this only when the error will be shown.
+    /// Takes the first save error, once per run.
     pub fn take_unreported_error(&self) -> Option<String> {
         self.inner.lock().take_error()
     }
 
-    /// Retries every unsaved cost once and waits until `deadline` for STT workers and saves to
-    /// finish. Returns why a cost was not saved, unless an error was already taken.
+    /// Retries unsaved costs once and waits until `deadline` for workers and saves to finish.
     pub fn finish_by(&self, deadline: Instant) -> Option<String> {
         let mut state = self.inner.lock();
         state.shutdown_deadline = Some(deadline);
@@ -751,8 +735,8 @@ impl DictateCostRecorder {
         let mut state = self
             .inner
             .cvar
-            .wait_timeout_while(state, remaining, |state| {
-                state.workers_alive > 0 || state.has_eligible_pending()
+            .wait_timeout_while(state, remaining, |s| {
+                s.workers_alive > 0 || s.has_eligible_pending()
             })
             .unwrap_or_else(PoisonError::into_inner)
             .0;
@@ -1425,6 +1409,30 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(500));
         assert_eq!(err.as_deref(), Some(SAVE_TIMED_OUT));
         drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_display_matches_saved_rounding_without_regression() {
+        let today = current_local_date();
+        let usage_json = format!("{{\"{today}\": 0.01}}");
+        let dir = usage_dir("round_monotonic", Some(&usage_json));
+        let recorder = DictateCostRecorder::new(dir.clone());
+        let lock = hold_usage_lock(&dir);
+        // 0.01_f64 + 0.00015_f64 exceeds 0.01015 by 1 ULP unless normalized via round_usd_6.
+        recorder.enqueue(today.clone(), 150);
+        let TodayCost::Amount(during_lock) = resolve(&recorder, &today, 50) else {
+            panic!("expected amount during lock hold");
+        };
+        assert_eq!(format!("${during_lock:.4}"), "$0.0101");
+        drop(lock);
+
+        assert_eq!(recorder.finish_by(Instant::now() + LONG), None);
+        let TodayCost::Amount(after_save) = recorder.today_cost(&today) else {
+            panic!("expected amount after save");
+        };
+        assert_eq!(format!("${after_save:.4}"), "$0.0101");
+        assert_eq!(during_lock, after_save);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

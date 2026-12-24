@@ -770,6 +770,7 @@ pub struct PipelineEngine {
     history_write_error_notified: bool,
     usage_write_error_notified: bool,
     stop: Option<StopToken>,
+    flush_stop: Option<StopToken>,
     shutdown_flushed: bool,
 
     saved_dir: Option<PathBuf>,
@@ -851,6 +852,7 @@ impl PipelineEngine {
             history_write_error_notified: false,
             usage_write_error_notified: false,
             stop: None,
+            flush_stop: None,
             shutdown_flushed: false,
             saved_dir: None,
             started_at: None,
@@ -866,10 +868,12 @@ impl PipelineEngine {
         }
     }
 
-    /// Attaches the shutdown token that cuts short periodic `usage.json` lock waits.
+    /// Attaches shutdown tokens that cut short periodic `usage.json` lock waits (`flush_stop`
+    /// fires immediately on `UiCommand::Quit` as well as `stop`).
     #[must_use]
-    pub fn with_stop_token(mut self, stop: StopToken) -> Self {
+    pub(crate) fn with_stop_tokens(mut self, stop: StopToken, flush_stop: StopToken) -> Self {
         self.stop = Some(stop);
+        self.flush_stop = Some(flush_stop);
         self
     }
 
@@ -3970,42 +3974,71 @@ impl PipelineEngine {
         }
     }
 
+    fn flush_cancelled(&self) -> bool {
+        self.stop.as_ref().is_some_and(StopToken::is_stopped)
+            || self.flush_stop.as_ref().is_some_and(StopToken::is_stopped)
+    }
+
+    fn add_day_cost_cancelable(
+        &self,
+        store: &DataStore,
+        day: &str,
+        delta_usd: f64,
+    ) -> Result<f64, StoreError> {
+        const SLICE: Duration = Duration::from_millis(25);
+        let deadline = Instant::now() + DEFAULT_USAGE_LOCK_TIMEOUT;
+        let stop = self.flush_stop.as_ref().or(self.stop.as_ref());
+        loop {
+            if self.flush_cancelled() {
+                return Err(StoreError::Io {
+                    path: store.data_dir().join("usage.json.lock"),
+                    source: std::io::Error::new(ErrorKind::Interrupted, "cancelled"),
+                });
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match store.add_day_cost_within(day, delta_usd, rem.min(SLICE), stop) {
+                Err(StoreError::Io { source, .. })
+                    if source.kind() == ErrorKind::TimedOut && Instant::now() < deadline => {}
+                other => return other,
+            }
+        }
+    }
+
     /// Adds unsaved spend to `usage.json` day by day, leaving whatever fails for the next flush.
-    ///
-    /// Without `shutdown_deadline` the flush yields to the stop token; with it, all days share the
-    /// time left for lock waits. Returns whether a save was attempted, so a failing file is retried
-    /// after the usual interval rather than on every tick.
     fn flush_usage_days(&mut self, past_only: bool, shutdown_deadline: Option<Instant>) -> bool {
         let pending = self.cost_meter.pending_flushes(past_only);
-        if pending.is_empty() {
-            return false;
-        }
-        let Some(store) = self.store.clone() else {
+        let Some(store) = (!pending.is_empty()).then(|| self.store.clone()).flatten() else {
             return false;
         };
         let mut attempted = false;
         for (day, delta_micros) in pending {
-            let (lock_timeout, stop) = match shutdown_deadline {
-                Some(deadline) => (deadline.saturating_duration_since(Instant::now()), None),
-                None => (DEFAULT_USAGE_LOCK_TIMEOUT, self.stop.as_ref()),
-            };
-            if stop.is_some_and(StopToken::is_stopped) {
+            if shutdown_deadline.is_none() && self.flush_cancelled() {
                 break;
             }
             attempted = true;
-            if lock_timeout.is_zero() {
-                self.report_usage_write_error("timed out during shutdown");
-                break;
-            }
             let delta_usd = delta_micros as f64 / 1_000_000.0;
-            match store.add_day_cost_within(&day, delta_usd, lock_timeout, stop) {
+            let saved = match shutdown_deadline {
+                Some(deadline) => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        self.report_usage_write_error("timed out during shutdown");
+                        break;
+                    }
+                    store.add_day_cost_within(&day, delta_usd, rem, None)
+                }
+                None => self.add_day_cost_cancelable(&store, &day, delta_usd),
+            };
+            match saved {
                 Ok(updated) => {
                     self.cost_meter.mark_day_saved(&day, delta_micros);
                     if day == self.cost_meter.current_day() {
                         self.cost_meter.sync_today_usd(updated);
                     }
                 }
-                Err(StoreError::Io { source, .. }) if source.kind() == ErrorKind::Interrupted => {
+                Err(StoreError::Io { source, .. })
+                    if source.kind() == ErrorKind::Interrupted
+                        || (shutdown_deadline.is_none() && self.flush_cancelled()) =>
+                {
                     break;
                 }
                 Err(err) => self.report_usage_write_error(&err.to_string()),
