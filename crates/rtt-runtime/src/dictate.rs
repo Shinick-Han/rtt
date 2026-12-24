@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 
 use rtt_audio::WasapiActivityMeter;
 use rtt_core::{Lang, SecretText, StopToken, SystemClock};
-use rtt_session_core::{ActivityMeter, CaptureSource, SpeakerParams};
+use rtt_session_core::{ActivityMeter, CaptureSource, SpeakerParams, SttAudioFrame};
 use rtt_stt::transcribe_soniox_utterance_with_updates;
 pub use rtt_stt::{DictationError, DictationOptions, DictationResult, DictationUpdate};
 
@@ -57,10 +57,11 @@ pub fn load_dictate_options(data_dir: &Path, translate_to: Option<Lang>) -> Dict
     }
 }
 
-/// Live microphone capture + Soniox streaming utterance with both app-wide and per-utterance
-/// cancellation tokens (F1).
+/// Live capture (default microphone or external PCM) + Soniox streaming utterance with both
+/// app-wide and per-utterance cancellation tokens (F1).
 pub struct ActiveUtterance {
-    meter: WasapiActivityMeter,
+    /// `None` when the caller supplies the audio.
+    meter: Option<WasapiActivityMeter>,
     utterance_stop: StopToken,
     worker: JoinHandle<Result<DictationResult, DictationError>>,
 }
@@ -127,7 +128,71 @@ impl ActiveUtterance {
             })?;
 
         Ok(Self {
-            meter,
+            meter: Some(meter),
+            utterance_stop,
+            worker,
+        })
+    }
+
+    /// Streams caller-supplied audio to Soniox instead of opening a microphone.
+    ///
+    /// Dropping the sender of `audio_rx` ends the utterance normally, so drop it before calling
+    /// [`ActiveUtterance::stop_capture`]. Stopping `conn_stop` cancels the STT worker, which also
+    /// releases [`PendingUtterance::wait`].
+    pub fn start_external(
+        api_key: SecretText,
+        options: DictationOptions,
+        audio_rx: mpsc::Receiver<SttAudioFrame>,
+        conn_stop: StopToken,
+    ) -> Result<Self, String> {
+        Self::start_external_inner(api_key, options, audio_rx, conn_stop, None)
+    }
+
+    /// Same as [`ActiveUtterance::start_external`], also returning live transcript updates. The
+    /// receiver disconnects once the STT worker exits.
+    pub fn start_external_streaming(
+        api_key: SecretText,
+        options: DictationOptions,
+        audio_rx: mpsc::Receiver<SttAudioFrame>,
+        conn_stop: StopToken,
+    ) -> Result<(Self, mpsc::Receiver<DictationUpdate>), String> {
+        let (tx, rx) = mpsc::channel();
+        let utterance =
+            Self::start_external_inner(api_key, options, audio_rx, conn_stop, Some(tx))?;
+        Ok((utterance, rx))
+    }
+
+    fn start_external_inner(
+        api_key: SecretText,
+        options: DictationOptions,
+        audio_rx: mpsc::Receiver<SttAudioFrame>,
+        conn_stop: StopToken,
+        updates: Option<mpsc::Sender<DictationUpdate>>,
+    ) -> Result<Self, String> {
+        Self::start_external_with(move |utterance_stop| {
+            transcribe_soniox_utterance_with_updates(
+                api_key,
+                &options,
+                audio_rx,
+                &conn_stop,
+                utterance_stop,
+                updates,
+            )
+        })
+    }
+
+    /// Runs `transcribe` as the STT worker of a meterless utterance. Tests pass an offline worker.
+    fn start_external_with(
+        transcribe: impl FnOnce(&StopToken) -> Result<DictationResult, DictationError> + Send + 'static,
+    ) -> Result<Self, String> {
+        let utterance_stop = StopToken::new();
+        let worker_utterance_stop = utterance_stop.clone();
+        let worker = thread::Builder::new()
+            .name("rtt-dictate-stt".to_string())
+            .spawn(move || transcribe(&worker_utterance_stop))
+            .map_err(|err| format!("Could not spawn dictation worker: {err}"))?;
+        Ok(Self {
+            meter: None,
             utterance_stop,
             worker,
         })
@@ -144,7 +209,10 @@ impl ActiveUtterance {
     #[must_use]
     pub fn has_early_failure(&self) -> bool {
         self.utterance_stop.is_stopped()
-            || self.meter.has_mic_capture_loss()
+            || self
+                .meter
+                .as_ref()
+                .is_some_and(WasapiActivityMeter::has_mic_capture_loss)
             || self.worker.is_finished()
     }
 
@@ -152,8 +220,15 @@ impl ActiveUtterance {
     /// joining the meter worker, releases the microphone for the next utterance, and triggers
     /// Soniox EOF by closing the audio channel.
     pub fn stop_capture(self) -> PendingUtterance {
-        self.meter.stop();
-        let capture_error = self.read_capture_error();
+        self.stop_capture_with_error(None)
+    }
+
+    /// Same as [`ActiveUtterance::stop_capture`], recording why externally supplied audio is
+    /// incomplete. [`PendingUtterance::wait`] then fails with `external_error` instead of returning
+    /// the transcript, unless the utterance was cancelled.
+    pub fn stop_capture_with_error(self, external_error: Option<String>) -> PendingUtterance {
+        self.stop_meter();
+        let capture_error = external_error.or_else(|| self.read_capture_error());
         // Dropping `meter` closes `mic_stt_tx`, signaling EOF to `transcribe_soniox_utterance`.
         drop(self.meter);
         PendingUtterance {
@@ -166,7 +241,7 @@ impl ActiveUtterance {
     /// the capture/worker error if already available, avoiding main-loop stalls (F1).
     pub fn abort(self) -> Option<String> {
         self.utterance_stop.stop();
-        self.meter.stop();
+        self.stop_meter();
         let capture_error = self.read_capture_error();
         drop(self.meter);
         if self.worker.is_finished() {
@@ -180,15 +255,22 @@ impl ActiveUtterance {
     /// Aborts this utterance during full CLI shutdown and joins its worker thread.
     pub fn cancel(self) {
         self.utterance_stop.stop();
-        self.meter.stop();
+        self.stop_meter();
         drop(self.meter);
         let _ = self.worker.join();
     }
 
+    fn stop_meter(&self) {
+        if let Some(meter) = &self.meter {
+            meter.stop();
+        }
+    }
+
     fn read_capture_error(&self) -> Option<String> {
-        if let Some(err) = self.meter.take_failure() {
+        let meter = self.meter.as_ref()?;
+        if let Some(err) = meter.take_failure() {
             Some(format!("Microphone capture failed: {err}"))
-        } else if self.meter.has_mic_capture_loss() {
+        } else if meter.has_mic_capture_loss() {
             Some("Microphone frames were dropped during capture".to_string())
         } else {
             None
@@ -293,7 +375,10 @@ mod tests {
             Err(DictationError::Cancelled)
         });
         let utterance = ActiveUtterance {
-            meter: WasapiActivityMeter::new(SpeakerParams::default(), Arc::new(SystemClock)),
+            meter: Some(WasapiActivityMeter::new(
+                SpeakerParams::default(),
+                Arc::new(SystemClock),
+            )),
             utterance_stop: utterance_stop.clone(),
             worker,
         };
@@ -311,7 +396,10 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         let failed = ActiveUtterance {
-            meter: WasapiActivityMeter::new(SpeakerParams::default(), Arc::new(SystemClock)),
+            meter: Some(WasapiActivityMeter::new(
+                SpeakerParams::default(),
+                Arc::new(SystemClock),
+            )),
             utterance_stop: StopToken::new(),
             worker: finished_worker,
         };
@@ -322,7 +410,10 @@ mod tests {
     fn cancel_token_reports_early_failure_while_worker_is_still_running() {
         let (release, wait_release) = mpsc::channel::<()>();
         let utterance = ActiveUtterance {
-            meter: WasapiActivityMeter::new(SpeakerParams::default(), Arc::new(SystemClock)),
+            meter: Some(WasapiActivityMeter::new(
+                SpeakerParams::default(),
+                Arc::new(SystemClock),
+            )),
             utterance_stop: StopToken::new(),
             worker: thread::spawn(move || {
                 let _ = wait_release.recv();
@@ -354,6 +445,93 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(pending.is_finished());
+        assert_eq!(pending.wait(), Err(DictationError::Cancelled));
+    }
+
+    /// Offline stand-in for the Soniox worker: counts frames until EOF or cancellation.
+    fn fake_external(
+        audio_rx: mpsc::Receiver<SttAudioFrame>,
+        conn_stop: StopToken,
+    ) -> ActiveUtterance {
+        ActiveUtterance::start_external_with(move |utterance_stop| {
+            let mut audio_ms = 0;
+            loop {
+                if conn_stop.is_stopped() || utterance_stop.is_stopped() {
+                    return Err(DictationError::Cancelled);
+                }
+                match audio_rx.recv_timeout(Duration::from_millis(5)) {
+                    Ok(_) => audio_ms += 20,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Ok(DictationResult {
+                            text: "done".to_string(),
+                            audio_ms,
+                        })
+                    }
+                }
+            }
+        })
+        .unwrap()
+    }
+
+    fn frame() -> SttAudioFrame {
+        SttAudioFrame {
+            at: rtt_core::Timestamp(0),
+            samples_16k: [0.0; 320],
+            voiced: true,
+        }
+    }
+
+    #[test]
+    fn external_audio_eof_finishes_with_every_frame() {
+        let (tx, rx) = mpsc::sync_channel(250);
+        let utterance = fake_external(rx, StopToken::new());
+        tx.send(frame()).unwrap();
+        tx.send(frame()).unwrap();
+        assert!(!utterance.has_early_failure());
+        drop(tx);
+        let result = utterance.stop_capture().wait().unwrap();
+        assert_eq!((result.text.as_str(), result.audio_ms), ("done", 40));
+    }
+
+    #[test]
+    fn external_error_beats_empty_audio_and_a_finished_transcript() {
+        for frames in [0, 2] {
+            let (tx, rx) = mpsc::sync_channel(250);
+            let utterance = fake_external(rx, StopToken::new());
+            for _ in 0..frames {
+                tx.send(frame()).unwrap();
+            }
+            drop(tx);
+            let pending =
+                utterance.stop_capture_with_error(Some("Remote audio backlog exceeded".into()));
+            assert_eq!(
+                pending.wait(),
+                Err(DictationError::Failed(
+                    "Remote audio backlog exceeded".into()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn external_abort_cancel_and_conn_stop_end_the_worker_while_audio_is_open() {
+        let (_tx, rx) = mpsc::sync_channel(250);
+        let conn_stop = StopToken::new();
+        let utterance = fake_external(rx, conn_stop.clone());
+        let token = utterance.cancel_token();
+        assert_eq!(utterance.abort(), None);
+        assert!(token.is_stopped());
+        assert!(!conn_stop.is_stopped());
+
+        // `cancel` joins the worker, so returning at all proves it stopped.
+        let (_tx, rx) = mpsc::sync_channel(250);
+        fake_external(rx, StopToken::new()).cancel();
+
+        let (_tx, rx) = mpsc::sync_channel(250);
+        let conn_stop = StopToken::new();
+        let pending = fake_external(rx, conn_stop.clone()).stop_capture();
+        conn_stop.stop();
         assert_eq!(pending.wait(), Err(DictationError::Cancelled));
     }
 }
