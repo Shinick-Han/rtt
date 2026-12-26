@@ -16,9 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use rtt_core::{
-    Config, Destination, DestinationLister, KeyOrigin, Lang, ModelInfo, ModelPurpose, NotesExport,
-    NullReviewTrigger, Price, PriceTable, Provider, ReviewDatabase, ReviewDbLister, ReviewTrigger,
-    SecretText, SharedNotesSettings, SharedPriceTable,
+    CancelToken, CliAgentKind, CliSessionCandidate, CliSessionLister, Config, Destination,
+    DestinationLister, KeyOrigin, Lang, ModelInfo, ModelPurpose, NotesExport, NullReviewTrigger,
+    Price, PriceTable, Provider, ReplyBackend, ReviewDatabase, ReviewDbLister, ReviewTrigger,
+    SecretText, SharedNotesSettings, SharedPriceTable, SharedReplyBackend,
 };
 use rtt_llm::catalog::{
     fetch_public_prices, list_models, lookup_public_price, probe_model, supports_public_prices,
@@ -110,6 +111,11 @@ enum WorkerJob {
         target: Lang,
     },
     BackfillPrices,
+    ListCliSessions {
+        generation: u64,
+        lister: Arc<dyn CliSessionLister>,
+        cancel: CancelToken,
+    },
     ListDestinations {
         generation: u64,
         lister: Arc<dyn DestinationLister>,
@@ -141,6 +147,11 @@ enum WorkerEvent {
         reason: String,
     },
     BackfillReady(PriceTable),
+    CliSessions {
+        generation: u64,
+        items: Vec<CliSessionCandidate>,
+        problems: Vec<String>,
+    },
     Destinations {
         generation: u64,
         items: Vec<Destination>,
@@ -180,6 +191,14 @@ struct ApplyPlan {
     next_notes: Option<(String, BTreeMap<String, Value>)>,
 }
 
+struct EmptyCliSessionLister;
+
+impl CliSessionLister for EmptyCliSessionLister {
+    fn list(&self, _: &CancelToken) -> (Vec<CliSessionCandidate>, Vec<String>) {
+        (Vec::new(), Vec::new())
+    }
+}
+
 struct EmptyDestinationLister;
 
 impl DestinationLister for EmptyDestinationLister {
@@ -205,6 +224,9 @@ pub struct SettingsController {
     llm_switch: Arc<LlmSwitch>,
     shared_prices: SharedPriceTable,
     notes_settings: SharedNotesSettings,
+    reply_backend: SharedReplyBackend,
+    cli_session_lister: Arc<dyn CliSessionLister>,
+    discovery: Option<CancelToken>,
     destination_lister: Arc<dyn DestinationLister>,
     review_db_lister: Arc<dyn ReviewDbLister>,
     review_trigger: Arc<dyn ReviewTrigger>,
@@ -286,6 +308,9 @@ impl SettingsController {
 
         Self {
             data_dir,
+            reply_backend: SharedReplyBackend::new(config.reply_backend.clone()),
+            cli_session_lister: Arc::new(EmptyCliSessionLister),
+            discovery: None,
             config,
             key_store,
             key_source,
@@ -312,6 +337,20 @@ impl SettingsController {
             event_rx,
             worker,
         }
+    }
+
+    /// Shares the active coach, including any one-shot startup selection.
+    #[must_use]
+    pub fn with_reply_backend(mut self, backend: SharedReplyBackend) -> Self {
+        self.reply_backend = backend;
+        self
+    }
+
+    /// Attaches local CLI discovery to the settings worker.
+    #[must_use]
+    pub fn with_cli_session_lister(mut self, lister: Arc<dyn CliSessionLister>) -> Self {
+        self.cli_session_lister = lister;
+        self
     }
 
     /// Attaches a shared live [`SharedPriceTable`] updated immediately on `Apply` and startup
@@ -417,7 +456,10 @@ impl SettingsController {
         self.generation.load(Ordering::SeqCst)
     }
 
-    fn bump_generation(&self) -> u64 {
+    fn bump_generation(&mut self) -> u64 {
+        if let Some(cancel) = self.discovery.take() {
+            cancel.cancel();
+        }
         self.generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
@@ -1074,6 +1116,56 @@ impl SettingsController {
             .push(SettingsUpdate::Status(self.status()));
     }
 
+    fn handle_list_cli_sessions(&mut self) {
+        let generation = self.bump_generation();
+        let cancel = CancelToken::new();
+        self.discovery = Some(cancel.clone());
+        self.pending_updates
+            .push(SettingsUpdate::Busy(SettingsTask::ListingCliSessions));
+        let job = WorkerJob::ListCliSessions {
+            generation,
+            lister: Arc::clone(&self.cli_session_lister),
+            cancel,
+        };
+        if !self.job_tx.as_ref().is_some_and(|tx| tx.send(job).is_ok()) {
+            self.discovery = None;
+            self.pending_updates.push(SettingsUpdate::Failed {
+                task: SettingsTask::ListingCliSessions,
+                reason: "The settings worker is unavailable.".into(),
+            });
+        }
+    }
+
+    fn save_reply_backend(&mut self, backend: ReplyBackend) -> Result<(), String> {
+        if let ReplyBackend::CliSession {
+            agent,
+            session_id,
+            session_path,
+            tool_mode,
+            ..
+        } = &backend
+        {
+            if !agent.supports_tool_mode(*tool_mode) {
+                return Err(format!(
+                    "{} does not support {}.",
+                    agent.label(),
+                    tool_mode.label()
+                ));
+            }
+            if matches!(session_id.trim(), "" | "last")
+                || (*agent == CliAgentKind::Pi && session_path.is_none())
+            {
+                return Err("Select a specific CLI session from the refreshed list.".into());
+            }
+        }
+        let value = serde_json::to_value(&backend).map_err(|err| err.to_string())?;
+        rtt_store::update_config_keys(&self.data_dir, &[("reply_backend", value)])
+            .map_err(|err| format!("Could not save reply coach: {err}"))?;
+        self.reply_backend.set(backend.clone());
+        self.config.reply_backend = backend;
+        Ok(())
+    }
+
     fn handle_list_destinations(&mut self) {
         let gen = self.bump_generation();
         self.pending_updates
@@ -1247,7 +1339,17 @@ impl SettingsBackend for SettingsController {
             SettingsCommand::Apply => self.handle_apply(),
             SettingsCommand::Cancel => self.handle_cancel(),
             SettingsCommand::RemoveKey => self.handle_remove_key(),
-            SettingsCommand::ListCliSessions | SettingsCommand::SetReplyBackend(_) => {}
+            SettingsCommand::ListCliSessions => self.handle_list_cli_sessions(),
+            SettingsCommand::SetReplyBackend(backend) => {
+                let update = match self.save_reply_backend(backend) {
+                    Ok(()) => SettingsUpdate::Status(self.status()),
+                    Err(reason) => SettingsUpdate::Failed {
+                        task: SettingsTask::SavingReplyBackend,
+                        reason,
+                    },
+                };
+                self.pending_updates.push(update);
+            }
             SettingsCommand::Refresh => self.handle_refresh(),
             SettingsCommand::SetNotesEnabled(on) => self.handle_set_notes_enabled(on),
             SettingsCommand::ListDestinations => self.handle_list_destinations(),
@@ -1370,6 +1472,17 @@ impl SettingsBackend for SettingsController {
                 WorkerEvent::BackfillReady(public_prices) => {
                     self.apply_backfill_prices(&public_prices);
                 }
+                WorkerEvent::CliSessions {
+                    generation,
+                    items,
+                    problems,
+                } => {
+                    if generation == current_gen {
+                        self.discovery = None;
+                        self.pending_updates
+                            .push(SettingsUpdate::CliSessions { items, problems });
+                    }
+                }
                 WorkerEvent::Destinations {
                     generation,
                     items,
@@ -1406,7 +1519,7 @@ impl SettingsBackend for SettingsController {
             key: self.key_hint.clone(),
             translate_model: self.config.translate_model.clone(),
             reply_model: self.config.reply_model.clone(),
-            reply_backend: self.config.reply_backend.clone(),
+            reply_backend: self.reply_backend.get(),
             notes_enabled: notes.enabled,
             notes_model: self.config.notes_model.clone(),
             notes_export: notes.export,
@@ -1602,6 +1715,21 @@ fn run_worker_loop(
                 {
                     let _ = event_tx.send(WorkerEvent::BackfillReady(table));
                 }
+            }
+            WorkerJob::ListCliSessions {
+                generation: job_gen,
+                lister,
+                cancel,
+            } => {
+                if job_gen != generation.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let (items, problems) = lister.list(&cancel);
+                let _ = event_tx.send(WorkerEvent::CliSessions {
+                    generation: job_gen,
+                    items,
+                    problems,
+                });
             }
             WorkerJob::ListDestinations {
                 generation: job_gen,

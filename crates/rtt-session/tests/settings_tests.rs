@@ -9,9 +9,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rtt_core::{
-    Config, Destination, DestinationLister, KeyOrigin, Lang, LlmAvailability, ModelInfo, ModelKind,
-    ModelPurpose, NotesExport, NotesSettings, Price, PriceTable, Provider, SecretText,
-    SharedNotesSettings, SharedPriceTable,
+    CancelToken, CliAgentKind, CliSessionCandidate, CliSessionLister, CliToolMode, Config,
+    Destination, DestinationLister, KeyOrigin, Lang, LlmAvailability, ModelInfo, ModelKind,
+    ModelPurpose, NotesExport, NotesSettings, Price, PriceTable, Provider, ReplyBackend,
+    SecretText, SharedNotesSettings, SharedPriceTable, SharedReplyBackend,
 };
 use rtt_llm::catalog::{CatalogError, ModelCatalog, Probe};
 use rtt_llm::{
@@ -1627,7 +1628,7 @@ impl SonioxKeyStore for MemorySonioxStore {
     }
 }
 
-fn soniox_ctrl(dir: &TempDir) -> SettingsController {
+fn offline_controller(dir: &TempDir) -> SettingsController {
     SettingsController::with_catalog_ops(
         dir.path(),
         Config::default(),
@@ -1665,7 +1666,7 @@ fn m5_soniox_key_is_saved_shared_and_falls_back_to_the_environment_on_removal() 
         last4: "0000".to_string(),
         origin: KeyOrigin::EnvVar,
     };
-    let mut ctrl = soniox_ctrl(&dir).with_soniox_key_store(
+    let mut ctrl = offline_controller(&dir).with_soniox_key_store(
         store.clone(),
         shared.clone(),
         Some(initial.clone()),
@@ -1716,7 +1717,7 @@ fn m5_native_translate_switch_updates_config_flag_and_status() {
     let config_path = dir.path().join("config.json");
     fs::write(&config_path, "{\"custom_keep\": 42}").unwrap();
     let flag = Arc::new(AtomicBool::new(true));
-    let mut ctrl = soniox_ctrl(&dir).with_soniox_native_flag(flag.clone());
+    let mut ctrl = offline_controller(&dir).with_soniox_native_flag(flag.clone());
     assert!(ctrl.status().soniox_native_translate);
 
     for on in [false, true, false] {
@@ -1734,4 +1735,154 @@ fn m5_native_translate_switch_updates_config_flag_and_status() {
     assert_soniox_failure(&mut ctrl);
     assert!(!ctrl.status().soniox_native_translate);
     assert!(!flag.load(Ordering::SeqCst));
+}
+
+struct SessionLister {
+    calls: AtomicUsize,
+    started: std::sync::mpsc::Sender<CancelToken>,
+}
+
+impl CliSessionLister for SessionLister {
+    fn list(&self, cancel: &CancelToken) -> (Vec<CliSessionCandidate>, Vec<String>) {
+        assert_eq!(thread::current().name(), Some("rtt-settings-worker"));
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.started.send(cancel.clone()).unwrap();
+        if call != 2 {
+            let start = Instant::now();
+            while !cancel.is_cancelled() && start.elapsed() < Duration::from_secs(2) {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        // Return a row even after cancellation to exercise the receiver's generation check.
+        let item = CliSessionCandidate {
+            agent: CliAgentKind::Claude,
+            session_id: call.to_string(),
+            session_path: None,
+            cwd: None,
+            safe_label: "folder".into(),
+            title: "preview".into(),
+            updated_ms: 123,
+            stackbite_seat: None,
+        };
+        (vec![item], vec![format!("problem {call}")])
+    }
+}
+
+#[test]
+fn discovery_refresh_cancel_and_drop_stop_workers_and_filter_stale_rows() {
+    let dir = TempDir::new("discovery");
+    let (started, rx) = std::sync::mpsc::channel();
+    let mut ctrl = offline_controller(&dir).with_cli_session_lister(Arc::new(SessionLister {
+        started,
+        calls: AtomicUsize::new(0),
+    }));
+    let next = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    ctrl.send(SettingsCommand::ListCliSessions);
+    let first = next();
+    assert!(matches!(
+        ctrl.poll().as_slice(),
+        [SettingsUpdate::Busy(SettingsTask::ListingCliSessions)]
+    ));
+    ctrl.send(SettingsCommand::ListCliSessions);
+    assert!(first.is_cancelled());
+    let second = next();
+    assert!(!second.is_cancelled());
+    assert!(matches!(
+        ctrl.poll().as_slice(),
+        [SettingsUpdate::Busy(SettingsTask::ListingCliSessions)]
+    ));
+    ctrl.send(SettingsCommand::Cancel);
+    assert!(second.is_cancelled());
+    ctrl.send(SettingsCommand::ListCliSessions);
+    let third = next();
+    assert!(!third.is_cancelled());
+    let updates = poll_until(&mut ctrl, Duration::from_secs(2), |u| {
+        u.iter()
+            .any(|e| matches!(e, SettingsUpdate::CliSessions { .. }))
+    });
+    assert!(matches!(updates.as_slice(), [
+        SettingsUpdate::Status(_),
+        SettingsUpdate::Busy(SettingsTask::ListingCliSessions),
+        SettingsUpdate::CliSessions { items, problems }
+    ] if items.len() == 1 && items[0].session_id == "2" && problems == &["problem 2"]));
+    ctrl.send(SettingsCommand::ListCliSessions);
+    let last = next();
+    drop(ctrl);
+    assert!(last.is_cancelled());
+}
+
+fn coach(agent: CliAgentKind, id: &str) -> ReplyBackend {
+    ReplyBackend::CliSession {
+        agent,
+        session_id: id.into(),
+        session_path: None,
+        cwd: None,
+        label: "folder".into(),
+        tool_mode: CliToolMode::NoTools,
+    }
+}
+
+fn expect_failed_save(ctrl: &mut SettingsController, target: ReplyBackend) {
+    ctrl.send(SettingsCommand::SetReplyBackend(target));
+    assert!(matches!(ctrl.poll().as_slice(), [
+        SettingsUpdate::Failed { task: SettingsTask::SavingReplyBackend, reason }
+    ] if !reason.is_empty()));
+}
+
+#[test]
+fn coach_status_follows_live_override_and_persistence_precedes_activation() {
+    let dir = TempDir::new("reply-backend");
+    let path = dir.path().join("config.json");
+    let shared = SharedReplyBackend::default();
+    let mut ctrl = offline_controller(&dir).with_reply_backend(shared.clone());
+    let one_shot = coach(CliAgentKind::Claude, "once");
+    shared.set(one_shot.clone());
+    assert_eq!(ctrl.status().reply_backend, one_shot);
+    assert!(!path.exists());
+
+    fs::write(&path, r#"{"other":17}"#).unwrap();
+    let selected = coach(CliAgentKind::OpenCode, "saved");
+    ctrl.send(SettingsCommand::SetReplyBackend(selected.clone()));
+    assert_eq!(only_status(&mut ctrl).reply_backend, selected);
+    assert_eq!(shared.get(), selected);
+    assert_eq!(load_config(&dir.path()).config.reply_backend, selected);
+    let saved = fs::read(&path).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&saved).unwrap()["other"],
+        17
+    );
+
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    expect_failed_save(&mut ctrl, ReplyBackend::Api);
+    assert_eq!(shared.get(), selected);
+    assert_eq!(ctrl.status().reply_backend, selected);
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, saved).unwrap();
+    ctrl.send(SettingsCommand::SetReplyBackend(ReplyBackend::Api));
+    assert_eq!(only_status(&mut ctrl).reply_backend, ReplyBackend::Api);
+    assert_eq!(shared.get(), ReplyBackend::Api);
+    assert_eq!(
+        load_config(&dir.path()).config.reply_backend,
+        ReplyBackend::Api
+    );
+}
+
+#[test]
+fn invalid_coaches_cannot_replace_saved_selection() {
+    let dir = TempDir::new("invalid-coach");
+    let mut ctrl = offline_controller(&dir);
+    let saved = coach(CliAgentKind::Claude, "valid");
+    ctrl.send(SettingsCommand::SetReplyBackend(saved.clone()));
+    assert_eq!(only_status(&mut ctrl).reply_backend, saved);
+    for invalid in [
+        coach(CliAgentKind::Claude, " "),
+        coach(CliAgentKind::Claude, " last "),
+        coach(CliAgentKind::Codex, "unsupported-tools"),
+        coach(CliAgentKind::Pi, "missing-path"),
+    ] {
+        expect_failed_save(&mut ctrl, invalid);
+        assert_eq!(ctrl.status().reply_backend, saved);
+        assert_eq!(load_config(&dir.path()).config.reply_backend, saved);
+    }
 }

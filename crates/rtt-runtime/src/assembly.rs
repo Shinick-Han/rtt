@@ -17,7 +17,9 @@ use rtt_core::{
     VaultContextSource,
 };
 use rtt_diarize::PolyVoiceEmbedder;
-use rtt_llm::{resolve_key, KeySource, KeyStore, LlmSwitch, OpenAiClient};
+use rtt_llm::{
+    resolve_key, CliProcessSpawner, KeySource, KeyStore, LlmSwitch, OpenAiClient, ReplyRouter,
+};
 use rtt_notes::{resolve_context_vault, NotesService, ObsidianContextSource};
 use rtt_pipeline::{spawn_pipeline_with_prices, PipelineDeps, PipelineHandle};
 use rtt_session_core::{
@@ -35,6 +37,7 @@ use rtt_stt::{
 use crate::credential::{resolve_soniox_key, SonioxCredentialStore};
 use crate::gate::{GateAction, SharedEngineGate, CAPTION_GATE_DEBOUNCE};
 use crate::panic_guard::{spawn_guarded, GuardedThread, ThreadExit};
+use crate::process_tree::Win32ProcessSpawner;
 
 /// Maximum wait duration for [`NotesService::shutdown`] after pipeline stop (`notes-plan` 4.6).
 pub const NOTES_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
@@ -350,11 +353,17 @@ pub fn prepare_assembly_with_soniox(
     if !llm_switch.available() {
         log::warn!(
             target: "rtt_app::assembly",
-            "API key is not configured; running in caption-only mode"
+            "API key is not configured"
         );
     }
 
     let reply_backend = SharedReplyBackend::new(loaded.config.reply_backend.clone());
+    let spawner: Arc<dyn CliProcessSpawner> = Arc::new(Win32ProcessSpawner::new());
+    let reply_router = Arc::new(ReplyRouter::new(
+        Arc::clone(&llm_switch),
+        reply_backend.clone(),
+        spawner,
+    ));
     let shared_prices = SharedPriceTable::new(loaded.config.prices.clone());
     let notes_settings = SharedNotesSettings::new(loaded.config.notes_settings());
 
@@ -377,10 +386,10 @@ pub fn prepare_assembly_with_soniox(
         config: loaded.config,
         startup_notices,
         translator: Arc::clone(&llm_switch) as Arc<dyn Translator>,
-        reply_suggester: Arc::clone(&llm_switch) as Arc<dyn ReplySuggester>,
+        reply_suggester: Arc::clone(&reply_router) as Arc<dyn ReplySuggester>,
         note_taker: Arc::clone(&llm_switch) as Arc<dyn NoteTaker>,
         notes_settings: notes_settings.clone(),
-        llm_available: Arc::clone(&llm_switch) as Arc<dyn LlmAvailability>,
+        llm_available: Arc::clone(&reply_router) as Arc<dyn LlmAvailability>,
         clock: Arc::new(SystemClock),
         utc_offset: PipelineDeps::default_utc_offset(),
         session_id: None,

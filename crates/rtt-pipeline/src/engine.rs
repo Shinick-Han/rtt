@@ -12,10 +12,10 @@ use rtt_core::{
     ComposeId, ComposeRequest, ComposeState, Config, ContextPair, EntryState, FixedAvailability,
     FixedLanguages, GlossaryEntry, KeynoteOutput, KeynoteRequest, Lang, LanguageSettings,
     LanguageView, LlmAvailability, LlmError, LogEntry, NoteId, NoteSink, Phase, PromptContext,
-    ReplyOutput, ReplyRequest, ReplyState, SaveOutcome, SaveRange, SentenceId, SentenceUpdate,
-    SharedNotesSettings, SharedPriceTable, Speaker, SpeakerEmbedder, SpeakerProfile,
-    SpeakerProfileStore, StopToken, SttBackend, SummaryOutput, SummaryRequest, Timestamp,
-    TranslateOutput, TranslateRequest, UiCommand, UiSink, UiUpdate,
+    ReplyBackend, ReplyOutput, ReplyRequest, ReplyState, SaveOutcome, SaveRange, SentenceId,
+    SentenceUpdate, SharedNotesSettings, SharedPriceTable, Speaker, SpeakerEmbedder,
+    SpeakerProfile, SpeakerProfileStore, StopToken, SttBackend, SummaryOutput, SummaryRequest,
+    Timestamp, TranslateOutput, TranslateRequest, UiCommand, UiSink, UiUpdate,
 };
 use rtt_session_core::{
     CaptureSource, MicCaptionMode, MicCaptionsState, SharedSonioxKey, SpeakerParams,
@@ -354,9 +354,11 @@ pub enum PipelineAction {
     StartReply {
         /// Monotonic job identifier.
         job_id: u64,
-        /// Reply payload passed to `ReplySuggester::suggest`.
+        /// Reply payload passed to `ReplySuggester::suggest_with_backend`.
         request: ReplyRequest,
-        /// Cancellation token checked by `ReplySuggester::suggest`.
+        /// Coach selected when the pipeline accepted this request.
+        target: ReplyBackend,
+        /// Cancellation token checked by the reply worker.
         cancel: CancelToken,
     },
     /// Launch a non-streaming live keynotes call on the notes worker lane (N-E3).
@@ -626,6 +628,7 @@ struct InFlightCompose {
 #[derive(Debug, Clone)]
 struct InFlightReply {
     job_id: u64,
+    is_cli: bool,
     cancel: CancelToken,
     last_delta_sent_at: Option<Timestamp>,
     pending_delta: Option<String>,
@@ -1817,7 +1820,7 @@ impl PipelineEngine {
 
     fn on_ui_command(&mut self, cmd: UiCommand, actions: &mut Vec<PipelineAction>) {
         match cmd {
-            UiCommand::CancelReply => {}
+            UiCommand::CancelReply => self.cancel_reply(),
             UiCommand::RequestReply => self.on_request_reply(actions),
             UiCommand::RequestSummary => self.on_request_summary(actions),
             UiCommand::Quit => {
@@ -2570,10 +2573,7 @@ impl PipelineEngine {
 
         // C-4: Cancel any in-flight reply and emit ReplyState::Idle; late deltas/results
         // from the cancelled worker are ignored by job_id matching.
-        if let Some(reply) = self.in_flight_reply.take() {
-            reply.cancel.cancel();
-            self.ui.send(UiUpdate::Reply(ReplyState::Idle));
-        }
+        self.cancel_reply();
 
         // N-E5: End the current note (triggering automatic summary when eligible) and
         // immediately emit an empty NotesView for the new segment.
@@ -2765,14 +2765,21 @@ impl PipelineEngine {
         }
     }
 
+    fn cancel_reply(&mut self) {
+        if let Some(reply) = self.in_flight_reply.take() {
+            reply.cancel.cancel();
+            self.ui.send(UiUpdate::Reply(ReplyState::Idle));
+        }
+    }
+
     fn on_request_reply(&mut self, actions: &mut Vec<PipelineAction>) {
         // R1: Ignore while a reply is already being generated.
         if self.in_flight_reply.is_some() {
             return;
         }
 
-        // P11 / E-1: Check dynamic LLM availability right before dispatching a reply request.
-        if !self.sync_llm_availability() {
+        let target = self.llm_available.active_reply_backend();
+        if !target.is_cli() && !self.sync_llm_availability() {
             self.notify_missing_key_once();
             self.ui.send(UiUpdate::Reply(ReplyState::Failed {
                 message: MISSING_KEY_REPLY_MESSAGE.to_string(),
@@ -2793,6 +2800,7 @@ impl PipelineEngine {
         let cancel = CancelToken::new();
         self.in_flight_reply = Some(InFlightReply {
             job_id,
+            is_cli: target.is_cli(),
             cancel: cancel.clone(),
             last_delta_sent_at: None,
             pending_delta: None,
@@ -2805,6 +2813,7 @@ impl PipelineEngine {
         let langs = self.languages.current();
         actions.push(PipelineAction::StartReply {
             job_id,
+            target,
             request: ReplyRequest {
                 lines,
                 conversation: langs.heard,
@@ -2920,26 +2929,27 @@ impl PipelineEngine {
     }
 
     fn on_reply_result(&mut self, job_id: u64, outcome: Result<ReplyOutput, LlmError>) {
-        let is_current = self
-            .in_flight_reply
-            .as_ref()
-            .is_some_and(|r| r.job_id == job_id);
-        if !is_current {
+        let Some(reply) = self.in_flight_reply.take_if(|r| r.job_id == job_id) else {
             return;
-        }
-        self.in_flight_reply = None;
+        };
 
         let now = self.clock.now();
         match outcome {
             Ok(output) => {
-                if self
-                    .cost_meter
-                    .record_usage(&output.usage, now, false)
-                    .is_some()
-                {
-                    self.flush_usage_days(true, None);
+                if reply.is_cli {
+                    if self.cost_meter.check_rollover(now).is_some() {
+                        self.flush_usage_days(true, None);
+                    }
+                } else {
+                    if self
+                        .cost_meter
+                        .record_usage(&output.usage, now, false)
+                        .is_some()
+                    {
+                        self.flush_usage_days(true, None);
+                    }
+                    self.evaluate_budget_guard(now);
                 }
-                self.evaluate_budget_guard(now);
                 self.ui.send(UiUpdate::Reply(ReplyState::Done(output)));
             }
             Err(LlmError::Cancelled) => {
@@ -3835,8 +3845,12 @@ impl PipelineEngine {
     fn notify_missing_key_once(&mut self) {
         if !self.missing_key_notified {
             self.missing_key_notified = true;
-            self.ui
-                .send(UiUpdate::Notice(MISSING_KEY_NOTICE.to_string()));
+            let message = if self.llm_available.active_reply_backend().is_cli() {
+                "No API key. Add one in Settings for translation. CLI reply suggestions are available."
+            } else {
+                MISSING_KEY_NOTICE
+            };
+            self.ui.send(UiUpdate::Notice(message.to_string()));
         }
     }
 

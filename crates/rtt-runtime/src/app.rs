@@ -18,6 +18,7 @@ use rtt_store::local_utc_offset;
 
 use crate::assembly::PreparedAssembly;
 use crate::gate::SharedEngineGate;
+use crate::process_tree::Win32ProcessSpawner;
 
 pub use rtt_audio::SUPPORTED_EXTENSIONS;
 pub use rtt_captions::first_run::{ConsentProgress, LiveCaptionsAvailability};
@@ -37,7 +38,7 @@ pub fn resolve_cli_reply_target(
         selector,
         cwd_hint,
         tool_mode,
-        &rtt_llm::StdProcessSpawner,
+        &Win32ProcessSpawner::new(),
         cancel,
     )
 }
@@ -334,6 +335,10 @@ pub fn new_settings_controller(
         prepared.initial_key.clone(),
     )
     .with_shared_prices(prepared.shared_prices.clone())
+    .with_reply_backend(prepared.reply_backend.clone())
+    .with_cli_session_lister(Arc::new(rtt_llm::SystemCliSessionLister::new(Arc::new(
+        Win32ProcessSpawner::new(),
+    ))))
     .with_notes_settings(prepared.notes_settings.clone());
     controller.start_price_backfill();
     controller
@@ -451,6 +456,34 @@ mod tests {
         assert!(ok);
         assert_eq!(String::from_utf8_lossy(&out), "pending 0\n");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_shot_coach_is_shared_by_settings_and_router_without_an_api_key() {
+        let dir = unique_temp_dir("reply_coach");
+        let store: Arc<dyn KeyStore> = Arc::new(MemoryKeyStore::new());
+        let prepared = prepare_assembly(&dir, store.as_ref(), KeySource::Missing);
+        let target = rtt_core::ReplyBackend::CliSession {
+            agent: rtt_core::CliAgentKind::Claude,
+            session_id: "one-shot".into(),
+            session_path: None,
+            cwd: None,
+            label: "test".into(),
+            tool_mode: rtt_core::CliToolMode::NoTools,
+        };
+        prepared.reply_backend.set(target.clone());
+        let mut controller = new_settings_controller(&dir, &prepared, store, KeySource::Missing);
+        let router = &prepared.assembly.llm_available;
+        assert!(!router.available());
+        assert_eq!(router.active_reply_backend(), target);
+        assert_eq!(controller.status().reply_backend, target);
+        assert!(!dir.join("config.json").exists());
+        controller.send(rtt_session_core::SettingsCommand::SetReplyBackend(
+            rtt_core::ReplyBackend::Api,
+        ));
+        assert_eq!(router.active_reply_backend(), rtt_core::ReplyBackend::Api);
+        drop(controller);
         let _ = fs::remove_dir_all(&dir);
     }
 

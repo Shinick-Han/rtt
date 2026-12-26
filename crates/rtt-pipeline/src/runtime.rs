@@ -1046,6 +1046,7 @@ fn dispatch_action(
         PipelineAction::StartReply {
             job_id,
             request,
+            target,
             cancel,
         } => {
             let reply_suggester = Arc::clone(reply_suggester);
@@ -1060,7 +1061,12 @@ fn dispatch_action(
                             text: full_text.to_string(),
                         });
                     };
-                    let outcome = reply_suggester.suggest(&request, &mut on_delta, &cancel);
+                    let outcome = reply_suggester.suggest_with_backend(
+                        &request,
+                        &target,
+                        &mut on_delta,
+                        &cancel,
+                    );
                     let _ = tx.send(PipelineInput::ReplyResult { job_id, outcome });
                 }),
             );
