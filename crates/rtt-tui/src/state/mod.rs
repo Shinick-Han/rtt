@@ -2,14 +2,15 @@
 //! explorer modal, inline rename, delete confirmation, and timers
 //! (docs/tui-plan.md 3.1, 3.3, 3.5; docs/session-plan.md U-1..U-9).
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use rtt_core::{
-    CaptionLocale, Config, Lang, Provider, RangeSummaryState, RangeSummaryView, ReviewState,
-    StatsSnapshot, SttBackend, Timestamp, UiCommand,
+    CaptionLocale, CliAgentKind, CoachTab, Config, Lang, Provider, RangeSummaryState,
+    RangeSummaryView, ReviewState, StatsSnapshot, SttBackend, Timestamp, UiCommand,
 };
 use rtt_session_core::{
     CaptionLocaleState, LanguageStatus, Level, MicCaptionsState, MicMode, RecordingStatus,
@@ -22,7 +23,7 @@ use time::{OffsetDateTime, UtcOffset};
 use crate::hit::{HitMap, HitTarget, MouseInput, MouseTracker, ScrollTarget, WHEEL_STEP};
 use crate::key_config::{korean_jamo_for_ascii_letter, RuntimeKeymap};
 use crate::keymap::{self, Action, KeyContext};
-use crate::screens::live::LiveScreen;
+use crate::screens::live::{coach_panel::CachedCoachTab, LiveScreen};
 use crate::screens::player::PlayerScreen;
 use crate::screens::range_summary::RangeSummaryUiState;
 use crate::screens::sessions::SessionsScreen;
@@ -384,6 +385,9 @@ pub struct TuiState {
     pub(crate) throbber_state: ThrobberState,
     pub(crate) next_spinner_tick: Option<Instant>,
 
+    pub(crate) coach_cache: HashMap<CoachTab, CachedCoachTab>,
+    pub(crate) known_seat_tags: HashMap<(CliAgentKind, String), String>,
+    pub(crate) last_coach_tab: Option<CoachTab>,
     pub(crate) settings_status: SettingsStatus,
     pub(crate) key_state_known: bool,
     pub(crate) exe_path_display: String,
@@ -446,6 +450,9 @@ impl TuiState {
             session_alert: None,
             throbber_state: ThrobberState::default(),
             next_spinner_tick: None,
+            coach_cache: HashMap::new(),
+            known_seat_tags: HashMap::new(),
+            last_coach_tab: None,
             settings_status: {
                 let cfg = Config::default();
                 SettingsStatus {
@@ -555,7 +562,7 @@ impl TuiState {
             return None;
         }
         let needs_cancel = match &self.settings.sub_view {
-            SettingsSubView::CoachPicker(p) => p.loading,
+            SettingsSubView::CoachPicker(_) => self.cancel_pending_request().is_some(),
             SettingsSubView::KeyInput(input) => input.is_busy(),
             SettingsSubView::LoadingModels { .. }
             | SettingsSubView::ModelPicker(_)
@@ -709,6 +716,7 @@ impl TuiState {
                 target,
                 HitTarget::SettingsRow(_)
                     | HitTarget::PickerRow(_)
+                    | HitTarget::CoachPickerTab(_)
                     | HitTarget::SettingsPopup
                     | HitTarget::SettingsBackdrop
                     | HitTarget::SettingsDropdownFrame
@@ -728,7 +736,10 @@ impl TuiState {
             return matches!(target, HitTarget::ExplorerRow(_));
         }
         if self.live.coach_panel.is_some() {
-            return matches!(target, HitTarget::CoachPickerRow(_));
+            return matches!(
+                target,
+                HitTarget::CoachPickerRow(_) | HitTarget::CoachPickerTab(_)
+            );
         }
         if self.live.save_panel.is_some() {
             return matches!(target, HitTarget::PickerRow(_));
@@ -852,6 +863,13 @@ impl TuiState {
             HitTarget::PlayerLine(_) | HitTarget::PlayerProgress { .. } => {
                 self.mouse_player(input, now)
             }
+            HitTarget::CoachPickerTab(tab) => match input {
+                MouseInput::Click { .. } | MouseInput::DoubleClick { .. } => {
+                    self.switch_coach_tab(tab, now)
+                }
+                MouseInput::Wheel { .. } if self.settings_open => self.mouse_settings(input, now),
+                _ => (false, TuiAction::None),
+            },
             HitTarget::CoachPickerRow(idx) => self.mouse_coach(idx, input),
             HitTarget::PickerRow(_)
                 if !self.settings_open
@@ -1572,14 +1590,7 @@ impl TuiState {
             KeyContext::SessionsRename => return self.handle_rename_key(key),
             // File explorer overlay captures all keys until file selected or Esc (U-9).
             KeyContext::Explorer => return self.handle_explorer_key(key),
-            KeyContext::LiveCoachPanel => {
-                if let Some(Action::Settings(action)) =
-                    keymap::lookup(primary, &key).map(|b| b.action)
-                {
-                    return self.perform_coach(action);
-                }
-                return (false, TuiAction::None);
-            }
+            KeyContext::LiveCoachPanel => return self.handle_coach_key(key),
             // F10 language panel and Ctrl+S save panel capture all keys except Ctrl+C (U-L1, T-3, keep 3.4).
             KeyContext::LangPanel | KeyContext::LiveSave => {
                 if let Some(binding) = keymap::lookup(primary, &key) {

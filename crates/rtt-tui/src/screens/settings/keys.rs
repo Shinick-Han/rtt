@@ -19,6 +19,9 @@ use crate::state::{AlertLine, TuiAction, TuiState, SPINNER_TICK_INTERVAL};
 /// Semantic actions performed by the Settings screen and its sub-views (`screens-plan` 4.2 A-1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsAction {
+    CoachPrevTab,
+    CoachNextTab,
+    CoachFilter,
     CoachTools,
     CoachRefresh,
     MoveUp,
@@ -101,6 +104,9 @@ pub(crate) enum SettingsBinding {
     ReviewDbConfirm,
 
     // Dropdown (Provider, Caption language, Translate to, Live notes)
+    CoachPrevTab,
+    CoachNextTab,
+    CoachFilter,
     CoachTools,
     CoachRefresh,
     DropdownClose,
@@ -569,6 +575,37 @@ const SETTINGS_REVIEW_DB_PICKER_BINDINGS: &[Binding] = &[
 
 const SETTINGS_DROPDOWN_BINDINGS: &[Binding] = &[
     Binding {
+        id: BindingId::Settings(SettingsBinding::CoachPrevTab),
+        keys: &[
+            KeyMatch::new(KeyCode::Left, ModMatch::NoCtrlAlt),
+            KeyMatch::new(KeyCode::BackTab, ModMatch::Any),
+            KeyMatch::new(KeyCode::Tab, ModMatch::ShiftNoCtrlAlt),
+        ],
+        hint_key: "←",
+        hint_label: " Previous tab",
+        clickable: true,
+        action: Action::Settings(SettingsAction::CoachPrevTab),
+    },
+    Binding {
+        id: BindingId::Settings(SettingsBinding::CoachNextTab),
+        keys: &[
+            KeyMatch::new(KeyCode::Right, ModMatch::NoCtrlAlt),
+            KeyMatch::new(KeyCode::Tab, ModMatch::NoCtrlAltNoShift),
+        ],
+        hint_key: "→",
+        hint_label: " Next tab",
+        clickable: true,
+        action: Action::Settings(SettingsAction::CoachNextTab),
+    },
+    Binding {
+        id: BindingId::Settings(SettingsBinding::CoachFilter),
+        keys: &[KeyMatch::new(KeyCode::Char('/'), ModMatch::NoCtrlAlt)],
+        hint_key: "/",
+        hint_label: " Filter",
+        clickable: true,
+        action: Action::Settings(SettingsAction::CoachFilter),
+    },
+    Binding {
         id: BindingId::Settings(SettingsBinding::CoachRefresh),
         keys: &[
             KeyMatch::new(KeyCode::Char('r'), ModMatch::NoCtrlAlt),
@@ -839,6 +876,9 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
 
 impl TuiState {
     pub(crate) fn handle_settings_key(&mut self, key: KeyEvent, now: Instant) -> (bool, TuiAction) {
+        if matches!(self.settings.sub_view, SettingsSubView::CoachPicker(_)) {
+            return self.handle_coach_key(key);
+        }
         let ctx = self.active_key_context();
         if let Some(binding) = keymap::lookup(ctx, &key) {
             return perform(self, binding.action, now);
@@ -1040,6 +1080,13 @@ fn perform_dropdown(state: &mut TuiState, action: SettingsAction) -> (bool, TuiA
     let SettingsSubView::Dropdown(dropdown) = &mut state.settings.sub_view else {
         return (false, TuiAction::None);
     };
+    use SettingsAction::*;
+    if matches!(
+        action,
+        CoachPrevTab | CoachNextTab | CoachFilter | CoachTools | CoachRefresh
+    ) {
+        return (false, TuiAction::None);
+    }
     let (changed, outcome) = dropdown.perform_action(action);
     match outcome {
         SettingsDropdownAction::None => (changed, TuiAction::None),

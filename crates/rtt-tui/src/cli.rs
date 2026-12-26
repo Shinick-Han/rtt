@@ -146,6 +146,12 @@ const DICTATE_USAGE: &str =
 pub fn help_text() -> String {
     let locale_tags: Vec<&str> = CaptionLocale::ALL.iter().map(|l| l.tag()).collect();
     let lang_codes: Vec<&str> = Lang::ALL.iter().map(|l| l.code()).collect();
+    let read_only = CliAgentKind::ALL
+        .into_iter()
+        .filter(|agent| !agent.supports_tool_mode(CliToolMode::NoTools))
+        .map(|agent| agent.label())
+        .collect::<Vec<_>>()
+        .join(", ");
     let locales_block = wrap_comma_list(&locale_tags, 80);
     let langs_block = wrap_comma_list(&lang_codes, 80);
 
@@ -168,10 +174,11 @@ pub fn help_text() -> String {
          \x20\x20--vault <name>   Obsidian vault for context (\"off\" to disable), this run only\n\
          \x20\x20--stt <backend>  Caption engine: live-captions, openai, soniox (this run only)\n\
          \x20\x20--no-diarize     Turn off speaker voices, this run only\n\
-         \x20\x20--reply-agent <agent>  api, claude, codex, pi or opencode (this run only)\n\
+         \x20\x20--reply-agent <agent>  api, claude, codex, pi, opencode or agy (this run only)\n\
          \x20\x20--reply-session <id|last>  Continue a CLI session (default: last)\n\
          \x20\x20--reply-cwd <dir>      Limit the latest session search to this directory\n\
-         \x20\x20--reply-tools <mode>   none, no-tools or read-only (Codex requires read-only)\n\
+         \x20\x20--reply-tools <mode>   none, no-tools or read-only\n\
+         \x20\x20                       Read-only required for {read_only}\n\
          \x20\x20--theme <name>   Colors: auto, dark, light, plain\n\
          \x20\x20--merge-reviews  Merge approved meeting briefs and exit\n\
          \x20\x20--keys           Print active key bindings and exit\n\
@@ -439,10 +446,13 @@ where
         Some("api") => Some(ReplyOverride::Api),
         Some(name) => {
             let agent = CliAgentKind::parse(name)
-                .ok_or("Expected --reply-agent api, claude, codex, pi or opencode")?;
+                .ok_or("Expected --reply-agent api, claude, codex, pi, opencode or agy")?;
             let tool_mode = tools.unwrap_or_else(|| agent.default_tool_mode());
             if !agent.supports_tool_mode(tool_mode) {
-                return Err("Codex does not support No tools. Use --reply-tools read-only.".into());
+                return Err(format!(
+                    "{} does not support No tools. Use --reply-tools read-only.",
+                    agent.label()
+                ));
             }
             Some(ReplyOverride::Cli {
                 agent,
@@ -660,6 +670,23 @@ fn parse_caption_locale(raw: &str) -> Result<CaptionLocale, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_requires_read_only() {
+        assert!(matches!(
+            parse_cli_args(["--reply-agent", "agy"])
+                .unwrap()
+                .reply_override,
+            Some(ReplyOverride::Cli {
+                agent: CliAgentKind::Agy,
+                tool_mode: CliToolMode::ReadOnly,
+                ..
+            })
+        ));
+        let error = parse_cli_args(["--reply-agent=agy", "--reply-tools=no-tools"]).unwrap_err();
+        assert!(error.contains("Antigravity") && error.contains("read-only"));
+        assert!(help_text().contains("Antigravity"));
+    }
 
     #[test]
     fn reply_launch_overrides() {

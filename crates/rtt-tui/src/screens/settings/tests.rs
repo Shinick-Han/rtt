@@ -645,12 +645,88 @@ fn settings_keymap_invariants_i1_i2_i3() {
     }
 }
 
+#[test]
+fn dropdown_width_combines_independent_unicode_maxima_and_respects_the_header() {
+    use crate::screens::settings::{render_dropdown, DropdownHeader, DropdownItem, DropdownView};
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let mut items = [
+        DropdownItem::with_detail("x", "界".repeat(10), true),
+        DropdownItem::enabled("L".repeat(24)),
+    ];
+    let width = |items: &[DropdownItem], header: &str, cap: u16| {
+        let bounds = Rect::new(0, 0, cap, 12);
+        let view = DropdownView {
+            anchor_row_y: 0,
+            items,
+            selected: None,
+            scroll_top: 0,
+            header: Some(DropdownHeader {
+                prefix: header,
+                query: "",
+                right_hint: "",
+            }),
+            footer_lines: &[],
+            empty_text: None,
+        };
+        render_dropdown(
+            bounds,
+            0,
+            &view,
+            Theme::Dark,
+            &mut crate::hit::HitMap::new(),
+            &mut Buffer::empty(bounds),
+        )
+        .rect
+        .width
+    };
+    assert_eq!(width(&items, "", 100), 24 + 3 + 20 + 4);
+    items.reverse();
+    assert_eq!(width(&items, "", 100), 24 + 3 + 20 + 4);
+    assert_eq!(width(&items, "", 40), 40);
+    assert_eq!(width(&items[..1], "", 100), 24 + 4);
+    assert_eq!(
+        width(&items[..1], "Seats  Claude  Codex  Pi  OpenCode  Agy", 100),
+        39 + 4
+    );
+}
+
+#[test]
+fn coach_shortcuts_leave_other_dropdowns_unchanged() {
+    let mut st = make_settings_state();
+    st.settings.sub_view = SettingsSubView::Dropdown(SettingsDropdownState::target_lang(Lang::Ko));
+    let before = st.settings.sub_view.clone();
+    for key in [
+        KeyCode::Tab,
+        KeyCode::BackTab,
+        KeyCode::Left,
+        KeyCode::Right,
+        KeyCode::Char('r'),
+        KeyCode::Char('t'),
+        KeyCode::Char('/'),
+    ] {
+        assert_eq!(
+            st.handle_key(press(key), Instant::now()),
+            (false, TuiAction::None)
+        );
+        assert_eq!(st.settings.sub_view, before);
+    }
+}
+
 mod coach {
     use super::*;
     use crate::test_support::{click, find_text, wheel};
     use crate::FakeSettingsBackend;
-    use rtt_core::{CliAgentKind, CliSessionCandidate, CliToolMode, ReplyBackend};
+    use rtt_core::{CliAgentKind, CliSessionCandidate, CliToolMode, CoachTab, ReplyBackend};
     use rtt_session_core::{SettingsBackend, SettingsUpdate};
+
+    fn request(tab: CoachTab, offset: usize, refresh: bool) -> TuiAction {
+        TuiAction::Settings(SettingsCommand::ListCliSessions {
+            tab,
+            offset,
+            limit: 25,
+            refresh,
+        })
+    }
 
     fn setup() -> (TuiState, FakeSettingsBackend) {
         let mut st = make_settings_state();
@@ -694,13 +770,204 @@ mod coach {
         }
     }
 
+    fn key(st: &mut TuiState, code: KeyCode) -> TuiAction {
+        st.handle_key(press(code), Instant::now()).1
+    }
+
+    fn claude() -> (TuiState, FakeSettingsBackend) {
+        let (mut st, mut fake) = setup();
+        for code in [KeyCode::Enter, KeyCode::Right] {
+            let action = key(&mut st, code);
+            dispatch(&mut st, &mut fake, action);
+        }
+        (st, fake)
+    }
+
+    #[test]
+    fn wheel_and_filter_can_fetch_sessions_beyond_page_one() {
+        let (mut st, mut fake) = claude();
+        let buf = render_to_buffer(&mut st, 80, 24);
+        let (x, y) = find_text(&buf, "[SB]").unwrap();
+        let next = (0..26)
+            .map(|_| wheel(&mut st, x, y, true, Instant::now()).1)
+            .find(|a| *a != TuiAction::None)
+            .unwrap();
+        assert_eq!(next, request(CoachTab::Claude, 25, false));
+        dispatch(&mut st, &mut fake, next);
+        assert_eq!(key(&mut st, KeyCode::End), TuiAction::None);
+        assert!(buffer_to_text(&render_to_buffer(&mut st, 80, 24)).contains("demo-35"));
+
+        for code in [KeyCode::Down, KeyCode::PageDown] {
+            let (mut st, mut fake) = claude();
+            for c in "/demo-35".chars() {
+                key(&mut st, KeyCode::Char(c));
+            }
+            assert!(buffer_to_text(&render_to_buffer(&mut st, 80, 24)).contains("No matches"));
+            assert_eq!(
+                st.handle_key(press(KeyCode::Enter), Instant::now()),
+                (false, TuiAction::None)
+            );
+            let next = key(&mut st, code);
+            assert_eq!(next, request(CoachTab::Claude, 25, false));
+            dispatch(&mut st, &mut fake, next);
+            let buf = render_to_buffer(&mut st, 80, 24);
+            let (x, y) = find_text(&buf, "demo-35").unwrap();
+            assert_eq!(st.hit_map.hit(x, y), Some(HitTarget::PickerRow(0)));
+            let (_, save) = click(&mut st, x, y, Instant::now());
+            dispatch(&mut st, &mut fake, save);
+            assert!(
+                matches!(&st.settings_status.reply_backend,ReplyBackend::CliSession{session_id,..} if session_id=="session-35")
+            );
+        }
+    }
+
+    #[test]
+    fn filter_captures_shortcuts_until_esc_tab_or_f1() {
+        let (mut st, mut fake) = claude();
+        for c in "/rtq//".chars() {
+            assert_eq!(key(&mut st, KeyCode::Char(c)), TuiAction::None);
+        }
+        key(&mut st, KeyCode::Backspace);
+        let text = buffer_to_text(&render_to_buffer(&mut st, 80, 24));
+        assert!(
+            text.contains("/rtq/_") && st.settings.is_text_input(),
+            "{text}"
+        );
+        key(&mut st, KeyCode::Esc);
+        assert!(!st.settings.is_text_input() && st.settings.is_dropdown_open());
+        key(&mut st, KeyCode::Esc);
+        assert_eq!(st.settings.sub_view, SettingsSubView::Overview);
+        assert_eq!(key(&mut st, KeyCode::Enter), TuiAction::None);
+        for c in "/xx".chars() {
+            key(&mut st, KeyCode::Char(c));
+        }
+        let list = key(&mut st, KeyCode::Left);
+        assert!(!st.settings.is_text_input());
+        dispatch(&mut st, &mut fake, list);
+        assert!(buffer_to_text(&render_to_buffer(&mut st, 80, 24)).contains("demo-1"));
+        key(&mut st, KeyCode::Right);
+        key(&mut st, KeyCode::Char('r'));
+        key(&mut st, KeyCode::Char('/'));
+        assert_eq!(
+            key(&mut st, KeyCode::F(1)),
+            TuiAction::Settings(SettingsCommand::Cancel)
+        );
+        assert!(!st.is_settings_open());
+        assert!(!st.coach_cache.contains_key(&CoachTab::Claude));
+    }
+
+    #[test]
+    fn narrow_dropdown_fits_tabs_badge_progress_and_single_row_drag() {
+        use ratatui::style::Modifier;
+        let (mut st, _) = claude();
+        key(&mut st, KeyCode::Down);
+        let buf = render_to_buffer(&mut st, 52, 16);
+        let text = buffer_to_text(&buf);
+        let (mut x, y) = find_text(&buf, "Seats  Claude  Codex  Pi  OpenCode  Agy").expect(&text);
+        for tab in CoachTab::ALL {
+            let end = x + tab.label().len() as u16;
+            for col in x..end {
+                assert_eq!(st.hit_map.hit(col, y), Some(HitTarget::CoachPickerTab(tab)));
+                assert_eq!(
+                    buf[(col, y)].modifier.contains(Modifier::BOLD),
+                    tab == CoachTab::Claude
+                );
+            }
+            assert_ne!(st.hit_map.hit(end, y), Some(HitTarget::CoachPickerTab(tab)));
+            x = end + 2;
+        }
+        let (badge, row) = find_text(&buf, "[SB]").expect(&text);
+        assert_eq!(row, y + 1);
+        assert!(buf[(badge, row)].modifier.contains(Modifier::BOLD));
+        assert!(text.contains("No tools · 25/35"), "{text}");
+        let sb = st.settings.list_scrollbar.rect;
+        assert_eq!(sb.height, 1, "{text}");
+        assert_eq!(
+            click(&mut st, sb.x, sb.y, Instant::now()).1,
+            request(CoachTab::Claude, 25, false)
+        );
+        assert!(
+            matches!(&st.settings.sub_view,SettingsSubView::CoachPicker(p) if p.scroll_top==25 && p.selected==25)
+        );
+    }
+
+    #[test]
+    fn full_seat_tags_cover_later_pages_and_accent_only_the_badge() {
+        use ratatui::style::Modifier;
+        let (mut st, mut fake) = setup();
+        fake.set_cli_sessions(
+            (1..=26)
+                .map(|i| CliSessionCandidate {
+                    agent: CliAgentKind::Pi,
+                    session_id: i.to_string(),
+                    session_path: None,
+                    cwd: None,
+                    safe_label: format!("folder-{i}"),
+                    title: String::new(),
+                    updated_ms: 0,
+                    stackbite_seat: Some(format!("seat-{i}")),
+                })
+                .collect(),
+        );
+        let list = key(&mut st, KeyCode::Enter);
+        dispatch(&mut st, &mut fake, list);
+        assert_eq!(st.known_seat_tags.len(), 26);
+        let (_, list) = st.switch_coach_tab(CoachTab::Pi, Instant::now());
+        dispatch(&mut st, &mut fake, list);
+        let next = key(&mut st, KeyCode::End);
+        assert_eq!(next, request(CoachTab::Pi, 25, false));
+        dispatch(&mut st, &mut fake, next);
+        let buf = render_to_buffer(&mut st, 100, 30);
+        let (x, y) = find_text(&buf, "[SB] pi · folder-26").unwrap();
+        assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
+        assert!(!buf[(x + 5, y)].modifier.contains(Modifier::BOLD));
+        assert_eq!(st.hit_map.hit(x, y), Some(HitTarget::PickerRow(26)));
+    }
+
+    #[test]
+    fn narrow_agy_shows_fixed_mode_and_count() {
+        let (mut st, mut fake) = setup();
+        fake.set_cli_sessions(
+            (0..1601)
+                .map(|i| CliSessionCandidate {
+                    agent: CliAgentKind::Agy,
+                    session_id: i.to_string(),
+                    session_path: None,
+                    cwd: None,
+                    safe_label: "short-id".into(),
+                    title: String::new(),
+                    updated_ms: 0,
+                    stackbite_seat: None,
+                })
+                .collect(),
+        );
+        key(&mut st, KeyCode::Enter);
+        let list = key(&mut st, KeyCode::Left);
+        dispatch(&mut st, &mut fake, list);
+        key(&mut st, KeyCode::Down);
+        assert_eq!(
+            st.handle_key(press(KeyCode::Char('t')), Instant::now()),
+            (false, TuiAction::None)
+        );
+        let text = buffer_to_text(&render_to_buffer(&mut st, 52, 16));
+        assert!(text.contains("Read-only (Antigravity) · 25/1601"), "{text}");
+        assert!(matches!(
+            key(&mut st, KeyCode::Enter),
+            TuiAction::Settings(SettingsCommand::SetReplyBackend(ReplyBackend::CliSession {
+                agent: CliAgentKind::Agy,
+                tool_mode: CliToolMode::ReadOnly,
+                ..
+            }))
+        ));
+    }
+
     #[test]
     fn settings_coach_works_without_a_key_and_applies_the_safe_label() {
         let (mut st, mut fake) = setup();
         let now = Instant::now();
         assert!(st.settings_status.key.is_none());
         let (_, list) = st.handle_key(press(KeyCode::Enter), now);
-        assert_eq!(list, TuiAction::Settings(SettingsCommand::ListCliSessions));
+        assert_eq!(list, request(CoachTab::Seats, 0, true));
         assert!(matches!(
             st.settings.sub_view,
             SettingsSubView::CoachPicker(_)
@@ -711,10 +978,7 @@ mod coach {
         st.handle_key(press(KeyCode::Down), now);
         st.handle_key(press(KeyCode::Char('t')), now);
         let (_, refresh) = st.handle_key(press(KeyCode::Char('r')), now);
-        assert_eq!(
-            refresh,
-            TuiAction::Settings(SettingsCommand::ListCliSessions)
-        );
+        assert_eq!(refresh, request(CoachTab::Seats, 0, true));
         dispatch(&mut st, &mut fake, refresh);
         let txt = buffer_to_text(&render_to_buffer(&mut st, 100, 30));
         assert!(
@@ -757,6 +1021,15 @@ mod coach {
         let (_, list) = st.handle_key(press(KeyCode::Enter), now);
         dispatch(&mut st, &mut fake, list);
         let buf = render_to_buffer(&mut st, 80, 24);
+        let (x, y) = find_text(&buf, "Claude  Codex").unwrap();
+        assert_eq!(
+            st.hit_map.hit(x, y),
+            Some(HitTarget::CoachPickerTab(CoachTab::Claude))
+        );
+        let (_, list) = click(&mut st, x, y, now);
+        assert_eq!(list, request(CoachTab::Claude, 0, false));
+        dispatch(&mut st, &mut fake, list);
+        let buf = render_to_buffer(&mut st, 80, 24);
         let (x, y) = find_text(&buf, "[SB]").unwrap();
         assert_eq!(st.hit_map.hit(x, y), Some(HitTarget::PickerRow(1)));
         assert!(wheel(&mut st, x, y, true, now).0);
@@ -765,7 +1038,14 @@ mod coach {
         );
         let sb = st.settings.list_scrollbar.rect;
         assert!(sb.height > 0);
-        assert!(click(&mut st, sb.x, sb.bottom() - 1, now).0);
+        let (changed, next) = click(&mut st, sb.x, sb.bottom() - 1, now);
+        assert!(changed);
+        assert_eq!(next, request(CoachTab::Claude, 25, false));
+        dispatch(&mut st, &mut fake, next);
+        render_to_buffer(&mut st, 80, 24);
+        let mut drag = crate::test_support::left_click_event(sb.x, sb.bottom() - 1);
+        drag.kind = MouseEventKind::Drag(MouseButton::Left);
+        assert!(st.handle_mouse(drag, now).0);
         let mut up = crate::test_support::left_click_event(sb.x, sb.bottom() - 1);
         up.kind = MouseEventKind::Up(MouseButton::Left);
         st.handle_mouse(up, now);
@@ -789,10 +1069,16 @@ mod coach {
             TuiAction::Settings(SettingsCommand::Cancel)
         );
         assert!(
-            !st.apply_settings_update(SettingsUpdate::CliSessions {
+            !st.apply_settings_update(SettingsUpdate::CliSessions(rtt_core::CliSessionPage {
+                tab: CoachTab::Seats,
+                offset: 0,
+                next_offset: 0,
                 items: vec![],
-                problems: vec![]
-            })
+                total: 0,
+                has_more: false,
+                problems: vec![],
+                seat_tags: Some(vec![])
+            }))
             .0
         );
         assert_eq!(st.settings.sub_view, SettingsSubView::Overview);

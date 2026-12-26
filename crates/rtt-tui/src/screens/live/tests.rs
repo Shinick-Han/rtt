@@ -1875,8 +1875,8 @@ mod coach {
     use crate::keymap::KeyContext;
     use crate::test_support::{click, find_text, wheel};
     use rtt_core::{
-        CliAgentKind, CliAgentKind::*, CliSessionCandidate, CliToolMode, CliToolMode::*,
-        ReplyBackend,
+        CliAgentKind, CliAgentKind::*, CliSessionCandidate, CliSessionPage, CliToolMode,
+        CliToolMode::*, CoachTab, ReplyBackend,
     };
     use rtt_session_core::{SettingsCommand, SettingsTask, SettingsUpdate};
 
@@ -1909,13 +1909,247 @@ mod coach {
         st.handle_key(press(code), Instant::now()).1
     }
 
+    fn request(tab: CoachTab, offset: usize, refresh: bool) -> TuiAction {
+        TuiAction::Settings(SettingsCommand::ListCliSessions {
+            tab,
+            offset,
+            limit: 25,
+            refresh,
+        })
+    }
+
+    fn page(tab: CoachTab, items: Vec<CliSessionCandidate>) -> CliSessionPage {
+        CliSessionPage {
+            tab,
+            offset: 0,
+            next_offset: items.len(),
+            total: items.len(),
+            has_more: false,
+            items,
+            problems: vec![],
+            seat_tags: None,
+        }
+    }
+
     fn discover(st: &mut TuiState) {
         assert_eq!(
-            st.apply_settings_update(SettingsUpdate::CliSessions {
-                items: [Codex, Claude, Pi, OpenCode].map(candidate).to_vec(),
+            st.apply_settings_update(SettingsUpdate::CliSessions(CliSessionPage {
                 problems: vec!["One unavailable seat".into()],
-            }),
+                ..page(
+                    CoachTab::Seats,
+                    [Codex, Claude, Pi, OpenCode].map(candidate).to_vec()
+                )
+            })),
             (true, None)
+        );
+    }
+
+    #[test]
+    fn live_tabs_wrap_click_filter_and_save_the_first_match() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        key(&mut st, KeyCode::F(6));
+        discover(&mut st);
+        let buf = render_to_buffer(&mut st, 52, 16);
+        let (mut x, y) = find_text(&buf, "Seats  Claude  Codex  Pi  OpenCode  Agy").unwrap();
+        for tab in CoachTab::ALL {
+            let end = x + tab.label().len() as u16;
+            for col in x..end {
+                assert_eq!(st.hit_map.hit(col, y), Some(HitTarget::CoachPickerTab(tab)));
+            }
+            assert_ne!(st.hit_map.hit(end, y), Some(HitTarget::CoachPickerTab(tab)));
+            x = end + 2;
+        }
+        assert_eq!(
+            click(&mut st, x - 3, y, Instant::now()).1,
+            request(CoachTab::Agy, 0, false)
+        );
+        assert!(st.apply_page(page(CoachTab::Agy, vec![candidate(Agy)])));
+        key(&mut st, KeyCode::Down);
+        assert_eq!(
+            st.handle_key(press(KeyCode::Char('t')), Instant::now()),
+            (false, TuiAction::None)
+        );
+        let text = buffer_to_text(&render_to_buffer(&mut st, 52, 16));
+        assert!(
+            text.contains("Read-only (Antigravity)") && text.contains("1/1"),
+            "{text}"
+        );
+        assert_eq!(
+            key(&mut st, KeyCode::Tab),
+            request(CoachTab::Seats, 0, true)
+        );
+        assert!(buffer_to_text(&render_to_buffer(&mut st, 80, 24)).contains("private prompt"));
+        assert_eq!(
+            key(&mut st, KeyCode::BackTab),
+            TuiAction::Settings(SettingsCommand::Cancel)
+        );
+        for ch in "/rtq/".chars() {
+            assert_eq!(key(&mut st, KeyCode::Char(ch)), TuiAction::None);
+        }
+        assert!(buffer_to_text(&render_to_buffer(&mut st, 80, 24)).contains("/rtq/_"));
+        assert_eq!(
+            st.handle_key(press(KeyCode::Enter), Instant::now()),
+            (false, TuiAction::None)
+        );
+        key(&mut st, KeyCode::Esc);
+        assert_eq!(st.live.coach_panel.as_ref().unwrap().rows.len(), 2);
+        key(&mut st, KeyCode::Esc);
+        assert_eq!(key(&mut st, KeyCode::F(6)), TuiAction::None);
+        for ch in "/AGY".chars() {
+            key(&mut st, KeyCode::Char(ch));
+        }
+        assert_eq!(
+            key(&mut st, KeyCode::Enter),
+            TuiAction::Settings(SettingsCommand::SetReplyBackend(backend(Agy, ReadOnly)))
+        );
+    }
+
+    #[test]
+    fn cancelled_refresh_drops_only_the_abandoned_snapshot() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        st.settings_status.reply_backend = backend(Claude, NoTools);
+        assert_eq!(
+            key(&mut st, KeyCode::F(6)),
+            request(CoachTab::Claude, 0, false)
+        );
+        st.apply_page(page(CoachTab::Claude, vec![candidate(Claude)]));
+        assert_eq!(
+            key(&mut st, KeyCode::Right),
+            request(CoachTab::Codex, 0, false)
+        );
+        assert!(!st.apply_page(page(CoachTab::Claude, vec![])));
+        assert!(st.live.coach_panel.as_ref().unwrap().loading);
+        st.apply_page(page(CoachTab::Codex, vec![candidate(Codex)]));
+        let back = KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT);
+        assert_eq!(st.handle_key(back, Instant::now()).1, TuiAction::None);
+        assert_eq!(
+            key(&mut st, KeyCode::Char('r')),
+            request(CoachTab::Claude, 0, true)
+        );
+        assert_eq!(
+            key(&mut st, KeyCode::Right),
+            TuiAction::Settings(SettingsCommand::Cancel)
+        );
+        assert_eq!(
+            key(&mut st, KeyCode::Left),
+            request(CoachTab::Claude, 0, false)
+        );
+        st.apply_page(page(CoachTab::Claude, vec![candidate(Claude)]));
+        key(&mut st, KeyCode::Char('r'));
+        assert_eq!(
+            key(&mut st, KeyCode::Right),
+            TuiAction::Settings(SettingsCommand::Cancel)
+        );
+        key(&mut st, KeyCode::Char('r'));
+        assert_eq!(
+            key(&mut st, KeyCode::Right),
+            request(CoachTab::Pi, 0, false)
+        );
+        assert_eq!(
+            key(&mut st, KeyCode::Left),
+            request(CoachTab::Codex, 0, false)
+        );
+        st.apply_page(page(CoachTab::Codex, vec![candidate(Codex)]));
+        key(&mut st, KeyCode::Char('r'));
+        assert_eq!(
+            key(&mut st, KeyCode::Esc),
+            TuiAction::Settings(SettingsCommand::Cancel)
+        );
+        assert_eq!(
+            key(&mut st, KeyCode::F(6)),
+            request(CoachTab::Codex, 0, false)
+        );
+    }
+
+    #[test]
+    fn seats_relabel_badges_across_old_and_new_tabs_without_changing_safe_labels() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        st.settings_status.reply_backend = backend(Claude, NoTools);
+        key(&mut st, KeyCode::F(6));
+        st.apply_page(page(CoachTab::Claude, vec![candidate(Claude)]));
+        key(&mut st, KeyCode::Left);
+        let mut seats = page(CoachTab::Seats, vec![]);
+        seats.seat_tags = Some(vec![
+            (Claude, "claude-1".into(), "Lead".into()),
+            (Agy, "agy-1".into(), "Reviewer".into()),
+        ]);
+        assert!(st.apply_page(seats));
+        key(&mut st, KeyCode::Left);
+        st.apply_page(page(CoachTab::Agy, vec![candidate(Agy)]));
+        let label = |st: &TuiState| st.live.coach_panel.as_ref().unwrap().rows[1].label.clone();
+        assert!(label(&st).contains("[SB] agy · RTT"));
+        key(&mut st, KeyCode::Right);
+        key(&mut st, KeyCode::Right);
+        assert!(label(&st).contains("[SB] claude · RTT"));
+        key(&mut st, KeyCode::Left);
+        st.apply_page(CliSessionPage {
+            seat_tags: Some(vec![]),
+            ..page(CoachTab::Seats, vec![])
+        });
+        for tab in [CoachTab::Claude, CoachTab::Agy] {
+            assert_eq!(st.switch_coach_tab(tab, Instant::now()).1, TuiAction::None);
+            assert!(!label(&st).contains("[SB]"));
+        }
+    }
+
+    #[test]
+    fn end_uses_backend_cursor_deduplicates_and_keeps_position_through_refresh_failure() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        key(&mut st, KeyCode::F(6));
+        key(&mut st, KeyCode::Right);
+        let items = (1..=25)
+            .map(|i| CliSessionCandidate {
+                session_id: i.to_string(),
+                ..candidate(Claude)
+            })
+            .collect();
+        st.apply_page(CliSessionPage {
+            next_offset: 28,
+            total: 31,
+            has_more: true,
+            ..page(CoachTab::Claude, items)
+        });
+        render_to_buffer(&mut st, 80, 24);
+        assert_eq!(
+            key(&mut st, KeyCode::End),
+            request(CoachTab::Claude, 28, false)
+        );
+        assert!(!st.apply_page(page(CoachTab::Claude, vec![])));
+        let position = |st: &TuiState| {
+            let p = st.live.coach_panel.as_ref().unwrap();
+            (p.selected, p.scroll_top)
+        };
+        let before = position(&st);
+        assert_eq!(key(&mut st, KeyCode::PageDown), TuiAction::None);
+        assert!(st.apply_page(CliSessionPage {
+            offset: 28,
+            next_offset: 31,
+            total: 31,
+            ..page(
+                CoachTab::Claude,
+                vec![
+                    CliSessionCandidate {
+                        session_id: "25".into(),
+                        ..candidate(Claude)
+                    },
+                    candidate(Claude),
+                    candidate(Claude)
+                ]
+            )
+        }));
+        assert_eq!(position(&st), before);
+        key(&mut st, KeyCode::Char('r'));
+        st.apply_page(CliSessionPage {
+            problems: vec!["offline".into()],
+            ..page(CoachTab::Claude, vec![])
+        });
+        assert_eq!(position(&st), before);
+        let text = buffer_to_text(&render_to_buffer(&mut st, 80, 24));
+        assert!(text.contains("offline") && text.contains("26/31"), "{text}");
+        key(&mut st, KeyCode::End);
+        assert_eq!(
+            key(&mut st, KeyCode::Enter),
+            TuiAction::Settings(SettingsCommand::SetReplyBackend(backend(Claude, NoTools)))
         );
     }
 
@@ -1942,10 +2176,7 @@ mod coach {
                 assert_eq!(st.active_key_context(), ctx);
                 let hints = buffer_to_text(&render_to_buffer(&mut st, 136, 24));
                 assert!(hints.contains("F6 Coach"), "{hints}");
-                assert_eq!(
-                    key(&mut st, code),
-                    TuiAction::Settings(SettingsCommand::ListCliSessions)
-                );
+                assert_eq!(key(&mut st, code), request(CoachTab::Seats, 0, true));
                 assert_eq!(st.active_key_context(), KeyContext::LiveCoachPanel);
                 let txt = buffer_to_text(&render_to_buffer(&mut st, 80, 24));
                 assert!(
@@ -1959,10 +2190,10 @@ mod coach {
                 );
                 assert_eq!(st.active_key_context(), ctx);
                 assert!(
-                    !st.apply_settings_update(SettingsUpdate::CliSessions {
-                        items: vec![candidate(Pi)],
-                        problems: vec![]
-                    })
+                    !st.apply_settings_update(SettingsUpdate::CliSessions(page(
+                        CoachTab::Seats,
+                        vec![candidate(Pi)]
+                    )))
                     .0
                 );
             }
@@ -1999,7 +2230,7 @@ mod coach {
             for refresh in ['r', 'ㄱ'] {
                 assert_eq!(
                     key(&mut st, KeyCode::Char(refresh)),
-                    TuiAction::Settings(SettingsCommand::ListCliSessions)
+                    request(CoachTab::Seats, 0, true)
                 );
                 discover(&mut st);
             }
@@ -2016,7 +2247,14 @@ mod coach {
         for (current, mode) in [(Codex, NoTools), (Pi, ReadOnly)] {
             let mut st = TuiState::new(UtcOffset::UTC);
             st.settings_status.reply_backend = backend(current, ReadOnly);
-            key(&mut st, KeyCode::Char('c'));
+            assert_eq!(
+                key(&mut st, KeyCode::Char('c')),
+                request(CoachTab::from_agent(current), 0, false)
+            );
+            assert_eq!(
+                st.switch_coach_tab(CoachTab::Seats, Instant::now()).1,
+                request(CoachTab::Seats, 0, true)
+            );
             discover(&mut st);
             for _ in 0..2 {
                 key(&mut st, KeyCode::Down);
@@ -2036,7 +2274,7 @@ mod coach {
         let (x, y) = find_text(&buf, "F6 Coach").unwrap();
         assert_eq!(
             click(&mut st, x, y, now).1,
-            TuiAction::Settings(SettingsCommand::ListCliSessions)
+            request(CoachTab::Seats, 0, true)
         );
         discover(&mut st);
         let buf = render_to_buffer(&mut st, 90, 24);
@@ -2128,10 +2366,10 @@ mod coach {
                 ..candidate(Claude)
             })
             .collect();
-        st.apply_settings_update(SettingsUpdate::CliSessions {
-            items,
+        st.apply_settings_update(SettingsUpdate::CliSessions(CliSessionPage {
             problems: vec!["notice".into()],
-        });
+            ..page(CoachTab::Seats, items)
+        }));
         key(&mut st, KeyCode::End);
         for (w, h) in [
             (1, 1),

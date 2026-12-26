@@ -353,7 +353,7 @@ impl SettingsTabState {
             SettingsSubView::KeyInput(_)
                 | SettingsSubView::SonioxKeyInput(_)
                 | SettingsSubView::ModelPicker(_)
-        )
+        ) || matches!(&self.sub_view, SettingsSubView::CoachPicker(p) if p.filtering)
     }
 
     /// Returns `true` when a floating dropdown or loading spinner box is open over the overview.
@@ -421,13 +421,11 @@ impl TuiState {
         update: SettingsUpdate,
     ) -> (bool, Option<SettingsCommand>) {
         match update {
-            SettingsUpdate::CliSessions(page) => {
-                (self.update_coaches(page.items, page.problems), None)
-            }
+            SettingsUpdate::CliSessions(page) => (self.apply_page(page), None),
             SettingsUpdate::Failed {
                 task: SettingsTask::ListingCliSessions,
                 reason,
-            } => (self.update_coaches(Vec::new(), vec![reason]), None),
+            } => (self.coach_failed(reason), None),
             SettingsUpdate::Failed {
                 task: SettingsTask::SavingReplyBackend,
                 reason,

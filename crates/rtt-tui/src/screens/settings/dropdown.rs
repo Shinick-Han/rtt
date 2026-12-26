@@ -93,6 +93,8 @@ pub struct DropdownView<'a> {
 pub struct DropdownPlacement {
     /// Outer bordered rectangle of the dropdown.
     pub rect: Rect,
+    /// Item viewport below the optional header.
+    pub item_rect: Rect,
     /// `true` when placed below `anchor_row_y`; `false` when placed above or clamped.
     pub opened_below: bool,
     /// Number of option rows visible inside `rect`.
@@ -119,6 +121,7 @@ pub fn compute_dropdown_rect(
             opened_below: true,
             visible_item_rows: 0,
             visible_footer_rows: 0,
+            item_rect: Rect::default(),
             scrollbar_rect: Rect::default(),
         };
     }
@@ -149,6 +152,7 @@ pub fn compute_dropdown_rect(
         opened_below,
         visible_item_rows: 0,
         visible_footer_rows: 0,
+        item_rect: Rect::default(),
         scrollbar_rect: Rect::default(),
     }
 }
@@ -255,7 +259,8 @@ pub fn render_dropdown(
     }
 
     // Reserve at least 1 row for items (up to 3 when footer notes also need space), capped at 10.
-    let min_item_rows = (view.items.len().clamp(1, 3) as u16).min(rem_h);
+    let reserve = u16::from(rem_h >= 2 && !wrapped_footer.is_empty());
+    let min_item_rows = (view.items.len().clamp(1, 3) as u16).min(rem_h - reserve);
     let max_footer_rows = rem_h.saturating_sub(min_item_rows);
     let visible_footer_rows = (wrapped_footer.len() as u16).min(max_footer_rows);
     let visible_item_rows =
@@ -265,6 +270,7 @@ pub fn render_dropdown(
     placement.visible_footer_rows = usize::from(visible_footer_rows);
 
     let item_area = Rect::new(inner_x, cur_y, text_w_u16, visible_item_rows as u16);
+    placement.item_rect = item_area;
     if view.items.len() > visible_item_rows && visible_item_rows > 0 && text_w_u16 > 0 {
         placement.scrollbar_rect = Rect::new(sb_x, item_area.y, 1, item_area.height);
     }
@@ -333,22 +339,6 @@ fn measure_dropdown_width(view: &DropdownView<'_>, max_width: u16) -> u16 {
             });
         content_w = content_w.max(hw);
     }
-    let max_label_w = view
-        .items
-        .iter()
-        .map(|it| display_width(&it.label))
-        .max()
-        .unwrap_or(0);
-    for item in view.items {
-        let w = if item.detail.is_empty() {
-            display_width(&item.label)
-        } else {
-            max_label_w
-                .saturating_add(3)
-                .saturating_add(display_width(&item.detail))
-        };
-        content_w = content_w.max(w);
-    }
     if view.items.is_empty() {
         if let Some(empty) = view.empty_text {
             content_w = content_w.max(display_width(empty));
@@ -357,8 +347,23 @@ fn measure_dropdown_width(view: &DropdownView<'_>, max_width: u16) -> u16 {
     for (line, _) in view.footer_lines {
         content_w = content_w.max(display_width(line));
     }
+    let cap = usize::from(max_width.saturating_sub(4));
+    if content_w >= cap {
+        return max_width;
+    }
+    let (mut max_label_w, mut max_detail_w) = (0, None);
+    for item in view.items {
+        max_label_w = max_label_w.max(display_width(&item.label));
+        if !item.detail.is_empty() {
+            max_detail_w = Some(max_detail_w.unwrap_or(0).max(display_width(&item.detail)));
+        }
+        content_w = content_w.max(max_label_w + max_detail_w.map_or(0, |d| 3 + d));
+        if content_w >= cap {
+            return max_width;
+        }
+    }
     let total = content_w.saturating_add(4); // 2 border + 2 horizontal pad/scrollbar
-    (total as u16).min(max_width)
+    total.min(usize::from(max_width)) as u16
 }
 
 fn wrap_footer_lines(footer_lines: &[(String, bool)], max_w: usize) -> Vec<(String, bool)> {

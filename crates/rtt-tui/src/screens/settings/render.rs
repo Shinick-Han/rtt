@@ -423,30 +423,41 @@ fn render_active_dropdown(
 ) {
     match &mut settings_tab.sub_view {
         SettingsSubView::CoachPicker(picker) => {
-            let mut footer = vec![(picker.status_line(ctx.throbber), false)];
-            footer.extend(picker.problems.iter().map(|p| (p.clone(), false)));
+            let tabs = rtt_core::CoachTab::ALL.map(|t| t.label()).join("  ");
+            let mut footer = vec![(
+                picker.status_line(ctx.throbber, bounds.width.saturating_sub(4)),
+                false,
+            )];
+            footer.extend(picker.problems().iter().map(|p| (p.clone(), false)));
             let view = DropdownView {
                 anchor_row_y,
                 items: &picker.rows,
                 selected: Some(picker.selected),
                 scroll_top: picker.scroll_top,
-                header: None,
+                header: Some(DropdownHeader {
+                    prefix: &tabs,
+                    query: "",
+                    right_hint: "",
+                }),
                 footer_lines: &footer,
-                empty_text: None,
+                empty_text: Some("No matches"),
             };
             let placement =
                 render_dropdown(bounds, preferred_x, &view, ctx.theme, ctx.hit_map, buf);
             picker.sync_scroll(placement.visible_item_rows);
-            let rect = placement.rect;
+            let rect = placement.item_rect;
+            if rect.width > 0 {
+                picker.render_tabs(
+                    Rect::new(rect.x, rect.y - 1, rect.width, 1),
+                    ctx.theme,
+                    ctx.hit_map,
+                    buf,
+                );
+            }
             for offset in 0..placement.visible_item_rows {
                 picker.accent_seat(
                     picker.scroll_top + offset,
-                    Rect::new(
-                        rect.x + 2,
-                        rect.y + 1 + offset as u16,
-                        rect.width.saturating_sub(4),
-                        1,
-                    ),
+                    Rect::new(rect.x, rect.y + offset as u16, rect.width, 1),
                     ctx.theme,
                     buf,
                 );
