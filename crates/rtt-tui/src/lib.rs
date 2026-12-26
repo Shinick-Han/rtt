@@ -86,6 +86,7 @@ pub use runner::{
     TuiLaunchConfig, TuiOptions, TuiSessionDeps, TuiSessionOverrides, TuiSink,
     SESSION_TICK_INTERVAL,
 };
+pub use screens::live::coach_panel::CoachPickerState;
 pub use screens::live::memo_input::{
     normalize_pin_text, MAX_MEMO_INPUT_CHARS, MAX_PIN_KEYNOTE_CHARS, NOTE_DELETE_CONFIRM_TEXT,
     PIN_EMPTY_NOTICE,

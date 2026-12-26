@@ -136,6 +136,7 @@ fn main() -> ExitCode {
 
     let launch = TuiLaunchConfig {
         theme: resolution.theme,
+        reply_override: cli.reply_override,
         mode_override: cli.mode,
         mic_override: cli.mic,
         to_override: cli.to,

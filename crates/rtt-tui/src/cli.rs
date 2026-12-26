@@ -7,8 +7,8 @@
 
 use std::path::PathBuf;
 
-use rtt_core::{CaptionLocale, Lang, SttBackend};
-use rtt_runtime::APP_VERSION;
+use rtt_core::{CaptionLocale, CliAgentKind, CliToolMode, Lang, SttBackend};
+use rtt_runtime::{app::SessionSelector, APP_VERSION};
 use rtt_session_core::{MicMode, WorkMode};
 
 use crate::theme::ThemeChoice;
@@ -74,9 +74,29 @@ pub struct UsageCliArgs {
     pub help: bool,
 }
 
+/// Validated, in-memory reply coach override for this launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplyOverride {
+    /// Use the configured API model.
+    Api,
+    /// Resolve an existing agent session before starting the UI.
+    Cli {
+        /// Agent to resume.
+        agent: CliAgentKind,
+        /// Session ID or latest session.
+        selector: SessionSelector,
+        /// Directory hint for resolution.
+        cwd: Option<PathBuf>,
+        /// Validated tool policy.
+        tool_mode: CliToolMode,
+    },
+}
+
 /// Parsed CLI options for launching `rtt` (U-10, MU-6, U-L5).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CliArgs {
+    /// One-shot reply coach selection from the --reply-* options.
+    pub reply_override: Option<ReplyOverride>,
     /// Requested theme choice (`--theme auto|dark|light|plain`).
     pub theme: ThemeChoice,
     /// Optional operating mode override (`--mode record-only|transcribe|translate`).
@@ -117,7 +137,7 @@ pub struct CliArgs {
     pub usage: Option<UsageCliArgs>,
 }
 
-const USAGE: &str = "Usage: rtt [--help] [--version] [--keys] [--merge-reviews] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe|room] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [--stt <backend>] [--no-diarize] [play <file>] | rtt dictate [options] | rtt usage";
+const USAGE: &str = "Usage: rtt [--help] [--version] [--keys] [--merge-reviews] [--theme auto|dark|light|plain] [--mode record-only|transcribe|translate] [--mic off|record|transcribe|room] [--from <tag>] [--to <code>] [--topic <text>] [--vault <name>] [--stt <backend>] [--no-diarize] [--reply-agent <agent>] [--reply-session <id|last>] [--reply-cwd <dir>] [--reply-tools <mode>] [play <file>] | rtt dictate [options] | rtt usage";
 const DICTATE_USAGE: &str =
     "Usage: rtt dictate [--hotkey <chord>] [--hold] [--live | --edit] [--to <code>] [--submit] [--remote] [--help]";
 
@@ -148,6 +168,10 @@ pub fn help_text() -> String {
          \x20\x20--vault <name>   Obsidian vault for context (\"off\" to disable), this run only\n\
          \x20\x20--stt <backend>  Caption engine: live-captions, openai, soniox (this run only)\n\
          \x20\x20--no-diarize     Turn off speaker voices, this run only\n\
+         \x20\x20--reply-agent <agent>  api, claude, codex, pi or opencode (this run only)\n\
+         \x20\x20--reply-session <id|last>  Continue a CLI session (default: last)\n\
+         \x20\x20--reply-cwd <dir>      Limit the latest session search to this directory\n\
+         \x20\x20--reply-tools <mode>   none, no-tools or read-only (Codex requires read-only)\n\
          \x20\x20--theme <name>   Colors: auto, dark, light, plain\n\
          \x20\x20--merge-reviews  Merge approved meeting briefs and exit\n\
          \x20\x20--keys           Print active key bindings and exit\n\
@@ -281,6 +305,7 @@ where
     }
 
     let mut out = CliArgs::default();
+    let (mut agent_name, mut selector, mut cwd, mut tools) = (None, None, None, None);
     let mut it = args.into_iter();
 
     while let Some(arg) = it.next() {
@@ -289,6 +314,31 @@ where
             out.version = true;
         } else if s == "--keys" {
             out.keys = true;
+        } else if s.starts_with("--reply-") {
+            let (flag, inline) = s.split_once('=').map_or((s, None), |(f, v)| (f, Some(v)));
+            let value = inline
+                .map(str::to_owned)
+                .or_else(|| it.next().map(|v| v.as_ref().to_owned()))
+                .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+                .ok_or_else(|| format!("Missing value for {flag}"))?;
+            match flag {
+                "--reply-agent" => agent_name = Some(value),
+                "--reply-session" => {
+                    selector = Some(if value == "last" {
+                        SessionSelector::Last
+                    } else {
+                        SessionSelector::Id(value)
+                    })
+                }
+                "--reply-cwd" => cwd = Some(PathBuf::from(value)),
+                "--reply-tools" => {
+                    tools = Some(
+                        CliToolMode::parse(&value)
+                            .ok_or("Expected --reply-tools none, no-tools or read-only")?,
+                    )
+                }
+                _ => return Err(format!("Unknown argument: {flag} ({USAGE})")),
+            }
         } else if s == "--stt" {
             let val = it
                 .next()
@@ -379,6 +429,29 @@ where
         }
     }
 
+    out.reply_override = match agent_name.as_deref() {
+        None | Some("api") if selector.is_some() || cwd.is_some() || tools.is_some() => {
+            return Err(
+                "--reply-session, --reply-cwd and --reply-tools require a CLI --reply-agent".into(),
+            );
+        }
+        None => None,
+        Some("api") => Some(ReplyOverride::Api),
+        Some(name) => {
+            let agent = CliAgentKind::parse(name)
+                .ok_or("Expected --reply-agent api, claude, codex, pi or opencode")?;
+            let tool_mode = tools.unwrap_or_else(|| agent.default_tool_mode());
+            if !agent.supports_tool_mode(tool_mode) {
+                return Err("Codex does not support No tools. Use --reply-tools read-only.".into());
+            }
+            Some(ReplyOverride::Cli {
+                agent,
+                selector: selector.unwrap_or(SessionSelector::Last),
+                cwd,
+                tool_mode,
+            })
+        }
+    };
     Ok(out)
 }
 
@@ -589,6 +662,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reply_launch_overrides() {
+        assert_eq!(
+            parse_cli_args(["--reply-agent=api"])
+                .unwrap()
+                .reply_override,
+            Some(ReplyOverride::Api)
+        );
+        for agent in CliAgentKind::ALL {
+            assert_eq!(
+                parse_cli_args(["--reply-agent", agent.as_str()])
+                    .unwrap()
+                    .reply_override,
+                Some(ReplyOverride::Cli {
+                    agent,
+                    selector: SessionSelector::Last,
+                    cwd: None,
+                    tool_mode: agent.default_tool_mode()
+                })
+            );
+        }
+        for args in [
+            vec![
+                "--reply-agent",
+                "pi",
+                "--reply-session",
+                "id",
+                "--reply-tools",
+                "none",
+                "--reply-cwd",
+                "a b",
+            ],
+            vec![
+                "--reply-tools=no-tools",
+                "--reply-session=id",
+                "--reply-cwd=a b",
+                "--reply-agent=pi",
+            ],
+        ] {
+            assert_eq!(
+                parse_cli_args(args).unwrap().reply_override,
+                Some(ReplyOverride::Cli {
+                    agent: CliAgentKind::Pi,
+                    selector: SessionSelector::Id("id".into()),
+                    cwd: Some("a b".into()),
+                    tool_mode: CliToolMode::NoTools
+                })
+            );
+        }
+        assert_eq!(
+            parse_cli_args([
+                "--reply-agent=codex",
+                "--reply-session=last",
+                "--reply-tools=read-only"
+            ]),
+            parse_cli_args(["--reply-agent=codex"])
+        );
+        for name in ["agent", "session", "cwd", "tools"] {
+            let flag = format!("--reply-{name}");
+            assert!(help_text().contains(&flag));
+            assert!(parse_cli_args([&flag]).is_err());
+            assert!(parse_cli_args([format!("{flag}=")]).is_err());
+        }
+    }
+
+    #[test]
+    fn reply_flags_require_a_compatible_agent() {
+        for option in [
+            "--reply-session=last",
+            "--reply-cwd=.",
+            "--reply-tools=none",
+        ] {
+            assert!(parse_cli_args([option])
+                .unwrap_err()
+                .contains("--reply-agent"));
+            assert!(parse_cli_args(["--reply-agent=api", option]).is_err());
+        }
+        assert!(
+            parse_cli_args(["--reply-agent", "codex", "--reply-tools", "none"])
+                .unwrap_err()
+                .contains("read-only")
+        );
+        assert!(parse_cli_args(["--reply-agent=unknown"]).is_err());
+        assert!(parse_cli_args(["--reply-agent=pi", "--reply-tools=all"]).is_err());
+    }
+
+    #[test]
     fn u10_parses_defaults_mode_theme_and_play_subcommand() {
         assert_eq!(parse_cli_args(Vec::<&str>::new()), Ok(CliArgs::default()));
 
@@ -610,6 +769,7 @@ mod tests {
                 from: None,
                 topic: None,
                 vault: None,
+                reply_override: None,
                 no_diarize: false,
                 stt: None,
                 play_file: Some(PathBuf::from("C:\\audio\\회의 녹음.flac")),
@@ -633,6 +793,7 @@ mod tests {
                 from: None,
                 topic: None,
                 vault: None,
+                reply_override: None,
                 no_diarize: false,
                 stt: None,
                 play_file: Some(PathBuf::from("sample.wav")),

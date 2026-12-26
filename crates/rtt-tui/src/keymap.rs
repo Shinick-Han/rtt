@@ -135,6 +135,8 @@ pub(crate) enum Action {
     // Live actions
     ClearLive,
     OpenLangPanel,
+    OpenCoach,
+    CancelReply,
     OpenSavePanel,
     RangeSummary,
     RangeSummarySave,
@@ -256,6 +258,7 @@ pub(crate) enum KeyContext {
     LiveRecordOnly,
     LiveReplyOpen,
     LiveReplyGenerating,
+    LiveCoachPanel,
     LiveSay,
     LiveMemo,
     LangPanel,
@@ -417,6 +420,7 @@ pub(crate) fn bindings(ctx: KeyContext) -> &'static [Binding] {
         | KeyContext::SettingsDestinationPicker
         | KeyContext::SettingsReviewMenu
         | KeyContext::SettingsReviewDbPicker
+        | KeyContext::LiveCoachPanel
         | KeyContext::SettingsDropdown => crate::screens::settings::keys::bindings(ctx),
         KeyContext::OnboardingCaptionsMissing
         | KeyContext::OnboardingCaptionsConsent
@@ -452,6 +456,7 @@ pub(crate) fn hint_candidates(ctx: KeyContext, inner_w: usize) -> HintCandidates
         | KeyContext::SettingsDestinationPicker
         | KeyContext::SettingsReviewMenu
         | KeyContext::SettingsReviewDbPicker
+        | KeyContext::LiveCoachPanel
         | KeyContext::SettingsDropdown => {
             crate::screens::settings::keys::hint_candidates(ctx, inner_w)
         }

@@ -27,6 +27,8 @@ pub(crate) enum LiveBinding {
     ReplyCopy2,
     ReplyCopy3,
     CloseReply,
+    Coach,
+    CancelReply,
     NotesPane,
     Memo,
     Pin,
@@ -74,6 +76,21 @@ pub(crate) enum LiveBinding {
     SaveConfirm,
 }
 
+const B_COACH: BindingId = BindingId::Live(LiveBinding::Coach);
+const B_CANCEL_REPLY: BindingId = BindingId::Live(LiveBinding::CancelReply);
+const BINDING_COACH: Binding = Binding {
+    id: B_COACH,
+    keys: &[
+        KeyMatch::new(KeyCode::F(6), ModMatch::NoCtrlAlt),
+        KeyMatch::new(KeyCode::Char('c'), ModMatch::NoCtrlAlt),
+        KeyMatch::new(KeyCode::Char('C'), ModMatch::NoCtrlAlt),
+        KeyMatch::new(KeyCode::Char('ㅊ'), ModMatch::NoCtrlAlt), // hangul-ok: Korean keyboard alias
+    ],
+    hint_key: "F6",
+    hint_label: " Coach",
+    clickable: true,
+    action: Action::OpenCoach,
+};
 const B_ENTER_REPLY: BindingId = BindingId::Live(LiveBinding::Reply);
 const B_RETRY_REPLY: BindingId = BindingId::Live(LiveBinding::RetryReply);
 const B_REPLY_COPY: BindingId = BindingId::Live(LiveBinding::ReplyCopy1);
@@ -319,6 +336,7 @@ const BINDING_END: Binding = Binding {
 
 /// Bindings active in [`KeyContext::LiveIdle`] and [`KeyContext::LiveRecordOnly`].
 const LIVE_IDLE_BINDINGS: &[Binding] = &[
+    BINDING_COACH,
     BINDING_CLEAR,
     BINDING_LANG_PANEL,
     BINDING_SAVE_PANEL,
@@ -348,6 +366,7 @@ const LIVE_IDLE_BINDINGS: &[Binding] = &[
 
 /// Bindings active in [`KeyContext::LiveReplyOpen`].
 const LIVE_REPLY_OPEN_BINDINGS: &[Binding] = &[
+    BINDING_COACH,
     BINDING_CLEAR,
     BINDING_LANG_PANEL,
     BINDING_SAVE_PANEL,
@@ -407,6 +426,14 @@ const LIVE_REPLY_OPEN_BINDINGS: &[Binding] = &[
 
 /// Bindings active in [`KeyContext::LiveReplyGenerating`].
 const LIVE_REPLY_GENERATING_BINDINGS: &[Binding] = &[
+    Binding {
+        id: B_CANCEL_REPLY,
+        keys: &[KeyMatch::new(KeyCode::Esc, ModMatch::Any)],
+        hint_key: "Esc",
+        hint_label: " Cancel",
+        clickable: true,
+        action: Action::CancelReply,
+    },
     BINDING_CLEAR,
     BINDING_LANG_PANEL,
     BINDING_SAVE_PANEL,
@@ -733,6 +760,25 @@ const LIVE_IDLE_HINTS_WIDE: HintCandidates = &[
         HintItem::Full(B_F8_SUMMARY),
         HintItem::Sep,
         HintItem::Full(B_N_NOTES),
+        HintItem::Sep,
+        HintItem::Full(B_COACH),
+    ],
+    &[
+        HintItem::Full(B_ENTER_REPLY),
+        HintItem::Sep,
+        HintItem::Full(B_F2_RECORD),
+        HintItem::Sep,
+        HintItem::Full(B_F9_MIC),
+        HintItem::Sep,
+        HintItem::Full(B_TAB_NEXT),
+        HintItem::Sep,
+        HintItem::Full(B_F10_LANG),
+        HintItem::Sep,
+        HintItem::Full(B_CTRL_L_CLEAR),
+        HintItem::Sep,
+        HintItem::Full(B_F8_SUMMARY),
+        HintItem::Sep,
+        HintItem::Full(B_N_NOTES),
     ],
     &[
         HintItem::Full(B_ENTER_REPLY),
@@ -750,6 +796,21 @@ const LIVE_IDLE_HINTS_WIDE: HintCandidates = &[
 ];
 
 const LIVE_IDLE_HINTS_NARROW: HintCandidates = &[
+    &[
+        HintItem::Full(B_ENTER_REPLY),
+        HintItem::Sep,
+        HintItem::Full(B_F2_RECORD),
+        HintItem::Sep,
+        HintItem::Full(B_F9_MIC),
+        HintItem::Sep,
+        HintItem::Full(B_TAB_NEXT),
+        HintItem::Sep,
+        HintItem::Full(B_F10_LANG),
+        HintItem::Sep,
+        HintItem::Full(B_CTRL_L_CLEAR),
+        HintItem::Sep,
+        HintItem::Full(B_COACH),
+    ],
     &[
         HintItem::Full(B_ENTER_REPLY),
         HintItem::Sep,
@@ -817,6 +878,8 @@ const LIVE_RECORD_ONLY_HINTS_WIDE: HintCandidates = &[
         HintItem::Full(B_F8_SUMMARY),
         HintItem::Sep,
         HintItem::Full(B_N_NOTES),
+        HintItem::Sep,
+        HintItem::Full(B_COACH),
     ],
     &[
         HintItem::Full(B_F2_RECORD),
@@ -832,6 +895,19 @@ const LIVE_RECORD_ONLY_HINTS_WIDE: HintCandidates = &[
 ];
 
 const LIVE_RECORD_ONLY_HINTS_NARROW: HintCandidates = &[
+    &[
+        HintItem::Full(B_F2_RECORD),
+        HintItem::Sep,
+        HintItem::Full(B_F9_MIC),
+        HintItem::Sep,
+        HintItem::Full(B_TAB_NEXT),
+        HintItem::Sep,
+        HintItem::Full(B_F10_LANG),
+        HintItem::Sep,
+        HintItem::Full(B_CTRL_L_CLEAR),
+        HintItem::Sep,
+        HintItem::Full(B_COACH),
+    ],
     &[
         HintItem::Full(B_F2_RECORD),
         HintItem::Sep,
@@ -878,6 +954,15 @@ const LIVE_REPLY_OPEN_HINTS: HintCandidates = &[
         HintItem::Full(B_RETRY_REPLY),
         HintItem::Sep,
         HintItem::Full(B_CLOSE_REPLY),
+        HintItem::Sep,
+        HintItem::Full(B_COACH),
+    ],
+    &[
+        HintItem::Full(B_REPLY_COPY),
+        HintItem::Sep,
+        HintItem::Full(B_RETRY_REPLY),
+        HintItem::Sep,
+        HintItem::Full(B_CLOSE_REPLY),
     ],
     &[
         HintItem::Full(B_REPLY_COPY),
@@ -894,6 +979,13 @@ const LIVE_REPLY_OPEN_HINTS: HintCandidates = &[
 ];
 
 const LIVE_REPLY_GENERATING_HINTS: HintCandidates = &[
+    &[
+        HintItem::Text("Suggesting…"),
+        HintItem::Sep,
+        HintItem::Full(B_Q_QUIT),
+        HintItem::Sep,
+        HintItem::Full(B_CANCEL_REPLY),
+    ],
     &[
         HintItem::Text("Suggesting…"),
         HintItem::Sep,
@@ -1104,6 +1196,7 @@ pub(crate) fn hint_candidates(ctx: KeyContext, inner_w: usize) -> HintCandidates
 #[must_use]
 pub(crate) fn frameless_hint_candidates(ctx: KeyContext) -> HintCandidates {
     match ctx {
+        KeyContext::LiveCoachPanel => crate::keymap::hint_candidates(ctx, 0),
         KeyContext::LiveSave => LIVE_SAVE_FRAMELESS_HINTS,
         KeyContext::LiveMemo => LIVE_MEMO_HINTS,
         KeyContext::LangPanel => LANG_PANEL_FRAMELESS_HINTS,
@@ -1127,6 +1220,8 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
         }
         Action::OpenSavePanel => (state.open_save_panel(), TuiAction::None),
         Action::RangeSummary => state.trigger_range_summary(),
+        Action::OpenCoach => state.open_coach(now),
+        Action::CancelReply => (false, TuiAction::Command(UiCommand::CancelReply)),
         Action::Reply => {
             if let Some(cmd) = state.trigger_reply_request() {
                 (false, TuiAction::Command(cmd))

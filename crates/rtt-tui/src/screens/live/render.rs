@@ -94,7 +94,16 @@ pub(crate) fn render_live_content<R: CurrentSentenceRenderer>(
     }
 
     // Save panel, F10 language selection panel, or structured reply dock above alert (keep 3.4, U-L1, liveui 4.1).
-    if let Some(panel) = state.save_panel().cloned() {
+    if state.live.coach_panel.is_some() {
+        remaining_h -= super::coach_panel::render_panel(
+            Rect {
+                height: remaining_h,
+                ..text_area
+            },
+            state,
+            buf,
+        );
+    } else if let Some(panel) = state.save_panel().cloned() {
         remaining_h = render_save_panel(text_area, remaining_h, &panel, state, buf);
     } else if let Some(panel) = state.lang_panel().cloned() {
         let languages = state.language_status();
@@ -144,9 +153,17 @@ pub(crate) fn render_live_content<R: CurrentSentenceRenderer>(
         }
     } else if state.live.speaker_popup.is_some() {
         remaining_h = render_speaker_popup(text_area, remaining_h, state, buf);
-    } else if state.is_reply_open() {
+    } else if state.is_reply_open()
+        || (state.is_reply_generating() && state.settings_status.reply_backend.is_cli())
+    {
         let reply_lines = build_reply_lines(
-            state.reply_options(),
+            if state.is_reply_generating() {
+                &[]
+            } else {
+                state.reply_options()
+            },
+            &state.settings_status.reply_backend,
+            state.is_reply_generating(),
             state.copied_index(),
             usize::from(text_area.width),
             theme,

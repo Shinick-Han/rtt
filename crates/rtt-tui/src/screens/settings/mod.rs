@@ -122,6 +122,8 @@ pub enum SettingsRow {
     TranslateModel,
     /// Reply suggestion model (`Reply model`).
     ReplyModel,
+    /// API model or local agent session for replies.
+    ReplyCoach,
     /// Live Captions recognition language (`Caption language`).
     CaptionLocale,
     /// Translation and reply-gloss language (`Translate to`).
@@ -150,11 +152,12 @@ pub enum SettingsRow {
 
 impl SettingsRow {
     /// All selectable rows in display order.
-    pub const ALL: [SettingsRow; 16] = [
+    pub const ALL: [SettingsRow; 17] = [
         Self::Provider,
         Self::Key,
         Self::TranslateModel,
         Self::ReplyModel,
+        Self::ReplyCoach,
         Self::CaptionLocale,
         Self::TargetLang,
         Self::TranslateMe,
@@ -214,6 +217,8 @@ pub enum SettingsSubView {
     /// Shared dropdown selector for `Provider`, `Caption language`, `Translate to`, or `Live notes`
     /// (`setpop-plan` 3.3).
     Dropdown(SettingsDropdownState),
+    /// Session selector shared with Live.
+    CoachPicker(crate::CoachPickerState),
     /// Waiting for `SettingsUpdate::Destinations` after `Enter` on `Export to` (N-U5).
     LoadingDestinations,
     /// Selectable `Export to` destination list with muted non-selectable problems (N-U5).
@@ -334,6 +339,7 @@ impl SettingsTabState {
             SettingsSubView::LoadingModels { .. }
             | SettingsSubView::LoadingDestinations
             | SettingsSubView::LoadingReviewDatabases { .. } => true,
+            SettingsSubView::CoachPicker(picker) => picker.loading,
             SettingsSubView::ModelPicker(picker) => picker.is_busy(),
         }
     }
@@ -354,7 +360,8 @@ impl SettingsTabState {
     #[must_use]
     pub fn is_dropdown_open(&self) -> bool {
         match &self.sub_view {
-            SettingsSubView::Dropdown(_)
+            SettingsSubView::CoachPicker(_)
+            | SettingsSubView::Dropdown(_)
             | SettingsSubView::LoadingModels { .. }
             | SettingsSubView::LoadingDestinations
             | SettingsSubView::DestinationPicker(_)
@@ -414,7 +421,24 @@ impl TuiState {
         update: SettingsUpdate,
     ) -> (bool, Option<SettingsCommand>) {
         match update {
-            SettingsUpdate::CliSessions { .. } => (false, None),
+            SettingsUpdate::CliSessions { items, problems } => {
+                (self.update_coaches(items, problems), None)
+            }
+            SettingsUpdate::Failed {
+                task: SettingsTask::ListingCliSessions,
+                reason,
+            } => (self.update_coaches(Vec::new(), vec![reason]), None),
+            SettingsUpdate::Failed {
+                task: SettingsTask::SavingReplyBackend,
+                reason,
+            } if !self.settings_open => {
+                self.live.coach_error = Some(AlertLine {
+                    text: reason,
+                    is_error: true,
+                    is_raw: false,
+                });
+                (true, None)
+            }
             SettingsUpdate::Status(status) => {
                 let changed = !self.key_state_known || self.settings_status != status;
                 self.settings_status = status;

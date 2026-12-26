@@ -982,6 +982,7 @@ fn compute_current_line(lines: &[TranscriptLine], position_ms: u64) -> Option<us
 #[derive(Debug)]
 pub struct FakeSettingsBackend {
     status: SettingsStatus,
+    cli_sessions: Vec<rtt_core::CliSessionCandidate>,
     chat_models: Vec<ModelInfo>,
     speech_models: Vec<ModelInfo>,
     probe_latency_ms: u64,
@@ -1006,6 +1007,11 @@ pub struct FakeSettingsBackend {
 }
 
 impl FakeSettingsBackend {
+    /// Populate the deterministic offline session list.
+    pub fn set_cli_sessions(&mut self, sessions: Vec<rtt_core::CliSessionCandidate>) {
+        self.cli_sessions = sessions;
+    }
+
     /// Creates a synthetic settings backend with a default sample OpenAI model catalog.
     #[must_use]
     pub fn with_status(status: SettingsStatus) -> Self {
@@ -1057,6 +1063,7 @@ impl FakeSettingsBackend {
             env_fallback_key: None,
             destinations: Vec::new(),
             destination_problems: Vec::new(),
+            cli_sessions: Vec::new(),
             review_databases: Vec::new(),
             review_db_problems: Vec::new(),
             review_db_error: None,
@@ -1200,7 +1207,18 @@ impl SettingsBackend for FakeSettingsBackend {
                     speech: self.speech_models.clone(),
                 });
             }
-            SettingsCommand::ListCliSessions | SettingsCommand::SetReplyBackend(_) => {}
+            SettingsCommand::ListCliSessions => {
+                self.queue
+                    .push(SettingsUpdate::Busy(SettingsTask::ListingCliSessions));
+                self.queue.push(SettingsUpdate::CliSessions {
+                    items: self.cli_sessions.clone(),
+                    problems: vec![],
+                });
+            }
+            SettingsCommand::SetReplyBackend(backend) => {
+                self.status.reply_backend = backend;
+                self.queue.push(SettingsUpdate::Status(self.status.clone()));
+            }
             SettingsCommand::Refresh => {
                 self.queue.push(SettingsUpdate::Busy(SettingsTask::Listing));
                 if let Some(ref reason) = self.list_error {

@@ -356,7 +356,7 @@ fn main() -> ExitCode {
                     let mut elapsed = 0u64;
                     while elapsed < 350 && !reply_stop.is_stopped() {
                         match cmd_rx.recv_timeout(Duration::from_millis(50)) {
-                            Ok(UiCommand::ClearLive { .. }) => {
+                            Ok(UiCommand::CancelReply | UiCommand::ClearLive { .. }) => {
                                 reply_sink.send(UiUpdate::Reply(ReplyState::Idle));
                                 cancelled = true;
                                 break;
@@ -367,8 +367,7 @@ fn main() -> ExitCode {
                                 break;
                             }
                             Ok(
-                                UiCommand::CancelReply
-                                | UiCommand::RequestReply
+                                UiCommand::RequestReply
                                 | UiCommand::RequestSummary
                                 | UiCommand::Compose { .. }
                                 | UiCommand::LoadOlderHistory { .. }

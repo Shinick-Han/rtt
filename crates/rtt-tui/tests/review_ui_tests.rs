@@ -763,7 +763,7 @@ fn rt7_mouse_targets_review_row_menu_and_db_picker() {
 }
 
 // ============================================================================
-// RT-7.6: Deterministic 80x24 and 52x16 captures (`reports/W3-review-captures.md`)
+// RT-7.6: Deterministic 80x24 and 52x16 captures (`tests/fixtures/review-captures.md`)
 // ============================================================================
 
 fn build_review_captures_markdown() -> String {
@@ -871,6 +871,7 @@ fn build_review_captures_markdown() -> String {
         append_pair("5. Settings — Notion Review Database Picker", &mut st);
     }
 
+    out.pop(); // Drop the final inter-section separator.
     out
 }
 
@@ -878,13 +879,12 @@ fn build_review_captures_markdown() -> String {
 fn rt7_captures_80x24_and_52x16_match_report() {
     let generated = build_review_captures_markdown();
     let report_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("reports")
-        .join("W3-review-captures.md");
+        .join("tests")
+        .join("fixtures")
+        .join("review-captures.md");
 
     if std::env::var_os("RTT_UPDATE_CAPTURES").is_some() {
-        fs::write(&report_path, &generated).expect("write W3-review-captures.md");
+        fs::write(&report_path, &generated).expect("write review-captures.md");
     }
 
     let on_disk = fs::read_to_string(&report_path).unwrap_or_else(|e| {
@@ -896,6 +896,6 @@ fn rt7_captures_80x24_and_52x16_match_report() {
     assert_eq!(
         on_disk.replace("\r\n", "\n"),
         generated.replace("\r\n", "\n"),
-        "reports/W3-review-captures.md is out of date"
+        "tests/fixtures/review-captures.md is out of date"
     );
 }

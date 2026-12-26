@@ -63,18 +63,18 @@ fn handles_all_3_5_keys_including_korean_and_release_filtering() {
         (false, TuiAction::None)
     );
 
-    // Generating ignores Enter / Space / r / Esc
+    // Generating ignores duplicate requests and accepts Esc to cancel.
     st.apply_update(UiUpdate::Reply(ReplyState::Generating {
         text: String::new(),
     }));
-    for code in [
-        KeyCode::Enter,
-        KeyCode::Char(' '),
-        KeyCode::Char('r'),
-        KeyCode::Esc,
-    ] {
+    for code in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Char('r')] {
         assert_eq!(st.handle_key(press(code), now), (false, TuiAction::None));
     }
+
+    assert_eq!(
+        st.handle_key(press(KeyCode::Esc), now),
+        (false, TuiAction::Command(UiCommand::CancelReply))
+    );
 
     // Structured replies: 1-3 copy + 1s timer expiry + Esc dismiss
     st.apply_update(UiUpdate::Reply(ReplyState::Done(sample_reply_output())));
@@ -950,7 +950,7 @@ fn renders_spinner_left_of_generating_label_at_widths_40_and_80() {
         text: String::new(),
     }));
 
-    // Framed mode (40x10 and 80x10): spinner + "Suggesting… · q Quit" in bottom border y=8.
+    // Framed mode (40x10 and 80x10): spinner + "Suggesting… · q Quit · Esc Cancel" in bottom border y=8.
     for width in [40u16, 80u16] {
         let buf = render_to_buffer(&mut st, width, 10);
         assert_plain_fg_and_no_bg(&buf);
@@ -958,7 +958,7 @@ fn renders_spinner_left_of_generating_label_at_widths_40_and_80() {
         let border_y = 8u16;
         let text = buffer_to_text(&buf);
         let sym0 = BRAILLE_SIX.symbols[0];
-        let expected = format!("{sym0} Suggesting… · q Quit");
+        let expected = format!("{sym0} Suggesting… · q Quit · Esc Cancel");
         assert!(
             text.contains(&expected),
             "expected {expected:?} at width={width}, got:\n{text}"
@@ -974,7 +974,10 @@ fn renders_spinner_left_of_generating_label_at_widths_40_and_80() {
     let later = Instant::now() + std::time::Duration::from_millis(120);
     assert!(st.tick(later));
     let buf_next = render_to_buffer(&mut st, 80, 10);
-    let expected_next = format!("{} Suggesting… · q Quit", BRAILLE_SIX.symbols[1]);
+    let expected_next = format!(
+        "{} Suggesting… · q Quit · Esc Cancel",
+        BRAILLE_SIX.symbols[1]
+    );
     assert!(buffer_to_text(&buf_next).contains(&expected_next));
 }
 
@@ -1675,7 +1678,7 @@ fn m1_golden_live_reply_generating_framed_and_frameless() {
         text: String::new(),
     }));
 
-    // Framed 80x12: bottom border shows spinner + "Suggesting… · q Quit"
+    // Framed 80x12: bottom border shows spinner + "Suggesting… · q Quit · Esc Cancel"
     let buf_80 = render_to_buffer(&mut st, 80, 12);
     let text_80 = buffer_to_text(&buf_80);
     let border_80 = text_80.lines().nth(10).unwrap_or("");
@@ -1683,7 +1686,7 @@ fn m1_golden_live_reply_generating_framed_and_frameless() {
     assert_eq!(
         border_80,
         format!(
-            "╰───────────────────────────────────────────────────── {sym0} Suggesting… · q Quit ─╯"
+            "╰──────────────────────────────────────── {sym0} Suggesting… · q Quit · Esc Cancel ─╯"
         )
     );
     assert!(
@@ -1693,7 +1696,7 @@ fn m1_golden_live_reply_generating_framed_and_frameless() {
         "q Quit must be clickable on LiveReplyGenerating bottom border"
     );
 
-    // Framed 40x12: still fits spinner + "Suggesting… · q Quit" (23 cols <= 35 max_hint_w)
+    // Framed 40x12: still fits spinner + "Suggesting… · q Quit · Esc Cancel" (35 columns)
     let buf_40 = render_to_buffer(&mut st, 40, 12);
     let border_40 = buffer_to_text(&buf_40)
         .lines()
@@ -1702,7 +1705,7 @@ fn m1_golden_live_reply_generating_framed_and_frameless() {
         .to_string();
     assert_eq!(
         border_40,
-        format!("╰───────────── {sym0} Suggesting… · q Quit ─╯")
+        format!("╰ {sym0} Suggesting… · q Quit · Esc Cancel ─╯")
     );
 
     // Frameless 38x8: footer shows cost on left and spinner + "Suggesting… · q Quit" on right
@@ -1743,7 +1746,7 @@ fn m1_golden_live_record_only_reply_open_lang_panel_and_frameless_footers() {
         .to_string();
     assert_eq!(
         border_rec_110,
-        "╰─────────────────────── F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear · F8 Summary · n Notes ─╯"
+        "╰──────────── F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear · F8 Summary · n Notes · F6 Coach ─╯"
     );
 
     let buf_rec_80 = render_to_buffer(&mut st_rec, 80, 12);
@@ -1754,7 +1757,7 @@ fn m1_golden_live_record_only_reply_open_lang_panel_and_frameless_footers() {
         .to_string();
     assert_eq!(
         border_rec_80,
-        "╰──────────────── F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear ─╯"
+        "╰───── F2 Record · F9 Mic · Tab Next tab · F10 Lang · Ctrl+L Clear · F6 Coach ─╯"
     );
 
     let buf_rec_38 = render_to_buffer(&mut st_rec, 38, 8);
@@ -1777,7 +1780,7 @@ fn m1_golden_live_record_only_reply_open_lang_panel_and_frameless_footers() {
         .to_string();
     assert_eq!(
         border_rep_80,
-        "╰───────────────────────────────────────── 1-3 Copy · Enter Retry · Esc Close ─╯"
+        "╰────────────────────────────── 1-3 Copy · Enter Retry · Esc Close · F6 Coach ─╯"
     );
     assert_eq!(
         st_rep.hit_map().hit(
@@ -1864,4 +1867,296 @@ fn m1_golden_live_record_only_reply_open_lang_panel_and_frameless_footers() {
         .unwrap_or("")
         .to_string();
     assert_eq!(footer_idle_38, " Today $0.00     Enter Reply · q Quit");
+}
+
+mod coach {
+    use super::*;
+    use crate::hit::HitTarget;
+    use crate::keymap::KeyContext;
+    use crate::test_support::{click, find_text, wheel};
+    use rtt_core::{
+        CliAgentKind, CliAgentKind::*, CliSessionCandidate, CliToolMode, CliToolMode::*,
+        ReplyBackend,
+    };
+    use rtt_session_core::{SettingsCommand, SettingsTask, SettingsUpdate};
+
+    fn candidate(agent: CliAgentKind) -> CliSessionCandidate {
+        CliSessionCandidate {
+            agent,
+            session_id: format!("{}-1", agent.as_str()),
+            session_path: (agent == Pi).then(|| r"C:\demo\pi.jsonl".into()),
+            cwd: Some(r"C:\demo".into()),
+            safe_label: "RTT".into(),
+            title: "private prompt".into(),
+            updated_ms: 0,
+            stackbite_seat: (agent == Codex).then(|| "RTT".into()),
+        }
+    }
+
+    fn backend(agent: CliAgentKind, tool_mode: CliToolMode) -> ReplyBackend {
+        let s = candidate(agent);
+        ReplyBackend::CliSession {
+            agent,
+            session_id: s.session_id,
+            session_path: s.session_path,
+            cwd: s.cwd,
+            label: "RTT".into(),
+            tool_mode,
+        }
+    }
+
+    fn key(st: &mut TuiState, code: KeyCode) -> TuiAction {
+        st.handle_key(press(code), Instant::now()).1
+    }
+
+    fn discover(st: &mut TuiState) {
+        assert_eq!(
+            st.apply_settings_update(SettingsUpdate::CliSessions {
+                items: [Codex, Claude, Pi, OpenCode].map(candidate).to_vec(),
+                problems: vec!["One unavailable seat".into()],
+            }),
+            (true, None)
+        );
+    }
+
+    #[test]
+    fn shortcuts_start_discovery_and_ctrl_c_still_copies_only() {
+        for code in [KeyCode::F(6), KeyCode::Char('c'), KeyCode::Char('ㅊ')] {
+            for ctx in [
+                KeyContext::LiveIdle,
+                KeyContext::LiveRecordOnly,
+                KeyContext::LiveReplyOpen,
+            ] {
+                let mut st = TuiState::new(UtcOffset::UTC);
+                if ctx == KeyContext::LiveRecordOnly {
+                    st.set_display_mode(DisplayMode::RecordOnly);
+                }
+                if ctx == KeyContext::LiveReplyOpen {
+                    st.apply_update(UiUpdate::Reply(ReplyState::Done(sample_reply_output())));
+                }
+                let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+                assert_eq!(
+                    st.handle_key(ctrl_c, Instant::now()),
+                    (false, TuiAction::None)
+                );
+                assert_eq!(st.active_key_context(), ctx);
+                let hints = buffer_to_text(&render_to_buffer(&mut st, 136, 24));
+                assert!(hints.contains("F6 Coach"), "{hints}");
+                assert_eq!(
+                    key(&mut st, code),
+                    TuiAction::Settings(SettingsCommand::ListCliSessions)
+                );
+                assert_eq!(st.active_key_context(), KeyContext::LiveCoachPanel);
+                let txt = buffer_to_text(&render_to_buffer(&mut st, 80, 24));
+                assert!(
+                    txt.contains("✓ API · ") && txt.contains("Loading…"),
+                    "{txt}"
+                );
+                assert!(st.tick(Instant::now() + Duration::from_secs(1)));
+                assert_eq!(
+                    key(&mut st, KeyCode::Esc),
+                    TuiAction::Settings(SettingsCommand::Cancel)
+                );
+                assert_eq!(st.active_key_context(), ctx);
+                assert!(
+                    !st.apply_settings_update(SettingsUpdate::CliSessions {
+                        items: vec![candidate(Pi)],
+                        problems: vec![]
+                    })
+                    .0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn crossing_codex_never_changes_other_agents_tool_policy() {
+        for (steps, agent) in [(1, Claude), (2, Pi), (3, OpenCode)] {
+            let mut st = TuiState::new(UtcOffset::UTC);
+            key(&mut st, KeyCode::F(6));
+            discover(&mut st);
+            key(&mut st, KeyCode::Down);
+            assert_eq!(
+                st.handle_key(press(KeyCode::Char('t')), Instant::now()),
+                (false, TuiAction::None)
+            );
+            let text = buffer_to_text(&render_to_buffer(&mut st, 100, 20));
+            assert!(
+                text.contains("Tools: Read-only (Codex)")
+                    && text.contains("[SB] codex · RTT")
+                    && text.contains("private prompt")
+                    && text.contains("One unavailable seat"),
+                "{text}"
+            );
+            for _ in 0..steps {
+                key(&mut st, KeyCode::Down);
+            }
+            for (toggle, expected) in [('t', "Read-only"), ('ㅅ', "No tools")] {
+                key(&mut st, KeyCode::Char(toggle));
+                let text = buffer_to_text(&render_to_buffer(&mut st, 100, 20));
+                assert!(text.contains(&format!("Tools: {expected}")), "{text}");
+            }
+            for refresh in ['r', 'ㄱ'] {
+                assert_eq!(
+                    key(&mut st, KeyCode::Char(refresh)),
+                    TuiAction::Settings(SettingsCommand::ListCliSessions)
+                );
+                discover(&mut st);
+            }
+            assert_eq!(
+                key(&mut st, KeyCode::Enter),
+                TuiAction::Settings(SettingsCommand::SetReplyBackend(backend(agent, NoTools)))
+            );
+            assert!(st.live.coach_panel.is_none());
+        }
+    }
+
+    #[test]
+    fn preference_starts_from_non_codex_coach_only() {
+        for (current, mode) in [(Codex, NoTools), (Pi, ReadOnly)] {
+            let mut st = TuiState::new(UtcOffset::UTC);
+            st.settings_status.reply_backend = backend(current, ReadOnly);
+            key(&mut st, KeyCode::Char('c'));
+            discover(&mut st);
+            for _ in 0..2 {
+                key(&mut st, KeyCode::Down);
+            }
+            assert_eq!(
+                key(&mut st, KeyCode::Enter),
+                TuiAction::Settings(SettingsCommand::SetReplyBackend(backend(Claude, mode)))
+            );
+        }
+    }
+
+    #[test]
+    fn live_mouse_and_wheel_choose_only_coach_rows() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        let now = Instant::now();
+        let buf = render_to_buffer(&mut st, 140, 24);
+        let (x, y) = find_text(&buf, "F6 Coach").unwrap();
+        assert_eq!(
+            click(&mut st, x, y, now).1,
+            TuiAction::Settings(SettingsCommand::ListCliSessions)
+        );
+        discover(&mut st);
+        let buf = render_to_buffer(&mut st, 90, 24);
+        let (x, y) = find_text(&buf, "[SB]").unwrap();
+        assert_eq!(st.hit_map().hit(x, y), Some(HitTarget::CoachPickerRow(1)));
+        assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
+        assert!(wheel(&mut st, x, y, true, now).0);
+        assert_eq!(st.live.coach_panel.as_ref().unwrap().selected, 1);
+        assert_eq!(
+            click(&mut st, x, y, now).1,
+            TuiAction::Settings(SettingsCommand::SetReplyBackend(backend(Codex, ReadOnly)))
+        );
+        st.apply_update(UiUpdate::Reply(ReplyState::Failed {
+            message: "No API key".into(),
+        }));
+        st.apply_settings_update(SettingsUpdate::Failed {
+            task: SettingsTask::SavingReplyBackend,
+            reason: "Coach save failed".into(),
+        });
+        let txt = buffer_to_text(&render_to_buffer(&mut st, 90, 24));
+        assert!(txt.contains("Coach save failed"), "{txt}");
+        assert_eq!(st.settings_status.reply_backend, ReplyBackend::Api);
+        key(&mut st, KeyCode::F(6));
+        assert!(st.active_alert().unwrap().text.contains("No API key"));
+    }
+
+    #[test]
+    fn esc_dismisses_coach_before_selection_and_cancels_reply_after_note_delete() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        st.live.selection.selection = Some(crate::selection::Selection {
+            pane: crate::selection::SelectablePane::Translation,
+            anchor: (0, 0),
+            head: (0, 3),
+        });
+        key(&mut st, KeyCode::F(6));
+        discover(&mut st);
+        assert_eq!(key(&mut st, KeyCode::Esc), TuiAction::None);
+        assert!(st.selection().is_some());
+        assert!(st.live.coach_panel.is_none());
+        st.apply_update(UiUpdate::Reply(ReplyState::Generating {
+            text: String::new(),
+        }));
+        assert_eq!(key(&mut st, KeyCode::Esc), TuiAction::None);
+        assert!(st.selection().is_none());
+        st.live.pending_note_delete = Some(0);
+        assert_eq!(key(&mut st, KeyCode::Esc), TuiAction::None);
+        assert!(st.live.pending_note_delete.is_none());
+        assert_eq!(
+            key(&mut st, KeyCode::Esc),
+            TuiAction::Command(UiCommand::CancelReply)
+        );
+    }
+
+    #[test]
+    fn dock_shows_cli_mode_and_thinking_without_stale_replies() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        st.apply_update(UiUpdate::Reply(ReplyState::Done(sample_reply_output())));
+        let plain = buffer_to_text(&render_to_buffer(&mut st, 90, 24));
+        assert!(plain.contains(&"─".repeat(70)) && !plain.contains("API ·"));
+        st.settings_status.reply_backend = backend(Claude, NoTools);
+        let cli = buffer_to_text(&render_to_buffer(&mut st, 90, 24));
+        assert!(cli.contains("─ Claude · RTT (No tools) ─"), "{cli}");
+        st.settings_status.reply_backend = backend(Codex, ReadOnly);
+        st.apply_update(UiUpdate::Reply(ReplyState::Generating {
+            text: String::new(),
+        }));
+        let generating = buffer_to_text(&render_to_buffer(&mut st, 90, 24));
+        assert!(
+            generating.contains("─ Codex · RTT (Read-only) · Thinking… ─")
+                && generating.contains("Esc Cancel"),
+            "{generating}"
+        );
+        assert!(!st
+            .hit_map()
+            .entries()
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::ReplyOption(_))));
+    }
+
+    #[test]
+    fn live_scrolls_all_sessions_and_clips_to_tiny_viewports() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        key(&mut st, KeyCode::F(6));
+        let items = (1..=100)
+            .map(|i| CliSessionCandidate {
+                session_id: i.to_string(),
+                title: "한글😀".repeat(100),
+                safe_label: format!("project-{i}"),
+                ..candidate(Claude)
+            })
+            .collect();
+        st.apply_settings_update(SettingsUpdate::CliSessions {
+            items,
+            problems: vec!["notice".into()],
+        });
+        key(&mut st, KeyCode::End);
+        for (w, h) in [
+            (1, 1),
+            (2, 4),
+            (7, 6),
+            (25, 9),
+            (38, 12),
+            (52, 16),
+            (100, 32),
+        ] {
+            let buf = render_to_buffer(&mut st, w, h);
+            let hits: Vec<_> = st
+                .hit_map()
+                .entries()
+                .iter()
+                .filter(|(_, t)| matches!(t, HitTarget::CoachPickerRow(_)))
+                .collect();
+            assert!(hits.len() <= 8);
+            for (r, _) in &hits {
+                assert_eq!(r.intersection(buf.area), *r);
+            }
+            if w >= 52 {
+                assert_eq!(hits.last().unwrap().1, HitTarget::CoachPickerRow(100));
+                assert!(buffer_to_text(&buf).contains("project-100"));
+            }
+        }
+    }
 }

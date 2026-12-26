@@ -644,3 +644,160 @@ fn settings_keymap_invariants_i1_i2_i3() {
         }
     }
 }
+
+mod coach {
+    use super::*;
+    use crate::test_support::{click, find_text, wheel};
+    use crate::FakeSettingsBackend;
+    use rtt_core::{CliAgentKind, CliSessionCandidate, CliToolMode, ReplyBackend};
+    use rtt_session_core::{SettingsBackend, SettingsUpdate};
+
+    fn setup() -> (TuiState, FakeSettingsBackend) {
+        let mut st = make_settings_state();
+        let mut fake = FakeSettingsBackend::without_key();
+        st.set_settings_status(fake.status());
+        fake.set_cli_sessions(
+            (1..=35)
+                .map(|i| CliSessionCandidate {
+                    agent: CliAgentKind::Claude,
+                    session_id: format!("session-{i}"),
+                    session_path: None,
+                    cwd: Some(r"C:\demo".into()),
+                    safe_label: format!("demo-{i}"),
+                    title: "private".into(),
+                    updated_ms: 0,
+                    stackbite_seat: (i == 1).then(|| "demo-1".into()),
+                })
+                .collect(),
+        );
+        st.settings.selected_row = SettingsRow::ReplyModel;
+        st.handle_key(press(KeyCode::Down), Instant::now());
+        assert_eq!(st.settings.selected_row, SettingsRow::ReplyCoach);
+        let txt = buffer_to_text(&render_to_buffer(&mut st, 100, 30));
+        assert!(
+            txt.contains(&format!(
+                "Reply coach         API ({})",
+                fake.status().reply_model
+            )),
+            "{txt}"
+        );
+        (st, fake)
+    }
+
+    fn dispatch(st: &mut TuiState, fake: &mut FakeSettingsBackend, action: TuiAction) {
+        let TuiAction::Settings(cmd) = action else {
+            panic!("expected Settings command");
+        };
+        fake.send(cmd);
+        for update in fake.poll() {
+            assert_eq!(st.apply_settings_update(update).1, None);
+        }
+    }
+
+    #[test]
+    fn settings_coach_works_without_a_key_and_applies_the_safe_label() {
+        let (mut st, mut fake) = setup();
+        let now = Instant::now();
+        assert!(st.settings_status.key.is_none());
+        let (_, list) = st.handle_key(press(KeyCode::Enter), now);
+        assert_eq!(list, TuiAction::Settings(SettingsCommand::ListCliSessions));
+        assert!(matches!(
+            st.settings.sub_view,
+            SettingsSubView::CoachPicker(_)
+        ));
+        let txt = buffer_to_text(&render_to_buffer(&mut st, 100, 30));
+        assert!(txt.contains("Loading…") && txt.contains("✓ API ·"), "{txt}");
+        dispatch(&mut st, &mut fake, list);
+        st.handle_key(press(KeyCode::Down), now);
+        st.handle_key(press(KeyCode::Char('t')), now);
+        let (_, refresh) = st.handle_key(press(KeyCode::Char('r')), now);
+        assert_eq!(
+            refresh,
+            TuiAction::Settings(SettingsCommand::ListCliSessions)
+        );
+        dispatch(&mut st, &mut fake, refresh);
+        let txt = buffer_to_text(&render_to_buffer(&mut st, 100, 30));
+        assert!(
+            txt.contains("Tools: Read-only") && txt.contains("[SB] claude · demo-1"),
+            "{txt}"
+        );
+        let (_, save) = st.handle_key(press(KeyCode::Enter), now);
+        assert_eq!(
+            save,
+            TuiAction::Settings(SettingsCommand::SetReplyBackend(ReplyBackend::CliSession {
+                agent: CliAgentKind::Claude,
+                session_id: "session-1".into(),
+                session_path: None,
+                cwd: Some(r"C:\demo".into()),
+                label: "demo-1".into(),
+                tool_mode: CliToolMode::ReadOnly,
+            }))
+        );
+        assert_eq!(st.settings.sub_view, SettingsSubView::Overview);
+        assert_eq!(st.settings_status.reply_backend, ReplyBackend::Api);
+        dispatch(&mut st, &mut fake, save);
+        let txt = buffer_to_text(&render_to_buffer(&mut st, 100, 30));
+        assert!(
+            txt.contains("Claude · demo-1 (Read-only)") && !txt.contains("private"),
+            "{txt}"
+        );
+        let (_, list) = st.handle_key(press(KeyCode::Enter), now);
+        dispatch(&mut st, &mut fake, list);
+        assert_eq!(
+            st.handle_key(press(KeyCode::Enter), now).1,
+            TuiAction::Settings(SettingsCommand::SetReplyBackend(ReplyBackend::Api))
+        );
+    }
+
+    #[test]
+    fn dropdown_scrollbar_wheel_and_click_can_reach_last_session() {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        let (mut st, mut fake) = setup();
+        let now = Instant::now();
+        let (_, list) = st.handle_key(press(KeyCode::Enter), now);
+        dispatch(&mut st, &mut fake, list);
+        let buf = render_to_buffer(&mut st, 80, 24);
+        let (x, y) = find_text(&buf, "[SB]").unwrap();
+        assert_eq!(st.hit_map.hit(x, y), Some(HitTarget::PickerRow(1)));
+        assert!(wheel(&mut st, x, y, true, now).0);
+        assert!(
+            matches!(&st.settings.sub_view,SettingsSubView::CoachPicker(p) if p.selected==crate::WHEEL_STEP)
+        );
+        let sb = st.settings.list_scrollbar.rect;
+        assert!(sb.height > 0);
+        assert!(click(&mut st, sb.x, sb.bottom() - 1, now).0);
+        let mut up = crate::test_support::left_click_event(sb.x, sb.bottom() - 1);
+        up.kind = MouseEventKind::Up(MouseButton::Left);
+        st.handle_mouse(up, now);
+        let buf = render_to_buffer(&mut st, 80, 24);
+        let (x, y) = find_text(&buf, "demo-35").unwrap();
+        assert_eq!(st.hit_map.hit(x, y), Some(HitTarget::PickerRow(35)));
+        let (_, save) = click(&mut st, x, y, now);
+        dispatch(&mut st, &mut fake, save);
+        assert!(
+            matches!(&st.settings_status.reply_backend,ReplyBackend::CliSession{session_id,..} if session_id=="session-35")
+        );
+    }
+
+    #[test]
+    fn esc_cancels_pending_discovery_and_late_updates_stay_closed() {
+        let (mut st, _) = setup();
+        let now = Instant::now();
+        st.handle_key(press(KeyCode::Enter), now);
+        assert_eq!(
+            st.handle_key(press(KeyCode::Esc), now).1,
+            TuiAction::Settings(SettingsCommand::Cancel)
+        );
+        assert!(
+            !st.apply_settings_update(SettingsUpdate::CliSessions {
+                items: vec![],
+                problems: vec![]
+            })
+            .0
+        );
+        assert_eq!(st.settings.sub_view, SettingsSubView::Overview);
+        assert!(st.settings_open);
+        st.handle_key(press(KeyCode::Enter), now);
+        assert_eq!(st.close_settings(), Some(SettingsCommand::Cancel));
+    }
+}

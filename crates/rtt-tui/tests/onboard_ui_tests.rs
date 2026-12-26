@@ -626,6 +626,7 @@ fn t4_settings_tab_navigation_enter_delete_twice_envvar_and_language_commands() 
     assert!(txt_overview.contains("Translation model"));
     assert!(txt_overview.contains("gpt-5.4-mini"));
     assert!(txt_overview.contains("Reply model"));
+    assert!(txt_overview.contains("Reply coach"));
     assert!(txt_overview.contains("Language"));
     assert!(txt_overview.contains("Caption language"));
     assert!(txt_overview.contains("English (US)"));
@@ -704,6 +705,8 @@ fn t4_settings_tab_navigation_enter_delete_twice_envvar_and_language_commands() 
 
     // 4. Move to CaptionLocale & TargetLang -> emit exact same SessionCommands as F10 panel.
     let _ = st.handle_key(press(KeyCode::Down), t1); // ReplyModel
+    let _ = st.handle_key(press(KeyCode::Down), t1); // ReplyCoach
+    assert_eq!(st.settings_tab().selected_row, SettingsRow::ReplyCoach);
     let _ = st.handle_key(press(KeyCode::Down), t1); // CaptionLocale
     assert_eq!(st.settings_tab().selected_row, SettingsRow::CaptionLocale);
     let (_, cap_enter) = st.handle_key(press(KeyCode::Enter), t1);
@@ -729,7 +732,7 @@ fn t4_settings_tab_navigation_enter_delete_twice_envvar_and_language_commands() 
     );
 
     // 5. Enter on Provider opens Provider dropdown; confirming a provider opens U-2 KeyInput; Esc closes.
-    for _ in 0..5 {
+    for _ in 0..6 {
         let _ = st.handle_key(press(KeyCode::Up), t1);
     }
     assert_eq!(st.settings_tab().selected_row, SettingsRow::Provider);

@@ -211,6 +211,8 @@ impl Default for TuiOptions {
 /// High-level launch options resolved from CLI arguments for [`run_tui_app`] (U-10, MU-6, U-L5).
 #[derive(Debug, Clone, Default)]
 pub struct TuiLaunchConfig {
+    /// One-shot reply coach override, applied before Settings starts.
+    pub reply_override: Option<crate::cli::ReplyOverride>,
     /// Resolved color theme palette.
     pub theme: Theme,
     /// Optional operating mode override (`--mode`); falls back to `tui.json`'s `default_mode`.
@@ -1166,6 +1168,33 @@ fn build_command_forwarder() -> (Arc<Mutex<Option<UiCommandSink>>>, UiCommandSin
     (cmd_slot, on_command)
 }
 
+fn apply_reply_override(
+    backend: &rtt_core::SharedReplyBackend,
+    target: crate::cli::ReplyOverride,
+) -> io::Result<()> {
+    use crate::cli::ReplyOverride;
+    let resolved = match target {
+        ReplyOverride::Api => rtt_core::ReplyBackend::Api,
+        ReplyOverride::Cli {
+            agent,
+            selector,
+            cwd,
+            tool_mode,
+        } => rtt_runtime::app::resolve_cli_reply_target(
+            agent,
+            selector,
+            cwd.as_deref(),
+            tool_mode,
+            &rtt_core::CancelToken::new(),
+        )
+        .map_err(|e| {
+            io::Error::other(format!("Cannot select {} reply coach: {e}", agent.label()))
+        })?,
+    };
+    backend.set(resolved);
+    Ok(())
+}
+
 /// Runs the complete RTT terminal application on the main thread using `rtt-session`,
 /// `rtt-audio`, and gated `rtt-runtime` assembly (`prepare_assembly` + `AssembledRuntime::start_gated`,
 /// docs/session-plan.md S4 / U-10, docs/mic-plan.md MU-7).
@@ -1200,6 +1229,10 @@ pub fn run_tui_app(
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let mut prepared_asm = prepare_assembly(data_dir, key_store.as_ref(), key_source.clone());
     prepared_asm.assembly.clock = Arc::clone(&clock);
+
+    if let Some(target) = launch.reply_override {
+        apply_reply_override(&prepared_asm.reply_backend, target)?;
+    }
 
     // 3.4 wiring: construct SettingsController BEFORE starting the runtime so first-run steps
     // can configure API keys and models prior to launching live captions and the pipeline.
@@ -1376,6 +1409,36 @@ mod tests {
     use super::*;
     use crate::fake_backend::FakeSessionBackend;
     use time::UtcOffset;
+
+    #[test]
+    fn reply_override_updates_only_the_shared_target_and_fails_before_startup() {
+        use crate::cli::ReplyOverride;
+        use rtt_core::{CliAgentKind, CliToolMode, ReplyBackend, SharedReplyBackend};
+        let saved = ReplyBackend::CliSession {
+            agent: CliAgentKind::Claude,
+            session_id: "demo".into(),
+            session_path: None,
+            cwd: None,
+            label: "RTT".into(),
+            tool_mode: CliToolMode::NoTools,
+        };
+        let shared = SharedReplyBackend::new(saved.clone());
+        let err = apply_reply_override(
+            &shared,
+            ReplyOverride::Cli {
+                agent: CliAgentKind::Pi,
+                selector: rtt_runtime::app::SessionSelector::Id("invalid id".into()),
+                cwd: None,
+                tool_mode: CliToolMode::NoTools,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Cannot select Pi reply coach"));
+        assert_eq!(shared.get(), saved);
+        apply_reply_override(&shared, ReplyOverride::Api).unwrap();
+        assert_eq!(shared.get(), ReplyBackend::Api);
+        assert!(saved.is_cli());
+    }
 
     #[test]
     fn streaming_gate_reopens_without_invoking_live_captions() {

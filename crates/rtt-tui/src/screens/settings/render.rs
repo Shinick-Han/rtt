@@ -37,7 +37,7 @@ use crate::wrap::{
 };
 
 /// Number of inner lines in the full Settings overview (section headings, rows, spacers and version).
-const OVERVIEW_CONTENT_LINES: u16 = 22;
+const OVERVIEW_CONTENT_LINES: u16 = 23;
 
 /// Maximum width of the centered Settings popup (`setpop-plan` 3.2).
 const POPUP_MAX_WIDTH: u16 = 78;
@@ -422,6 +422,41 @@ fn render_active_dropdown(
     buf: &mut Buffer,
 ) {
     match &mut settings_tab.sub_view {
+        SettingsSubView::CoachPicker(picker) => {
+            let mut footer = vec![(picker.status_line(ctx.throbber), false)];
+            footer.extend(picker.problems.iter().map(|p| (p.clone(), false)));
+            let view = DropdownView {
+                anchor_row_y,
+                items: &picker.rows,
+                selected: Some(picker.selected),
+                scroll_top: picker.scroll_top,
+                header: None,
+                footer_lines: &footer,
+                empty_text: None,
+            };
+            let placement =
+                render_dropdown(bounds, preferred_x, &view, ctx.theme, ctx.hit_map, buf);
+            picker.sync_scroll(placement.visible_item_rows);
+            let rect = placement.rect;
+            for offset in 0..placement.visible_item_rows {
+                picker.accent_seat(
+                    picker.scroll_top + offset,
+                    Rect::new(
+                        rect.x + 2,
+                        rect.y + 1 + offset as u16,
+                        rect.width.saturating_sub(4),
+                        1,
+                    ),
+                    ctx.theme,
+                    buf,
+                );
+            }
+            record_dropdown_scrollbar(
+                &mut settings_tab.list_scrollbar,
+                placement,
+                picker.rows.len(),
+            );
+        }
         SettingsSubView::Dropdown(dropdown) => {
             let total = dropdown.items().len();
             let selected = (!dropdown.is_scroll_pinned())
@@ -557,7 +592,7 @@ fn render_overview_body(
         render_bottom_notice(text_area, settings_tab, ctx.theme, buf);
 
     let width = usize::from(text_area.width);
-    let overview = build_overview_lines(settings_tab, view, ctx.theme);
+    let overview = build_overview_lines(settings_tab, view, ctx.theme, text_area.height);
     let version_line = format_version_line(view.app_version, view.exe_path_display, width);
     let viewport = OverviewViewport {
         text_area,
@@ -666,6 +701,7 @@ fn build_overview_lines(
     settings_tab: &SettingsTabState,
     view: &SettingsTabView<'_>,
     theme: Theme,
+    height: u16,
 ) -> OverviewLines {
     let mut out = OverviewLines {
         lines: Vec::with_capacity(usize::from(OVERVIEW_CONTENT_LINES)),
@@ -674,7 +710,10 @@ fn build_overview_lines(
     };
 
     push_api_section_lines(&mut out, settings_tab, view.status, theme);
-    out.lines.push(OverviewLine::Plain(Vec::new()));
+    // Keep Review and the version visible when only one spacer would force scrolling.
+    if height + 1 != OVERVIEW_CONTENT_LINES {
+        out.lines.push(OverviewLine::Plain(Vec::new()));
+    }
     push_language_section_lines(&mut out, settings_tab, view, theme);
     out.lines.push(OverviewLine::Plain(Vec::new()));
     push_notes_section_lines(&mut out, settings_tab, view.status, theme);
@@ -741,6 +780,22 @@ fn push_api_section_lines(
     out.lines.push(OverviewLine::SettingsRow(
         SettingsRow::ReplyModel,
         build_reply_model_spans(status, settings_tab, row_val_style, muted),
+    ));
+    if selected == SettingsRow::ReplyCoach {
+        out.selected_line_idx = out.lines.len();
+        out.selected_section_idx = out.lines.len();
+    }
+    let coach = if status.reply_backend.is_cli() {
+        status.reply_backend.short_label(&status.reply_model)
+    } else {
+        format!("API ({})", status.reply_model)
+    };
+    out.lines.push(OverviewLine::SettingsRow(
+        SettingsRow::ReplyCoach,
+        vec![
+            ("  Reply coach         ".into(), muted),
+            (coach, row_val_style(SettingsRow::ReplyCoach)),
+        ],
     ));
 }
 
