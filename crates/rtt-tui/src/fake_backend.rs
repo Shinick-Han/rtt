@@ -1214,7 +1214,22 @@ impl SettingsBackend for FakeSettingsBackend {
                 refresh,
             } => {
                 let offset = if refresh { 0 } else { offset };
-                let total = self.cli_sessions.len();
+                let rows: Vec<_> = self
+                    .cli_sessions
+                    .iter()
+                    .filter(|s| match tab.agent() {
+                        Some(agent) => s.agent == agent,
+                        None => s.stackbite_seat.is_some(),
+                    })
+                    .collect();
+                let seat_tags = (tab.agent().is_none() && offset == 0).then(|| {
+                    rows.iter()
+                        .filter_map(|s| {
+                            Some((s.agent, s.session_id.clone(), s.stackbite_seat.clone()?))
+                        })
+                        .collect()
+                });
+                let total = rows.len();
                 let start = offset.min(total);
                 let end = start.saturating_add(limit).min(total);
                 self.queue
@@ -1224,11 +1239,11 @@ impl SettingsBackend for FakeSettingsBackend {
                         tab,
                         offset,
                         next_offset: end,
-                        items: self.cli_sessions[start..end].to_vec(),
+                        items: rows[start..end].iter().copied().cloned().collect(),
                         total,
                         has_more: end < total,
                         problems: vec![],
-                        seat_tags: None,
+                        seat_tags,
                     }));
             }
             SettingsCommand::SetReplyBackend(backend) => {

@@ -88,6 +88,7 @@ impl TuiState {
             MouseInput::Wheel {
                 target:
                     HitTarget::PickerRow(_)
+                    | HitTarget::CoachPickerTab(_)
                     | HitTarget::SettingsDropdownFrame
                     | HitTarget::Scrollbar(ScrollTarget::SettingsList),
                 down,
@@ -136,8 +137,8 @@ impl TuiState {
                     SettingsSubView::Dropdown(dropdown) => {
                         dropdown.scroll_to_top(target_top, sb.viewport_h)
                     }
-                    SettingsSubView::CoachPicker(picker) => {
-                        picker.scroll_to_top(target_top, sb.viewport_h)
+                    SettingsSubView::CoachPicker(_) => {
+                        return self.coach_scroll_to_top(target_top, sb.viewport_h, sb.rect.height);
                     }
                     SettingsSubView::ModelPicker(picker) => {
                         picker.scroll_to_top(target_top, sb.viewport_h)
@@ -237,8 +238,11 @@ impl TuiState {
         let key = KeyEvent::new(code, KeyModifiers::NONE);
         let mut changed = false;
         for _ in 0..WHEEL_STEP {
-            let (step_changed, _) = self.handle_key(key, now);
+            let (step_changed, action) = self.handle_key(key, now);
             changed |= step_changed;
+            if action != TuiAction::None {
+                return (changed, action);
+            }
         }
         (changed, TuiAction::None)
     }
