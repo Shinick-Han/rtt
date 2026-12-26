@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use rtt_core::{
-    CancelToken, CliAgentKind as Agent, CliSessionCandidate as Row, CliSessionLister, CliToolMode,
-    LlmError, ReplyBackend,
+    CancelToken, CliAgentKind as Agent, CliSessionCandidate as Row, CliSessionLister,
+    CliSessionPage, CliToolMode, CoachTab, LlmError, ReplyBackend,
 };
 use serde_json::Value;
 
@@ -311,6 +311,7 @@ impl<'a> Discovery<'a> {
             Agent::Claude => (".claude/projects", 1),
             Agent::Pi => (".pi/agent/sessions", 1),
             Agent::Codex => (".codex/sessions", 3),
+            Agent::Agy => return Ok(Vec::new()),
         };
         if !self.home.is_absolute() {
             return Err(cli_error("Cannot find home directory."));
@@ -548,11 +549,32 @@ impl SystemCliSessionLister {
 }
 
 impl CliSessionLister for SystemCliSessionLister {
-    fn list(&self, cancel: &CancelToken) -> (Vec<Row>, Vec<String>) {
-        Discovery::new(self.0.as_ref(), cancel).list(
+    fn list_page(
+        &self,
+        tab: CoachTab,
+        offset: usize,
+        limit: usize,
+        refresh: bool,
+        cancel: &CancelToken,
+    ) -> CliSessionPage {
+        let offset = if refresh { 0 } else { offset };
+        let (items, problems) = Discovery::new(self.0.as_ref(), cancel).list(
             env::var_os("STACKBITE_ROOM_ID").is_some()
                 || env::var_os("STACKBITE_CONTEXT_FILE").is_some(),
-        )
+        );
+        let total = items.len();
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+        CliSessionPage {
+            tab,
+            offset,
+            next_offset: end,
+            items: items[start..end].to_vec(),
+            total,
+            has_more: end < total,
+            problems,
+            seat_tags: None,
+        }
     }
 }
 

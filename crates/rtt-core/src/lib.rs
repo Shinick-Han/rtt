@@ -30,10 +30,10 @@ pub use config::{Config, SttBackend};
 pub use cost::{Price, PriceTable, SharedPriceTable};
 pub use lang::{CaptionLocale, FixedLanguages, Lang, LanguageSettings, LanguageView};
 pub use llm::{
-    CliAgentKind, CliSessionCandidate, CliSessionLister, CliToolMode, ComposeRequest, ContextPair,
-    GlossaryEntry, LlmError, PromptContext, ReplyBackend, ReplyOutput, ReplyPair, ReplyRequest,
-    ReplySet, ReplySuggester, SharedReplyBackend, TranslateOutput, TranslateRequest, Translator,
-    Usage, VaultContextSource, VaultGlossaryLoad,
+    CliAgentKind, CliSessionCandidate, CliSessionLister, CliSessionPage, CliToolMode, CoachTab,
+    ComposeRequest, ContextPair, GlossaryEntry, LlmError, PromptContext, ReplyBackend, ReplyOutput,
+    ReplyPair, ReplyRequest, ReplySet, ReplySuggester, SharedReplyBackend, TranslateOutput,
+    TranslateRequest, Translator, Usage, VaultContextSource, VaultGlossaryLoad,
 };
 pub use notes::*;
 pub use provider::{
@@ -48,7 +48,7 @@ pub use ui::{
 };
 
 /// Monotonically incremented contract version for `rtt-core`.
-pub const CONTRACT_VERSION: u32 = 13;
+pub const CONTRACT_VERSION: u32 = 14;
 
 /// Identifier of a caption sentence, incrementing from 1 within a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -210,8 +210,8 @@ mod tests {
     }
 
     #[test]
-    fn contract_version_is_thirteen_and_speaker_and_clear_live_roundtrip() {
-        assert_eq!(CONTRACT_VERSION, 13);
+    fn contract_version_is_fourteen_and_speaker_and_clear_live_roundtrip() {
+        assert_eq!(CONTRACT_VERSION, 14);
 
         let clear_cmd = UiCommand::ClearLive {
             keep_from: SentenceId(7),

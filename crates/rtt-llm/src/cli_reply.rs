@@ -383,6 +383,9 @@ fn turn_spec(
                 "json",
             ]);
         }
+        Agent::Agy => {
+            return Err(cli_error("Antigravity adapter pending W1."));
+        }
     }
     Ok(spec)
 }

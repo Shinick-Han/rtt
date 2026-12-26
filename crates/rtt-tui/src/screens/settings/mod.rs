@@ -421,8 +421,8 @@ impl TuiState {
         update: SettingsUpdate,
     ) -> (bool, Option<SettingsCommand>) {
         match update {
-            SettingsUpdate::CliSessions { items, problems } => {
-                (self.update_coaches(items, problems), None)
+            SettingsUpdate::CliSessions(page) => {
+                (self.update_coaches(page.items, page.problems), None)
             }
             SettingsUpdate::Failed {
                 task: SettingsTask::ListingCliSessions,

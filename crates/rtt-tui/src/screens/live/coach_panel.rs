@@ -155,7 +155,15 @@ impl TuiState {
             self.live.coach_panel = Some(picker);
         }
         self.next_spinner_tick = Some(now + SPINNER_TICK_INTERVAL);
-        (true, TuiAction::Settings(SettingsCommand::ListCliSessions))
+        (
+            true,
+            TuiAction::Settings(SettingsCommand::ListCliSessions {
+                tab: rtt_core::CoachTab::Seats,
+                offset: 0,
+                limit: 25,
+                refresh: true,
+            }),
+        )
     }
 
     fn coach_picker_mut(&mut self) -> Option<(&mut CoachPickerState, &SettingsStatus)> {
@@ -240,7 +248,15 @@ impl TuiState {
                 p.loading = true;
                 p.problems.clear();
                 self.next_spinner_tick = Some(Instant::now() + SPINNER_TICK_INTERVAL);
-                return (true, TuiAction::Settings(SettingsCommand::ListCliSessions));
+                return (
+                    true,
+                    TuiAction::Settings(SettingsCommand::ListCliSessions {
+                        tab: rtt_core::CoachTab::Seats,
+                        offset: 0,
+                        limit: 25,
+                        refresh: true,
+                    }),
+                );
             }
             Cancel | Confirm => {
                 let result = if action == Confirm {

@@ -13,16 +13,17 @@ use serde::{Deserialize, Serialize};
 
 pub use rtt_core::{
     ActionItem, BriefOutput, BriefRequest, CaptionLocale, CliAgentKind, CliSessionCandidate,
-    CliSessionLister, CliToolMode, Destination, DestinationLister, ExportState, KeyOrigin, Keynote,
-    KeynoteOutput, KeynoteRequest, Lang, ModelInfo, ModelPurpose, NoteEvent, NoteId, NoteLine,
-    NoteSink, NoteTaker, NotesExport, NotesSettings, NotesView, NullNoteSink, NullNoteTaker,
-    NullReviewTrigger, Provider, ReplyBackend, ReviewDatabase, ReviewDbLister, ReviewState,
-    ReviewStatus, ReviewTrigger, SecretText, SharedNotesSettings, SharedReplyBackend, Speaker,
-    SummaryOutput, SummaryRequest, SummaryState, NOTES_MAX_TRANSCRIPT_CHARS,
+    CliSessionLister, CliSessionPage, CliToolMode, CoachTab, Destination, DestinationLister,
+    ExportState, KeyOrigin, Keynote, KeynoteOutput, KeynoteRequest, Lang, ModelInfo, ModelPurpose,
+    NoteEvent, NoteId, NoteLine, NoteSink, NoteTaker, NotesExport, NotesSettings, NotesView,
+    NullNoteSink, NullNoteTaker, NullReviewTrigger, Provider, ReplyBackend, ReviewDatabase,
+    ReviewDbLister, ReviewState, ReviewStatus, ReviewTrigger, SecretText, SharedNotesSettings,
+    SharedReplyBackend, Speaker, SummaryOutput, SummaryRequest, SummaryState,
+    NOTES_MAX_TRANSCRIPT_CHARS,
 };
 
 /// Monotonically incremented contract version for `rtt-session-core`.
-pub const SESSION_CONTRACT_VERSION: u32 = 11;
+pub const SESSION_CONTRACT_VERSION: u32 = 12;
 
 // ---- Mode
 
@@ -988,8 +989,17 @@ pub trait SessionBackend {
 /// prints secret key material.
 #[derive(Clone, PartialEq)]
 pub enum SettingsCommand {
-    /// Discover local reply sessions.
-    ListCliSessions,
+    /// Discover one page of local reply sessions for a picker tab.
+    ListCliSessions {
+        /// Tab to load.
+        tab: CoachTab,
+        /// Starting index within the tab's snapshot (`0` when `refresh` is `true`).
+        offset: usize,
+        /// Maximum sessions to return in this page.
+        limit: usize,
+        /// Discard any cached snapshot for `tab` before scanning.
+        refresh: bool,
+    },
     /// Save and activate the chosen reply coach.
     SetReplyBackend(ReplyBackend),
     /// Validate the key and list its models. `provider: None` uses [`Provider::detect`].
@@ -1048,7 +1058,18 @@ pub enum SettingsCommand {
 impl fmt::Debug for SettingsCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ListCliSessions => f.write_str("ListCliSessions"),
+            Self::ListCliSessions {
+                tab,
+                offset,
+                limit,
+                refresh,
+            } => f
+                .debug_struct("ListCliSessions")
+                .field("tab", tab)
+                .field("offset", offset)
+                .field("limit", limit)
+                .field("refresh", refresh)
+                .finish(),
             Self::SetReplyBackend(target) => {
                 f.debug_tuple("SetReplyBackend").field(target).finish()
             }
@@ -1245,13 +1266,8 @@ pub struct SettingsStatus {
 /// Asynchronous updates produced by [`SettingsBackend`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SettingsUpdate {
-    /// Live seats followed by other available CLI sessions.
-    CliSessions {
-        /// Sessions ordered for the picker.
-        items: Vec<CliSessionCandidate>,
-        /// Discovery failures safe to show in the UI.
-        problems: Vec<String>,
-    },
+    /// One page of discovered sessions for a coach tab.
+    CliSessions(CliSessionPage),
     /// Current settings status snapshot.
     Status(SettingsStatus),
     /// A background settings task has started.
@@ -1645,7 +1661,7 @@ mod tests {
 
     #[test]
     fn defaults_match_contract() {
-        assert_eq!(SESSION_CONTRACT_VERSION, 11);
+        assert_eq!(SESSION_CONTRACT_VERSION, 12);
         assert_eq!(WorkMode::default(), WorkMode::Translate);
         assert_eq!(MicMode::default(), MicMode::Off);
         assert_eq!(MicCaptionsState::default(), MicCaptionsState::Off);
@@ -1699,7 +1715,7 @@ mod tests {
 
     #[test]
     fn nt1_session_notes_settings_contract_roundtrip() {
-        assert_eq!(SESSION_CONTRACT_VERSION, 11);
+        assert_eq!(SESSION_CONTRACT_VERSION, 12);
 
         let status = SettingsStatus {
             provider: Provider::OpenAi,

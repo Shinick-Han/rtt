@@ -1207,13 +1207,29 @@ impl SettingsBackend for FakeSettingsBackend {
                     speech: self.speech_models.clone(),
                 });
             }
-            SettingsCommand::ListCliSessions => {
+            SettingsCommand::ListCliSessions {
+                tab,
+                offset,
+                limit,
+                refresh,
+            } => {
+                let offset = if refresh { 0 } else { offset };
+                let total = self.cli_sessions.len();
+                let start = offset.min(total);
+                let end = start.saturating_add(limit).min(total);
                 self.queue
                     .push(SettingsUpdate::Busy(SettingsTask::ListingCliSessions));
-                self.queue.push(SettingsUpdate::CliSessions {
-                    items: self.cli_sessions.clone(),
-                    problems: vec![],
-                });
+                self.queue
+                    .push(SettingsUpdate::CliSessions(rtt_core::CliSessionPage {
+                        tab,
+                        offset,
+                        next_offset: end,
+                        items: self.cli_sessions[start..end].to_vec(),
+                        total,
+                        has_more: end < total,
+                        problems: vec![],
+                        seat_tags: None,
+                    }));
             }
             SettingsCommand::SetReplyBackend(backend) => {
                 self.status.reply_backend = backend;

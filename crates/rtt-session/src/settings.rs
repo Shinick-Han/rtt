@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use rtt_core::{
-    CancelToken, CliAgentKind, CliSessionCandidate, CliSessionLister, Config, Destination,
+    CancelToken, CliAgentKind, CliSessionLister, CliSessionPage, CoachTab, Config, Destination,
     DestinationLister, KeyOrigin, Lang, ModelInfo, ModelPurpose, NotesExport, NullReviewTrigger,
     Price, PriceTable, Provider, ReplyBackend, ReviewDatabase, ReviewDbLister, ReviewTrigger,
     SecretText, SharedNotesSettings, SharedPriceTable, SharedReplyBackend,
@@ -114,6 +114,10 @@ enum WorkerJob {
     ListCliSessions {
         generation: u64,
         lister: Arc<dyn CliSessionLister>,
+        tab: CoachTab,
+        offset: usize,
+        limit: usize,
+        refresh: bool,
         cancel: CancelToken,
     },
     ListDestinations {
@@ -149,8 +153,7 @@ enum WorkerEvent {
     BackfillReady(PriceTable),
     CliSessions {
         generation: u64,
-        items: Vec<CliSessionCandidate>,
-        problems: Vec<String>,
+        page: CliSessionPage,
     },
     Destinations {
         generation: u64,
@@ -194,8 +197,24 @@ struct ApplyPlan {
 struct EmptyCliSessionLister;
 
 impl CliSessionLister for EmptyCliSessionLister {
-    fn list(&self, _: &CancelToken) -> (Vec<CliSessionCandidate>, Vec<String>) {
-        (Vec::new(), Vec::new())
+    fn list_page(
+        &self,
+        tab: CoachTab,
+        offset: usize,
+        _limit: usize,
+        refresh: bool,
+        _: &CancelToken,
+    ) -> CliSessionPage {
+        CliSessionPage {
+            tab,
+            offset: if refresh { 0 } else { offset },
+            next_offset: 0,
+            items: Vec::new(),
+            total: 0,
+            has_more: false,
+            problems: Vec::new(),
+            seat_tags: (tab == CoachTab::Seats).then(Vec::new),
+        }
     }
 }
 
@@ -1116,7 +1135,13 @@ impl SettingsController {
             .push(SettingsUpdate::Status(self.status()));
     }
 
-    fn handle_list_cli_sessions(&mut self) {
+    fn handle_list_cli_sessions(
+        &mut self,
+        tab: CoachTab,
+        offset: usize,
+        limit: usize,
+        refresh: bool,
+    ) {
         let generation = self.bump_generation();
         let cancel = CancelToken::new();
         self.discovery = Some(cancel.clone());
@@ -1125,6 +1150,10 @@ impl SettingsController {
         let job = WorkerJob::ListCliSessions {
             generation,
             lister: Arc::clone(&self.cli_session_lister),
+            tab,
+            offset,
+            limit,
+            refresh,
             cancel,
         };
         if !self.job_tx.as_ref().is_some_and(|tx| tx.send(job).is_ok()) {
@@ -1339,7 +1368,12 @@ impl SettingsBackend for SettingsController {
             SettingsCommand::Apply => self.handle_apply(),
             SettingsCommand::Cancel => self.handle_cancel(),
             SettingsCommand::RemoveKey => self.handle_remove_key(),
-            SettingsCommand::ListCliSessions => self.handle_list_cli_sessions(),
+            SettingsCommand::ListCliSessions {
+                tab,
+                offset,
+                limit,
+                refresh,
+            } => self.handle_list_cli_sessions(tab, offset, limit, refresh),
             SettingsCommand::SetReplyBackend(backend) => {
                 if self.discovery.is_some() {
                     self.bump_generation();
@@ -1475,15 +1509,10 @@ impl SettingsBackend for SettingsController {
                 WorkerEvent::BackfillReady(public_prices) => {
                     self.apply_backfill_prices(&public_prices);
                 }
-                WorkerEvent::CliSessions {
-                    generation,
-                    items,
-                    problems,
-                } => {
+                WorkerEvent::CliSessions { generation, page } => {
                     if generation == current_gen {
                         self.discovery = None;
-                        self.pending_updates
-                            .push(SettingsUpdate::CliSessions { items, problems });
+                        self.pending_updates.push(SettingsUpdate::CliSessions(page));
                     }
                 }
                 WorkerEvent::Destinations {
@@ -1722,16 +1751,19 @@ fn run_worker_loop(
             WorkerJob::ListCliSessions {
                 generation: job_gen,
                 lister,
+                tab,
+                offset,
+                limit,
+                refresh,
                 cancel,
             } => {
                 if job_gen != generation.load(Ordering::SeqCst) {
                     continue;
                 }
-                let (items, problems) = lister.list(&cancel);
+                let page = lister.list_page(tab, offset, limit, refresh, &cancel);
                 let _ = event_tx.send(WorkerEvent::CliSessions {
                     generation: job_gen,
-                    items,
-                    problems,
+                    page,
                 });
             }
             WorkerJob::ListDestinations {

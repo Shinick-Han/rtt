@@ -284,11 +284,19 @@ pub enum CliAgentKind {
     /// OpenCode CLI.
     #[serde(rename = "opencode")]
     OpenCode,
+    /// Antigravity CLI (`agy`).
+    Agy,
 }
 
 impl CliAgentKind {
     /// All supported agents in display order.
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Pi, Self::OpenCode];
+    pub const ALL: [Self; 5] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Pi,
+        Self::OpenCode,
+        Self::Agy,
+    ];
 
     /// Executable name and flag value.
     pub fn as_str(self) -> &'static str {
@@ -297,6 +305,7 @@ impl CliAgentKind {
             Self::Codex => "codex",
             Self::Pi => "pi",
             Self::OpenCode => "opencode",
+            Self::Agy => "agy",
         }
     }
 
@@ -314,12 +323,13 @@ impl CliAgentKind {
             Self::Codex => "Codex",
             Self::Pi => "Pi",
             Self::OpenCode => "OpenCode",
+            Self::Agy => "Antigravity",
         }
     }
 
     /// Least permissive mode this agent can enforce.
     pub fn default_tool_mode(self) -> CliToolMode {
-        if self == Self::Codex {
+        if matches!(self, Self::Codex | Self::Agy) {
             CliToolMode::ReadOnly
         } else {
             CliToolMode::NoTools
@@ -328,7 +338,100 @@ impl CliAgentKind {
 
     /// Whether the agent can enforce this policy.
     pub fn supports_tool_mode(self, mode: CliToolMode) -> bool {
-        !matches!((self, mode), (Self::Codex, CliToolMode::NoTools))
+        !matches!(
+            (self, mode),
+            (Self::Codex | Self::Agy, CliToolMode::NoTools)
+        )
+    }
+}
+
+/// Source tab in the reply coach picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CoachTab {
+    /// Live StackBite seats across all supported CLIs.
+    Seats,
+    /// Claude Code sessions.
+    Claude,
+    /// Codex CLI sessions.
+    Codex,
+    /// Pi sessions.
+    Pi,
+    /// OpenCode sessions.
+    #[serde(rename = "opencode")]
+    OpenCode,
+    /// Antigravity (`agy`) sessions.
+    Agy,
+}
+
+impl CoachTab {
+    /// All picker tabs in display order.
+    pub const ALL: [Self; 6] = [
+        Self::Seats,
+        Self::Claude,
+        Self::Codex,
+        Self::Pi,
+        Self::OpenCode,
+        Self::Agy,
+    ];
+
+    /// Compact tab header label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Seats => "Seats",
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::Pi => "Pi",
+            Self::OpenCode => "OpenCode",
+            Self::Agy => "Agy",
+        }
+    }
+
+    /// Corresponding tab for a CLI agent.
+    pub const fn from_agent(agent: CliAgentKind) -> Self {
+        match agent {
+            CliAgentKind::Claude => Self::Claude,
+            CliAgentKind::Codex => Self::Codex,
+            CliAgentKind::Pi => Self::Pi,
+            CliAgentKind::OpenCode => Self::OpenCode,
+            CliAgentKind::Agy => Self::Agy,
+        }
+    }
+
+    /// CLI agent owned by this tab, or `None` for [`Self::Seats`].
+    pub const fn agent(self) -> Option<CliAgentKind> {
+        match self {
+            Self::Seats => None,
+            Self::Claude => Some(CliAgentKind::Claude),
+            Self::Codex => Some(CliAgentKind::Codex),
+            Self::Pi => Some(CliAgentKind::Pi),
+            Self::OpenCode => Some(CliAgentKind::OpenCode),
+            Self::Agy => Some(CliAgentKind::Agy),
+        }
+    }
+
+    /// Previous tab in display order (wraps around).
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Seats => Self::Agy,
+            Self::Claude => Self::Seats,
+            Self::Codex => Self::Claude,
+            Self::Pi => Self::Codex,
+            Self::OpenCode => Self::Pi,
+            Self::Agy => Self::OpenCode,
+        }
+    }
+
+    /// Next tab in display order (wraps around).
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Seats => Self::Claude,
+            Self::Claude => Self::Codex,
+            Self::Codex => Self::Pi,
+            Self::Pi => Self::OpenCode,
+            Self::OpenCode => Self::Agy,
+            Self::Agy => Self::Seats,
+        }
     }
 }
 
@@ -454,10 +557,41 @@ pub struct CliSessionCandidate {
     pub stackbite_seat: Option<String>,
 }
 
-/// Cancellable discovery for the settings controller.
+/// One lazily loaded page of sessions for a single reply coach tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliSessionPage {
+    /// Tab this page belongs to.
+    pub tab: CoachTab,
+    /// Starting index within the tab's snapshot (`0` on refresh).
+    pub offset: usize,
+    /// Actual cursor after scanning this page (advances past skipped/corrupt entries).
+    pub next_offset: usize,
+    /// Sessions returned in this page.
+    pub items: Vec<CliSessionCandidate>,
+    /// Total entries in the tab's current snapshot.
+    pub total: usize,
+    /// Whether additional entries remain after `next_offset`.
+    pub has_more: bool,
+    /// Discovery failures safe to show in the UI.
+    pub problems: Vec<String>,
+    /// Complete `(agent, session_id, role_title)` list of all alive StackBite seats,
+    /// populated on [`CoachTab::Seats`] page 0 so the UI syncs `[SB]` badges across all tabs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat_tags: Option<Vec<(CliAgentKind, String, String)>>,
+}
+
+/// Cancellable, paginated discovery for the settings controller.
 pub trait CliSessionLister: Send + Sync {
-    /// Return picker rows and displayable problems.
-    fn list(&self, cancel: &CancelToken) -> (Vec<CliSessionCandidate>, Vec<String>);
+    /// Load one page of sessions for `tab` starting at `offset`.
+    /// When `refresh` is `true`, discard any cached snapshot for `tab` and start at `0`.
+    fn list_page(
+        &self,
+        tab: CoachTab,
+        offset: usize,
+        limit: usize,
+        refresh: bool,
+        cancel: &CancelToken,
+    ) -> CliSessionPage;
 }
 
 /// Shared selection sampled once when a reply is requested.
@@ -501,9 +635,34 @@ mod cli_tests {
             assert!(agent.supports_tool_mode(CliToolMode::ReadOnly));
             assert_eq!(
                 agent.supports_tool_mode(CliToolMode::NoTools),
-                agent != CliAgentKind::Codex
+                !matches!(agent, CliAgentKind::Codex | CliAgentKind::Agy)
             );
+            assert_eq!(CoachTab::from_agent(agent).agent(), Some(agent));
         }
+        assert_eq!(CoachTab::Seats.agent(), None);
+        assert_eq!(CoachTab::Seats.prev(), CoachTab::Agy);
+        assert_eq!(CoachTab::Agy.next(), CoachTab::Seats);
+        for tab in CoachTab::ALL {
+            assert_eq!(tab.next().prev(), tab);
+            assert_eq!(tab.prev().next(), tab);
+            let encoded = serde_json::to_string(&tab).unwrap();
+            assert_eq!(serde_json::from_str::<CoachTab>(&encoded).unwrap(), tab);
+        }
+        let page = CliSessionPage {
+            tab: CoachTab::Seats,
+            offset: 0,
+            next_offset: 0,
+            items: Vec::new(),
+            total: 0,
+            has_more: false,
+            problems: Vec::new(),
+            seat_tags: Some(vec![(CliAgentKind::Agy, "cid-1".into(), "Main".into())]),
+        };
+        let page_json = serde_json::to_string(&page).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CliSessionPage>(&page_json).unwrap(),
+            page
+        );
         assert_eq!(CliToolMode::parse("none"), Some(CliToolMode::NoTools));
         for mode in [CliToolMode::NoTools, CliToolMode::ReadOnly] {
             assert_eq!(mode.toggle().toggle(), mode);
