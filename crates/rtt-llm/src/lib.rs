@@ -8,6 +8,14 @@
 //! isolated API key handling.
 
 pub mod catalog;
+pub mod cli_reply;
+pub mod cli_sessions;
+
+pub use cli_reply::{
+    resolve_cli_entrypoint, CliProcessSpawner, ProcessTreeHandle, ReplyRouter, SpawnSpec,
+    SpawnedPipes, StdProcessSpawner,
+};
+pub use cli_sessions::{resolve_cli_session, SessionSelector, SystemCliSessionLister};
 mod client;
 mod key;
 mod keystore;
@@ -30,10 +38,10 @@ pub use parse::{
     MAX_KEYNOTE_ITEM_CHARS,
 };
 pub use prompts::{
-    brief_system_prompt, compose_system_prompt, format_prompt_context, keynotes_system_prompt,
-    reply_system_prompt, summary_system_prompt, translate_system_prompt, BRIEF_SYSTEM_TEMPLATE,
-    COMPOSE_SYSTEM_TEMPLATE, KEYNOTES_SYSTEM_TEMPLATE, MAX_PROMPT_CONTEXT_CHARS,
-    SUMMARY_SYSTEM_TEMPLATE,
+    brief_system_prompt, compose_system_prompt, format_cli_reply_stdin, format_prompt_context,
+    keynotes_system_prompt, reply_system_prompt, summary_system_prompt, translate_system_prompt,
+    BRIEF_SYSTEM_TEMPLATE, COMPOSE_SYSTEM_TEMPLATE, KEYNOTES_SYSTEM_TEMPLATE,
+    MAX_PROMPT_CONTEXT_CHARS, SUMMARY_SYSTEM_TEMPLATE,
 };
 pub use switch::LlmSwitch;
 

@@ -22,7 +22,26 @@ use crate::gate::SharedEngineGate;
 pub use rtt_audio::SUPPORTED_EXTENSIONS;
 pub use rtt_captions::first_run::{ConsentProgress, LiveCaptionsAvailability};
 pub use rtt_captions::installed_caption_locales;
-pub use rtt_llm::{KeySource, KeyStore};
+pub use rtt_llm::{KeySource, KeyStore, SessionSelector};
+
+/// Resolve a one-shot startup override without changing saved settings.
+pub fn resolve_cli_reply_target(
+    agent: rtt_core::CliAgentKind,
+    selector: SessionSelector,
+    cwd_hint: Option<&Path>,
+    tool_mode: rtt_core::CliToolMode,
+    cancel: &rtt_core::CancelToken,
+) -> Result<rtt_core::ReplyBackend, rtt_core::LlmError> {
+    rtt_llm::cli_sessions::resolve_cli_session(
+        agent,
+        selector,
+        cwd_hint,
+        tool_mode,
+        &rtt_llm::StdProcessSpawner,
+        cancel,
+    )
+}
+
 pub use rtt_session::{
     load_tui_config, parse_tui_config_str, save_tui_config, update_tui_layout_config,
     SessionController, SessionControllerConfig, SettingsController, TuiConfig, TuiConfigLoadResult,

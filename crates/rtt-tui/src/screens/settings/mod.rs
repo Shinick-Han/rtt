@@ -4,6 +4,10 @@ pub(crate) mod destination_picker;
 pub(crate) mod dropdown;
 pub(crate) mod key_input;
 pub(crate) mod keys;
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep the public picker result by value after adding the reply backend to SettingsStatus"
+)]
 pub(crate) mod model_picker;
 pub(crate) mod mouse;
 pub(crate) mod render;
