@@ -991,3 +991,25 @@ pub fn format_keys_for_data_dir(data_dir: &Path) -> String {
     notices.extend(resolved.notices);
     format_keys_report(&resolved.keymap, &notices)
 }
+
+#[cfg(test)]
+mod coach_tests {
+    use super::*;
+
+    #[test]
+    fn coach_bindings_are_fixed_for_live_and_global_overrides() {
+        for action in ["notes", "record", "reply"] {
+            for key in ["F6", "c"] {
+                let result =
+                    RuntimeKeymap::from_overrides(&BTreeMap::from([(action.into(), key.into())]));
+                assert_eq!(result.notices.len(), 1);
+                assert!(result.notices[0].contains("Coach"), "{:?}", result.notices);
+            }
+        }
+        let alias = KeyMatch::new(KeyCode::Char('ㅊ'), ModMatch::NoCtrlAlt);
+        assert_eq!(
+            find_fixed_conflict(RebindableAction::Reply, &[alias]),
+            Some("Coach")
+        );
+    }
+}

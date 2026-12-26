@@ -94,7 +94,8 @@ impl TuiState {
             } => {
                 if !matches!(
                     self.settings_tab().sub_view,
-                    SettingsSubView::Dropdown(_)
+                    SettingsSubView::CoachPicker(_)
+                        | SettingsSubView::Dropdown(_)
                         | SettingsSubView::ModelPicker(_)
                         | SettingsSubView::DestinationPicker(_)
                         | SettingsSubView::ReviewMenu(_)
@@ -134,6 +135,9 @@ impl TuiState {
                 let changed = match &mut tab.sub_view {
                     SettingsSubView::Dropdown(dropdown) => {
                         dropdown.scroll_to_top(target_top, sb.viewport_h)
+                    }
+                    SettingsSubView::CoachPicker(picker) => {
+                        picker.scroll_to_top(target_top, sb.viewport_h)
                     }
                     SettingsSubView::ModelPicker(picker) => {
                         picker.scroll_to_top(target_top, sb.viewport_h)
@@ -182,6 +186,7 @@ impl TuiState {
 
     fn mouse_confirm_picker_row(&mut self, idx: usize, now: Instant) -> (bool, TuiAction) {
         let can_activate = match &mut self.settings_tab_mut().sub_view {
+            SettingsSubView::CoachPicker(picker) => picker.select_row(idx),
             SettingsSubView::Dropdown(dropdown) => {
                 if !dropdown.items().get(idx).is_some_and(|it| it.enabled) {
                     None

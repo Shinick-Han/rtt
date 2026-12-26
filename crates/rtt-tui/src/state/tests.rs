@@ -1432,7 +1432,7 @@ mod keymap_invariants {
     use rtt_runtime::app::{ConsentProgress, LiveCaptionsAvailability};
     use rtt_session_core::SettingsUpdate;
 
-    const ALL_CONTEXTS: [KeyContext; 27] = [
+    const ALL_CONTEXTS: [KeyContext; 28] = [
         KeyContext::Global,
         KeyContext::LiveIdle,
         KeyContext::LiveRecordOnly,
@@ -1440,6 +1440,7 @@ mod keymap_invariants {
         KeyContext::LiveReplyGenerating,
         KeyContext::LiveSay,
         KeyContext::LiveMemo,
+        KeyContext::LiveCoachPanel,
         KeyContext::LangPanel,
         KeyContext::LiveSave,
         KeyContext::RangeSummary,
@@ -1462,11 +1463,12 @@ mod keymap_invariants {
         KeyContext::OnboardingModel,
     ];
 
-    const LIVE_FRAMELESS_CONTEXTS: [KeyContext; 6] = [
+    const LIVE_FRAMELESS_CONTEXTS: [KeyContext; 7] = [
         KeyContext::LiveIdle,
         KeyContext::LiveRecordOnly,
         KeyContext::LiveReplyOpen,
         KeyContext::LiveReplyGenerating,
+        KeyContext::LiveCoachPanel,
         KeyContext::LangPanel,
         KeyContext::LiveSave,
     ];
@@ -1482,6 +1484,7 @@ mod keymap_invariants {
             | KeyContext::LiveReplyGenerating
             | KeyContext::LiveSay
             | KeyContext::LiveMemo
+            | KeyContext::LiveCoachPanel
             | KeyContext::LangPanel
             | KeyContext::LiveSave
             | KeyContext::RangeSummary
@@ -1608,6 +1611,9 @@ mod keymap_invariants {
             }
             KeyContext::LiveMemo => {
                 assert!(st.open_memo_input());
+            }
+            KeyContext::LiveCoachPanel => {
+                st.open_coach(Instant::now());
             }
             KeyContext::LangPanel => {
                 st.live.lang_panel = Some(LangPanelState {

@@ -7,6 +7,8 @@ use crate::wrap::{display_width, wrap_text};
 
 pub(crate) fn build_reply_lines(
     replies: &[(String, Option<String>)],
+    backend: &rtt_core::ReplyBackend,
+    generating: bool,
     copied_index: Option<usize>,
     width: usize,
     theme: Theme,
@@ -21,7 +23,13 @@ pub(crate) fn build_reply_lines(
     let rule = theme.rule();
 
     // Single horizontal divider spanning the inner padded width.
-    out.push((vec![("─".repeat(width), rule)], None));
+    let mut divider = String::new();
+    if backend.is_cli() {
+        let thinking = if generating { " · Thinking…" } else { "" };
+        divider = format!("─ {}{thinking} ", backend.short_label(""));
+    }
+    divider.push_str(&"─".repeat(width.saturating_sub(display_width(&divider))));
+    out.push((vec![(divider, rule)], None));
 
     let content_width = width.saturating_sub(2).max(1);
     let copied_suffix_w = 1usize.saturating_add(display_width(COPIED_LABEL));

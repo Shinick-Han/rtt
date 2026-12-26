@@ -1,5 +1,6 @@
 //! Live translation, notes pane, reply dock, and language panel screen.
 
+pub(crate) mod coach_panel;
 pub(crate) mod keys;
 pub(crate) mod lang_panel;
 pub(crate) mod memo_input;
@@ -118,6 +119,8 @@ pub(crate) struct ActiveSplitterDrag {
 #[derive(Debug)]
 pub(crate) struct LiveScreen {
     pub(crate) lang_panel: Option<LangPanelState>,
+    pub(crate) coach_panel: Option<coach_panel::CoachPickerState>,
+    pub(crate) coach_error: Option<AlertLine>,
     pub(crate) lang_panel_value_x: u16,
     pub(crate) save_panel: Option<SavePanelState>,
     pub(crate) save_in_flight: bool,
@@ -228,6 +231,8 @@ impl LiveScreen {
     pub(crate) fn new() -> Self {
         Self {
             lang_panel: None,
+            coach_panel: None,
+            coach_error: None,
             lang_panel_value_x: 0,
             save_panel: None,
             save_in_flight: false,
@@ -1319,6 +1324,7 @@ impl TuiState {
     }
 
     fn apply_reply(&mut self, state: &ReplyState) {
+        self.live.coach_error = None;
         self.live.copied_index = None;
         self.live.copied_until = None;
         match format_reply_state(state) {
@@ -1547,6 +1553,8 @@ impl TuiState {
         self.live.copied_index = None;
         self.live.copied_until = None;
         self.live.lang_panel = None;
+        self.live.coach_panel = None;
+        self.live.coach_error = None;
         self.live.save_panel = None;
         self.live.save_alert = None;
         self.live.memo_input = None;

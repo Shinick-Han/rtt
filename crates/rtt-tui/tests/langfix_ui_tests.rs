@@ -401,7 +401,7 @@ fn lf_t9_status_bar_needs_restart_and_failed_labels_and_styles() {
 #[test]
 fn lf_t10_translate_me_settings_row_controls_and_backend_roundtrip() {
     let t0 = Instant::now();
-    assert_eq!(SettingsRow::ALL.len(), 16);
+    assert_eq!(SettingsRow::ALL.len(), 17);
     assert_eq!(SettingsRow::TargetLang.step(1), SettingsRow::TranslateMe);
     assert_eq!(SettingsRow::TranslateMe.step(1), SettingsRow::SpeakerVoices);
     assert_eq!(

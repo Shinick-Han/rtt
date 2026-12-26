@@ -555,6 +555,7 @@ impl TuiState {
             return None;
         }
         let needs_cancel = match &self.settings.sub_view {
+            SettingsSubView::CoachPicker(p) => p.loading,
             SettingsSubView::KeyInput(input) => input.is_busy(),
             SettingsSubView::LoadingModels { .. }
             | SettingsSubView::ModelPicker(_)
@@ -726,6 +727,9 @@ impl TuiState {
         if self.sessions.explorer.is_some() {
             return matches!(target, HitTarget::ExplorerRow(_));
         }
+        if self.live.coach_panel.is_some() {
+            return matches!(target, HitTarget::CoachPickerRow(_));
+        }
         if self.live.save_panel.is_some() {
             return matches!(target, HitTarget::PickerRow(_));
         }
@@ -798,6 +802,7 @@ impl TuiState {
         }
 
         let preserves_selection = self.live.save_panel.is_some()
+            || self.live.coach_panel.is_some()
             || self.range_summary_ui.open
             || self.is_range_summary_click_target(target);
         let cleared_selection = if matches!(
@@ -847,6 +852,7 @@ impl TuiState {
             HitTarget::PlayerLine(_) | HitTarget::PlayerProgress { .. } => {
                 self.mouse_player(input, now)
             }
+            HitTarget::CoachPickerRow(idx) => self.mouse_coach(idx, input),
             HitTarget::PickerRow(_)
                 if !self.settings_open
                     && self.active_tab == ActiveTab::Live
@@ -1093,10 +1099,13 @@ impl TuiState {
 
     /// Resolves the highest-priority alert/status line above the footer on the Live screen,
     /// including session notices/errors when present:
-    /// 1. Source error -> 2. Reply error -> 3. Session error -> 4. Source warning -> 5. Notice
-    ///    -> 6. Session notice -> 7. Raw reply -> 8. Status fallback.
+    /// Coach save failure, then source, reply and session errors, source warning, notice,
+    /// session notice, raw reply and the status fallback.
     #[must_use]
     pub fn active_alert(&self) -> Option<AlertLine> {
+        if let Some(error) = &self.live.coach_error {
+            return Some(error.clone());
+        }
         if !self.source_banner.is_empty() && self.source_banner_error {
             return Some(AlertLine {
                 text: self.source_banner.clone(),
@@ -1356,6 +1365,7 @@ impl TuiState {
         }
         if self.live.reply_generating
             || self.settings.is_busy()
+            || self.live.coach_panel.as_ref().is_some_and(|p| p.loading)
             || self.range_summary_needs_spinner()
         {
             if let Some(deadline) = self.next_spinner_tick {
@@ -1382,7 +1392,9 @@ impl TuiState {
                 SettingsSubView::KeyInput(_) | SettingsSubView::SonioxKeyInput(_) => {
                     KeyContext::SettingsKeyInput
                 }
-                SettingsSubView::Dropdown(_) => KeyContext::SettingsDropdown,
+                SettingsSubView::CoachPicker(_) | SettingsSubView::Dropdown(_) => {
+                    KeyContext::SettingsDropdown
+                }
                 SettingsSubView::LoadingModels { .. } | SettingsSubView::ModelPicker(_) => {
                     KeyContext::SettingsModelPicker
                 }
@@ -1416,6 +1428,9 @@ impl TuiState {
         if self.sessions.explorer.is_some() {
             return KeyContext::Explorer;
         }
+        if self.live.coach_panel.is_some() {
+            return KeyContext::LiveCoachPanel;
+        }
         if self.live.save_panel.is_some() {
             return KeyContext::LiveSave;
         }
@@ -1446,7 +1461,9 @@ impl TuiState {
     /// Returns the Live [`KeyContext`] used by the narrow frameless footer (ignores active tab).
     #[must_use]
     pub(crate) fn frameless_live_key_context(&self) -> KeyContext {
-        if self.live.save_panel.is_some() {
+        if self.live.coach_panel.is_some() {
+            KeyContext::LiveCoachPanel
+        } else if self.live.save_panel.is_some() {
             KeyContext::LiveSave
         } else if self.live.lang_panel.is_some() {
             KeyContext::LangPanel
@@ -1555,6 +1572,14 @@ impl TuiState {
             KeyContext::SessionsRename => return self.handle_rename_key(key),
             // File explorer overlay captures all keys until file selected or Esc (U-9).
             KeyContext::Explorer => return self.handle_explorer_key(key),
+            KeyContext::LiveCoachPanel => {
+                if let Some(Action::Settings(action)) =
+                    keymap::lookup(primary, &key).map(|b| b.action)
+                {
+                    return self.perform_coach(action);
+                }
+                return (false, TuiAction::None);
+            }
             // F10 language panel and Ctrl+S save panel capture all keys except Ctrl+C (U-L1, T-3, keep 3.4).
             KeyContext::LangPanel | KeyContext::LiveSave => {
                 if let Some(binding) = keymap::lookup(primary, &key) {
@@ -1781,9 +1806,11 @@ impl TuiState {
                 primary,
                 KeyContext::LiveMemo
                     | KeyContext::LiveSave
+                    | KeyContext::LiveCoachPanel
                     | KeyContext::RangeSummary
                     | KeyContext::RangeSummaryFailed
             )
+            && !matches!(self.settings.sub_view, SettingsSubView::CoachPicker(_))
             && self.live.selection.selection.is_some()
         {
             self.clear_selection();

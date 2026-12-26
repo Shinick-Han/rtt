@@ -73,6 +73,8 @@ pub enum HitTarget {
     SettingsRow(usize),
     /// Row index inside a model, export destination, review, or settings dropdown picker.
     PickerRow(usize),
+    /// A visible choice in the Live reply coach overlay.
+    CoachPickerRow(usize),
     /// Top-border `Settings` trigger text opening the Settings popup (`setpop-plan` 3.1).
     SettingsButton,
     /// Non-interactive interior/border area of the Settings popup (`setpop-plan` 3.1).

@@ -19,6 +19,8 @@ use crate::state::{AlertLine, TuiAction, TuiState, SPINNER_TICK_INTERVAL};
 /// Semantic actions performed by the Settings screen and its sub-views (`screens-plan` 4.2 A-1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsAction {
+    CoachTools,
+    CoachRefresh,
     MoveUp,
     MoveDown,
     PageUp,
@@ -99,6 +101,8 @@ pub(crate) enum SettingsBinding {
     ReviewDbConfirm,
 
     // Dropdown (Provider, Caption language, Translate to, Live notes)
+    CoachTools,
+    CoachRefresh,
     DropdownClose,
     DropdownUp,
     DropdownDown,
@@ -565,6 +569,28 @@ const SETTINGS_REVIEW_DB_PICKER_BINDINGS: &[Binding] = &[
 
 const SETTINGS_DROPDOWN_BINDINGS: &[Binding] = &[
     Binding {
+        id: BindingId::Settings(SettingsBinding::CoachRefresh),
+        keys: &[
+            KeyMatch::new(KeyCode::Char('r'), ModMatch::NoCtrlAlt),
+            KeyMatch::new(KeyCode::Char('ㄱ'), ModMatch::NoCtrlAlt), // hangul-ok: Korean keyboard alias
+        ],
+        hint_key: "r",
+        hint_label: " Refresh",
+        clickable: true,
+        action: Action::Settings(SettingsAction::CoachRefresh),
+    },
+    Binding {
+        id: BindingId::Settings(SettingsBinding::CoachTools),
+        keys: &[
+            KeyMatch::new(KeyCode::Char('t'), ModMatch::NoCtrlAlt),
+            KeyMatch::new(KeyCode::Char('ㅅ'), ModMatch::NoCtrlAlt), // hangul-ok: Korean keyboard alias
+        ],
+        hint_key: "t",
+        hint_label: " Tools",
+        clickable: true,
+        action: Action::Settings(SettingsAction::CoachTools),
+    },
+    Binding {
         id: B_DROPDOWN_CLOSE,
         keys: &[KeyMatch::new(KeyCode::Esc, ModMatch::Any)],
         hint_key: "Esc",
@@ -769,7 +795,7 @@ pub(crate) fn bindings(ctx: KeyContext) -> &'static [Binding] {
         KeyContext::SettingsDestinationPicker => SETTINGS_DESTINATION_PICKER_BINDINGS,
         KeyContext::SettingsReviewMenu => SETTINGS_REVIEW_MENU_BINDINGS,
         KeyContext::SettingsReviewDbPicker => SETTINGS_REVIEW_DB_PICKER_BINDINGS,
-        KeyContext::SettingsDropdown => SETTINGS_DROPDOWN_BINDINGS,
+        KeyContext::LiveCoachPanel | KeyContext::SettingsDropdown => SETTINGS_DROPDOWN_BINDINGS,
         _ => &[],
     }
 }
@@ -784,7 +810,7 @@ pub(crate) fn hint_candidates(ctx: KeyContext, _inner_w: usize) -> HintCandidate
         KeyContext::SettingsDestinationPicker => SETTINGS_DESTINATION_PICKER_HINTS,
         KeyContext::SettingsReviewMenu => SETTINGS_REVIEW_MENU_HINTS,
         KeyContext::SettingsReviewDbPicker => SETTINGS_REVIEW_DB_PICKER_HINTS,
-        KeyContext::SettingsDropdown => SETTINGS_DROPDOWN_HINTS,
+        KeyContext::LiveCoachPanel | KeyContext::SettingsDropdown => SETTINGS_DROPDOWN_HINTS,
         _ => &[],
     }
 }
@@ -805,6 +831,7 @@ pub(crate) fn perform(state: &mut TuiState, action: Action, now: Instant) -> (bo
         SettingsSubView::ReviewMenu(_) => perform_review_menu(state, action, now),
         SettingsSubView::ReviewDbPicker(_) => perform_review_db_picker(state, action),
         SettingsSubView::ModelPicker(_) => perform_model_picker(state, action, now),
+        SettingsSubView::CoachPicker(_) => state.perform_coach(action),
         SettingsSubView::Dropdown(_) => perform_dropdown(state, action),
         SettingsSubView::Overview => perform_overview(state, action, now),
     }
@@ -1178,6 +1205,7 @@ fn activate_overview_row(state: &mut TuiState, now: Instant) -> (bool, TuiAction
             state.settings.sub_view = SettingsSubView::KeyInput(KeyInputState::new());
             (true, TuiAction::None)
         }
+        SettingsRow::ReplyCoach => state.open_coach(now),
         SettingsRow::TranslateModel | SettingsRow::ReplyModel | SettingsRow::NotesModel => {
             if state.settings_status.key.is_none() {
                 state.settings.alert = Some(AlertLine {
