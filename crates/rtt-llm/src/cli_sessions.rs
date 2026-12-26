@@ -6,8 +6,10 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
 use std::time::UNIX_EPOCH;
+use time::{OffsetDateTime, UtcOffset};
 
 use rtt_core::{
     CancelToken, CliAgentKind as Agent, CliSessionCandidate as Row, CliSessionLister,
@@ -86,16 +88,20 @@ fn user_text(v: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn claude(mut f: File, ms: u64) -> Option<Row> {
+fn claude(mut f: File, ms: u64, wanted: Option<&HashSet<&str>>) -> Option<Row> {
     let head: Vec<_> = json_lines((&mut f).take(8192)).collect();
+    let has_meta = |v: &&Value| v["sessionId"].is_string() && v["cwd"].is_string();
+    let meta = head.iter().find(has_meta);
+    if let Some(id) = meta.and_then(|v| v["sessionId"].as_str()) {
+        if wanted.is_some_and(|ids| !ids.contains(id)) {
+            return None;
+        }
+    }
     let start = f.metadata().ok()?.len().saturating_sub(65536);
     f.seek(SeekFrom::Start(start)).ok()?;
     let (mut custom, mut ai, mut summary) = (None, None, None);
     let tail: Vec<_> = json_lines(f).collect();
-    let meta = head
-        .iter()
-        .chain(&tail)
-        .find(|v| v["sessionId"].is_string() && v["cwd"].is_string())?;
+    let meta = meta.or_else(|| tail.iter().find(has_meta))?;
     for v in &tail {
         match v["type"].as_str() {
             Some("custom-title") => custom = v["customTitle"].as_str().map(String::from),
@@ -150,22 +156,152 @@ fn updated(v: &Value) -> Option<u64> {
     Some((((days * 24 + h) * 60 + m) * 60 + sec) * 1000 + frac.get(..3)?.parse::<u64>().ok()?)
 }
 
-fn walk(dir: &Path, depth: u8, cancel: &CancelToken, visit: &mut impl FnMut(PathBuf)) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+#[derive(Default)]
+struct FileIndex {
+    paths: Vec<(PathBuf, u64)>,
+    codex_index: HashMap<String, (String, u64)>,
+}
+
+fn walk_dated(
+    dir: &Path,
+    depth: u8,
+    cancel: &CancelToken,
+    paths: &mut Vec<(PathBuf, u64)>,
+) -> Result<(), LlmError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(cli_error("Cannot read CLI session directory.")),
     };
     for entry in entries.flatten() {
-        if cancel.is_cancelled() {
-            break;
-        }
+        check_cancel(cancel)?;
         let path = entry.path();
         if depth > 0 {
-            walk(&path, depth - 1, cancel, visit);
-        } else if path.extension().is_some_and(|e| e == "jsonl") && path.is_file() {
-            visit(path);
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                walk_dated(&path, depth - 1, cancel, paths)?;
+            }
+        } else if path.extension().is_some_and(|e| e == "jsonl") {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_file() {
+                let ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .unwrap_or_default()
+                    .as_millis();
+                paths.push((path, ms as u64));
+            }
         }
     }
+    Ok(())
 }
+
+#[derive(Default)]
+struct DiscoveryCache {
+    file_index: HashMap<Agent, Arc<FileIndex>>,
+    agy_rows: Option<Arc<Vec<Row>>>,
+    opencode_rows: Option<Arc<Vec<Row>>>,
+    seat_rows: Option<Arc<Vec<Row>>>,
+    alive_cwds: Option<Vec<PathBuf>>,
+    seat_tags: HashMap<(Agent, String), String>,
+}
+
+struct Seat {
+    id: String,
+    cwd: Option<PathBuf>,
+    role: String,
+}
+
+#[derive(Default)]
+struct Seats {
+    alive_cwds: Vec<PathBuf>,
+    exact: HashMap<Agent, Vec<Seat>>,
+}
+
+fn parse_seats(entries: &[Value], key: Option<&str>, conversation: Option<&str>) -> Seats {
+    let mut seats = Seats::default();
+    for seat in entries.iter().filter(|s| s["is_alive"] == true) {
+        let cwd = seat["cwd"].as_str().map(PathBuf::from);
+        seats.alive_cwds.extend(cwd.clone());
+        let Some(agent) = seat["detected_provider"].as_str().and_then(Agent::parse) else {
+            continue;
+        };
+        let id = match &seat["provider_session_id"] {
+            Value::String(id) if !id.is_empty() => id.as_str(),
+            v if (v.is_null() || v == "")
+                && agent == Agent::Agy
+                && key.is_some_and(|k| !k.trim().is_empty() && seat["seat_key"] == k) =>
+            {
+                conversation.unwrap_or_default()
+            }
+            _ => continue,
+        };
+        if id.starts_with("room:") || validate_target(id, None).is_err() {
+            continue;
+        }
+        seats.exact.entry(agent).or_default().push(Seat {
+            id: id.into(),
+            cwd,
+            role: seat["role_title"].as_str().unwrap_or(agent.label()).into(),
+        });
+    }
+    seats
+}
+
+fn local_offset(dt: OffsetDateTime) -> UtcOffset {
+    UtcOffset::local_offset_at(dt)
+        .or_else(|_| UtcOffset::current_local_offset())
+        .unwrap_or(UtcOffset::UTC)
+}
+
+fn parse_agy(
+    output: &str,
+    offset_at: impl Fn(OffsetDateTime) -> UtcOffset,
+) -> Result<Vec<(bool, Row)>, LlmError> {
+    let re = regex::Regex::new(
+        r"^(\S+)\s+(?:[0-9.]+\s+\S+)\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})\s+(\S+)\s+(.*)$",
+    )
+    .map_err(|_| cli_error("Invalid Antigravity session format."))?;
+    Ok(output
+        .lines()
+        .rev()
+        .filter_map(|line| {
+            let c = re.captures(line)?;
+            let id = &c[1];
+            validate_target(id, None).ok()?;
+            let mut parts = c[2].split('-').chain(c[3].split(':'));
+            let year = parts.next()?.parse().ok()?;
+            let mut next = || parts.next()?.parse::<u8>().ok();
+            let date =
+                time::Date::from_calendar_date(year, next()?.try_into().ok()?, next()?).ok()?;
+            let local = date.with_hms(next()?, next()?, 0).ok()?;
+            // Refine the UTC estimate before checking the offset near a DST change.
+            let approx = local.assume_offset(offset_at(local.assume_utc()));
+            let ms = local.assume_offset(offset_at(approx)).unix_timestamp() * 1000;
+            let title = match c[5].trim() {
+                "(untitled)" | "-" => "",
+                s => s,
+            };
+            Some((
+                &c[4] == "active",
+                Row {
+                    agent: Agent::Agy,
+                    session_id: id.into(),
+                    session_path: None,
+                    cwd: None,
+                    safe_label: id.chars().take(8).collect(),
+                    title: title.into(),
+                    updated_ms: ms.try_into().ok()?,
+                    stackbite_seat: None,
+                },
+            ))
+        })
+        .collect())
+}
+
+const OPENCODE_INITIAL_LIMIT: usize = 1_000;
 
 fn capture(
     spawner: &dyn CliProcessSpawner,
@@ -216,6 +352,7 @@ pub(crate) fn export(
 }
 
 struct Discovery<'a> {
+    cache: &'a Mutex<DiscoveryCache>,
     home: PathBuf,
     spawner: &'a dyn CliProcessSpawner,
     cancel: &'a CancelToken,
@@ -242,29 +379,28 @@ fn normalize_dir(path: &Path) -> PathBuf {
     strip_verbatim(resolved)
 }
 
-fn paths_equal(a: &Path, b: &Path) -> bool {
-    let a = normalize_dir(a);
-    let b = normalize_dir(b);
+fn dir_key(path: &Path) -> PathBuf {
+    let path = normalize_dir(path);
     #[cfg(windows)]
     {
-        let fold = |p: &Path| {
-            let mut s = p.to_string_lossy().replace('/', "\\").to_lowercase();
-            while s.len() > 3 && s.ends_with('\\') {
-                s.pop();
-            }
-            s
-        };
-        fold(&a) == fold(&b)
+        let mut s = path.to_string_lossy().replace('/', "\\").to_lowercase();
+        while s.len() > 3 && s.ends_with('\\') {
+            s.pop();
+        }
+        PathBuf::from(s)
     }
     #[cfg(not(windows))]
-    {
-        a == b
-    }
+    path
 }
 
 impl<'a> Discovery<'a> {
-    fn new(spawner: &'a dyn CliProcessSpawner, cancel: &'a CancelToken) -> Self {
+    fn new(
+        spawner: &'a dyn CliProcessSpawner,
+        cancel: &'a CancelToken,
+        cache: &'a Mutex<DiscoveryCache>,
+    ) -> Self {
         Self {
+            cache,
             home: env::home_dir().unwrap_or_default(),
             spawner,
             cancel,
@@ -280,101 +416,157 @@ impl<'a> Discovery<'a> {
         Ok(spec)
     }
 
-    fn scan_opencode(&self, mut spec: SpawnSpec, cwd: Option<&Path>) -> Result<Vec<Row>, LlmError> {
-        check_cancel(self.cancel)?;
-        spec.cwd = cwd.map(PathBuf::from);
-        let args = [
-            "session",
-            "list",
-            "--standalone",
-            "--format",
-            "json",
-            "-n",
-            "100000",
-        ];
-        let list = capture(self.spawner, spec, &args, self.cancel)?;
-        Ok(list
-            .as_array()
-            .ok_or_else(|| cli_error("Invalid OpenCode session list."))?
-            .iter()
-            .filter_map(open_row)
-            .collect())
+    fn cache(&self) -> MutexGuard<'_, DiscoveryCache> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn scan(&self, agent: Agent, cwd: Option<&Path>) -> Result<Vec<Row>, LlmError> {
+    fn scan_opencode(&self, cwd: Option<&Path>) -> Result<Vec<Row>, LlmError> {
+        let spec = self.opencode(cwd)?;
+        let mut n = OPENCODE_INITIAL_LIMIT;
+        loop {
+            let args = [
+                "session",
+                "list",
+                "--standalone",
+                "--format",
+                "json",
+                "-n",
+                &n.to_string(),
+            ];
+            let list = capture(self.spawner, spec.clone(), &args, self.cancel)?;
+            let raw = list
+                .as_array()
+                .ok_or_else(|| cli_error("Invalid OpenCode session list."))?;
+            if raw.len() < n {
+                return Ok(raw.iter().filter_map(open_row).collect());
+            }
+            n = n.saturating_mul(2);
+        }
+    }
+
+    fn agy(&self, picker: bool) -> Result<Vec<Row>, LlmError> {
+        let mut spec = self
+            .spawner
+            .resolve("agy")
+            .map_err(|_| cli_error("Antigravity is unavailable."))?;
+        spec.args(&["conversations", "list", "--sort", "age", "--limit", "0"]);
+        let mut output = String::new();
+        run(self.spawner, &spec, "", self.cancel, |line| {
+            output.push_str(line);
+            output.push('\n');
+        })?;
+        let mut rows = parse_agy(&output, local_offset)?;
+        if picker {
+            rows.sort_by_key(|(active, r)| (!active, Reverse(r.updated_ms)));
+        }
+        Ok(rows.into_iter().map(|(_, r)| r).collect())
+    }
+
+    fn index(&self, agent: Agent) -> Result<FileIndex, LlmError> {
         check_cancel(self.cancel)?;
         let (root, depth) = match agent {
-            Agent::OpenCode => {
-                let spec = self.opencode(cwd)?;
-                return self.scan_opencode(spec, cwd);
-            }
             Agent::Claude => (".claude/projects", 1),
             Agent::Pi => (".pi/agent/sessions", 1),
             Agent::Codex => (".codex/sessions", 3),
-            Agent::Agy => return Ok(Vec::new()),
+            _ => return Err(cli_error("Expected a file-based CLI.")),
         };
         if !self.home.is_absolute() {
             return Err(cli_error("Cannot find home directory."));
         }
-        let mut index = HashMap::new();
+        let mut index = FileIndex::default();
+        walk_dated(&self.home.join(root), depth, self.cancel, &mut index.paths)?;
+        index.paths.sort_by_key(|(_, ms)| Reverse(*ms));
         if agent == Agent::Codex {
             if let Ok(f) = File::open(self.home.join(".codex/session_index.jsonl")) {
                 for v in json_lines(f) {
                     check_cancel(self.cancel)?;
                     if let Some(id) = v["id"].as_str() {
-                        index.insert(id.to_owned(), v);
+                        index.codex_index.insert(
+                            id.to_owned(),
+                            (
+                                v["thread_name"].as_str().unwrap_or_default().into(),
+                                updated(&v["updated_at"]).unwrap_or_default(),
+                            ),
+                        );
                     }
                 }
             }
         }
-        let mut items = Vec::new();
-        let read = |p: &Path| -> Option<Row> {
-            let f = File::open(p).ok()?;
-            let ms = f
-                .metadata()
-                .ok()?
-                .modified()
-                .ok()?
-                .duration_since(UNIX_EPOCH)
-                .ok()?
-                .as_millis() as u64;
-            if agent == Agent::Claude {
-                return claude(f, ms);
-            }
-            let mut reader = BufReader::new(f);
-            let header = first(&mut reader)?;
-            let meta = match (agent, header["type"].as_str()) {
-                (Agent::Codex, Some("session_meta")) => &header["payload"],
-                (Agent::Pi, Some("session")) => &header,
-                _ => return None,
-            };
-            let id = meta["id"].as_str()?;
-            let mut r = row(
-                agent,
-                id,
-                Path::new(meta["cwd"].as_str()?),
-                String::new(),
-                ms,
-            );
-            if agent == Agent::Pi {
-                r.session_path = Some(p.into());
-                r.title = json_lines(reader)
-                    .take_while(|_| !self.cancel.is_cancelled())
-                    .find_map(|v| user_text(&v))
-                    .unwrap_or_default();
-            } else if let Some(v) = index.get(id) {
-                r.title = v["thread_name"].as_str().unwrap_or_default().into();
-                r.updated_ms = updated(&v["updated_at"]).unwrap_or(ms);
-            }
-            Some(r)
-        };
-        walk(&self.home.join(root), depth, self.cancel, &mut |path| {
-            if let Some(r) = read(&path) {
-                items.push(r);
-            }
-        });
         check_cancel(self.cancel)?;
-        Ok(items)
+        Ok(index)
+    }
+
+    fn file_row(
+        &self,
+        agent: Agent,
+        index: &FileIndex,
+        (p, ms): &(PathBuf, u64),
+        wanted: Option<&HashSet<&str>>,
+    ) -> Option<Row> {
+        let f = File::open(p).ok()?;
+        let ms = *ms;
+        if agent == Agent::Claude {
+            return claude(f, ms, wanted);
+        }
+        let mut reader = BufReader::new(f);
+        let header = first(&mut reader)?;
+        let meta = match (agent, header["type"].as_str()) {
+            (Agent::Codex, Some("session_meta")) => &header["payload"],
+            (Agent::Pi, Some("session")) => &header,
+            _ => return None,
+        };
+        let id = meta["id"].as_str()?;
+        if wanted.is_some_and(|ids| !ids.contains(id)) {
+            return None;
+        }
+        let mut r = row(
+            agent,
+            id,
+            Path::new(meta["cwd"].as_str()?),
+            String::new(),
+            ms,
+        );
+        if agent == Agent::Pi {
+            r.session_path = Some(p.into());
+            r.title = json_lines(reader)
+                .take_while(|_| !self.cancel.is_cancelled())
+                .find_map(|v| user_text(&v))
+                .unwrap_or_default();
+        } else if let Some((title, updated)) = index.codex_index.get(id) {
+            r.title.clone_from(title);
+            if *updated != 0 {
+                r.updated_ms = *updated;
+            }
+        }
+        Some(r)
+    }
+
+    // File names only prioritize reads. A header must confirm each requested ID.
+    fn files(&self, agent: Agent, mut wanted: HashSet<&str>) -> Result<Vec<Row>, LlmError> {
+        let index = self.index(agent)?;
+        let all = wanted.is_empty();
+        let (matches, rest): (Vec<_>, Vec<_>) = index.paths.iter().partition(|(p, _)| {
+            p.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| {
+                wanted.iter().any(|id| {
+                    stem.strip_suffix(id)
+                        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(['-', '_']))
+                })
+            })
+        });
+        let mut rows = Vec::new();
+        for path in matches.into_iter().chain(rest) {
+            check_cancel(self.cancel)?;
+            if let Some(r) = self.file_row(agent, &index, path, (!all).then_some(&wanted)) {
+                if all || wanted.remove(r.session_id.as_str()) {
+                    rows.push(r);
+                    if !all && wanted.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        check_cancel(self.cancel)?;
+        Ok(rows)
     }
 
     fn resolve(
@@ -395,21 +587,39 @@ impl<'a> Discovery<'a> {
             .map(std::path::absolute)
             .transpose()
             .map_err(|_| cli_error("Cannot resolve CLI working directory."))?;
-        self.scan(agent, dir.as_deref())?
-            .into_iter()
-            .filter(|r| match &selector {
-                SessionSelector::Id(id) => r.session_id == *id,
-                SessionSelector::Last => dir
-                    .as_deref()
-                    .is_none_or(|d| r.cwd.as_deref().is_some_and(|c| paths_equal(c, d))),
-            })
-            .max_by_key(|r| r.updated_ms)
-            .ok_or_else(|| {
-                cli_error(&format!(
-                    "No matching {} session. Check the ID or directory.",
-                    agent.label()
-                ))
-            })
+        let found = if agent == Agent::Agy {
+            if selector == SessionSelector::Last && cwd.is_some() {
+                return Err(cli_error("Antigravity sessions do not expose working directories. Pass --reply-session <id> or omit --reply-cwd."));
+            }
+            self.agy(false)?
+                .into_iter()
+                .find(|r| match &selector {
+                    SessionSelector::Last => true,
+                    SessionSelector::Id(id) => r.session_id == *id,
+                })
+                .map(|mut r| {
+                    r.cwd = dir;
+                    r
+                })
+        } else if let SessionSelector::Id(id) = &selector {
+            self.files(agent, HashSet::from([id.as_str()]))?.pop()
+        } else {
+            let rows = if agent == Agent::OpenCode {
+                self.scan_opencode(dir.as_deref())?
+            } else {
+                self.files(agent, HashSet::new())?
+            };
+            let key = dir.as_deref().map(dir_key);
+            rows.into_iter()
+                .filter(|r| key.is_none() || r.cwd.as_deref().map(dir_key) == key)
+                .max_by_key(|r| r.updated_ms)
+        };
+        found.ok_or_else(|| {
+            cli_error(&format!(
+                "No matching {} session. Check the ID or directory.",
+                agent.label()
+            ))
+        })
     }
 
     fn target(
@@ -432,98 +642,278 @@ impl<'a> Discovery<'a> {
         })
     }
 
-    fn list(&self, in_room: bool) -> (Vec<Row>, Vec<String>) {
-        let mut problems = Vec::new();
-        let mut seats = Vec::new();
-        let mut dirs = HashSet::from([env::current_dir().ok()]);
-        let room = in_room
-            .then(|| self.spawner.resolve("stackbite-room").ok())
-            .flatten();
-        if let Some(spec) = room {
-            let output = capture(
-                self.spawner,
-                spec,
-                &["seats", "--output", "json"],
-                self.cancel,
-            );
-            let v = output.unwrap_or_else(|err| {
-                problems.push(err.to_string());
-                Value::Null
-            });
-            for seat in v
-                .as_array()
-                .or_else(|| v["seats"].as_array())
-                .into_iter()
-                .flatten()
+    fn collect_stackbite_seats(&self) -> Result<Seats, LlmError> {
+        let spec = self
+            .spawner
+            .resolve("stackbite-room")
+            .map_err(|_| cli_error("StackBite is unavailable."))?;
+        let v = capture(
+            self.spawner,
+            spec,
+            &["seats", "--output", "json"],
+            self.cancel,
+        )?;
+        let entries = v
+            .as_array()
+            .or_else(|| v["seats"].as_array())
+            .ok_or_else(|| cli_error("Invalid StackBite seat list."))?;
+        Ok(parse_seats(
+            entries,
+            env::var("STACKBITE_SEAT_KEY").ok().as_deref(),
+            env::var("ANTIGRAVITY_CONVERSATION_ID").ok().as_deref(),
+        ))
+    }
+
+    fn agy_seats(&self, seats: &[Seat]) -> Result<Arc<Vec<Row>>, LlmError> {
+        let cached = self.cache().agy_rows.clone();
+        if let Some(rows) = cached {
+            if seats
+                .iter()
+                .all(|s| rows.iter().any(|r| r.session_id == s.id))
             {
-                if seat["is_alive"] != true {
-                    continue;
-                }
-                let cwd = seat["cwd"].as_str().map(PathBuf::from);
-                dirs.insert(cwd.clone());
-                let Some(agent) = seat["detected_provider"].as_str().and_then(Agent::parse) else {
-                    continue;
-                };
-                let Some(id) = seat["provider_session_id"]
-                    .as_str()
-                    .filter(|id| !id.trim().is_empty() && !id.starts_with("room:"))
-                else {
-                    continue;
-                };
-                let role = seat["role_title"].as_str().unwrap_or(agent.label());
-                seats.push((agent, id.to_owned(), cwd, role.to_owned()));
+                return Ok(rows);
             }
+            // New seats must not move the Agy tab's existing cursor.
+            return self.agy(false).map(Arc::new);
         }
-        let mut rows = HashMap::new();
-        let mut scan = |agent, cwd| match self.scan(agent, cwd) {
-            Ok(items) => {
-                for r in items {
-                    rows.insert((agent, r.session_id.clone()), r);
-                }
-            }
-            Err(e) => problems.push(e.to_string()),
+        let rows = Arc::new(self.agy(true)?);
+        check_cancel(self.cancel)?;
+        self.cache().agy_rows.get_or_insert(rows.clone());
+        Ok(rows)
+    }
+
+    fn resolve_seats(
+        &self,
+        (agent, seats): (Agent, Vec<Seat>),
+    ) -> Result<(Vec<Row>, Vec<String>), LlmError> {
+        let lookup = match agent {
+            Agent::Agy => self.agy_seats(&seats)?,
+            Agent::OpenCode => Arc::default(),
+            _ => Arc::new(self.files(agent, seats.iter().map(|s| s.id.as_str()).collect())?),
         };
-        for agent in [Agent::Claude, Agent::Codex, Agent::Pi] {
-            scan(agent, None);
+        let mut rows = Vec::new();
+        let mut problems = Vec::new();
+        for seat in seats {
+            check_cancel(self.cancel)?;
+            let found = if agent == Agent::OpenCode {
+                self.resolve(agent, SessionSelector::Id(seat.id), seat.cwd.as_deref())
+            } else {
+                lookup
+                    .iter()
+                    .find(|r| r.session_id == seat.id)
+                    .cloned()
+                    .ok_or_else(|| cli_error(&format!("{} session not found.", agent.label())))
+            };
+            match found {
+                Ok(mut r) => {
+                    r.safe_label.clone_from(&seat.role);
+                    r.stackbite_seat = Some(seat.role);
+                    r.cwd = seat.cwd.or(r.cwd);
+                    rows.push(r);
+                }
+                Err(e) => problems.push(e.to_string()),
+            }
         }
-        if let Ok(opencode_spec) = self.spawner.resolve("opencode") {
-            for dir in &dirs {
-                if self.cancel.is_cancelled() {
+        Ok((rows, problems))
+    }
+
+    fn load_rows(
+        &self,
+        page: &mut CliSessionPage,
+        in_room: bool,
+        refresh: bool,
+    ) -> Result<Option<Arc<Vec<Row>>>, LlmError> {
+        if !refresh {
+            let cache = self.cache();
+            let snapshot = match page.tab {
+                CoachTab::Seats => &cache.seat_rows,
+                CoachTab::Agy => &cache.agy_rows,
+                _ => &cache.opencode_rows,
+            };
+            if snapshot.is_some() {
+                return Ok(snapshot.clone());
+            }
+        }
+        if page.tab == CoachTab::Agy {
+            let fresh = Arc::new(self.agy(true)?);
+            check_cancel(self.cancel)?;
+            self.cache().agy_rows = Some(fresh.clone());
+            return Ok(Some(fresh));
+        }
+        let mut tags = HashMap::new();
+        let mut dirs = self.cache().alive_cwds.clone();
+        let mut rows = match page.tab {
+            CoachTab::Seats => {
+                let seats = self.collect_stackbite_seats()?;
+                dirs = Some(seats.alive_cwds);
+                for (&agent, group) in &seats.exact {
+                    for seat in group {
+                        tags.insert((agent, seat.id.clone()), seat.role.clone());
+                    }
+                }
+                parallel(
+                    seats.exact,
+                    |group| self.resolve_seats(group),
+                    &mut page.problems,
+                )
+            }
+            _ => {
+                if in_room && (dirs.is_none() || refresh) {
+                    match self.collect_stackbite_seats() {
+                        Ok(seats) => dirs = Some(seats.alive_cwds),
+                        Err(e) => page.problems.push(e.to_string()),
+                    }
+                }
+                let mut keys = HashSet::new();
+                let unique = env::current_dir()
+                    .into_iter()
+                    .chain(dirs.iter().flatten().cloned())
+                    .filter(|d| keys.insert(dir_key(d)));
+                parallel(
+                    unique,
+                    |dir| Ok((self.scan_opencode(Some(&dir))?, Vec::new())),
+                    &mut page.problems,
+                )
+            }
+        };
+        rows.sort_by_key(|r| Reverse(r.updated_ms));
+        if page.tab == CoachTab::OpenCode {
+            let mut ids = HashSet::new();
+            rows.retain(|r| ids.insert(r.session_id.clone()));
+        }
+        check_cancel(self.cancel)?;
+        let mut cache = self.cache();
+        if rows.is_empty() && !page.problems.is_empty() {
+            if page.tab == CoachTab::Seats && cache.seat_rows.is_none() {
+                cache.seat_tags = tags;
+            }
+            return Ok(None);
+        }
+        let rows = Arc::new(rows);
+        cache.alive_cwds = dirs;
+        if page.tab == CoachTab::Seats {
+            cache.seat_tags = tags;
+            cache.seat_rows = Some(rows.clone());
+        } else {
+            cache.opencode_rows = Some(rows.clone());
+        }
+        Ok(Some(rows))
+    }
+
+    fn fill(
+        &self,
+        page: &mut CliSessionPage,
+        limit: usize,
+        refresh: bool,
+        in_room: bool,
+    ) -> Result<(), LlmError> {
+        check_cancel(self.cancel)?;
+        let tab = page.tab;
+        if let Some(agent @ (Agent::Claude | Agent::Codex | Agent::Pi)) = tab.agent() {
+            let cached = self.cache().file_index.get(&agent).cloned();
+            let rebuild = refresh || cached.is_none();
+            let index = match cached {
+                Some(index) if !refresh => index,
+                _ => Arc::new(self.index(agent)?),
+            };
+            page.total = index.paths.len();
+            page.next_offset = page.offset.min(page.total);
+            for path in &index.paths[page.next_offset..] {
+                if page.items.len() == limit {
                     break;
                 }
-                match self.scan_opencode(opencode_spec.clone(), dir.as_deref()) {
-                    Ok(items) => {
-                        for r in items {
-                            rows.insert((Agent::OpenCode, r.session_id.clone()), r);
-                        }
-                    }
-                    Err(e) => problems.push(e.to_string()),
-                }
+                check_cancel(self.cancel)?;
+                page.next_offset += 1;
+                page.items.extend(self.file_row(agent, &index, path, None));
+            }
+            check_cancel(self.cancel)?;
+            if rebuild {
+                self.cache().file_index.insert(agent, index);
+            }
+        } else {
+            let rows = self.load_rows(page, in_room, refresh)?;
+            if tab == CoachTab::Seats && page.offset == 0 {
+                page.seat_tags = Some(
+                    self.cache()
+                        .seat_tags
+                        .iter()
+                        .map(|((a, id), role)| (*a, id.clone(), role.clone()))
+                        .collect(),
+                );
+            }
+            if let Some(rows) = rows {
+                page.total = rows.len();
+                let start = page.offset.min(page.total);
+                page.next_offset = start.saturating_add(limit).min(page.total);
+                page.items = rows[start..page.next_offset].to_vec();
             }
         }
-        for (agent, id, cwd, role) in seats {
-            if self.cancel.is_cancelled() {
-                break;
+        if tab != CoachTab::Seats {
+            let cache = self.cache();
+            for r in &mut page.items {
+                r.stackbite_seat = cache
+                    .seat_tags
+                    .get(&(r.agent, r.session_id.clone()))
+                    .cloned();
             }
-            let item = match rows.entry((agent, id.clone())) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    match self.resolve(agent, SessionSelector::Id(id), cwd.as_deref()) {
-                        Ok(r) => e.insert(r),
-                        Err(err) => {
-                            problems.push(err.to_string());
-                            continue;
-                        }
-                    }
-                }
-            };
-            item.safe_label = role.clone();
-            item.stackbite_seat = Some(role);
         }
-        let mut items: Vec<_> = rows.into_values().collect();
-        items.sort_by_key(|r| (r.stackbite_seat.is_none(), Reverse(r.updated_ms)));
-        (items, problems)
+        page.has_more = page.next_offset < page.total;
+        Ok(())
     }
+
+    fn page(
+        &self,
+        tab: CoachTab,
+        offset: usize,
+        limit: usize,
+        refresh: bool,
+        in_room: bool,
+    ) -> CliSessionPage {
+        let mut page = CliSessionPage {
+            tab,
+            offset: if refresh { 0 } else { offset },
+            next_offset: 0,
+            items: Vec::new(),
+            total: 0,
+            has_more: false,
+            problems: Vec::new(),
+            seat_tags: None,
+        };
+        if tab == CoachTab::Seats && !in_room {
+            page.seat_tags = Some(Vec::new());
+        } else if let Err(e) = self.fill(&mut page, limit, refresh, in_room) {
+            page.items.clear();
+            page.problems.push(e.to_string());
+        }
+        page
+    }
+}
+
+fn parallel<T: Send>(
+    jobs: impl IntoIterator<Item = T>,
+    query: impl Fn(T) -> Result<(Vec<Row>, Vec<String>), LlmError> + Sync,
+    problems: &mut Vec<String>,
+) -> Vec<Row> {
+    thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .into_iter()
+            .map(|job| scope.spawn(|| query(job)))
+            .collect();
+        let mut rows = Vec::new();
+        for h in handles {
+            match h
+                .join()
+                .unwrap_or_else(|_| Err(cli_error("Session lookup failed.")))
+            {
+                Ok((items, errors)) => {
+                    rows.extend(items);
+                    problems.extend(errors);
+                }
+                Err(e) => problems.push(e.to_string()),
+            }
+        }
+        rows
+    })
 }
 
 /// Resolve an ID or the newest matching session to a persisted-safe target.
@@ -535,16 +925,16 @@ pub fn resolve_cli_session(
     spawner: &dyn CliProcessSpawner,
     cancel: &CancelToken,
 ) -> Result<ReplyBackend, LlmError> {
-    Discovery::new(spawner, cancel).target(agent, selector, cwd_hint, tool_mode)
+    Discovery::new(spawner, cancel, &Mutex::default()).target(agent, selector, cwd_hint, tool_mode)
 }
 
 /// Discovers local sessions and pins exact live StackBite matches.
-pub struct SystemCliSessionLister(Arc<dyn CliProcessSpawner>);
+pub struct SystemCliSessionLister(Arc<dyn CliProcessSpawner>, Mutex<DiscoveryCache>);
 
 impl SystemCliSessionLister {
     /// Share the platform process spawner with the reply router.
     pub fn new(spawner: Arc<dyn CliProcessSpawner>) -> Self {
-        Self(spawner)
+        Self(spawner, Mutex::default())
     }
 }
 
@@ -557,24 +947,9 @@ impl CliSessionLister for SystemCliSessionLister {
         refresh: bool,
         cancel: &CancelToken,
     ) -> CliSessionPage {
-        let offset = if refresh { 0 } else { offset };
-        let (items, problems) = Discovery::new(self.0.as_ref(), cancel).list(
-            env::var_os("STACKBITE_ROOM_ID").is_some()
-                || env::var_os("STACKBITE_CONTEXT_FILE").is_some(),
-        );
-        let total = items.len();
-        let start = offset.min(total);
-        let end = start.saturating_add(limit).min(total);
-        CliSessionPage {
-            tab,
-            offset,
-            next_offset: end,
-            items: items[start..end].to_vec(),
-            total,
-            has_more: end < total,
-            problems,
-            seat_tags: None,
-        }
+        let in_room = env::var_os("STACKBITE_ROOM_ID").is_some()
+            || env::var_os("STACKBITE_CONTEXT_FILE").is_some();
+        Discovery::new(self.0.as_ref(), cancel, &self.1).page(tab, offset, limit, refresh, in_room)
     }
 }
 
@@ -585,12 +960,12 @@ mod tests {
     use rtt_core::{Lang, ReplyRequest, ReplySuggester, SharedReplyBackend};
     use serde_json::json;
 
-    struct Home(PathBuf);
+    struct Home(PathBuf, Mutex<DiscoveryCache>);
     impl Home {
         fn new(name: &str) -> Self {
             let root = env::temp_dir().join(format!("rtt-cli-{name}-{}", std::process::id()));
             fs::create_dir(&root).unwrap();
-            Self(root)
+            Self(root, Mutex::default())
         }
         fn write(&self, path: &str, lines: &[Value]) -> PathBuf {
             let p = self.0.join(path);
@@ -606,9 +981,10 @@ mod tests {
             .unwrap();
             p
         }
-        fn discovery<'a>(&self, spawner: &'a Fake, cancel: &'a CancelToken) -> Discovery<'a> {
+        fn discovery<'a>(&'a self, spawner: &'a Fake, cancel: &'a CancelToken) -> Discovery<'a> {
             Discovery {
                 home: self.0.clone(),
+                cache: &self.1,
                 spawner,
                 cancel,
             }
@@ -663,7 +1039,7 @@ mod tests {
         let fake = Fake::new([]);
         let cancel = CancelToken::new();
         let d = home.discovery(&fake, &cancel);
-        let items = d.scan(Agent::Claude, None).unwrap();
+        let items = d.page(CoachTab::Claude, 0, 25, false, true).items;
         assert_eq!(items.len(), 3);
         assert!(items
             .iter()
@@ -711,22 +1087,91 @@ mod tests {
             {"is_alive":true,"detected_provider":"codex","role_title":"Anonymous","cwd":home.0},
             {"is_alive":false,"detected_provider":"codex","provider_session_id":"session-64","role_title":"Dead","cwd":home.0}
         ]});
-        let fake = Fake::new([seats.to_string(), "[]".into(), "[]".into()]);
+        let fake = Fake::new([seats.to_string()]);
         let cancel = CancelToken::new();
         let d = home.discovery(&fake, &cancel);
-        let (items, problems) = d.list(true);
-        assert_eq!(items.len(), 65);
-        assert_eq!(problems.len(), 1);
+        let page = d.page(CoachTab::Seats, 0, 1, false, true);
+        assert_eq!(page.total, 2);
+        assert_eq!(page.problems.len(), 1);
+        assert_eq!(page.seat_tags.unwrap().len(), 3);
+        assert!(page.has_more);
+        let second = d.page(CoachTab::Seats, page.next_offset, 1, false, true);
+        assert!(second.seat_tags.is_none());
+        assert!(!second.has_more);
+        let items: Vec<_> = page.items.into_iter().chain(second.items).collect();
         assert_eq!(items[0].stackbite_seat.as_deref(), Some("Recent"));
         assert_eq!(items[1].safe_label, "Old");
         assert_eq!(items[1].title, "thread 0");
-        assert_eq!(items[2].session_id, "session-64");
-        assert!(items[2..].iter().all(|r| r.stackbite_seat.is_none()));
         assert_eq!(items[0].updated_ms, 1767225600001);
         assert_eq!(
             fake.specs.lock().unwrap()[0].args,
             ["seats", "--output", "json"]
         );
+        let bad = home.write(".codex/sessions/2026/12/01/bad.jsonl", &[Value::Null]);
+        File::options()
+            .write(true)
+            .open(bad)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        let mut collected = Vec::new();
+        let mut offset = 0;
+        for (next, count) in [(26, 25), (51, 25), (66, 15)] {
+            let page = d.page(CoachTab::Codex, offset, 25, false, true);
+            assert_eq!(page.total, 66);
+            assert_eq!(page.items.len(), count);
+            assert_eq!(page.next_offset, next);
+            assert_eq!(page.has_more, next < 66);
+            collected.extend(page.items);
+            if offset == 0 {
+                home.write(
+                    ".codex/sessions/2026/12/01/extra.jsonl",
+                    &[json!({"type":"session_meta","payload":{"id":"new","cwd":other}})],
+                );
+            }
+            offset = next;
+        }
+        let by_id: HashMap<_, _> = collected
+            .iter()
+            .map(|r| (r.session_id.as_str(), r))
+            .collect();
+        assert_eq!(by_id.len(), 65);
+        for i in 0..65 {
+            let item = by_id[format!("session-{i}").as_str()];
+            let expected = match i {
+                0 => Some("Old"),
+                1 => Some("Recent"),
+                _ => None,
+            };
+            assert_eq!(item.stackbite_seat.as_deref(), expected);
+            assert_eq!(
+                item.safe_label,
+                item.cwd
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+            );
+        }
+        assert_eq!(
+            collected
+                .iter()
+                .max_by_key(|r| r.updated_ms)
+                .unwrap()
+                .session_id,
+            "session-64"
+        );
+        let end = d.page(CoachTab::Codex, usize::MAX, 25, false, true);
+        assert_eq!((end.next_offset, end.total), (66, 66));
+        assert!(end.items.is_empty() && !end.has_more);
+        let refreshed = d.page(CoachTab::Codex, 50, 25, true, true);
+        assert_eq!(
+            (refreshed.offset, refreshed.next_offset, refreshed.total),
+            (0, 26, 67)
+        );
+        assert_eq!(fake.specs.lock().unwrap().len(), 1);
         for (selector, expected) in [
             (SessionSelector::Last, "session-63"),
             (SessionSelector::Id("session-0".into()), "session-0"),
@@ -739,7 +1184,10 @@ mod tests {
             );
         }
         cancel.cancel();
-        assert_eq!(d.scan(Agent::Codex, None), Err(LlmError::Cancelled));
+        assert_eq!(
+            d.index(Agent::Codex).map(|i| i.paths),
+            Err(LlmError::Cancelled)
+        );
     }
 
     #[test]
@@ -908,7 +1356,7 @@ mod tests {
                 "--format",
                 "json",
                 "-n",
-                "100000"
+                "1000"
             ]
         );
         assert_eq!(specs[2].args, specs[0].args);
@@ -945,21 +1393,36 @@ mod tests {
         let export = json!({"info":{"id":"hidden","directory":home.0,"title":"verified","time":{"updated":1}}});
         let fake = Fake::new([
             seats.to_string(),
-            list.to_string(),
-            list.to_string(),
             export.to_string(),
+            list.to_string(),
+            list.to_string(),
         ]);
-        let (items, problems) = home.discovery(&fake, &CancelToken::new()).list(true);
-        assert!(problems.is_empty());
-        assert_eq!(items.len(), 2);
+        let cancel = CancelToken::new();
+        let d = home.discovery(&fake, &cancel);
+        let page = d.page(CoachTab::Seats, 0, 25, false, true);
+        assert!(page.problems.is_empty());
+        assert_eq!(fake.specs.lock().unwrap().len(), 2);
+        let items = page.items;
+        assert_eq!(items.len(), 1);
         assert_eq!(items[0].session_id, "hidden");
         assert_eq!(items[0].safe_label, "Role");
         assert_eq!(items[0].title, "verified");
+        let open = d.page(CoachTab::OpenCode, 0, 25, false, true);
+        assert_eq!(open.items.len(), 1);
+        assert_eq!(open.items[0].session_id, "listed");
+        assert_eq!(fake.specs.lock().unwrap().len(), 4);
         let fake = Fake::new([list.to_string()]);
+        let home = Home::new("no-room");
+        let empty = home
+            .discovery(&fake, &cancel)
+            .page(CoachTab::Seats, 0, 25, false, false);
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.seat_tags, Some(vec![]));
+        assert!(fake.specs.lock().unwrap().is_empty());
         assert_eq!(
             home.discovery(&fake, &CancelToken::new())
-                .list(false)
-                .0
+                .page(CoachTab::OpenCode, 0, 25, false, false)
+                .items
                 .len(),
             1
         );
@@ -991,5 +1454,314 @@ mod tests {
             .resolve(Agent::OpenCode, SessionSelector::Last, Some(&work))
             .unwrap();
         assert_eq!(picked.session_id, "latest-alt");
+    }
+
+    const AGY: &str = "ID SIZE MODIFIED STATUS TITLE\n\
+        abcdefgh-1  1.2 MB  2026-01-01 00:00 active Private title\n\
+        abcdefgh-2  12 KB  2026-07-01 00:00 idle (untitled)\n\
+        abcdefgh-3  8 B  2026-07-01 00:00 idle -\n\
+        invalid 2 B 2026-13-44 19:01 active ignore\n";
+
+    #[test]
+    fn agy_uses_calendar_offset_and_original_order_for_last() {
+        let rows = parse_agy(AGY, |dt| {
+            let hours = if dt.month() == time::Month::July {
+                -4
+            } else {
+                -5
+            };
+            UtcOffset::from_hms(hours, 0, 0).unwrap()
+        })
+        .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[0].1.updated_ms,
+            updated(&json!("2026-07-01T04:00:00Z")).unwrap()
+        );
+        assert_eq!(
+            rows[2].1.updated_ms,
+            updated(&json!("2026-01-01T05:00:00Z")).unwrap()
+        );
+        let home = Home::new("agy");
+        let fake = Fake::new([AGY.into(), AGY.into(), AGY.into()]);
+        let cancel = CancelToken::new();
+        let d = home.discovery(&fake, &cancel);
+        let page = d.page(CoachTab::Agy, 0, 25, false, true);
+        let ids: Vec<_> = page.items.iter().map(|r| r.session_id.as_str()).collect();
+        assert_eq!(ids, ["abcdefgh-1", "abcdefgh-3", "abcdefgh-2"]);
+        assert!(page
+            .items
+            .iter()
+            .all(|r| r.safe_label == "abcdefgh" && r.cwd.is_none()));
+        assert_eq!(page.items[0].title, "Private title");
+        assert!(page.items[1..].iter().all(|r| r.title.is_empty()));
+        let latest = d.resolve(Agent::Agy, SessionSelector::Last, None).unwrap();
+        assert_eq!(latest.session_id, "abcdefgh-3");
+        let err = d
+            .resolve(Agent::Agy, SessionSelector::Last, Some(&home.0))
+            .unwrap_err();
+        assert!(err.to_string().contains("omit --reply-cwd"));
+        let exact = d
+            .target(
+                Agent::Agy,
+                SessionSelector::Id("abcdefgh-1".into()),
+                Some(&home.0),
+                CliToolMode::ReadOnly,
+            )
+            .unwrap();
+        assert!(
+            matches!(exact,ReplyBackend::CliSession{label,cwd:Some(dir),..} if label=="abcdefgh" && dir==home.0)
+        );
+        for spec in fake.specs.lock().unwrap().iter() {
+            assert_eq!(
+                spec.args,
+                ["conversations", "list", "--sort", "age", "--limit", "0"]
+            );
+        }
+    }
+
+    #[test]
+    fn manual_shell_uses_only_its_own_underspecified_agy_seat() {
+        let seat = json!({"is_alive":true,"detected_provider":"agy","seat_key":"mine","provider_session_id":null});
+        let parse = |s: Value, key, id| parse_seats(&[s], key, id).exact;
+        for key in [None, Some(""), Some("other")] {
+            assert!(parse(seat.clone(), key, Some("id")).is_empty());
+        }
+        for id in [
+            None,
+            Some(""),
+            Some("room:x"),
+            Some("-x"),
+            Some("last"),
+            Some("a b"),
+        ] {
+            assert!(parse(seat.clone(), Some("mine"), id).is_empty());
+        }
+        let parse_own = |s| parse(s, Some("mine"), Some("id"));
+        assert_eq!(parse_own(seat.clone())[&Agent::Agy][0].id, "id");
+        for (field, v) in [
+            ("seat_key", json!("")),
+            ("seat_key", Value::Null),
+            ("detected_provider", json!("codex")),
+            ("provider_session_id", json!("room:invalid")),
+            ("provider_session_id", json!("-invalid")),
+        ] {
+            let mut changed = seat.clone();
+            changed[field] = v;
+            assert!(parse_own(changed).is_empty());
+        }
+        let mut empty = seat;
+        empty["seat_key"] = json!("");
+        assert!(parse(empty, Some(""), Some("id")).is_empty());
+    }
+
+    #[test]
+    fn seats_seed_then_preserve_agy_pages_and_survive_failed_refresh() {
+        let home = Home::new("agy-cache");
+        let seats = |id| {
+            json!([{"is_alive":true,"detected_provider":"agy","provider_session_id":id,"role_title":"Role","cwd":home.0}]).to_string()
+        };
+        let fake = Fake::new([
+            seats("abcdefgh-1"),
+            AGY.into(),
+            seats("abcdefgh-1"),
+            seats("new"),
+            format!("{AGY}new 3 B 2026-08-01 12:00 active New title"),
+            "invalid".into(),
+        ]);
+        let cancel = CancelToken::new();
+        let d = home.discovery(&fake, &cancel);
+        let first = d.page(CoachTab::Seats, 0, 1, false, true);
+        assert_eq!(first.items[0].safe_label, "Role");
+        assert_eq!(first.items[0].cwd.as_ref(), Some(&home.0));
+        let agy = d.page(CoachTab::Agy, 0, 1, false, true);
+        assert_eq!(agy.items[0].stackbite_seat.as_deref(), Some("Role"));
+        assert_eq!(agy.items[0].safe_label, "abcdefgh");
+        assert_eq!(d.page(CoachTab::Seats, 7, 1, true, true), first);
+        assert_eq!(fake.specs.lock().unwrap().len(), 3);
+        let new = d.page(CoachTab::Seats, 42, 1, true, true);
+        assert_eq!(new.items[0].session_id, "new");
+        let rest = d.page(CoachTab::Agy, agy.next_offset, 25, false, true);
+        assert_eq!((rest.total, rest.next_offset), (3, 3));
+        assert_eq!(rest.items[0].session_id, "abcdefgh-3");
+        assert_eq!(
+            d.page(CoachTab::Agy, 0, 1, false, true).items[0].stackbite_seat,
+            None
+        );
+        let failed = d.page(CoachTab::Seats, 10, 1, true, true);
+        assert!(failed.items.is_empty() && !failed.problems.is_empty());
+        assert_eq!(d.page(CoachTab::Seats, 0, 1, false, true), new);
+        assert_eq!(fake.specs.lock().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn file_seats_verify_filenames_and_fall_back_for_unmatched_headers() {
+        let home = Home::new("mixed-seats");
+        home.write(
+            ".claude/projects/project/claude-id.jsonl",
+            &[json!({"sessionId":"other","cwd":home.0})],
+        );
+        home.write(
+            ".claude/projects/project/unrelated.jsonl",
+            &[json!({"sessionId":"claude-id","cwd":home.0})],
+        );
+        let mut seats = vec![
+            json!({"is_alive":true,"detected_provider":"claude","provider_session_id":"claude-id"}),
+        ];
+        for i in 0..27 {
+            let id = format!("pi-{i}");
+            let name = if i == 0 {
+                "prefix_pi-0".into()
+            } else {
+                format!("unrelated{i}")
+            };
+            home.write(
+                &format!(".pi/agent/sessions/project/{name}.jsonl"),
+                &[json!({"type":"session","id":id,"cwd":home.0})],
+            );
+            seats.push(json!({"is_alive":true,"detected_provider":"pi","provider_session_id":id}));
+        }
+        let fake = Fake::new([json!(seats).to_string()]);
+        let cancel = CancelToken::new();
+        let d = home.discovery(&fake, &cancel);
+        let first = d.page(CoachTab::Seats, 0, 25, true, true);
+        assert_eq!(first.seat_tags.unwrap().len(), 28);
+        assert_eq!(first.items.len(), 25);
+        let next = d.page(CoachTab::Seats, 25, 25, false, true);
+        assert!(next.seat_tags.is_none());
+        assert_eq!(next.items.len(), 3);
+        let rows: Vec<_> = first.items.iter().chain(&next.items).collect();
+        assert!(rows.iter().any(|r| r.session_id == "claude-id"));
+        assert_eq!(rows.iter().filter(|r| r.session_path.is_some()).count(), 27);
+        assert_eq!(fake.specs.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn opencode_before_seats_collects_all_live_dirs_and_keeps_the_snapshot() {
+        let home = Home::new("open-dirs");
+        let mut alternate = fs::canonicalize(&home.0).unwrap();
+        if cfg!(windows) {
+            alternate = PathBuf::from(alternate.to_string_lossy().to_uppercase());
+        }
+        let seats = json!([
+            {"is_alive":true,"cwd":home.0,"detected_provider":"unknown"},
+            {"is_alive":true,"cwd":alternate,"detected_provider":"pi"},
+            {"is_alive":false,"cwd":home.0.join("dead")}
+        ]);
+        let list = json!([{"id":"listed","directory":home.0,"updated":15},{"id":"old","directory":home.0,"updated":5}]);
+        let fake = Fake::new([
+            seats.to_string(),
+            list.to_string(),
+            list.to_string(),
+            seats.to_string(),
+            "bad".into(),
+            "bad".into(),
+        ]);
+        let cancel = CancelToken::new();
+        let d = home.discovery(&fake, &cancel);
+        let page = d.page(CoachTab::OpenCode, 0, 1, false, true);
+        assert_eq!(page.total, 2);
+        assert_eq!(page.items[0].session_id, "listed");
+        {
+            let specs = fake.specs.lock().unwrap();
+            assert_eq!(specs.len(), 3);
+            assert_eq!(specs[0].program, Path::new("stackbite-room"));
+            assert!(specs[1..].iter().any(|s| s.cwd.as_ref() == Some(&home.0)));
+        }
+        let failed = d.page(CoachTab::OpenCode, 1, 25, true, true);
+        assert_eq!(failed.offset, 0);
+        assert!(failed.items.is_empty() && !failed.problems.is_empty());
+        let rest = d.page(CoachTab::OpenCode, page.next_offset, 1, false, true);
+        assert_eq!(rest.items[0].session_id, "old");
+        assert!(!rest.has_more);
+        assert_eq!(fake.specs.lock().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn opencode_doubles_on_raw_count_even_when_rows_are_invalid() {
+        let home = Home::new("open-count");
+        let mut list = vec![Value::Null; OPENCODE_INITIAL_LIMIT];
+        let first = json!(list).to_string();
+        list.push(json!({"id":"extra","directory":home.0}));
+        let fake = Fake::new([first, json!(list).to_string()]);
+        let page = home.discovery(&fake, &CancelToken::new()).page(
+            CoachTab::OpenCode,
+            0,
+            25,
+            false,
+            false,
+        );
+        assert_eq!(page.items[0].session_id, "extra");
+        let specs = fake.specs.lock().unwrap();
+        assert_eq!(specs[0].args.last().unwrap(), "1000");
+        assert_eq!(specs[1].args.last().unwrap(), "2000");
+    }
+
+    #[test]
+    fn agy_failed_refresh_leaves_the_next_page_available() {
+        use crate::cli_reply::{ProcessTreeHandle, SpawnedPipes};
+        use std::io;
+        struct Offline;
+        impl CliProcessSpawner for Offline {
+            fn resolve(&self, _: &str) -> io::Result<SpawnSpec> {
+                Err(io::ErrorKind::NotFound.into())
+            }
+            fn spawn_piped(
+                &self,
+                _: &SpawnSpec,
+            ) -> io::Result<(Box<dyn ProcessTreeHandle>, SpawnedPipes)> {
+                panic!("unavailable program should not run")
+            }
+        }
+        let cancel = CancelToken::new();
+        let mut lister = SystemCliSessionLister::new(Arc::new(Fake::new([AGY.into()])));
+        let first = lister.list_page(CoachTab::Agy, 0, 1, false, &cancel);
+        assert_eq!((first.total, first.next_offset), (3, 1));
+        lister.0 = Arc::new(Offline);
+        let failed = lister.list_page(CoachTab::Agy, first.next_offset, 1, true, &cancel);
+        assert_eq!(failed.offset, 0);
+        assert!(failed.items.is_empty() && !failed.problems.is_empty());
+        let next = lister.list_page(CoachTab::Agy, first.next_offset, 1, false, &cancel);
+        assert_eq!(next.items[0].session_id, "abcdefgh-3");
+        let end = lister.list_page(CoachTab::Agy, usize::MAX, 25, false, &cancel);
+        assert_eq!((end.total, end.next_offset), (3, 3));
+        assert!(end.items.is_empty() && !end.has_more);
+    }
+
+    #[test]
+    fn file_page_reads_later_headers_on_demand_and_cancel_keeps_index() {
+        let home = Home::new("on-demand");
+        let newest = home.write(
+            ".pi/agent/sessions/project/recent.jsonl",
+            &[json!({"type":"session","id":"recent","cwd":home.0})],
+        );
+        File::options()
+            .write(true)
+            .open(newest)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        let old = ".pi/agent/sessions/project/old.jsonl";
+        home.write(old, &[Value::Null]);
+        let fake = Fake::new([]);
+        let cancel = CancelToken::new();
+        let d = home.discovery(&fake, &cancel);
+        let first = d.page(CoachTab::Pi, 0, 1, false, true);
+        assert_eq!((first.total, first.next_offset), (2, 1));
+        home.write(old, &[json!({"type":"session","id":"old","cwd":home.0})]);
+        home.write(
+            ".pi/agent/sessions/project/extra.jsonl",
+            &[json!({"type":"session","id":"extra","cwd":home.0})],
+        );
+        let stopped = CancelToken::new();
+        stopped.cancel();
+        let cancelled = home
+            .discovery(&fake, &stopped)
+            .page(CoachTab::Pi, 1, 25, true, true);
+        assert!(cancelled.items.is_empty() && !cancelled.problems.is_empty());
+        let next = d.page(CoachTab::Pi, first.next_offset, 25, false, true);
+        assert_eq!((next.total, next.next_offset), (2, 2));
+        assert_eq!(next.items[0].session_id, "old");
+        assert!(fake.specs.lock().unwrap().is_empty());
     }
 }

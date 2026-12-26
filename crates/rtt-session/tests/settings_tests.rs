@@ -9,9 +9,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rtt_core::{
-    CancelToken, CliAgentKind, CliSessionCandidate, CliSessionLister, CliToolMode, Config,
-    Destination, DestinationLister, KeyOrigin, Lang, LlmAvailability, ModelInfo, ModelKind,
-    ModelPurpose, NotesExport, NotesSettings, Price, PriceTable, Provider, ReplyBackend,
+    CancelToken, CliAgentKind, CliSessionCandidate, CliSessionLister, CliSessionPage, CliToolMode,
+    CoachTab, Config, Destination, DestinationLister, KeyOrigin, Lang, LlmAvailability, ModelInfo,
+    ModelKind, ModelPurpose, NotesExport, NotesSettings, Price, PriceTable, Provider, ReplyBackend,
     SecretText, SharedNotesSettings, SharedPriceTable, SharedReplyBackend,
 };
 use rtt_llm::catalog::{CatalogError, ModelCatalog, Probe};
@@ -1737,15 +1737,41 @@ fn m5_native_translate_switch_updates_config_flag_and_status() {
     assert!(!flag.load(Ordering::SeqCst));
 }
 
+fn list_sessions(tab: CoachTab, offset: usize, refresh: bool) -> SettingsCommand {
+    SettingsCommand::ListCliSessions {
+        tab,
+        offset,
+        limit: 25,
+        refresh,
+    }
+}
+
 struct SessionLister {
     calls: AtomicUsize,
     started: std::sync::mpsc::Sender<CancelToken>,
 }
 
 impl CliSessionLister for SessionLister {
-    fn list(&self, cancel: &CancelToken) -> (Vec<CliSessionCandidate>, Vec<String>) {
+    fn list_page(
+        &self,
+        tab: CoachTab,
+        offset: usize,
+        limit: usize,
+        refresh: bool,
+        cancel: &CancelToken,
+    ) -> CliSessionPage {
         assert_eq!(thread::current().name(), Some("rtt-settings-worker"));
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(limit, 25);
+        assert_eq!(
+            (tab, offset, refresh),
+            [
+                (CoachTab::Claude, 0, false),
+                (CoachTab::Seats, 25, true),
+                (CoachTab::Agy, 25, false),
+                (CoachTab::Codex, 0, false),
+            ][call]
+        );
         self.started.send(cancel.clone()).unwrap();
         if call != 2 {
             let start = Instant::now();
@@ -1755,7 +1781,7 @@ impl CliSessionLister for SessionLister {
         }
         // Return a row even after cancellation to exercise the receiver's generation check.
         let item = CliSessionCandidate {
-            agent: CliAgentKind::Claude,
+            agent: tab.agent().unwrap_or(CliAgentKind::Claude),
             session_id: call.to_string(),
             session_path: None,
             cwd: None,
@@ -1764,7 +1790,16 @@ impl CliSessionLister for SessionLister {
             updated_ms: 123,
             stackbite_seat: None,
         };
-        (vec![item], vec![format!("problem {call}")])
+        CliSessionPage {
+            tab,
+            offset: if refresh { 0 } else { offset },
+            next_offset: 26,
+            total: 26,
+            has_more: false,
+            items: vec![item],
+            problems: vec![format!("problem {call}")],
+            seat_tags: None,
+        }
     }
 }
 
@@ -1777,13 +1812,13 @@ fn discovery_refresh_cancel_and_drop_stop_workers_and_filter_stale_rows() {
         calls: AtomicUsize::new(0),
     }));
     let next = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    ctrl.send(SettingsCommand::ListCliSessions);
+    ctrl.send(list_sessions(CoachTab::Claude, 0, false));
     let first = next();
     assert!(matches!(
         ctrl.poll().as_slice(),
         [SettingsUpdate::Busy(SettingsTask::ListingCliSessions)]
     ));
-    ctrl.send(SettingsCommand::ListCliSessions);
+    ctrl.send(list_sessions(CoachTab::Seats, 25, true));
     assert!(first.is_cancelled());
     let second = next();
     assert!(!second.is_cancelled());
@@ -1793,19 +1828,19 @@ fn discovery_refresh_cancel_and_drop_stop_workers_and_filter_stale_rows() {
     ));
     ctrl.send(SettingsCommand::Cancel);
     assert!(second.is_cancelled());
-    ctrl.send(SettingsCommand::ListCliSessions);
+    ctrl.send(list_sessions(CoachTab::Agy, 25, false));
     let third = next();
     assert!(!third.is_cancelled());
     let updates = poll_until(&mut ctrl, Duration::from_secs(2), |u| {
         u.iter()
-            .any(|e| matches!(e, SettingsUpdate::CliSessions { .. }))
+            .any(|e| matches!(e, SettingsUpdate::CliSessions(_)))
     });
     assert!(matches!(updates.as_slice(), [
         SettingsUpdate::Status(_),
         SettingsUpdate::Busy(SettingsTask::ListingCliSessions),
-        SettingsUpdate::CliSessions { items, problems }
+        SettingsUpdate::CliSessions(CliSessionPage { tab: CoachTab::Agy, offset: 25, next_offset: 26, total: 26, has_more: false, items, problems, seat_tags: None })
     ] if items.len() == 1 && items[0].session_id == "2" && problems == &["problem 2"]));
-    ctrl.send(SettingsCommand::ListCliSessions);
+    ctrl.send(list_sessions(CoachTab::Codex, 0, false));
     let last = next();
     drop(ctrl);
     assert!(last.is_cancelled());
@@ -1879,6 +1914,7 @@ fn invalid_coaches_cannot_replace_saved_selection() {
         coach(CliAgentKind::Claude, " "),
         coach(CliAgentKind::Claude, " last "),
         coach(CliAgentKind::Codex, "unsupported-tools"),
+        coach(CliAgentKind::Agy, "unsupported-tools"),
         coach(CliAgentKind::Pi, "missing-path"),
     ] {
         expect_failed_save(&mut ctrl, invalid);
@@ -1897,12 +1933,29 @@ fn set_reply_backend_cancels_in_flight_discovery_on_both_success_and_failure() {
     }
 
     impl CliSessionLister for BlockingLister {
-        fn list(&self, cancel: &rtt_core::CancelToken) -> (Vec<CliSessionCandidate>, Vec<String>) {
+        fn list_page(
+            &self,
+            tab: CoachTab,
+            offset: usize,
+            _: usize,
+            _: bool,
+            cancel: &CancelToken,
+        ) -> CliSessionPage {
             let _ = self.started.send(cancel.clone());
-            if let Some(rx) = self.release.lock().unwrap().take() {
+            let release = self.release.lock().unwrap().take();
+            if let Some(rx) = release {
                 let _ = rx.recv_timeout(Duration::from_secs(2));
             }
-            (vec![], vec!["late".into()])
+            CliSessionPage {
+                tab,
+                offset,
+                next_offset: 0,
+                total: 0,
+                has_more: false,
+                items: vec![],
+                problems: vec!["late".into()],
+                seat_tags: None,
+            }
         }
     }
 
@@ -1915,7 +1968,7 @@ fn set_reply_backend_cancels_in_flight_discovery_on_both_success_and_failure() {
         release: Arc::new(Mutex::new(Some(rel_rx))),
     });
     let mut ctrl = offline_controller(&dir).with_cli_session_lister(lister);
-    ctrl.send(SettingsCommand::ListCliSessions);
+    ctrl.send(list_sessions(CoachTab::Seats, 0, true));
     let token = start_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(!token.is_cancelled());
     ctrl.send(SettingsCommand::SetReplyBackend(ReplyBackend::Api));
@@ -1925,7 +1978,7 @@ fn set_reply_backend_cancels_in_flight_discovery_on_both_success_and_failure() {
     let updates = ctrl.poll();
     assert!(!updates
         .iter()
-        .any(|u| matches!(u, SettingsUpdate::CliSessions { .. })));
+        .any(|u| matches!(u, SettingsUpdate::CliSessions(_))));
 
     // 2. Failure path also cancels active discovery.
     let (start_tx2, start_rx2) = mpsc::channel();
@@ -1935,7 +1988,7 @@ fn set_reply_backend_cancels_in_flight_discovery_on_both_success_and_failure() {
         release: Arc::new(Mutex::new(Some(rel_rx2))),
     });
     let mut ctrl2 = offline_controller(&dir).with_cli_session_lister(lister2);
-    ctrl2.send(SettingsCommand::ListCliSessions);
+    ctrl2.send(list_sessions(CoachTab::Seats, 0, true));
     let token2 = start_rx2.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(!token2.is_cancelled());
     ctrl2.send(SettingsCommand::SetReplyBackend(coach(
@@ -1955,5 +2008,5 @@ fn set_reply_backend_cancels_in_flight_discovery_on_both_success_and_failure() {
     )));
     assert!(!updates2
         .iter()
-        .any(|u| matches!(u, SettingsUpdate::CliSessions { .. })));
+        .any(|u| matches!(u, SettingsUpdate::CliSessions(_))));
 }

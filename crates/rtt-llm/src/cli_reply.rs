@@ -190,13 +190,15 @@ fn stderr_hint(stream: impl Read) -> Option<&'static str> {
             continue;
         }
         // Keep only a fixed classification. Arbitrary CLI diagnostics can include the whole prompt.
-        hint = Some(if line.contains("session not found") {
-            "Session not found. Choose another session."
-        } else if line.contains("auth") || line.contains("login") {
-            "Sign in to the selected CLI."
-        } else {
-            "Check the CLI installation and session."
-        });
+        hint = Some(
+            if line.contains("session not found") || line.contains("conversation not found") {
+                "Session not found. Choose another session."
+            } else if line.contains("auth") || line.contains("login") {
+                "Sign in to the selected CLI."
+            } else {
+                "Check the CLI installation and session."
+            },
+        );
     }
     hint
 }
@@ -279,12 +281,15 @@ pub(crate) fn run(
 
 pub(crate) fn check_mode(agent: Agent, mode: CliToolMode) -> Result<(), LlmError> {
     if !agent.supports_tool_mode(mode) {
-        return Err(cli_error(
-            "Codex CLI does not support No-tools mode. Switch to Read-only.",
-        ));
+        return Err(cli_error(&format!(
+            "{} CLI does not support No-tools mode. Switch to Read-only.",
+            agent.label()
+        )));
     }
     Ok(())
 }
+
+const AGY_READONLY_SETTINGS: &str = r#"{"toolPermission":"request-review","permissions":{"deny":["write_file(*)","command(*)","mcp(*)","read_url(*)","execute_url(*)"]}}"#;
 
 // Keep wildcard denial first. OpenCode applies the last matching permission.
 const OPENCODE_CONFIG: &str = r#"{"agent":{
@@ -384,7 +389,17 @@ fn turn_spec(
             ]);
         }
         Agent::Agy => {
-            return Err(cli_error("Antigravity adapter pending W1."));
+            spec.args(&[
+                "--conversation",
+                id,
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--disable-slash-commands",
+                "--settings",
+                AGY_READONLY_SETTINGS,
+            ]);
         }
     }
     Ok(spec)
@@ -418,7 +433,17 @@ struct Turn {
 
 impl Turn {
     fn event(&mut self, agent: Agent, v: &Value, delta: &mut dyn FnMut(&str)) {
-        let text = match (agent, v["type"].as_str().unwrap_or_default()) {
+        let field = if agent == Agent::Agy { "event" } else { "type" };
+        let text = match (agent, v[field].as_str().unwrap_or_default()) {
+            (Agent::Agy, "step_update") if v["step_update"]["step_type"] == "agent_response" => {
+                v["step_update"]["text_delta"].as_str()
+            }
+            (Agent::Agy, "result") => {
+                self.failed |= v["result"]["status"] != "SUCCESS";
+                self.completed = true;
+                self.answer = v["result"]["response"].as_str().unwrap_or_default().into();
+                None
+            }
             (Agent::Claude, "stream_event") if v["event"]["delta"]["type"] == "text_delta" => {
                 v["event"]["delta"]["text"].as_str()
             }
@@ -575,17 +600,17 @@ impl ReplySuggester for ReplyRouter {
         let spawner = self.spawner.as_ref();
         let spec = turn_spec(target, spawner, cancel)?;
         let mut turn = Turn::default();
-        run(
-            spawner,
-            &spec,
-            &format_cli_reply_stdin(req, *tool_mode),
-            cancel,
-            |line| {
-                if let Ok(v) = serde_json::from_str(line) {
-                    turn.event(*agent, &v, on_delta);
-                }
-            },
-        )?;
+        let mut prompt = format_cli_reply_stdin(req, *tool_mode);
+        if *agent == Agent::Agy {
+            prompt.push_str("Do not search the web.\n");
+            let event = serde_json::json!({"event":"user","message":{"content":prompt}});
+            prompt = format!("{event}\n");
+        }
+        run(spawner, &spec, &prompt, cancel, |line| {
+            if let Ok(v) = serde_json::from_str(line) {
+                turn.event(*agent, &v, on_delta);
+            }
+        })?;
         turn.finish(*agent, req.conversation != Some(req.gloss))
     }
 }
@@ -599,13 +624,26 @@ pub(crate) mod tests {
     use std::sync::Mutex;
     use std::time::Instant;
 
+    #[derive(Clone, Default)]
+    struct Input(Arc<Mutex<Vec<u8>>>);
+    impl Write for Input {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     pub(crate) struct Fake {
+        input: Input,
         pub specs: Mutex<Vec<SpawnSpec>>,
         output: Mutex<VecDeque<String>>,
     }
     impl Fake {
         pub fn new(lines: impl IntoIterator<Item = String>) -> Self {
             Self {
+                input: Input::default(),
                 specs: Default::default(),
                 output: Mutex::new(lines.into_iter().collect()),
             }
@@ -639,7 +677,7 @@ pub(crate) mod tests {
             Ok((
                 Box::new(Exited),
                 SpawnedPipes {
-                    stdin: Box::new(io::sink()),
+                    stdin: Box::new(self.input.clone()),
                     stdout: Box::new(io::Cursor::new(output)),
                     stderr: Box::new(io::empty()),
                 },
@@ -689,6 +727,91 @@ pub(crate) mod tests {
         )
         .unwrap();
         (previews, turn.finish(agent, false))
+    }
+
+    #[test]
+    fn agy_sends_one_read_only_event_and_uses_only_the_final_result() {
+        let update =
+            |kind| json!({"event":"step_update","step_update":{"step_type":kind,"text_delta":"a"}});
+        let result =
+            |status, answer| json!({"event":"result","result":{"status":status,"response":answer}});
+        let preview = update("agent_response");
+        let fake = Arc::new(Fake::new([format!(
+            "{}\n{}\n{}\n{}",
+            update("tool"),
+            preview,
+            preview,
+            result("SUCCESS", "final")
+        )]));
+        let mut req = request();
+        req.lines = vec!["-flag\nnext \"line\"".into()];
+        let target = backend(Agent::Agy, CliToolMode::ReadOnly);
+        let router = ReplyRouter::new(
+            LlmSwitch::new(None),
+            SharedReplyBackend::new(target),
+            fake.clone(),
+        );
+        let mut deltas = Vec::new();
+        let answer = router
+            .suggest(
+                &req,
+                &mut |s| deltas.push(s.to_string()),
+                &CancelToken::new(),
+            )
+            .unwrap();
+        assert_eq!(deltas, ["a", "aa"]);
+        assert_eq!(answer.raw, "final");
+        let input = String::from_utf8(fake.input.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(input.lines().count(), 1);
+        assert!(input.ends_with('\n'));
+        let prompt =
+            format_cli_reply_stdin(&req, CliToolMode::ReadOnly) + "Do not search the web.\n";
+        assert_eq!(
+            serde_json::from_str::<Value>(&input).unwrap(),
+            json!({"event":"user","message":{"content":prompt}})
+        );
+        let spec = fake.specs.lock().unwrap()[0].clone();
+        assert_eq!(spec.program, PathBuf::from("agy"));
+        assert_eq!(spec.cwd, None);
+        assert_eq!(
+            spec.args,
+            [
+                "--conversation",
+                "id",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--disable-slash-commands",
+                "--settings",
+                AGY_READONLY_SETTINGS
+            ]
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(AGY_READONLY_SETTINGS).unwrap(),
+            json!({
+                "toolPermission":"request-review","permissions":{"deny":["write_file(*)","command(*)","mcp(*)","read_url(*)","execute_url(*)"]}
+            })
+        );
+        for end in [
+            result("ERROR", "partial"),
+            result("SUCCESS", ""),
+            Value::Null,
+        ] {
+            assert!(stream(Agent::Agy, &[preview.clone(), end]).1.is_err());
+        }
+        assert!(check_mode(Agent::Agy, CliToolMode::NoTools)
+            .unwrap_err()
+            .to_string()
+            .contains("Antigravity"));
+        assert_eq!(
+            stderr_hint(&b"Authentication required"[..]),
+            Some("Sign in to the selected CLI.")
+        );
+        assert_eq!(
+            stderr_hint(&b"Conversation not found"[..]),
+            Some("Session not found. Choose another session.")
+        );
     }
 
     #[test]
