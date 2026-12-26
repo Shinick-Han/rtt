@@ -1341,6 +1341,9 @@ impl SettingsBackend for SettingsController {
             SettingsCommand::RemoveKey => self.handle_remove_key(),
             SettingsCommand::ListCliSessions => self.handle_list_cli_sessions(),
             SettingsCommand::SetReplyBackend(backend) => {
+                if self.discovery.is_some() {
+                    self.bump_generation();
+                }
                 let update = match self.save_reply_backend(backend) {
                     Ok(()) => SettingsUpdate::Status(self.status()),
                     Err(reason) => SettingsUpdate::Failed {

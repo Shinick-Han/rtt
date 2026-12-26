@@ -2159,4 +2159,32 @@ mod coach {
             }
         }
     }
+
+    #[test]
+    fn raw_cli_reply_stays_visible_above_no_key_startup_notice() {
+        let mut st = TuiState::new(UtcOffset::UTC);
+        st.apply_update(UiUpdate::Notice(
+            "API key not set. Translation is off; CLI Reply Coach is ready.".to_string(),
+        ));
+        st.apply_update(UiUpdate::Reply(ReplyState::Done(ReplyOutput {
+            raw: "Check the retry path in engine.rs before merging.".to_string(),
+            parsed: None,
+            usage: rtt_core::Usage::default(),
+        })));
+        let alert = st.active_alert().expect("raw reply alert");
+        assert!(alert.is_raw);
+        assert!(!alert.is_error);
+        assert!(alert.text.contains("retry path in engine.rs"));
+        let rendered = buffer_to_text(&render_to_buffer(&mut st, 90, 24));
+        assert!(rendered.contains("retry path in engine.rs"));
+
+        // Actual errors still override the raw reply.
+        st.apply_settings_update(SettingsUpdate::Failed {
+            task: SettingsTask::SavingReplyBackend,
+            reason: "disk full".to_string(),
+        });
+        let err = st.active_alert().expect("coach error alert");
+        assert!(err.is_error);
+        assert!(err.text.contains("disk full"));
+    }
 }

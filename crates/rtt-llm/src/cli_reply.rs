@@ -406,6 +406,8 @@ struct Turn {
     preview: String,
     step: String,
     answer: String,
+    saw_step_start: bool,
+    step_open: bool,
     completed: bool,
     failed: bool,
     last_assistant_result: Option<Result<String, &'static str>>,
@@ -447,11 +449,14 @@ impl Turn {
                 None
             }
             (Agent::OpenCode, "step_start") => {
+                self.saw_step_start = true;
+                self.step_open = true;
                 self.step.clear();
                 self.answer.clear();
                 None
             }
             (Agent::OpenCode, "step_finish") => {
+                self.step_open = false;
                 self.answer = std::mem::take(&mut self.step);
                 None
             }
@@ -474,13 +479,14 @@ impl Turn {
     }
 
     fn finish(self, agent: Agent, glossed: bool) -> Result<ReplyOutput, LlmError> {
-        if self.failed || (!self.completed && agent != Agent::OpenCode) {
+        let incomplete_opencode = agent == Agent::OpenCode && self.step_open;
+        if self.failed || incomplete_opencode || (!self.completed && agent != Agent::OpenCode) {
             return Err(cli_error(&format!(
                 "{} did not complete the reply. Check the session.",
                 agent.label()
             )));
         }
-        let raw = if agent == Agent::OpenCode && self.answer.is_empty() {
+        let raw = if agent == Agent::OpenCode && !self.saw_step_start && self.answer.is_empty() {
             self.step
         } else if agent == Agent::Pi {
             self.last_assistant_result
@@ -1094,5 +1100,35 @@ pub(crate) mod tests {
             Err(LlmError::Cancelled)
         );
         assert!(pending.1.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn opencode_rejects_unfinished_step_while_keeping_text_only_streams() {
+        let mut unfinished = Turn::default();
+        unfinished.event(
+            Agent::OpenCode,
+            &serde_json::json!({"type": "step_start"}),
+            &mut |_| {},
+        );
+        unfinished.event(
+            Agent::OpenCode,
+            &serde_json::json!({"type": "text", "part": {"text": "partial"}}),
+            &mut |_| {},
+        );
+        assert!(matches!(
+            unfinished.finish(Agent::OpenCode, false),
+            Err(LlmError::Cli(_))
+        ));
+
+        let mut text_only = Turn::default();
+        text_only.event(
+            Agent::OpenCode,
+            &serde_json::json!({"type": "text", "part": {"text": "plain reply"}}),
+            &mut |_| {},
+        );
+        assert_eq!(
+            text_only.finish(Agent::OpenCode, false).unwrap().raw,
+            "plain reply"
+        );
     }
 }

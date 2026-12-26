@@ -1099,8 +1099,8 @@ impl TuiState {
 
     /// Resolves the highest-priority alert/status line above the footer on the Live screen,
     /// including session notices/errors when present:
-    /// Coach save failure, then source, reply and session errors, source warning, notice,
-    /// session notice, raw reply and the status fallback.
+    /// Coach save failure, then source, reply and session errors, source warning, save notice,
+    /// completed raw reply, notice, session notice, and the status fallback.
     #[must_use]
     pub fn active_alert(&self) -> Option<AlertLine> {
         if let Some(error) = &self.live.coach_error {
@@ -1142,6 +1142,17 @@ impl TuiState {
                 return Some(alert.clone());
             }
         }
+        if !self.live.reply_open
+            && !self.live.reply_generating
+            && self.live.reply_plain_is_raw
+            && !self.live.reply_plain_text.is_empty()
+        {
+            return Some(AlertLine {
+                text: self.live.reply_plain_text.clone(),
+                is_error: false,
+                is_raw: true,
+            });
+        }
         if !self.notice_text.is_empty() {
             return Some(AlertLine {
                 text: self.notice_text.clone(),
@@ -1153,17 +1164,6 @@ impl TuiState {
             if !alert.text.is_empty() {
                 return Some(alert.clone());
             }
-        }
-        if !self.live.reply_open
-            && !self.live.reply_generating
-            && self.live.reply_plain_is_raw
-            && !self.live.reply_plain_text.is_empty()
-        {
-            return Some(AlertLine {
-                text: self.live.reply_plain_text.clone(),
-                is_error: false,
-                is_raw: true,
-            });
         }
         // R4-2: Hide PARTIAL_OFF_TEXT when translation is disabled by mode (Transcribe/RecordOnly),
         // while keeping hotkey registration failure and notices visible.

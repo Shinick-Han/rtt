@@ -221,6 +221,47 @@ struct Discovery<'a> {
     cancel: &'a CancelToken,
 }
 
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+fn normalize_dir(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    strip_verbatim(resolved)
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    let a = normalize_dir(a);
+    let b = normalize_dir(b);
+    #[cfg(windows)]
+    {
+        let fold = |p: &Path| {
+            let mut s = p.to_string_lossy().replace('/', "\\").to_lowercase();
+            while s.len() > 3 && s.ends_with('\\') {
+                s.pop();
+            }
+            s
+        };
+        fold(&a) == fold(&b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
 impl<'a> Discovery<'a> {
     fn new(spawner: &'a dyn CliProcessSpawner, cancel: &'a CancelToken) -> Self {
         Self {
@@ -239,27 +280,33 @@ impl<'a> Discovery<'a> {
         Ok(spec)
     }
 
+    fn scan_opencode(&self, mut spec: SpawnSpec, cwd: Option<&Path>) -> Result<Vec<Row>, LlmError> {
+        check_cancel(self.cancel)?;
+        spec.cwd = cwd.map(PathBuf::from);
+        let args = [
+            "session",
+            "list",
+            "--standalone",
+            "--format",
+            "json",
+            "-n",
+            "100000",
+        ];
+        let list = capture(self.spawner, spec, &args, self.cancel)?;
+        Ok(list
+            .as_array()
+            .ok_or_else(|| cli_error("Invalid OpenCode session list."))?
+            .iter()
+            .filter_map(open_row)
+            .collect())
+    }
+
     fn scan(&self, agent: Agent, cwd: Option<&Path>) -> Result<Vec<Row>, LlmError> {
         check_cancel(self.cancel)?;
         let (root, depth) = match agent {
             Agent::OpenCode => {
                 let spec = self.opencode(cwd)?;
-                let args = [
-                    "session",
-                    "list",
-                    "--standalone",
-                    "--format",
-                    "json",
-                    "-n",
-                    "100000",
-                ];
-                let list = capture(self.spawner, spec, &args, self.cancel)?;
-                return Ok(list
-                    .as_array()
-                    .ok_or_else(|| cli_error("Invalid OpenCode session list."))?
-                    .iter()
-                    .filter_map(open_row)
-                    .collect());
+                return self.scan_opencode(spec, cwd);
             }
             Agent::Claude => (".claude/projects", 1),
             Agent::Pi => (".pi/agent/sessions", 1),
@@ -351,7 +398,9 @@ impl<'a> Discovery<'a> {
             .into_iter()
             .filter(|r| match &selector {
                 SessionSelector::Id(id) => r.session_id == *id,
-                SessionSelector::Last => dir.is_none() || r.cwd == dir,
+                SessionSelector::Last => dir
+                    .as_deref()
+                    .is_none_or(|d| r.cwd.as_deref().is_some_and(|c| paths_equal(c, d))),
             })
             .max_by_key(|r| r.updated_ms)
             .ok_or_else(|| {
@@ -436,12 +485,19 @@ impl<'a> Discovery<'a> {
         for agent in [Agent::Claude, Agent::Codex, Agent::Pi] {
             scan(agent, None);
         }
-        if self.spawner.resolve("opencode").is_ok() {
+        if let Ok(opencode_spec) = self.spawner.resolve("opencode") {
             for dir in &dirs {
                 if self.cancel.is_cancelled() {
                     break;
                 }
-                scan(Agent::OpenCode, dir.as_deref());
+                match self.scan_opencode(opencode_spec.clone(), dir.as_deref()) {
+                    Ok(items) => {
+                        for r in items {
+                            rows.insert((Agent::OpenCode, r.session_id.clone()), r);
+                        }
+                    }
+                    Err(e) => problems.push(e.to_string()),
+                }
             }
         }
         for (agent, id, cwd, role) in seats {
@@ -886,5 +942,32 @@ mod tests {
             1
         );
         assert_eq!(fake.specs.lock().unwrap()[0].program, Path::new("opencode"));
+    }
+
+    #[test]
+    fn last_selector_normalizes_directory_casing_and_verbatim_prefixes() {
+        let home = Home::new("path-norm");
+        let work = home.0.join("MixedCaseDir");
+        fs::create_dir_all(&work).unwrap();
+        let canonical_str = fs::canonicalize(&work).unwrap();
+        #[cfg(windows)]
+        let alt_dir = {
+            let s = work.to_string_lossy().to_uppercase();
+            PathBuf::from(s)
+        };
+        #[cfg(not(windows))]
+        let alt_dir = canonical_str.clone();
+
+        let list = json!([
+            {"id": "old", "directory": work, "updated": 10},
+            {"id": "latest-canon", "directory": canonical_str, "updated": 30},
+            {"id": "latest-alt", "directory": alt_dir, "updated": 40},
+        ]);
+        let fake = Fake::new([list.to_string()]);
+        let picked = home
+            .discovery(&fake, &CancelToken::new())
+            .resolve(Agent::OpenCode, SessionSelector::Last, Some(&work))
+            .unwrap();
+        assert_eq!(picked.session_id, "latest-alt");
     }
 }

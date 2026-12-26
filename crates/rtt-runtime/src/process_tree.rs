@@ -40,7 +40,8 @@ mod win {
     use std::process::ExitStatus;
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, STILL_ACTIVE,
+        SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     };
     use windows::Win32::Security::SECURITY_ATTRIBUTES;
     use windows::Win32::System::JobObjects::*;
@@ -60,10 +61,19 @@ mod win {
             let Some((_, process)) = &self.handles else {
                 return Ok(Some(ExitStatus::from_raw(1)));
             };
+            // Check process signaling first so a real exit code of 259 (STILL_ACTIVE) is never misread.
+            // SAFETY: The process handle is owned for this call.
+            let wait = unsafe { WaitForSingleObject(raw(process), 0) };
+            if wait == WAIT_TIMEOUT {
+                return Ok(None);
+            }
+            if wait != WAIT_OBJECT_0 {
+                return Err(io::Error::last_os_error());
+            }
             let mut code = 0;
-            // SAFETY: The process is owned for this call and code is writable.
+            // SAFETY: The process has signaled exit and code is writable.
             unsafe { GetExitCodeProcess(raw(process), &mut code)? };
-            Ok((code != STILL_ACTIVE.0 as u32).then(|| ExitStatus::from_raw(code)))
+            Ok(Some(ExitStatus::from_raw(code)))
         }
 
         fn terminate_tree(&mut self) {
@@ -149,13 +159,31 @@ mod win {
         Ok(line)
     }
 
-    fn environment(spec: &SpawnSpec) -> io::Result<Option<Vec<u16>>> {
+    fn env_key_ordinal(key: &OsStr) -> Vec<u16> {
+        key.encode_wide()
+            .map(|u| {
+                char::from_u32(u32::from(u))
+                    .and_then(|c| {
+                        let mut up = c.to_uppercase();
+                        match (up.next(), up.next()) {
+                            (Some(only), None) if (only as u32) <= u32::from(u16::MAX) => {
+                                Some(only as u16)
+                            }
+                            _ => None,
+                        }
+                    })
+                    .unwrap_or(u)
+            })
+            .collect()
+    }
+
+    pub(super) fn environment(spec: &SpawnSpec) -> io::Result<Option<Vec<u16>>> {
         if spec.env.is_empty() {
             return Ok(None);
         }
         let mut vars = BTreeMap::new();
         for (key, value) in std::env::vars_os().chain(spec.env.iter().cloned()) {
-            vars.insert(key.to_string_lossy().to_uppercase(), (key, value));
+            vars.insert(env_key_ordinal(&key), (key, value));
         }
         let mut block = Vec::new();
         for (mut key, value) in vars.into_values() {
@@ -311,6 +339,9 @@ mod tests {
                 );
                 eprintln!("env");
             }
+            Ok("exit259") => {
+                std::process::exit(259);
+            }
             Ok("parent") => {
                 let mut grandchild = Command::new(env::current_exe().unwrap())
                     .args(["--exact", CHILD, "--nocapture"])
@@ -417,5 +448,42 @@ mod tests {
             }
             assert!(start.elapsed() < Duration::from_secs(2));
         }
+    }
+
+    #[test]
+    fn exit_code_259_is_reported_as_exited() {
+        let (mut tree, _pipes) = spawn("exit259");
+        let start = Instant::now();
+        loop {
+            if let Some(status) = tree.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(259));
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "child with exit code 259 was mistaken for STILL_ACTIVE"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn ordinal_env_keys_preserve_sharp_s_and_fold_ascii() {
+        let spec = SpawnSpec {
+            env: vec![
+                ("Straße".into(), "one".into()),
+                ("STRASSE".into(), "two".into()),
+                ("rtt_case_key".into(), "first".into()),
+                ("RTT_CASE_KEY".into(), "second".into()),
+            ],
+            ..Default::default()
+        };
+        let block = win::environment(&spec).unwrap().unwrap();
+        let text = String::from_utf16_lossy(&block);
+        let entries: Vec<&str> = text.split('\0').filter(|s| !s.is_empty()).collect();
+        assert!(entries.contains(&"Straße=one"));
+        assert!(entries.contains(&"STRASSE=two"));
+        assert!(entries.contains(&"RTT_CASE_KEY=second"));
+        assert!(!entries.iter().any(|e| e.starts_with("rtt_case_key=")));
     }
 }

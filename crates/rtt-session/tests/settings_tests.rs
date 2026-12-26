@@ -1886,3 +1886,74 @@ fn invalid_coaches_cannot_replace_saved_selection() {
         assert_eq!(load_config(&dir.path()).config.reply_backend, saved);
     }
 }
+
+#[test]
+fn set_reply_backend_cancels_in_flight_discovery_on_both_success_and_failure() {
+    use std::sync::mpsc;
+
+    struct BlockingLister {
+        started: mpsc::Sender<rtt_core::CancelToken>,
+        release: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+    }
+
+    impl CliSessionLister for BlockingLister {
+        fn list(&self, cancel: &rtt_core::CancelToken) -> (Vec<CliSessionCandidate>, Vec<String>) {
+            let _ = self.started.send(cancel.clone());
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+            }
+            (vec![], vec!["late".into()])
+        }
+    }
+
+    // 1. Success path cancels active discovery and drops late results.
+    let dir = TempDir::new("cancel-disc-ok");
+    let (start_tx, start_rx) = mpsc::channel();
+    let (rel_tx, rel_rx) = mpsc::channel();
+    let lister = Arc::new(BlockingLister {
+        started: start_tx,
+        release: Arc::new(Mutex::new(Some(rel_rx))),
+    });
+    let mut ctrl = offline_controller(&dir).with_cli_session_lister(lister);
+    ctrl.send(SettingsCommand::ListCliSessions);
+    let token = start_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!token.is_cancelled());
+    ctrl.send(SettingsCommand::SetReplyBackend(ReplyBackend::Api));
+    assert!(token.is_cancelled());
+    let _ = rel_tx.send(());
+    thread::sleep(Duration::from_millis(50));
+    let updates = ctrl.poll();
+    assert!(!updates
+        .iter()
+        .any(|u| matches!(u, SettingsUpdate::CliSessions { .. })));
+
+    // 2. Failure path also cancels active discovery.
+    let (start_tx2, start_rx2) = mpsc::channel();
+    let (rel_tx2, rel_rx2) = mpsc::channel();
+    let lister2 = Arc::new(BlockingLister {
+        started: start_tx2,
+        release: Arc::new(Mutex::new(Some(rel_rx2))),
+    });
+    let mut ctrl2 = offline_controller(&dir).with_cli_session_lister(lister2);
+    ctrl2.send(SettingsCommand::ListCliSessions);
+    let token2 = start_rx2.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!token2.is_cancelled());
+    ctrl2.send(SettingsCommand::SetReplyBackend(coach(
+        CliAgentKind::Codex,
+        "unsupported-tools",
+    )));
+    assert!(token2.is_cancelled());
+    let _ = rel_tx2.send(());
+    thread::sleep(Duration::from_millis(50));
+    let updates2 = ctrl2.poll();
+    assert!(updates2.iter().any(|u| matches!(
+        u,
+        SettingsUpdate::Failed {
+            task: SettingsTask::SavingReplyBackend,
+            ..
+        }
+    )));
+    assert!(!updates2
+        .iter()
+        .any(|u| matches!(u, SettingsUpdate::CliSessions { .. })));
+}
