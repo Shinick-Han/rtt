@@ -576,6 +576,7 @@ mod tests {
             },
             LlmError::MissingKey,
             LlmError::BadResponse("malformed json".to_string()),
+            LlmError::Cli("agent unavailable".into()),
         ];
 
         for err in &errors {

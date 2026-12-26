@@ -281,6 +281,8 @@ pub enum UiUpdate {
 pub enum UiCommand {
     /// Trigger reply suggestion generation.
     RequestReply,
+    /// Cancel the active reply generation.
+    CancelReply,
     /// Trigger summary generation for the current note (F8).
     RequestSummary,
     /// Request graceful application shutdown.

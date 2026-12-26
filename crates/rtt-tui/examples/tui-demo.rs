@@ -347,6 +347,7 @@ fn main() -> ExitCode {
     let reply_handle = thread::spawn(move || {
         while !reply_stop.is_stopped() {
             match cmd_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(UiCommand::CancelReply) => {}
                 Ok(UiCommand::RequestReply) => {
                     reply_sink.send(UiUpdate::Reply(ReplyState::Generating {
                         text: String::new(),
@@ -366,7 +367,8 @@ fn main() -> ExitCode {
                                 break;
                             }
                             Ok(
-                                UiCommand::RequestReply
+                                UiCommand::CancelReply
+                                | UiCommand::RequestReply
                                 | UiCommand::RequestSummary
                                 | UiCommand::Compose { .. }
                                 | UiCommand::LoadOlderHistory { .. }

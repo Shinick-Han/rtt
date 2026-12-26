@@ -233,6 +233,11 @@ pub struct ModelInfo {
 pub trait LlmAvailability: Send + Sync {
     /// Returns `true` when an active API key/client is currently available.
     fn available(&self) -> bool;
+
+    /// Snapshots the active backend for the next reply.
+    fn active_reply_backend(&self) -> crate::ReplyBackend {
+        crate::ReplyBackend::Api
+    }
 }
 
 /// Fixed [`LlmAvailability`] for tests and static configurations.

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{NotesExport, NotesSettings, PriceTable, Provider};
+use crate::{NotesExport, NotesSettings, PriceTable, Provider, ReplyBackend};
 
 /// Minimum allowed interval in seconds between automatic keynote updates (`notes-plan` 4.2).
 pub const MIN_NOTES_INTERVAL_S: u64 = 30;
@@ -102,6 +102,9 @@ pub struct Config {
     pub translate_extra: BTreeMap<String, serde_json::Value>,
     /// Model name used for reply suggestion.
     pub reply_model: String,
+    /// Active reply coach, independent of the API model.
+    #[serde(default)]
+    pub reply_backend: ReplyBackend,
     /// Extra JSON fields merged verbatim into reply request bodies.
     pub reply_extra: BTreeMap<String, serde_json::Value>,
     /// Per-model token prices in USD per 1M tokens.
@@ -175,6 +178,7 @@ impl Default for Config {
             api_base: "https://api.openai.com/v1".to_string(),
             translate_model: "gpt-5.4-mini".to_string(),
             translate_extra: extra.clone(),
+            reply_backend: ReplyBackend::Api,
             reply_model: "gpt-5.4-mini".to_string(),
             reply_extra: extra.clone(),
             prices: PriceTable::with_defaults(),

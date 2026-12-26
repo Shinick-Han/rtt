@@ -12,16 +12,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 
 pub use rtt_core::{
-    ActionItem, BriefOutput, BriefRequest, CaptionLocale, Destination, DestinationLister,
-    ExportState, KeyOrigin, Keynote, KeynoteOutput, KeynoteRequest, Lang, ModelInfo, ModelPurpose,
-    NoteEvent, NoteId, NoteLine, NoteSink, NoteTaker, NotesExport, NotesSettings, NotesView,
-    NullNoteSink, NullNoteTaker, NullReviewTrigger, Provider, ReviewDatabase, ReviewDbLister,
-    ReviewState, ReviewStatus, ReviewTrigger, SecretText, SharedNotesSettings, Speaker,
+    ActionItem, BriefOutput, BriefRequest, CaptionLocale, CliAgentKind, CliSessionCandidate,
+    CliSessionLister, CliToolMode, Destination, DestinationLister, ExportState, KeyOrigin, Keynote,
+    KeynoteOutput, KeynoteRequest, Lang, ModelInfo, ModelPurpose, NoteEvent, NoteId, NoteLine,
+    NoteSink, NoteTaker, NotesExport, NotesSettings, NotesView, NullNoteSink, NullNoteTaker,
+    NullReviewTrigger, Provider, ReplyBackend, ReviewDatabase, ReviewDbLister, ReviewState,
+    ReviewStatus, ReviewTrigger, SecretText, SharedNotesSettings, SharedReplyBackend, Speaker,
     SummaryOutput, SummaryRequest, SummaryState, NOTES_MAX_TRANSCRIPT_CHARS,
 };
 
 /// Monotonically incremented contract version for `rtt-session-core`.
-pub const SESSION_CONTRACT_VERSION: u32 = 10;
+pub const SESSION_CONTRACT_VERSION: u32 = 11;
 
 // ---- Mode
 
@@ -987,6 +988,10 @@ pub trait SessionBackend {
 /// prints secret key material.
 #[derive(Clone, PartialEq)]
 pub enum SettingsCommand {
+    /// Discover local reply sessions.
+    ListCliSessions,
+    /// Save and activate the chosen reply coach.
+    SetReplyBackend(ReplyBackend),
     /// Validate the key and list its models. `provider: None` uses [`Provider::detect`].
     SubmitKey {
         /// Secret API key pasted or entered by the user.
@@ -1043,6 +1048,10 @@ pub enum SettingsCommand {
 impl fmt::Debug for SettingsCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ListCliSessions => f.write_str("ListCliSessions"),
+            Self::SetReplyBackend(target) => {
+                f.debug_tuple("SetReplyBackend").field(target).finish()
+            }
             Self::SubmitKey {
                 key: _,
                 provider,
@@ -1085,6 +1094,10 @@ impl fmt::Debug for SettingsCommand {
 /// Asynchronous settings operation currently in progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SettingsTask {
+    /// Discovering local reply sessions.
+    ListingCliSessions,
+    /// Persisting the selected reply coach.
+    SavingReplyBackend,
     /// Listing available models from the selected provider.
     Listing,
     /// Probing a candidate model for a specific purpose.
@@ -1209,6 +1222,9 @@ pub struct SettingsStatus {
     pub translate_model: String,
     /// Active reply suggestion model identifier.
     pub reply_model: String,
+    /// Active reply coach, independent of the API model.
+    #[serde(default)]
+    pub reply_backend: ReplyBackend,
     /// Whether automatic live keynotes are enabled.
     pub notes_enabled: bool,
     /// Active notes model identifier (`""` = same as translation).
@@ -1229,6 +1245,13 @@ pub struct SettingsStatus {
 /// Asynchronous updates produced by [`SettingsBackend`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SettingsUpdate {
+    /// Live seats followed by other available CLI sessions.
+    CliSessions {
+        /// Sessions ordered for the picker.
+        items: Vec<CliSessionCandidate>,
+        /// Discovery failures safe to show in the UI.
+        problems: Vec<String>,
+    },
     /// Current settings status snapshot.
     Status(SettingsStatus),
     /// A background settings task has started.
@@ -1622,7 +1645,7 @@ mod tests {
 
     #[test]
     fn defaults_match_contract() {
-        assert_eq!(SESSION_CONTRACT_VERSION, 10);
+        assert_eq!(SESSION_CONTRACT_VERSION, 11);
         assert_eq!(WorkMode::default(), WorkMode::Translate);
         assert_eq!(MicMode::default(), MicMode::Off);
         assert_eq!(MicCaptionsState::default(), MicCaptionsState::Off);
@@ -1676,13 +1699,14 @@ mod tests {
 
     #[test]
     fn nt1_session_notes_settings_contract_roundtrip() {
-        assert_eq!(SESSION_CONTRACT_VERSION, 10);
+        assert_eq!(SESSION_CONTRACT_VERSION, 11);
 
         let status = SettingsStatus {
             provider: Provider::OpenAi,
             base_url: "https://api.openai.com/v1".to_string(),
             key: None,
             translate_model: "gpt-6-luna".to_string(),
+            reply_backend: ReplyBackend::Api,
             reply_model: "gpt-6-luna".to_string(),
             notes_enabled: true,
             notes_model: String::new(),

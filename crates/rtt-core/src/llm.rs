@@ -1,5 +1,8 @@
 //! LLM translation and reply suggestion contract (W4 -> W2).
 
+use std::path::PathBuf;
+use std::sync::{Arc, PoisonError, RwLock};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -193,6 +196,9 @@ pub enum LlmError {
     /// Response body was malformed or missing expected fields.
     #[error("bad LLM response: {0}")]
     BadResponse(String),
+    /// User-facing CLI failure without subprocess or transcript contents.
+    #[error("{0}")]
+    Cli(String),
 }
 
 /// Request to translate what the user wants to say (`Say` pane).
@@ -252,4 +258,256 @@ pub trait ReplySuggester: Send + Sync {
         on_delta: &mut dyn FnMut(&str),
         cancel: &CancelToken,
     ) -> Result<ReplyOutput, LlmError>;
+
+    /// Suggest with the target selected at request time.
+    fn suggest_with_backend(
+        &self,
+        req: &ReplyRequest,
+        _target: &ReplyBackend,
+        on_delta: &mut dyn FnMut(&str),
+        cancel: &CancelToken,
+    ) -> Result<ReplyOutput, LlmError> {
+        self.suggest(req, on_delta, cancel)
+    }
+}
+
+/// Local agents that can continue an existing conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CliAgentKind {
+    /// Claude Code.
+    Claude,
+    /// Codex CLI.
+    Codex,
+    /// Pi coding agent.
+    Pi,
+    /// OpenCode CLI.
+    #[serde(rename = "opencode")]
+    OpenCode,
+}
+
+impl CliAgentKind {
+    /// All supported agents in display order.
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Pi, Self::OpenCode];
+
+    /// Executable name and flag value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    /// Parse a CLI agent flag or provider identifier.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|a| a.as_str().eq_ignore_ascii_case(name))
+    }
+
+    /// Short display name.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::Pi => "Pi",
+            Self::OpenCode => "OpenCode",
+        }
+    }
+
+    /// Least permissive mode this agent can enforce.
+    pub fn default_tool_mode(self) -> CliToolMode {
+        if self == Self::Codex {
+            CliToolMode::ReadOnly
+        } else {
+            CliToolMode::NoTools
+        }
+    }
+
+    /// Whether the agent can enforce this policy.
+    pub fn supports_tool_mode(self, mode: CliToolMode) -> bool {
+        !matches!((self, mode), (Self::Codex, CliToolMode::NoTools))
+    }
+}
+
+/// Tool policy enforced for a single CLI turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CliToolMode {
+    /// Only session memory.
+    #[default]
+    NoTools,
+    /// Permit read-only inspection.
+    ReadOnly,
+}
+
+impl CliToolMode {
+    /// Canonical flag spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoTools => "no-tools",
+            Self::ReadOnly => "read-only",
+        }
+    }
+    /// Parse a reply tools flag.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "none" | "no-tools" => Some(Self::NoTools),
+            "read-only" => Some(Self::ReadOnly),
+            _ => None,
+        }
+    }
+    /// Short display name.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoTools => "No tools",
+            Self::ReadOnly => "Read-only",
+        }
+    }
+    /// Return the other mode.
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::NoTools => Self::ReadOnly,
+            Self::ReadOnly => Self::NoTools,
+        }
+    }
+}
+
+/// Persisted selection for the reply coach.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ReplyBackend {
+    /// Configured API reply model.
+    #[default]
+    Api,
+    /// Continue a concrete existing session.
+    CliSession {
+        /// CLI to launch.
+        agent: CliAgentKind,
+        /// Resolved provider session ID.
+        session_id: String,
+        /// Absolute JSONL path for Pi.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_path: Option<PathBuf>,
+        /// Session working directory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<PathBuf>,
+        /// Folder basename or seat role, never a prompt.
+        #[serde(default)]
+        label: String,
+        /// Requested hard tool policy.
+        #[serde(default)]
+        tool_mode: CliToolMode,
+    },
+}
+
+impl ReplyBackend {
+    /// Whether this selection runs a local CLI.
+    pub fn is_cli(&self) -> bool {
+        matches!(self, Self::CliSession { .. })
+    }
+
+    /// Compact display name for the active coach.
+    pub fn short_label(&self, api_model: &str) -> String {
+        match self {
+            Self::Api => format!("API · {api_model}"),
+            Self::CliSession {
+                agent,
+                label,
+                tool_mode,
+                ..
+            } => {
+                let suffix = if label.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {label}")
+                };
+                format!("{}{suffix} ({})", agent.label(), tool_mode.label())
+            }
+        }
+    }
+}
+
+/// Discovery metadata for the live picker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliSessionCandidate {
+    /// Owning CLI.
+    pub agent: CliAgentKind,
+    /// Provider session ID.
+    pub session_id: String,
+    /// Absolute JSONL path for Pi.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_path: Option<PathBuf>,
+    /// Session working directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    /// Folder or seat name suitable for persistence.
+    pub safe_label: String,
+    /// In-memory title or prompt preview.
+    pub title: String,
+    /// Last activity in Unix milliseconds.
+    pub updated_ms: u64,
+    /// Role of a live seat matched by provider session ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stackbite_seat: Option<String>,
+}
+
+/// Cancellable discovery for the settings controller.
+pub trait CliSessionLister: Send + Sync {
+    /// Return picker rows and displayable problems.
+    fn list(&self, cancel: &CancelToken) -> (Vec<CliSessionCandidate>, Vec<String>);
+}
+
+/// Shared selection sampled once when a reply is requested.
+#[derive(Clone, Default)]
+pub struct SharedReplyBackend(Arc<RwLock<ReplyBackend>>);
+
+impl SharedReplyBackend {
+    /// Initialize from the loaded configuration.
+    pub fn new(target: ReplyBackend) -> Self {
+        Self(Arc::new(RwLock::new(target)))
+    }
+    /// Snapshot the current selection.
+    pub fn get(&self) -> ReplyBackend {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+    /// Replace the selection for future turns.
+    pub fn set(&self, target: ReplyBackend) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = target;
+    }
+    /// Whether the current selection uses a local CLI.
+    pub fn is_cli(&self) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_cli()
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    #[test]
+    fn tool_support_and_wire_names() {
+        for agent in CliAgentKind::ALL {
+            assert_eq!(CliAgentKind::parse(agent.as_str()), Some(agent));
+            assert_eq!(serde_json::to_value(agent).unwrap(), agent.as_str());
+            assert!(agent.supports_tool_mode(agent.default_tool_mode()));
+            assert!(agent.supports_tool_mode(CliToolMode::ReadOnly));
+            assert_eq!(
+                agent.supports_tool_mode(CliToolMode::NoTools),
+                agent != CliAgentKind::Codex
+            );
+        }
+        assert_eq!(CliToolMode::parse("none"), Some(CliToolMode::NoTools));
+        for mode in [CliToolMode::NoTools, CliToolMode::ReadOnly] {
+            assert_eq!(mode.toggle().toggle(), mode);
+            assert_eq!(CliToolMode::parse(mode.as_str()), Some(mode));
+        }
+    }
 }

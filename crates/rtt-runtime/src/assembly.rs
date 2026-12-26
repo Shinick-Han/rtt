@@ -12,8 +12,9 @@ use rtt_core::{
     AudioOrigin, CaptionEvent, CaptionSink, CaptionSource, Clock, Config, DestinationLister,
     GlossaryEntry, Lang, LlmAvailability, NoteSink, NoteTaker, NotesExport, Phase, ReplySuggester,
     ReviewDbLister, ReviewTrigger, SecretText, SentenceId, SentenceUpdate, SharedNotesSettings,
-    SharedPriceTable, Speaker, SpeakerEmbedder, SpeakerProfileStore, StopToken, SttBackend,
-    SystemClock, Timestamp, Translator, UiCommand, UiCommandSink, UiSink, VaultContextSource,
+    SharedPriceTable, SharedReplyBackend, Speaker, SpeakerEmbedder, SpeakerProfileStore, StopToken,
+    SttBackend, SystemClock, Timestamp, Translator, UiCommand, UiCommandSink, UiSink,
+    VaultContextSource,
 };
 use rtt_diarize::PolyVoiceEmbedder;
 use rtt_llm::{resolve_key, KeySource, KeyStore, LlmSwitch, OpenAiClient};
@@ -258,6 +259,8 @@ fn soniox_translation(gate: &SharedEngineGate, mic: Option<MicCaptionMode>) -> S
 /// Output of [`prepare_assembly`]: runtime config plus shared [`LlmSwitch`],
 /// [`SharedPriceTable`], [`SharedNotesSettings`], and initial [`KeyHint`].
 pub struct PreparedAssembly {
+    /// Reply coach shared with settings and startup overrides.
+    pub reply_backend: SharedReplyBackend,
     /// Assembly configuration passed to [`AssembledRuntime::start_gated_with_prices`].
     pub assembly: AssemblyConfig,
     /// Shared hot-swappable LLM switch wired into `assembly` and [`SettingsController`].
@@ -351,6 +354,7 @@ pub fn prepare_assembly_with_soniox(
         );
     }
 
+    let reply_backend = SharedReplyBackend::new(loaded.config.reply_backend.clone());
     let shared_prices = SharedPriceTable::new(loaded.config.prices.clone());
     let notes_settings = SharedNotesSettings::new(loaded.config.notes_settings());
 
@@ -389,6 +393,7 @@ pub fn prepare_assembly_with_soniox(
     };
 
     PreparedAssembly {
+        reply_backend,
         assembly,
         llm_switch,
         shared_prices,

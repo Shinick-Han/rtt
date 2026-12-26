@@ -7,7 +7,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rtt_core::config::{MAX_REVIEW_POLL_S, MIN_NOTES_INTERVAL_S, MIN_REVIEW_POLL_S};
-use rtt_core::{Config, NotesExport, Price, PriceTable, Provider, SttBackend};
+use rtt_core::{
+    CliAgentKind, Config, NotesExport, Price, PriceTable, Provider, ReplyBackend, SttBackend,
+};
 use serde_json::{Map, Value};
 
 use crate::StoreError;
@@ -117,6 +119,31 @@ pub fn parse_config_str(raw: &str) -> ConfigLoadResult {
         &mut notices,
     );
     parse_non_empty_string(obj, "reply_model", &mut cfg.reply_model, &mut notices);
+    if let Some(value) = obj.get("reply_backend") {
+        match serde_json::from_value::<ReplyBackend>(value.clone()) {
+            Ok(ReplyBackend::Api) => (),
+            Ok(
+                ref backend @ ReplyBackend::CliSession {
+                    agent,
+                    ref session_id,
+                    ref session_path,
+                    tool_mode,
+                    ..
+                },
+            ) if !session_id.trim().is_empty()
+                && session_id.trim() != "last"
+                && agent.supports_tool_mode(tool_mode)
+                && (agent != CliAgentKind::Pi || session_path.is_some()) =>
+            {
+                cfg.reply_backend = backend.clone()
+            }
+            _ => push_field_notice(
+                &mut notices,
+                "reply_backend",
+                "API or a concrete CLI session with supported tools",
+            ),
+        }
+    }
     parse_extra_map(obj, "reply_extra", &mut cfg.reply_extra, &mut notices);
     parse_prices(obj, &mut cfg.prices, &mut notices);
     parse_string(obj, "hotkey", &mut cfg.hotkey, &mut notices);
@@ -515,6 +542,58 @@ fn parse_prices(obj: &Map<String, Value>, target: &mut PriceTable, notices: &mut
                     "Invalid 'prices.{model}' price format in config.json; ignored."
                 ));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn backend_roundtrip_preserves_other_keys() {
+        let tmp = std::env::temp_dir().join(format!("rtt-coach-{}", std::process::id()));
+        fs::create_dir(&tmp).unwrap();
+        for backend in [
+            json!({"kind":"cli-session","agent":"pi","session_id":"abc","session_path":"example.jsonl","cwd":"project","label":"project","tool_mode":"read-only"}),
+            json!({"kind":"api"}),
+        ] {
+            update_config_keys(
+                &tmp,
+                &[
+                    ("reply_model", json!("local")),
+                    ("reply_backend", backend.clone()),
+                ],
+            )
+            .unwrap();
+            let loaded = load_config(&tmp);
+            assert!(loaded.notices.is_empty());
+            assert_eq!(loaded.config.reply_model, "local");
+            assert_eq!(
+                serde_json::to_value(loaded.config.reply_backend).unwrap(),
+                backend
+            );
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn bad_reply_backend_falls_back_with_one_field_notice() {
+        for value in [
+            json!(null),
+            json!({"kind":"other"}),
+            json!({"kind":"cli-session","agent":"pi","session_id":"abc"}),
+            json!({"kind":"cli-session","agent":"codex","session_id":"abc","tool_mode":"no-tools"}),
+            json!({"kind":"cli-session","agent":"claude","session_id":" "}),
+            json!({"kind":"cli-session","agent":"opencode","session_id":"last"}),
+        ] {
+            let loaded =
+                parse_config_str(&json!({"reply_backend":value,"reply_model":"ok"}).to_string());
+            assert_eq!(loaded.config.reply_backend, ReplyBackend::Api);
+            assert_eq!(loaded.config.reply_model, "ok");
+            assert_eq!(loaded.notices.len(), 1);
+            assert!(loaded.notices[0].contains("reply_backend"));
         }
     }
 }

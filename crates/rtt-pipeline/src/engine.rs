@@ -1817,6 +1817,7 @@ impl PipelineEngine {
 
     fn on_ui_command(&mut self, cmd: UiCommand, actions: &mut Vec<PipelineAction>) {
         match cmd {
+            UiCommand::CancelReply => {}
             UiCommand::RequestReply => self.on_request_reply(actions),
             UiCommand::RequestSummary => self.on_request_summary(actions),
             UiCommand::Quit => {

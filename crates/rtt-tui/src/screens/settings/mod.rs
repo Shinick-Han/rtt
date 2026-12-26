@@ -410,6 +410,7 @@ impl TuiState {
         update: SettingsUpdate,
     ) -> (bool, Option<SettingsCommand>) {
         match update {
+            SettingsUpdate::CliSessions { .. } => (false, None),
             SettingsUpdate::Status(status) => {
                 let changed = !self.key_state_known || self.settings_status != status;
                 self.settings_status = status;

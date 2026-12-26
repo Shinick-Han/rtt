@@ -127,6 +127,7 @@ impl SettingsBackend for NoopSettingsBackend {
             base_url: cfg.effective_api_base(),
             key: None,
             translate_model: cfg.translate_model,
+            reply_backend: rtt_core::ReplyBackend::Api,
             reply_model: cfg.reply_model,
             notes_enabled: cfg.notes_enabled,
             notes_model: cfg.notes_model,

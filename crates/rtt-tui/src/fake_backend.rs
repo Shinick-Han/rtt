@@ -1080,6 +1080,7 @@ impl FakeSettingsBackend {
             base_url: cfg.effective_api_base(),
             key: None,
             translate_model: cfg.translate_model,
+            reply_backend: rtt_core::ReplyBackend::Api,
             reply_model: cfg.reply_model,
             notes_enabled: cfg.notes_enabled,
             notes_model: cfg.notes_model,
@@ -1103,6 +1104,7 @@ impl FakeSettingsBackend {
                 origin: KeyOrigin::Stored,
             }),
             translate_model: cfg.translate_model,
+            reply_backend: rtt_core::ReplyBackend::Api,
             reply_model: cfg.reply_model,
             notes_enabled: cfg.notes_enabled,
             notes_model: cfg.notes_model,
@@ -1198,6 +1200,7 @@ impl SettingsBackend for FakeSettingsBackend {
                     speech: self.speech_models.clone(),
                 });
             }
+            SettingsCommand::ListCliSessions | SettingsCommand::SetReplyBackend(_) => {}
             SettingsCommand::Refresh => {
                 self.queue.push(SettingsUpdate::Busy(SettingsTask::Listing));
                 if let Some(ref reason) = self.list_error {

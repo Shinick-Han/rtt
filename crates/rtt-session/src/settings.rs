@@ -1247,6 +1247,7 @@ impl SettingsBackend for SettingsController {
             SettingsCommand::Apply => self.handle_apply(),
             SettingsCommand::Cancel => self.handle_cancel(),
             SettingsCommand::RemoveKey => self.handle_remove_key(),
+            SettingsCommand::ListCliSessions | SettingsCommand::SetReplyBackend(_) => {}
             SettingsCommand::Refresh => self.handle_refresh(),
             SettingsCommand::SetNotesEnabled(on) => self.handle_set_notes_enabled(on),
             SettingsCommand::ListDestinations => self.handle_list_destinations(),
@@ -1405,6 +1406,7 @@ impl SettingsBackend for SettingsController {
             key: self.key_hint.clone(),
             translate_model: self.config.translate_model.clone(),
             reply_model: self.config.reply_model.clone(),
+            reply_backend: self.config.reply_backend.clone(),
             notes_enabled: notes.enabled,
             notes_model: self.config.notes_model.clone(),
             notes_export: notes.export,

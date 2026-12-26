@@ -38,6 +38,7 @@ fn make_settings_state() -> TuiState {
             origin: KeyOrigin::Stored,
         }),
         translate_model: "gpt-4.1-mini".to_string(),
+        reply_backend: rtt_core::ReplyBackend::Api,
         reply_model: "gpt-4.1-nano".to_string(),
         notes_enabled: true,
         notes_model: String::new(),
