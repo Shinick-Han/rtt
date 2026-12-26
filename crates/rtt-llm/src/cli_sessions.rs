@@ -163,19 +163,6 @@ struct FileIndex {
     skipped_dirs: bool,
 }
 
-fn walk_dated(
-    dir: &Path,
-    depth: u8,
-    root: bool,
-    cancel: &CancelToken,
-    paths: &mut Vec<(PathBuf, u64)>,
-    skipped: &mut bool,
-) -> Result<(), LlmError> {
-    walk_dated_with(dir, depth, root, cancel, paths, skipped, &|p| {
-        fs::read_dir(p)
-    })
-}
-
 fn walk_dated_with(
     dir: &Path,
     depth: u8,
@@ -484,6 +471,14 @@ impl<'a> Discovery<'a> {
     }
 
     fn index(&self, agent: Agent) -> Result<FileIndex, LlmError> {
+        self.index_with(agent, &|p| fs::read_dir(p))
+    }
+
+    fn index_with(
+        &self,
+        agent: Agent,
+        read_dir: &impl Fn(&Path) -> std::io::Result<fs::ReadDir>,
+    ) -> Result<FileIndex, LlmError> {
         check_cancel(self.cancel)?;
         let (root, depth) = match agent {
             Agent::Claude => (".claude/projects", 1),
@@ -495,13 +490,14 @@ impl<'a> Discovery<'a> {
             return Err(cli_error("Cannot find home directory."));
         }
         let mut index = FileIndex::default();
-        walk_dated(
+        walk_dated_with(
             &self.home.join(root),
             depth,
             true,
             self.cancel,
             &mut index.paths,
             &mut index.skipped_dirs,
+            read_dir,
         )?;
         index.paths.sort_by_key(|(_, ms)| Reverse(*ms));
         if agent == Agent::Codex {
@@ -835,6 +831,44 @@ impl<'a> Discovery<'a> {
         Ok(Some(rows))
     }
 
+    fn fill_files(
+        &self,
+        agent: Agent,
+        page: &mut CliSessionPage,
+        limit: usize,
+        refresh: bool,
+        read_dir: &impl Fn(&Path) -> std::io::Result<fs::ReadDir>,
+    ) -> Result<(), LlmError> {
+        let cached = self.cache().file_index.get(&agent).cloned();
+        let had_cached = cached.is_some();
+        let rebuild = refresh || !had_cached;
+        let index = match cached {
+            Some(index) if !refresh => index,
+            _ => Arc::new(self.index_with(agent, read_dir)?),
+        };
+        page.total = index.paths.len();
+        if index.skipped_dirs && page.offset == 0 {
+            page.problems
+                .push("Some CLI session directories could not be read.".into());
+        }
+        page.next_offset = page.offset.min(page.total);
+        for path in &index.paths[page.next_offset..] {
+            if page.items.len() == limit {
+                break;
+            }
+            check_cancel(self.cancel)?;
+            page.next_offset += 1;
+            page.items.extend(self.file_row(agent, &index, path, None));
+        }
+        check_cancel(self.cancel)?;
+        let preserve_cached =
+            had_cached && page.offset == 0 && page.items.is_empty() && !page.problems.is_empty();
+        if rebuild && !preserve_cached {
+            self.cache().file_index.insert(agent, index);
+        }
+        Ok(())
+    }
+
     fn fill(
         &self,
         page: &mut CliSessionPage,
@@ -845,30 +879,7 @@ impl<'a> Discovery<'a> {
         check_cancel(self.cancel)?;
         let tab = page.tab;
         if let Some(agent @ (Agent::Claude | Agent::Codex | Agent::Pi)) = tab.agent() {
-            let cached = self.cache().file_index.get(&agent).cloned();
-            let rebuild = refresh || cached.is_none();
-            let index = match cached {
-                Some(index) if !refresh => index,
-                _ => Arc::new(self.index(agent)?),
-            };
-            page.total = index.paths.len();
-            if index.skipped_dirs && page.offset == 0 {
-                page.problems
-                    .push("Some CLI session directories could not be read.".into());
-            }
-            page.next_offset = page.offset.min(page.total);
-            for path in &index.paths[page.next_offset..] {
-                if page.items.len() == limit {
-                    break;
-                }
-                check_cancel(self.cancel)?;
-                page.next_offset += 1;
-                page.items.extend(self.file_row(agent, &index, path, None));
-            }
-            check_cancel(self.cancel)?;
-            if rebuild {
-                self.cache().file_index.insert(agent, index);
-            }
+            self.fill_files(agent, page, limit, refresh, &|p| fs::read_dir(p))?;
         } else {
             let rows = self.load_rows(page, in_room, refresh)?;
             if tab == CoachTab::Seats && page.offset == 0 {
@@ -1881,5 +1892,66 @@ mod tests {
         assert!(skipped);
         assert_eq!(paths.len(), 1);
         assert!(paths[0].0.ends_with("good.jsonl"));
+    }
+
+    #[test]
+    fn failed_file_refresh_with_unreadable_subdirs_preserves_cached_file_index() {
+        let home = Home::new("preserve-file-index");
+        let root = home.0.join(".claude/projects");
+        let dir = root.join("proj");
+        home.write(
+            ".claude/projects/proj/a.jsonl",
+            &[json!({"type":"user","cwd":home.0,"sessionId":"a","message":{"role":"user","content":"one"}})],
+        );
+        let second = home.write(
+            ".claude/projects/proj/b.jsonl",
+            &[json!({"type":"user","cwd":home.0,"sessionId":"b","message":{"role":"user","content":"two"}})],
+        );
+        File::options()
+            .write(true)
+            .open(second)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        let fake = Fake::new([]);
+        let cancel = CancelToken::new();
+        let d = home.discovery(&fake, &cancel);
+        let first = d.page(CoachTab::Claude, 0, 1, false, false);
+        assert_eq!(
+            (first.total, first.next_offset, first.items.len()),
+            (2, 1, 1)
+        );
+        assert!(first.has_more);
+
+        // Refresh fails to read the project subdirectory (yields 0 items + problem):
+        // existing cached file_index must stay intact for subsequent pagination.
+        let mut failed_refresh = CliSessionPage {
+            tab: CoachTab::Claude,
+            offset: 0,
+            next_offset: 0,
+            items: Vec::new(),
+            total: 0,
+            has_more: false,
+            problems: Vec::new(),
+            seat_tags: None,
+        };
+        d.fill_files(Agent::Claude, &mut failed_refresh, 1, true, &|p| {
+            if p == dir {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied",
+                ))
+            } else {
+                fs::read_dir(p)
+            }
+        })
+        .unwrap();
+        assert!(failed_refresh.items.is_empty() && !failed_refresh.problems.is_empty());
+
+        // Next page from existing cursor still reads the second session from preserved cache.
+        let next = d.page(CoachTab::Claude, first.next_offset, 1, false, false);
+        assert_eq!((next.total, next.next_offset, next.items.len()), (2, 2, 1));
+        assert_ne!(next.items[0].session_id, first.items[0].session_id);
+        assert!(!next.has_more);
     }
 }
