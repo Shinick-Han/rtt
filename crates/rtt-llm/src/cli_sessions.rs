@@ -160,28 +160,49 @@ fn updated(v: &Value) -> Option<u64> {
 struct FileIndex {
     paths: Vec<(PathBuf, u64)>,
     codex_index: HashMap<String, (String, u64)>,
+    skipped_dirs: bool,
 }
 
 fn walk_dated(
     dir: &Path,
     depth: u8,
+    root: bool,
     cancel: &CancelToken,
     paths: &mut Vec<(PathBuf, u64)>,
+    skipped: &mut bool,
 ) -> Result<(), LlmError> {
-    let entries = match fs::read_dir(dir) {
+    walk_dated_with(dir, depth, root, cancel, paths, skipped, &|p| {
+        fs::read_dir(p)
+    })
+}
+
+fn walk_dated_with(
+    dir: &Path,
+    depth: u8,
+    root: bool,
+    cancel: &CancelToken,
+    paths: &mut Vec<(PathBuf, u64)>,
+    skipped: &mut bool,
+    read_dir: &impl Fn(&Path) -> std::io::Result<fs::ReadDir>,
+) -> Result<(), LlmError> {
+    let entries = match read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(cli_error("Cannot read CLI session directory.")),
+        Err(_) if root => return Err(cli_error("Cannot read CLI session directory.")),
+        Err(_) => {
+            *skipped = true;
+            return Ok(());
+        }
     };
     for entry in entries.flatten() {
         check_cancel(cancel)?;
         let path = entry.path();
         if depth > 0 {
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                walk_dated(&path, depth - 1, cancel, paths)?;
+            if fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                walk_dated_with(&path, depth - 1, false, cancel, paths, skipped, read_dir)?;
             }
         } else if path.extension().is_some_and(|e| e == "jsonl") {
-            let Ok(meta) = entry.metadata() else {
+            let Ok(meta) = fs::metadata(&path) else {
                 continue;
             };
             if meta.is_file() {
@@ -474,7 +495,14 @@ impl<'a> Discovery<'a> {
             return Err(cli_error("Cannot find home directory."));
         }
         let mut index = FileIndex::default();
-        walk_dated(&self.home.join(root), depth, self.cancel, &mut index.paths)?;
+        walk_dated(
+            &self.home.join(root),
+            depth,
+            true,
+            self.cancel,
+            &mut index.paths,
+            &mut index.skipped_dirs,
+        )?;
         index.paths.sort_by_key(|(_, ms)| Reverse(*ms));
         if agent == Agent::Codex {
             if let Ok(f) = File::open(self.home.join(".codex/session_index.jsonl")) {
@@ -742,10 +770,12 @@ impl<'a> Discovery<'a> {
         }
         let mut tags = HashMap::new();
         let mut dirs = self.cache().alive_cwds.clone();
+        let mut dirs_refreshed = false;
         let mut rows = match page.tab {
             CoachTab::Seats => {
                 let seats = self.collect_stackbite_seats()?;
                 dirs = Some(seats.alive_cwds);
+                dirs_refreshed = true;
                 for (&agent, group) in &seats.exact {
                     for seat in group {
                         tags.insert((agent, seat.id.clone()), seat.role.clone());
@@ -760,7 +790,10 @@ impl<'a> Discovery<'a> {
             _ => {
                 if in_room && (dirs.is_none() || refresh) {
                     match self.collect_stackbite_seats() {
-                        Ok(seats) => dirs = Some(seats.alive_cwds),
+                        Ok(seats) => {
+                            dirs = Some(seats.alive_cwds);
+                            dirs_refreshed = true;
+                        }
                         Err(e) => page.problems.push(e.to_string()),
                     }
                 }
@@ -783,16 +816,18 @@ impl<'a> Discovery<'a> {
         }
         check_cancel(self.cancel)?;
         let mut cache = self.cache();
+        if dirs_refreshed {
+            cache.alive_cwds = dirs.clone();
+        }
+        if page.tab == CoachTab::Seats {
+            cache.seat_tags = tags;
+        }
         if rows.is_empty() && !page.problems.is_empty() {
-            if page.tab == CoachTab::Seats && cache.seat_rows.is_none() {
-                cache.seat_tags = tags;
-            }
             return Ok(None);
         }
         let rows = Arc::new(rows);
         cache.alive_cwds = dirs;
         if page.tab == CoachTab::Seats {
-            cache.seat_tags = tags;
             cache.seat_rows = Some(rows.clone());
         } else {
             cache.opencode_rows = Some(rows.clone());
@@ -817,6 +852,10 @@ impl<'a> Discovery<'a> {
                 _ => Arc::new(self.index(agent)?),
             };
             page.total = index.paths.len();
+            if index.skipped_dirs && page.offset == 0 {
+                page.problems
+                    .push("Some CLI session directories could not be read.".into());
+            }
             page.next_offset = page.offset.min(page.total);
             for path in &index.paths[page.next_offset..] {
                 if page.items.len() == limit {
@@ -1763,5 +1802,84 @@ mod tests {
         assert_eq!((next.total, next.next_offset), (2, 2));
         assert_eq!(next.items[0].session_id, "old");
         assert!(fake.specs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn seats_metadata_failure_still_updates_cwds_and_tags_while_preserving_seat_rows() {
+        let home = Home::new("seats-meta-fail");
+        let extra = home.0.join("fresh-workspace");
+        fs::create_dir(&extra).unwrap();
+        home.write(
+            ".claude/projects/p/s1.jsonl",
+            &[json!({"type":"user","cwd":home.0,"sessionId":"s1","message":{"role":"user","content":"hi"}})],
+        );
+        let initial_seats = json!({"seats":[
+            {"is_alive":true,"detected_provider":"claude","provider_session_id":"s1","role_title":"OldRole","cwd":home.0}
+        ]});
+        let updated_seats = json!({"seats":[
+            {"is_alive":true,"detected_provider":"claude","provider_session_id":"missing-id","role_title":"NewRole","cwd":extra}
+        ]});
+        let fake = Fake::new([
+            initial_seats.to_string(),
+            updated_seats.to_string(),
+            "[]".into(),
+            "[]".into(),
+        ]);
+        let cancel = CancelToken::new();
+        let d = home.discovery(&fake, &cancel);
+        let first = d.page(CoachTab::Seats, 0, 25, true, true);
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].safe_label, "OldRole");
+
+        // Second Seats refresh: stackbite-room succeeds, but metadata lookup for `missing-id` fails.
+        let second = d.page(CoachTab::Seats, 0, 25, true, true);
+        assert!(second.items.is_empty() && !second.problems.is_empty());
+        // Fresh seat_tags are propagated despite metadata failure.
+        let tags = second.seat_tags.expect("seat_tags present");
+        assert_eq!(
+            tags,
+            vec![(Agent::Claude, "missing-id".into(), "NewRole".into())]
+        );
+        // Prior seat_rows snapshot is preserved on non-refresh reads.
+        let preserved = d.page(CoachTab::Seats, 0, 25, false, true);
+        assert_eq!(preserved.items.len(), 1);
+        assert_eq!(preserved.items[0].session_id, "s1");
+
+        // Subsequent first OpenCode visit uses the updated `alive_cwds` (`extra`).
+        let _ = d.page(CoachTab::OpenCode, 0, 25, false, true);
+        let specs = fake.specs.lock().unwrap();
+        assert!(specs.iter().any(|s| s
+            .cwd
+            .as_deref()
+            .is_some_and(|c| dir_key(c) == dir_key(&extra))));
+    }
+
+    #[test]
+    fn walk_dated_skips_unreadable_subdirectory_and_keeps_readable_siblings() {
+        let home = Home::new("walk-skip");
+        let root = home.0.join(".claude/projects");
+        let bad = root.join("blocked");
+        fs::create_dir_all(&bad).unwrap();
+        home.write(
+            ".claude/projects/ok/good.jsonl",
+            &[json!({"type":"user","cwd":home.0,"sessionId":"good","message":{"role":"user","content":"ok"}})],
+        );
+        let cancel = CancelToken::new();
+        let mut paths = Vec::new();
+        let mut skipped = false;
+        walk_dated_with(&root, 1, true, &cancel, &mut paths, &mut skipped, &|p| {
+            if p == bad {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied",
+                ))
+            } else {
+                fs::read_dir(p)
+            }
+        })
+        .unwrap();
+        assert!(skipped);
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].0.ends_with("good.jsonl"));
     }
 }

@@ -694,6 +694,7 @@ impl TuiState {
                 SettingsSubView::KeyInput(input) => input.handle_paste(text),
                 SettingsSubView::SonioxKeyInput(input) => input.handle_paste(text),
                 SettingsSubView::ModelPicker(picker) => picker.handle_paste(text),
+                SettingsSubView::CoachPicker(_) => self.handle_coach_paste(text),
                 _ => false,
             };
         }
@@ -702,6 +703,9 @@ impl TuiState {
             && self.live.save_panel.is_none()
             && !text.is_empty()
         {
+            if self.live.coach_panel.is_some() {
+                return self.handle_coach_paste(text);
+            }
             if let Some(memo) = self.live.active_input_mut() {
                 return memo.paste(text);
             }

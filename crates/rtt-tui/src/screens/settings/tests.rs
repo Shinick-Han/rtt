@@ -1086,4 +1086,63 @@ mod coach {
         st.handle_key(press(KeyCode::Enter), now);
         assert_eq!(st.close_settings(), Some(SettingsCommand::Cancel));
     }
+
+    #[test]
+    fn narrow_52x16_filter_and_error_keep_progress_and_paste_updates_filter() {
+        let (mut st, mut fake) = setup();
+        let now = Instant::now();
+        let (_, list) = st.handle_key(press(KeyCode::Enter), now);
+        dispatch(&mut st, &mut fake, list);
+        // Switch to Agy tab and feed 25 of 1601 rows.
+        let (_, agy_req) = st.handle_key(press(KeyCode::Left), now);
+        assert_eq!(agy_req, request(CoachTab::Agy, 0, false));
+        let mut agy_items = Vec::new();
+        for i in 1..=25 {
+            agy_items.push(CliSessionCandidate {
+                agent: CliAgentKind::Agy,
+                session_id: format!("agy-{i:04}"),
+                session_path: None,
+                cwd: None,
+                safe_label: format!("agy-{i:04}"),
+                title: format!("Antigravity task {i}"),
+                updated_ms: 10_000 - i as u64,
+                stackbite_seat: None,
+            });
+        }
+        st.apply_settings_update(SettingsUpdate::CliSessions(rtt_core::CliSessionPage {
+            tab: CoachTab::Agy,
+            offset: 0,
+            next_offset: 25,
+            items: agy_items,
+            total: 1601,
+            has_more: true,
+            problems: vec![],
+            seat_tags: None,
+        }));
+        st.handle_key(press(KeyCode::Down), now);
+        // Start filtering and paste "antigravity" into the filter.
+        st.handle_key(press(KeyCode::Char('/')), now);
+        assert!(st.handle_paste("antigravity\n"));
+        let buf = render_to_buffer(&mut st, 52, 16);
+        assert!(find_text(&buf, "25/1601").is_some());
+        assert!(find_text(&buf, "Read-only").is_some());
+        assert!(find_text(&buf, "/").is_some());
+        // Narrow error with 0 items surfaces the failure message on the single footer line.
+        let (_, _) = st.handle_key(press(KeyCode::Esc), now);
+        let (_, _) = st.handle_key(press(KeyCode::Left), now);
+        let (_, pi_req) = st.handle_key(press(KeyCode::Left), now);
+        assert_eq!(pi_req, request(CoachTab::Pi, 0, false));
+        st.apply_settings_update(SettingsUpdate::CliSessions(rtt_core::CliSessionPage {
+            tab: CoachTab::Pi,
+            offset: 0,
+            next_offset: 0,
+            items: vec![],
+            total: 0,
+            has_more: false,
+            problems: vec!["Pi offline".into()],
+            seat_tags: None,
+        }));
+        let buf = render_to_buffer(&mut st, 52, 16);
+        assert!(find_text(&buf, "Pi offline").is_some());
+    }
 }

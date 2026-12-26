@@ -18,7 +18,7 @@ use crate::keymap::{self, Action};
 use crate::screens::settings::{keys::SettingsAction, DropdownItem, SettingsSubView};
 use crate::state::{TuiAction, TuiState, SPINNER_TICK_INTERVAL};
 use crate::theme::Theme;
-use crate::wrap::truncate_to_width;
+use crate::wrap::{display_width, truncate_to_width};
 
 const COACH_PAGE_SIZE: usize = 25;
 
@@ -114,40 +114,90 @@ impl CoachPickerState {
     }
 
     pub(crate) fn status_line(&self, spinner: &ThrobberState, width: u16) -> String {
+        let max_w = usize::from(width);
         let compact = width < 46;
-        let mode = self.effective_tool_mode(self.selected).label();
-        let mut text = match self.session(self.selected) {
-            Some(s) if !s.agent.supports_tool_mode(CliToolMode::NoTools) => {
-                format!("{mode} ({})", s.agent.label())
-            }
-            Some(_) if compact => mode.into(),
-            Some(_) => format!("{mode} · t Toggle"),
-            None => "Reply coach".into(),
-        };
-        if !compact && self.session(self.selected).is_some() {
-            text.insert_str(0, "Tools: ");
-        }
-        text.push_str(&format!(
-            " · {}/{}",
-            self.data.sessions.len(),
-            self.data.total
-        ));
-        if self.filtering {
-            text = format!("/{}_ · {text}", self.filter);
-        } else if !compact {
-            text.push_str(" · r Refresh · / Filter");
-        }
-        if self.loading {
-            let symbol = Throbber::default()
+        let spin = self.loading.then(|| {
+            Throbber::default()
                 .throbber_set(BRAILLE_SIX)
-                .to_symbol_span(spinner);
-            text = if compact {
-                format!("{} {text}", symbol.content)
+                .to_symbol_span(spinner)
+                .content
+                .into_owned()
+        });
+        let progress = format!("{}/{}", self.data.sessions.len(), self.data.total);
+        let has_err = !self.data.problems.is_empty();
+        if compact && has_err && self.data.sessions.is_empty() && !self.filtering {
+            let prefix = match &spin {
+                Some(s) => format!("{s} {progress} · "),
+                None => format!("{progress} · "),
+            };
+            let rem = max_w.saturating_sub(display_width(&prefix));
+            return format!(
+                "{prefix}{}",
+                truncate_to_width(&self.data.problems.join(" · "), rem)
+            );
+        }
+        let mode = self.effective_tool_mode(self.selected).label();
+        let base_mode = |short: bool| -> String {
+            match self.session(self.selected) {
+                Some(s) if !s.agent.supports_tool_mode(CliToolMode::NoTools) => {
+                    if short {
+                        mode.into()
+                    } else {
+                        format!("{mode} ({})", s.agent.label())
+                    }
+                }
+                Some(_) if compact => mode.into(),
+                Some(_) => format!("{mode} · t Toggle"),
+                None => "Reply coach".into(),
+            }
+        };
+        let mut core = base_mode(false);
+        if !compact && self.session(self.selected).is_some() {
+            core.insert_str(0, "Tools: ");
+        }
+        core.push_str(&format!(" · {progress}"));
+        if compact && has_err {
+            core.push_str(" · !");
+        } else if !self.filtering && !compact {
+            core.push_str(" · r Refresh · / Filter");
+        }
+        let with_spin = |s: String| match &spin {
+            Some(sym) if compact => format!("{sym} {s}"),
+            Some(sym) => format!("{sym} Loading… · {s}"),
+            None => s,
+        };
+        if !self.filtering {
+            let out = with_spin(core);
+            return if compact {
+                truncate_to_width(&out, max_w)
             } else {
-                format!("{} Loading… · {text}", symbol.content)
+                out
             };
         }
-        text
+        let full = with_spin(format!("/{}_ · {core}", self.filter));
+        if !compact || display_width(&full) <= max_w {
+            return full;
+        }
+        // Compact narrow footer (e.g. 52x16 = 42 cols): keep tool mode + progress (+ error) intact
+        // and shrink only the filter display to fit on one line.
+        let mut suffix = with_spin(core);
+        if display_width(&suffix).saturating_add(7) > max_w {
+            let mut short_core = format!("{} · {progress}", base_mode(true));
+            if has_err {
+                short_core.push_str(" · !");
+            }
+            suffix = with_spin(short_core);
+        }
+        let sep = " · ";
+        let avail = max_w
+            .saturating_sub(display_width(&suffix))
+            .saturating_sub(display_width(sep));
+        if avail < 2 {
+            return truncate_to_width(&suffix, max_w);
+        }
+        let raw_filter = format!("/{}_", self.filter);
+        let filter_disp = truncate_to_width(&raw_filter, avail);
+        format!("{filter_disp}{sep}{suffix}")
     }
 
     pub(crate) fn render_tabs(
@@ -569,6 +619,23 @@ impl TuiState {
             return (true, self.maybe_load_more());
         }
         (true, TuiAction::None)
+    }
+
+    pub(crate) fn handle_coach_paste(&mut self, text: &str) -> bool {
+        let Some((p, _)) = self.coach_picker_mut() else {
+            return false;
+        };
+        if !p.filtering {
+            return false;
+        }
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if clean.is_empty() {
+            return false;
+        }
+        p.filter.push_str(&clean);
+        let data = p.data.clone();
+        self.rebuild_coach(data, None);
+        true
     }
 
     pub(crate) fn mouse_coach(&mut self, idx: usize, input: MouseInput) -> (bool, TuiAction) {
